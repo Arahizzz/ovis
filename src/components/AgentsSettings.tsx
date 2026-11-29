@@ -426,9 +426,12 @@ export function AgentsSettings({ watching, agentCalls = false, onLocalLogin, onO
   const providers = settings.showUsage ? usage.report?.providers ?? [] : [];
   const page = agents === null && catalogError === null ? null : agentsPage({ agents: agents ?? [], providers, missing: settings.showUsage ? usage.report?.missing_commands ?? [] : [], integrations: integrationOutcome?.kind === "list" ? integrationOutcome.integrations : [], accountsHere: local });
   const removed = settings.showUsage ? usage.report?.removed ?? [] : [];
+  const confirmedMissing = (id: string) => catalogError === null && catalog?.pathProblem === null && agents?.find((agent) => agent.id === id)?.state.installed === false;
+  // an agent known to be missing whose Install tile is offered below is shown there only; its settings come with its row once installed
   const ownGroups = searching ? [...OWN_ROWS]
     : page === null ? (catalogError === null ? [] : [...OWN_ROWS])
-      : [...OWN_ROWS].filter((id) => !page.rows.some((entry) => entry.agent.id === id));
+      : [...OWN_ROWS].filter((id) => !page.rows.some((entry) => entry.agent.id === id)
+        && !(!watching && confirmedMissing(id) && page.installable.some((agent) => agent.id === id)));
   const otherProviders = [...new Set([...(page?.otherProviders ?? providers.map((entry) => entry.id)),
     ...removed.map((entry) => entry.id).filter((id) => !page?.rows.some((row) => row.provider === id))])];
   const failed = Object.values(failures);
@@ -467,7 +470,7 @@ export function AgentsSettings({ watching, agentCalls = false, onLocalLogin, onO
 
       <SettingsBare.Provider value="rows">
         {ownGroups.map((id) => {
-          const notInstalled = !checking && catalogError === null && catalog?.pathProblem === null && agents?.find((agent) => agent.id === id)?.state.installed === false;
+          const notInstalled = !checking && confirmedMissing(id);
           return <SettingsGroup key={id} title={OWN_NAMES[id]!} section={`agent-${id}`} keepNote
             note={notInstalled ? t("Not installed on this PC. These settings apply once it is installed here.") : undefined}>
             <AgentOwnRows agentId={id} />

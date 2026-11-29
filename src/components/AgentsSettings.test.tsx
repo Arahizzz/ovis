@@ -7,8 +7,10 @@ import { SettingsProvider } from "../lib/settings.ts";
 import { SETTINGS_STORAGE_KEY } from "../lib/themeBoot.ts";
 import { AgentsSettings } from "./AgentsSettings.tsx";
 
-async function withAgentsPage({ installed, pathProblem, recheck, antigravity }: {
+async function withAgentsPage({ installed, installable = true, pathProblem, recheck, antigravity }: {
   installed: boolean | null;
+  /** whether Ovis offers an Install button for Codex */
+  installable?: boolean;
   pathProblem?: string;
   recheck?: () => Promise<Response>;
   antigravity?: "missing-keyring-tool" | "no-account";
@@ -17,11 +19,12 @@ async function withAgentsPage({ installed, pathProblem, recheck, antigravity }: 
   if (antigravity) page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ showUsage: true }));
   const agents = AGENT_CATALOG.filter(({ id }) => id === "claude" || id === "codex" || (id === "agy" && antigravity)).map((entry) => {
     const present = entry.id === "codex" ? installed : true;
-    return catalogRow(entry, "linux", {
+    const row = catalogRow(entry, "linux", {
       installed: present, binary: present ? entry.detect.binaries[0] ?? null : null, on_path: present,
       version: null, version_error: null, meets_min_version: null,
       ...(entry.id === "agy" ? { auth_mode: "gemini-api-key" } : {}),
     });
+    return entry.id === "codex" && !installable ? { ...row, install: null } : row;
   });
   const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
     const url = new URL(String(input), "http://localhost");
@@ -69,25 +72,27 @@ test.each(["missing-keyring-tool", "no-account"] as const)("shows API-key mode i
   }));
 
 test.each([
-  { label: "known missing", installed: false, showsNote: true },
-  { label: "unknown", installed: null, showsNote: false },
-  { label: "PATH unreadable", installed: false, pathProblem: "Could not read PATH", showsNote: false },
-  { label: "installed", installed: true, showsNote: false },
-] as const)("shows Codex's install status without removing its launch settings ($label)", (scenario) => withAgentsPage(scenario, (page) => {
+  { label: "known missing, with an Install button", installed: false, group: false, showsNote: false },
+  { label: "known missing, no Install button", installed: false, installable: false, group: true, showsNote: true },
+  { label: "unknown", installed: null, group: true, showsNote: false },
+  { label: "PATH unreadable", installed: false, pathProblem: "Could not read PATH", group: true, showsNote: false },
+  { label: "installed", installed: true, group: false, showsNote: false },
+] as const)("shows Codex's install status and its launch settings in one place ($label)", (scenario) => withAgentsPage(scenario, (page) => {
   const { installed, showsNote } = scenario;
   const installedList = page.one('[data-section="agents-installed"]');
   expect(installedList.querySelector('[data-agent="claude"]')).not.toBeNull();
   expect(installedList.querySelector('[data-agent="codex"]') !== null).toBe(installed === true);
   const group = page.container.querySelector('[data-section="agent-codex"]');
-  if (installed === true) {
+  if (!scenario.group) {
     expect(group).toBeNull();
+    if (installed === false) expect(page.one('[data-section="install"]').textContent).toContain("Codex");
   } else {
     expect(group?.querySelector("#settings-codex-launch-model")).toBeInstanceOf(page.window.HTMLInputElement);
     expect(group?.textContent?.includes("Not installed on this PC")).toBe(showsNote);
   }
 }));
 
-test("withdraws the previous Codex install status when Check again fails", () => withAgentsPage({ installed: false }, async (page) => {
+test("withdraws the previous Codex install status when Check again fails", () => withAgentsPage({ installed: false, installable: false }, async (page) => {
   const group = page.one('[data-section="agent-codex"]');
   const checkAgain = page.one<HTMLButtonElement>(".agents-check-again");
   expect(group.textContent).toContain("Not installed on this PC");
@@ -102,7 +107,7 @@ test("withdraws the previous Codex install status when Check again fails", () =>
 test("keeps the withdrawn Codex install status hidden while Check again runs once more", () => {
   const answers = [Promise.resolve(new Response(null, { status: 503 })), Promise.withResolvers<Response>()];
   let asked = 0;
-  return withAgentsPage({ installed: false, recheck: () => { const next = answers[asked++]!; return next instanceof Promise ? next : next.promise; } }, async (page) => {
+  return withAgentsPage({ installed: false, installable: false, recheck: () => { const next = answers[asked++]!; return next instanceof Promise ? next : next.promise; } }, async (page) => {
     const group = page.one('[data-section="agent-codex"]');
     const checkAgain = page.one<HTMLButtonElement>(".agents-check-again");
     await act(async () => { checkAgain.click(); });
