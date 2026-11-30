@@ -513,12 +513,11 @@ export class AgentToolHub {
   }
   /**
    * A person closed a pane in Ovis (POST /api/pane/close): an agent's child there is written as a device's close is (its
-   * audit row, its row and token dropped, session_closed), not kept until its parent closes it. A pane no agent
-   * opened through FAP keeps no row for it either.
+   * audit row, its row and token dropped, session_closed), not kept until its parent closes it. A person's own pane
+   * keeps its row until hc tells it gone, so a turn the chat sent there still ends on the device's events.
    */
   personClosed(pane: string, who: string): void {
     if (this.closed) return;
-    this.terminal.release(pane);
     const child = this.ledger.children.get(pane);
     if (child && !child.remote) this.drop({ ...child, starter: `device:${who}`, principal: "device" });
   }
