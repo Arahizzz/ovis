@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createServer, type Server, type Socket } from "node:net";
 import { HubConnections, LineStream } from "./connections.ts";
 import { FapEvents } from "./events.ts";
+import { sidebarTurn, type SidebarTurn } from "./sidebar-turn.ts";
 import { sessionSnapshot } from "../herdr/client.ts";
 import { FAP_CONTRACT, HARNESS_LIMITS, LEGACY_CONTRACT, LEGACY_TOOL_SCHEMAS, STREAM_SCHEMAS, TOOL_SCHEMAS, VIEW_VERBS, answer, harnessVerb, isRecord, isView, legacyVerb, refuse, type Contract, type HarnessToolSetting } from "../../shared/harness-tool.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
@@ -163,6 +164,11 @@ export class AgentToolHub {
   }
   /** A person typed into a pane through Ovis: a terminal child there is theirs from now on (G9). */
   personTyped(paneId: string): void { this.terminal.personTyped(paneId); }
+  sidebarTurn(pane: string, agent: string): SidebarTurn | null {
+    const child = this.ledger.children.get(pane);
+    // A ledger row outlives an hc restart; only the run reconciled to this terminal can still own it.
+    return sidebarTurn(child && !child.held && this.runs.run(child.run)?.self === pane ? child : this.terminal.adoptedRow(pane), agent);
+  }
   get setting() { return this.options.setting(); }
   /** A turn a hook told of, for the terminal child it ran in (the approval hub's onTurn). */
   hookTurn(paneId: string, turn: TurnEvent): void { this.terminal.hookTurn(paneId, turn); }
