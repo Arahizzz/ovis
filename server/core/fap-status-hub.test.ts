@@ -9,6 +9,7 @@ import type { Terminal } from "../herdr-core/hc-api.generated.ts";
 import { paneAfterStatus } from "../machines.ts";
 import { HERDR_CORE, serveRuntime } from "../runtime/capabilities.ts";
 import { handlers, hub, root } from "./status.fake.ts";
+import { SidebarTurns } from "./sidebar-turns.ts";
 
 let tools: AgentToolHub;
 beforeEach(() => serveRuntime(HERDR_CORE));
@@ -109,4 +110,17 @@ it.each(["revision", "identity", "agent"])("drops the send window on a changed %
   f.h.herdrSays({ ...f.pane, revision: change === "revision" ? 1 : 0 });
   expect(shownStatus(await f.snapshot(), null)).toBe("idle");
   if (change === "revision") expect(f.frames.at(-1)).toBe("idle");
+});
+
+it("ends a shown hint when another send replaces it, though that send is never confirmed", () => {
+  serveRuntime(HERDR_CORE);
+  const frames: { pane_id: string; fap_working?: true }[] = [];
+  const turns = new SidebarTurns({ now: () => 1_000, epoch: () => "e1", agent: () => "claude", revision: () => 0, publish: frame => frames.push(turns.frame(frame)) });
+  turns.sending({ pane: "t4", id: "c5.1", agent: "claude", at: 1_000 })();
+  expect(frames.at(-1)).toMatchObject({ pane_id: "t4", fap_working: true });
+  // a device's send through its own row takes the window, then fails: the first hint must not outlive it
+  turns.sending({ pane: "t4", id: "t4.1", agent: "claude", at: 1_000 });
+  expect(frames).toHaveLength(2);
+  expect(frames.at(-1)).not.toHaveProperty("fap_working");
+  turns.clear();
 });

@@ -24,7 +24,10 @@ export class SidebarTurns implements SidebarObserver {
 
   sending(send: SidebarSend): () => void {
     const { pane } = send;
+    // a hint already shown ends here: the new send publishes its own once it is confirmed, and one that fails shows none
+    const previous = this.windows.get(pane);
     this.forget(pane);
+    if (previous?.confirmed && previous.epoch === this.deps.epoch()) this.changed(pane);
     const expires = send.at + HOOK_GRACE_MS;
     const delay = Math.min(HOOK_GRACE_MS, expires - this.deps.now());
     if (delay <= 0) return () => {};
