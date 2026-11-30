@@ -306,12 +306,12 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
     setRestingOpen(!restingOpen);
     try { window.localStorage.setItem(RESTING_OPEN_KEY, restingOpen ? "0" : "1"); } catch {}
   };
+  const waits = useCallback((row: AgentRow) => rowStatus(row) === "blocked", [rowStatus]);
   const people = useMemo(() => {
     if (settings.agentOrder !== "waiting" || groups !== null || named !== null) return parts.people;
     const families = agentFamilies(parts.people);
-    const waits = (family: AgentRow[]) => family.some((row) => rowStatus(row) === "blocked");
-    return [...families.filter(waits), ...families.filter((family) => !waits(family))].flat();
-  }, [settings.agentOrder, groups, named, parts, rowStatus]);
+    return [...families.filter((family) => family.some(waits)), ...families.filter((family) => !family.some(waits))].flat();
+  }, [settings.agentOrder, groups, named, parts, waits]);
   const stamps = useAgentStateStamps();
   useEffect(() => { setNow(Date.now()); }, [stamps]);
   const [pointerIn, setPointerIn] = useState(false);
@@ -677,16 +677,14 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
     }) : restingFold && named === null && groups === null ? (() => {
       // a helper stays with the agent that started it: a family is above the line while any of it is
       const inActive = (row: AgentRow) => holding ? held.current?.active.has(rowKey(row)) === true : busy(row);
-      const families = agentFamilies(shownPeople);
-      const activeFamilies = (rowActive: (row: AgentRow) => boolean) => new Set(families.filter((family) => family.some(rowActive)).flat());
-      const above = activeFamilies(inActive);
+      const above = new Set(agentFamilies(shownPeople).filter((family) => family.some(inActive)).flat());
       const active = shownPeople.filter((row) => above.has(row));
       const resting = shownPeople.filter((row) => !above.has(row));
-      const busyNow = activeFamilies(busy);
-      const restingCount = shownPeople.filter((row) => !busyNow.has(row)).length;
-      if (resting.length === 0) return listItems(shownPeople);
+      // a row that starts to wait while the list is held keeps its place under the line and shows through the closed
+      // fold, as the selected row does: the line counts the rows under it that do not wait, and goes when none is left
+      const restingCount = resting.filter((row) => !waits(row)).length;
       return [...listItems(active),
-        <li className="agent-background-label agent-resting-label" key="resting">
+        ...restingCount === 0 ? [] : [<li className="agent-background-label agent-resting-label" key="resting">
           <button type="button" className="agent-background-toggle" aria-expanded={restingShown} onClick={() => {
             if (filter.active) { setRestingFilterOpen(!restingShown); return; }
             toggleResting();
@@ -694,8 +692,8 @@ export function AgentSidebar({ machines, selectedMachineId, selectedPaneId, stat
             {restingShown ? <ChevronDown className="agent-section-caret" aria-hidden="true" /> : <ChevronRight className="agent-section-caret" aria-hidden="true" />}
             <span>{t("+{n} resting", { n: restingCount })}</span>
           </button>
-        </li>,
-        ...resting.flatMap((row) => listItems([row], !restingShown && !isSelected(row)))];
+        </li>],
+        ...resting.flatMap((row) => listItems([row], !restingShown && !isSelected(row) && !waits(row)))];
     })() : listItems(shownPeople);
   const runPin = (state: PinMenu): void => {
     const back = state.previousFocus === undefined ? state.anchor : state.previousFocus;

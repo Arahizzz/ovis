@@ -957,7 +957,7 @@ describe("AgentSidebar fold memory", () => {
     expect(await order("activity")).toEqual(await order("workspace"));
   });
 
-  it("a resting row turning blocked while the pointer or focus is in the list does not enter until it leaves", async () => {
+  it("a resting row that starts to wait while the pointer or focus is in the list shows through the closed resting line in its place, and moves up once they leave (#3439)", async () => {
     stored.set("ovis:settings", JSON.stringify({ agentOrder: "waiting" }));
     const withStatuses = (overrides: Record<string, AgentStatus>) => roster().map((machine) => ({
       ...machine,
@@ -981,19 +981,20 @@ describe("AgentSidebar fold memory", () => {
 
     await act(async () => { pointer(section(), "pointerover"); });
     await page.render(renderList(withStatuses({ "w1E:p1": "blocked" })));
-    expect(drawnEntries()).toEqual(["w1D:p1", "w1C:p1", "RESTING"]);
+    expect(drawnEntries()).toEqual(["w1D:p1", "w1C:p1", "RESTING", "w1E:p1"]);
     expect(restingLabel()).toBe("+1 resting");
     await act(async () => { pointer(section(), "pointerout"); });
     expect(drawnEntries()).toEqual(["w1D:p1", "w1E:p1", "w1C:p1", "RESTING"]);
 
     await act(async () => { section().focus(); });
     await page.render(renderList(withStatuses({ "w1E:p1": "blocked", "w1F:p1": "blocked" })));
-    expect(drawnEntries()).toEqual(["w1D:p1", "w1E:p1", "w1C:p1", "RESTING"]);
+    // the last row under the line waits too: the line holds none and is not drawn
+    expect(drawnEntries()).toEqual(["w1D:p1", "w1E:p1", "w1C:p1", "w1F:p1"]);
     await act(async () => { section().blur(); });
     expect(drawnEntries()).toEqual(["w1D:p1", "w1E:p1", "w1F:p1", "w1C:p1"]);
   });
 
-  it("an active row turning idle while the pointer or focus is in the list keeps its place above the resting line until both leave", async () => {
+  it("an active row turning idle while the pointer or focus is in the list keeps its place above the resting line, which counts the rows under it, until both leave", async () => {
     stored.set("ovis:settings", JSON.stringify({ agentOrder: "waiting" }));
     const withStatuses = (overrides: Record<string, AgentStatus>) => roster().map((machine) => ({
       ...machine,
@@ -1018,13 +1019,14 @@ describe("AgentSidebar fold memory", () => {
     await act(async () => { pointer(section(), "pointerover"); section().focus(); });
     await page.render(renderList(withStatuses({ [paneId]: "idle", "w1D:p1": "idle" })));
     expect(drawnEntries()).toEqual(["w1D:p1", "w1C:p1", "RESTING"]);
-    expect(restingLabel()).toBe("+4 resting");
+    expect(restingLabel()).toBe("+2 resting");
 
     await act(async () => { pointer(section(), "pointerout"); });
     expect(drawnEntries()).toEqual(["w1D:p1", "w1C:p1", "RESTING"]);
 
     await act(async () => { section().blur(); });
     expect(drawnEntries()).toEqual(["RESTING", "w1C:p1"]);
+    expect(restingLabel()).toBe("+4 resting");
   });
 
   it("keeps a helper with the agent that started it across the resting line, whichever of the two is resting", async () => {
@@ -1122,7 +1124,8 @@ describe("AgentSidebar fold memory", () => {
       await act(async () => { pointer(section(), "pointerover"); });
       await act(async () => { section().dispatchEvent(new page.window.Event("touchend", { bubbles: true })); pointer(section(), "pointerout"); });
       await page.render(renderList(true)); jest.advanceTimersByTime(999);
-      expect(order()).toEqual(["w1D:p1", paneId]);
+      // the rows drawn keep their places: the one that now waits shows after them, through the resting line
+      expect(order()).toEqual(["w1D:p1", paneId, "w1E:p1"]);
       await act(async () => { jest.advanceTimersByTime(1); });
       expect(order()).toEqual(["w1D:p1", "w1E:p1", paneId]);
       expect(all('li[class*="is-selected"]').map((node) => node.getAttribute("data-pane"))).toEqual([paneId]);
