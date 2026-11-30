@@ -278,7 +278,17 @@ export class CompositionHelper {
    */
   public commitNow(): void {
     this.finishReplacement();
-    if (this._isComposing) this._finalizeComposition(false);
+    if (this._isComposing) {
+      // the whole preedit, also before the update's own timer has caught its end up
+      this._compositionPosition.end = this._textarea.value.length;
+      this._finalizeComposition(false);
+    }
+    this.flushCommits();
+  }
+
+  /** Sends, now and in order, the commits of compositions already ended whose deferred send has not run. */
+  public flushCommits(): void {
+    for (const send of this._pendingSends.splice(0)) send();
   }
 
   /** What the composition in progress holds that has not been sent, '' with none in progress. */

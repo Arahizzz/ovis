@@ -53,7 +53,9 @@ export function useTypedKeys(deps: TypedKeysDeps) {
   }, [commitPendingText]);
 
   const toggleModifier = useCallback((modifier: keyof StickyModifiers) => {
-    commitPendingText();
+    // a word the keyboard composes goes out before the latch changes; Safari's replacement preedit (no
+    // composition events) stays open, so a Hangul syllable or a dictation phrase is not split by the tap
+    if (composingRef.current) commitPendingText();
     if (composingRef.current) return;
     setLatch(stepModifier({ held: modifiersRef.current, locked: lockedRef.current }, modifier));
     if (!inputLineRef.current && !coarseRef.current) termRef.current?.focus();

@@ -504,15 +504,20 @@ export function PaneTerminal({
   // A key-bar key, modifier or panel pressed while the keyboard still composes a word (a Korean syllable
   // half typed): the word goes out first, once, then the key. A blur and a focus end the word in the input
   // method too, the keyboard left up; its own end of it then sends nothing (CompositionHelper.commitNow)
+  // A word the input method already ended whose send is still deferred goes out first too
   const commitComposing = useCallback(() => {
     commitPendingText();
     const term = termRef.current;
-    if (!composingRef.current || !term) return;
+    if (!term) return;
+    const composing = composingRef.current;
+    // not composing from here: the word is sent as typed, and its mark dates nothing after it
+    if (composing) setComposing(false);
     compositionCommitPendingRef.current = true;
     try { term.commitComposition(); } finally { compositionCommitPendingRef.current = false; }
-    setComposing(false);
+    if (!composing) return;
     keyboardToggleFocusRef.current = true;
     try { term.blur(); term.focus(); } finally { keyboardToggleFocusRef.current = false; }
+    // the blur's compositionend marks a commit on its way (useTerminalMount): it was sent just now
     compositionCommitPendingRef.current = false;
   }, [commitPendingText, setComposing]);
   const keyboardInstance = useId();
@@ -1493,7 +1498,7 @@ export function PaneTerminal({
         holdScope={`${paneStorageId(machineId, paneId)}:${view}`}
         onKeyHoldEnd={consumeModifiers}
         modifiers={modifiers} lockedModifiers={lockedModifiers} onToggleModifier={toggleModifier} items={settings.keyBarItems}
-        {...(coarse ? { directTyping, onToggleDirect: toggleDirect, directDisabled: lineComposing || viewOnly, onPaste: pasteFromBar, pasteDisabled: linePasting || viewOnly,
+        {...(coarse ? { directTyping, onToggleDirect: () => { commitComposing(); toggleDirect(); }, directDisabled: lineComposing || viewOnly, onPaste: pasteFromBar, pasteDisabled: linePasting || viewOnly,
           note: pasteGuidance ? t("Tap Input line to paste.") : null, onNoteDismiss: dismissPasteGuidance,
           onToggleKeyboard: toggleKeyboard, keyboardOwner, keyboardDisabled: !connected || !inputReady || held || ended || viewOnly, keyboardRefused: composing || lineComposing || linePasting } : {})}
         {...(coarse && directTyping && settings.terminalAttachButton ? { onAttach: attachTarget } : {})}

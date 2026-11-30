@@ -323,12 +323,19 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         if (!(event instanceof InputEvent) || event.inputType !== "insertCompositionText") return;
         const modifiers = modifiersRef.current;
         if (!coarseRef.current || !(modifiers.ctrl || modifiers.alt) || term.options.disableStdin) return;
+        // one letter just inserted at the end, as the event says: never an edit inside the line
+        const textarea = term.textarea;
         const letter = term.unsentComposition();
-        const chord = /^[a-zA-Z]$/.test(letter) ? terminalChord(letter, modifiers) : null;
+        const atEnd = textarea !== undefined && textarea.selectionEnd === textarea.value.length;
+        const chord = atEnd && letter === event.data && /^[a-zA-Z]$/.test(letter) ? terminalChord(letter, modifiers) : null;
         if (chord === null) return;
+        // a word ended just before goes out first, then only this composition counts as sent
+        term.flushCommits();
         composedChord = { letter, chord };
         try { term.input(letter); } finally { composedChord = null; }
         term.markCompositionSent();
+        // its mark went with the chord: the next composition dates itself
+        beganMark = null;
         keyboardToggleFocusRef.current = true;
         try { term.blur(); term.focus(); } finally { keyboardToggleFocusRef.current = false; }
       };
@@ -1717,10 +1724,12 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
       // the key bar's History keeps a line typed here once Enter sends it (sentHistory.ts); a mouse report is no typing
       const noteSentTyped = (current: string, typed: Typed): void => {
         if (typed.automatic === true || /^\x1b\[(<|M)/.test(typed.input)) return;
-        // a chord is its key's control, never the letter it was typed with: Ctrl+C or Ctrl+U starts a fresh line,
-        // any other chord leaves the line unknown
-        const letter = typed.chord ? /^ctrl\+([a-z])$/.exec(typed.keys?.[0] ?? "")?.[1] : undefined;
-        const input = !typed.chord ? typed.input : (letter !== undefined ? controlCode(letter) : null) ?? "\x1b";
+        // a Ctrl chord on a letter is that letter's control, never the letter it was typed with (Ctrl+C or Ctrl+U
+        // starts a fresh line); a Shift chord or a control key keeps what it types; any other chord leaves the line unknown
+        const key = typed.keys?.[0] ?? "";
+        const letter = typed.chord ? /^ctrl\+([a-z])$/i.exec(key)?.[1] : undefined;
+        const input = !typed.chord || /^shift\+[^+]+$/.test(key) || /^[\x00-\x1f\x7f]$/.test(typed.input) ? typed.input
+          : (letter !== undefined ? controlCode(letter) : null) ?? "\x1b";
         noteTyped(machineId, paneStorageId(machineId, current), input, typed.secret, onCursorLine);
       };
       // the line is on screen as Enter goes: a prompt that does not echo (a password) never shows it

@@ -910,6 +910,7 @@ export class GhosttyTerminal {
   paste(text: string): void { this.inputLayer?.paste(text); }
   finishComposition(): void { this.inputLayer?.finishComposition(); }
   commitComposition(): void { this.inputLayer?.commitComposition(); }
+  flushCommits(): void { this.inputLayer?.flushCommits(); }
   unsentComposition(): string { return this.inputLayer?.unsentComposition() ?? ""; }
   markCompositionSent(): void { this.inputLayer?.markCompositionSent(); }
   attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void { this.inputLayer?.attachCustomKeyEventHandler(handler); }
