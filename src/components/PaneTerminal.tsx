@@ -696,11 +696,18 @@ export function PaneTerminal({
   const [acpError, setAcpError] = useState<string | null>(null);
   useEffect(() => { setAcpError(null); }, [paneId, acpHold?.child_id, acpHold?.generation]);
   // an agent the terminal driver knows (its description has a terminal wire) stops through FAP, on a PC that has it:
-  // the key goes only while its turn runs; a refusal, or an older PC, presses the Stop key here as before
+  // the key goes only while its turn runs. A dialog open (Esc would answer it: Codex reads it as "No") or a person's
+  // hold is said here and no key goes; another refusal, or an older PC, presses the Stop key here as before
   const abortTurn = acpChild && paneId !== null
     ? () => { setAcpError(null); void holdAcpChild(paneId, machineId).catch(() => abortTyped()); }
     : paneId !== null && agent !== null && TERMINAL_HARNESSES.includes(agent) && socketRef.current?.drivesFap()
-      ? () => { void fapInterrupt(paneId, machineId).then((handled) => { if (!handled) abortTyped(); }, () => abortTyped()); }
+      ? () => {
+        void fapInterrupt(paneId, machineId).then((stop) => {
+          if (stop === "press") abortTyped();
+          else if (stop === "waiting_human") setInputError(t("Not stopped: the agent is waiting for an answer in the terminal. Answer it first."));
+          else if (stop === "taken_over") setInputError(t("Not stopped: a person took this session over. Check the terminal."));
+        }, () => abortTyped());
+      }
       : abortTyped;
 
   // what a paste into the line is for: this PC's pane on this connection, while it can type there.

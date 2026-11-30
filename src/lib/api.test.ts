@@ -1,7 +1,7 @@
 import { afterEach, expect, it, jest } from "bun:test";
 import { MAX_ATTACHMENT_BYTES } from "../../shared/attachments.ts";
 import { NOTICE_VERSION } from "../../shared/telemetry-notice.ts";
-import { AttachmentTooLargeError, ApiError, cancelUsageLogin, changeTelemetry, errorFrom, fetchAgentCatalog, fetchAgentKinds, fetchPanePromptState, fetchPaneSummaries, fetchTelemetry, SUMMARY_REQUEST_MS, movePaneBeside, requestRelay, swapPaneWith, uploadPaneImage, verifySourceBoot } from "./api.ts";
+import { AttachmentTooLargeError, ApiError, cancelUsageLogin, changeTelemetry, errorFrom, fapInterrupt, fetchAgentCatalog, fetchAgentKinds, fetchPanePromptState, fetchPaneSummaries, fetchTelemetry, SUMMARY_REQUEST_MS, movePaneBeside, requestRelay, swapPaneWith, uploadPaneImage, verifySourceBoot } from "./api.ts";
 import { chatReadDeadlineMs } from "./chatReadDeadline.ts";
 import { movingHerdrFocusOn } from "./followFocus.ts";
 import { setCurrentLanguage } from "./i18n.ts";
@@ -27,6 +27,20 @@ afterEach(() => {
   globalThis.fetch = realFetch;
   Object.defineProperties(AbortSignal, { any: abortSignalStatics.any!, timeout: abortSignalStatics.timeout! });
   jest.useRealTimers();
+});
+
+it.each([
+  [{ kind: "interrupted", session: "t7", outcome: "stopped" }, "handled"],
+  [{ error: { code: "unavailable" } }, "handled"],
+  // a dialog is open (Esc would answer it: Codex reads it as "No") or a person holds the session: no Stop key may go
+  [{ error: { code: "waiting_human" } }, "waiting_human"],
+  [{ error: { code: "taken_over" } }, "taken_over"],
+  [{ error: { code: "unsupported" } }, "press"],
+] as const)("a person's Stop through FAP answering %j comes back as %s", async (body, expected) => {
+  const requests: unknown[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => { requests.push([url, JSON.parse(String(init.body))]); return Response.json(body); }) as typeof fetch;
+  expect(await fapInterrupt("t7")).toBe(expected);
+  expect(requests).toEqual([["/api/fap", { contract: "fap/1", verb: "interrupt", args: { session: "t7" } }]]);
 });
 
 it("reports a refused cancellation instead of allowing a terminal handoff", async () => {
