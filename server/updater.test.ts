@@ -216,8 +216,7 @@ class OfflineUnshallow extends Updater {
  */
 class CancelledTagFetch extends Updater {
   fetches = 0;
-  protected async git(...args: string[]): Promise<string> {
-    if (args[0] !== "fetch" || args.at(-1) !== "+refs/tags/v*:refs/tags/v*") return super.git(...args);
+  protected async tagFetch(): Promise<string> {
     this.fetches++;
     const packDir = join(this.options.root, ".git", "objects", "pack");
     writeFileSync(join(packDir, `tmp_pack_${this.fetches}`), "half-written");
@@ -238,6 +237,18 @@ describe("managed source updates with real Git repositories and builds", () => {
       expect(updater.status.error).toBeNull();
       expect(timers.mock.calls.filter((call) => call[1] === 10 * 60_000)).toHaveLength(7);
       expect(timers.mock.calls.some((call) => call[1] === 30_000)).toBe(true);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  it("gives a check's tag fetch five minutes: a shallow checkout's first one is slow (#5056)", async () => {
+    await release("second", "v0.2.0");
+    const timers = jest.spyOn(globalThis, "setTimeout");
+    try {
+      await updater.request("check");
+      expect(updater.status).toMatchObject({ error: null, available: true });
+      expect(timers.mock.calls.filter((call) => call[1] === 5 * 60_000)).toHaveLength(1);
     } finally {
       timers.mockRestore();
     }
@@ -1108,9 +1119,10 @@ describe("managed source updates with real Git repositories and builds", () => {
     let activations = 0;
     const reached = Promise.withResolvers<void>(), go = Promise.withResolvers<void>();
     class PausedDiscover extends Updater {
-      protected async git(...args: string[]): Promise<string> {
-        if (args[0] === "fetch" && args.at(-1) === "+refs/tags/v*:refs/tags/v*") { reached.resolve(); await go.promise; }
-        return super.git(...args);
+      protected async tagFetch(betas: string[]): Promise<string> {
+        reached.resolve();
+        await go.promise;
+        return super.tagFetch(betas);
       }
     }
     const published: Array<typeof updater.status> = [];

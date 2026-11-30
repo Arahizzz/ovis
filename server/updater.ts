@@ -156,6 +156,9 @@ export function runCommand(cwd: string, argv: string[], signal?: AbortSignal, ti
 /** The unshallow fetch downloads the whole missing history in one go: a slow link needs minutes,
  * not the 30 s bound of an ordinary command (#1252). */
 const UNSHALLOW_TIMEOUT_MS = 10 * 60_000;
+/** The tag fetch of a check: a shallow checkout's first one brings every newer release's objects,
+ * past 30 s on a slow link (#5056). */
+const TAG_FETCH_TIMEOUT_MS = 5 * 60_000;
 /** After a failed unshallow fetch, the next attempt waits this long: retried on every 5-minute
  * check, the same history was re-downloaded for days on slow links (#1252). */
 const UNSHALLOW_RETRY_MS = 6 * 60 * 60_000;
@@ -359,7 +362,7 @@ export class Updater {
     const reason = await this.sourceBlock();
     if (reason) { this.patch({ blocked_reason: reason, checked_at: new Date().toISOString(), available: false }); return; }
     const betas = channel === "beta" ? ["+refs/tags/beta/*:refs/tags/beta/*"] : [];
-    await this.fetchInto(() => this.git("fetch", "--no-tags", "origin", "+refs/tags/v*:refs/tags/v*", ...betas));
+    await this.fetchInto(() => this.tagFetch(betas));
     const tags = (await this.git("for-each-ref", "--format=%(refname:short)", "refs/tags/v*", "refs/tags/beta/")).split("\n");
     const checked_at = new Date().toISOString();
     const latest = latestTag(tags, channel);
@@ -435,6 +438,10 @@ export class Updater {
       if (!lockConflict(error)) cleanTmpPacks(packDir, held);
       throw error;
     }
+  }
+
+  protected tagFetch(betas: string[]): Promise<string> {
+    return runCommand(this.options.root, ["git", "fetch", "--no-tags", "origin", "+refs/tags/v*:refs/tags/v*", ...betas], this.controller.signal, TAG_FETCH_TIMEOUT_MS);
   }
 
   protected async unshallowFetch(timeout: number, run: typeof runCommand = runCommand): Promise<string> {
