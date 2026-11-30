@@ -38,13 +38,15 @@ it("refreshes the displayed terminal list after an Online read fails, without an
   expect(run.grid().join("\n")).toContain("added terminal");
 });
 
-it("backs off and stops retrying a persistently failing list until a new change", async () => {
-  const { run, core, labels, reads, first, added, shown } = await screenWithListFailures(4);
+it("backs off and stops retrying a persistently failing list until a new change, whose failed read is retried again", async () => {
+  const { run, core, labels, reads, first, added, shown } = await screenWithListFailures(5);
   await run.advance(4_000);
   expect({ reads, link: run.loop.link.state.kind, panes: shown() }).toEqual({ reads: [0, 250, 750, 1_750], link: "Online", panes: [first] });
   const newer = place(core, labels, "newer\r\n");
   await run.settle();
-  expect(shown()).toEqual([first, added, newer]);
+  expect(shown()).toEqual([first]);
+  await run.advance(250);
+  expect({ reads, panes: shown() }).toEqual({ reads: [0, 250, 750, 1_750, 4_000, 4_250], panes: [first, added, newer] });
 });
 
 it("a newer list read supersedes the scheduled retry", async () => {
@@ -63,7 +65,9 @@ it("drops a scheduled list retry when the link leaves Online", async () => {
   await run.cutLine();
   await run.settle();
   expect(run.loop.link.state.kind).toBe("Offline");
-  expect(run.clock.next()).toBeGreaterThan(run.clock.now() + 150);
+  // past the retry's 250 ms, before the link's own reconnect
+  await run.advance(200);
+  expect(reads).toEqual([0]);
   await run.listen();
   run.loop.link.connect();
   await run.advance(1_000);
