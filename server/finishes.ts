@@ -36,9 +36,7 @@ export class Finishes {
   private readonly panes = new Map<string, { status: AgentStatus; id: number }>();
   private readonly movedTo = new Map<string, string>();
 
-  /** Count the finish clients see even when delivery still has to use the agent's uncorrected status. */
-  constructor(private readonly herdr: () => string | null = finishHerdrIdentity,
-    private readonly shown: (paneId: string, status: AgentStatus) => AgentStatus = (_, status) => status) {
+  constructor(private readonly herdr: () => string | null = finishHerdrIdentity) {
     this.identity = herdr();
   }
 
@@ -61,8 +59,7 @@ export class Finishes {
     return { finish_epoch, finish_id: this.observe(paneId, status) };
   }
 
-  private observe(paneId: string, reported: AgentStatus): number {
-    const status = this.shown(paneId, reported);
+  private observe(paneId: string, status: AgentStatus): number {
     for (const [from, to] of this.movedTo) if (to === paneId) this.movedTo.delete(from);
     const moved = this.movedTo.get(paneId);
     const target = moved === undefined ? undefined : this.panes.get(moved);

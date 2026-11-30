@@ -34,9 +34,6 @@ export const OVIS_AGENT_LAUNCH_LABEL = "ovis.agent-launch";
 export function useAgentToolHub(current: AgentToolHub | null): void { hub = current; }
 /** Whether this PC runs agent tools: only then has it FAP for a device (`/api/fap`, the `fap-events` feature). */
 export function fapRunning(): boolean { return hub !== null; }
-export function fapSidebarTurn(pane: string, agent: string | null | undefined) {
-  return agent && hub && hcMachine() === null ? hub.sidebarTurn(pane, agent) : null;
-}
 /** POST /api/fap: a person's device calls FAP with its own access as the authority (AgentToolHub.device). */
 export function fapDevice(input: unknown, who: { id: string; role: "drive" | "watch" }, signal: AbortSignal): Promise<object> {
   return hub ? hub.device(input, who, signal) : Promise.resolve(refuse("unavailable", "Agent tools are not running on this PC."));

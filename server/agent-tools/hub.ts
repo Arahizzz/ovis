@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createServer, type Server, type Socket } from "node:net";
 import { HubConnections, LineStream } from "./connections.ts";
 import { FapEvents } from "./events.ts";
-import { sidebarTurn, type SidebarTurn } from "./sidebar-turn.ts";
+import type { SidebarObserver } from "./sidebar-turn.ts";
 import { sessionSnapshot } from "../herdr/client.ts";
 import { FAP_CONTRACT, HARNESS_LIMITS, LEGACY_CONTRACT, LEGACY_TOOL_SCHEMAS, STREAM_SCHEMAS, TOOL_SCHEMAS, VIEW_VERBS, answer, harnessVerb, isRecord, isView, legacyVerb, refuse, type Contract, type HarnessToolSetting } from "../../shared/harness-tool.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
@@ -57,6 +57,7 @@ function callerName(run: Run, row: ToolChild | undefined): string {
 }
 
 interface Options extends ViewOptions {
+  readonly sidebar?: SidebarObserver;
   readonly acp: AcpChildren;
   readonly dir: string;
   readonly setting: () => HarnessToolSetting;
@@ -129,6 +130,7 @@ export class AgentToolHub {
     this.terminal = new TerminalDriver({ core: options.core ?? hcFapCore, ledger: this.ledger, runs: this.runs, now: this.now, address: this.address,
       which: options.which ?? (binary => Bun.which(binary, { PATH: process.env["PATH"] })), version: (executable, launch) => options.acp.versionOutput(executable, launch),
       approvals: options.approvals ?? null, conversation: options.conversation ?? (async pane => (await paneConversation(pane, undefined, { prompts: 3 })).turns), events: this.events,
+      sidebar: options.sidebar,
       ...(options.freeInput && { freeInput: (pane: string, kind: string, sent: string | null, mayType: () => boolean) => options.freeInput!(pane, kind, sent, Date.now() + FREE_INPUT_MS, mayType) }),
       ...(options.servers && { servers: options.servers }),
       // a fixture recording run (drivers/contract.test.ts): every fact the terminal wire sees, one JSON line each
@@ -164,11 +166,6 @@ export class AgentToolHub {
   }
   /** A person typed into a pane through Ovis: a terminal child there is theirs from now on (G9). */
   personTyped(paneId: string): void { this.terminal.personTyped(paneId); }
-  sidebarTurn(pane: string, agent: string): SidebarTurn | null {
-    const child = this.ledger.children.get(pane);
-    // A ledger row outlives an hc restart; only the run reconciled to this terminal can still own it.
-    return sidebarTurn(child && !child.held && this.runs.run(child.run)?.self === pane ? child : this.terminal.adoptedRow(pane), agent);
-  }
   get setting() { return this.options.setting(); }
   /** A turn a hook told of, for the terminal child it ran in (the approval hub's onTurn). */
   hookTurn(paneId: string, turn: TurnEvent): void { this.terminal.hookTurn(paneId, turn); }

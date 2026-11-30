@@ -1,104 +1,112 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, jest, spyOn } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
+import type { HerdrPane, ServerMessage } from "../../shared/protocol.ts";
+import { shownStatus } from "../../src/lib/sidebarOrder.ts";
 import { AcpChildren } from "../acp/children.ts";
 import { AgentToolHub } from "../agent-tools/hub.ts";
-import { Ledger, type ToolChild } from "../agent-tools/ledger.ts";
-import { RunStore } from "../agent-tools/runs.ts";
-import { useAgentToolHub } from "../agent-tools/launch.ts";
 import type { Terminal } from "../herdr-core/hc-api.generated.ts";
+import { paneAfterStatus } from "../machines.ts";
 import { HERDR_CORE, serveRuntime } from "../runtime/capabilities.ts";
-import { handlers, hub, root, workingClaude } from "./status.fake.ts";
+import { handlers, hub, root } from "./status.fake.ts";
 
 let tools: AgentToolHub;
 beforeEach(() => serveRuntime(HERDR_CORE));
-afterEach(() => { useAgentToolHub(null); tools.close(); serveRuntime(null); });
+afterEach(() => { tools.close(); serveRuntime(null); jest.useRealTimers(); });
 
-function terminal(pane: string, agent = "claude", child?: ToolChild) {
-  const dir = mkdtempSync(join(root, "fap-"));
-  if (child) {
-    const saved = new Ledger(dir);
-    const key = new RunStore(dir).reserve();
-    key.bind({ self: pane, depth: 1, started_by: child.starter, root: child.starter, harness: agent });
-    saved.children.set(pane, { ...child, run: key.id });
-    saved.save();
-  }
-  const t: Terminal = { address: pane, argv: [agent], cols: 80, rows: 24, created_ms: 0, cwd: dir, labels: {}, screen: "", state: "live", turn: 0 };
+async function fixture(status: string) {
+  let identity = "daemon-A";
+  const h = hub(join(root, "no-background-session.jsonl"), undefined, undefined, () => identity);
+  const pane: HerdrPane = { pane_id: "t4", terminal_id: "t4", workspace_id: "ws", tab_id: "tab", agent: "claude",
+    focused: false, revision: 0, agent_status: status };
+  h.herdrSays(pane);
+  const first = (await h.snapshot()).panes[0];
+  if (!first) throw new Error("Missing sidebar row");
+  let pushed = first;
+  const frames: string[] = [];
+  const forward = h.client.send.bind(h.client);
+  spyOn(h.client, "send").mockImplementation(data => {
+    const frame: ServerMessage = JSON.parse(data);
+    if (frame.type === "pane-status") {
+      pushed = paneAfterStatus(pushed, frame);
+      frames.push(shownStatus(pushed, null) ?? "unknown");
+    }
+    return forward(data);
+  });
+  const dir = mkdtempSync(join(root, "sidebar-"));
+  const t: Terminal = { address: pane.pane_id, argv: ["claude"], cols: 80, rows: 24, created_ms: 0, cwd: dir, labels: {},
+    screen: "", state: "live", status: { state: "idle" }, turn: 0 };
   const unused = async (): Promise<never> => { throw new Error("Unexpected terminal operation"); };
-  tools = new AgentToolHub({ dir, acp: new AcpChildren(join(dir, "acp")), setting: () => ({ level: "view", depth: 1, harnesses: [] }),
-    core: { get: async () => ({ ...t }), events: () => () => {}, send: unused, run: unused, kill: unused, interrupt: unused } });
-  useAgentToolHub(tools);
-  return {
-    send: () => tools.chatSent(pane, agent, "do the work", "window", Date.now()),
-    end: async (turn: string, failed: boolean) => {
-      tools.hookTurn(pane, { turn: "ended", prompt: "mine", ...(failed && { failed: true }) });
-      t.status = { state: "done" }; t.turn = 1;
-      const read = await tools.device({ contract: "fap/1", verb: "read", args: { session: pane, turn, what: "state" } }, { id: "window", role: "watch" }, new AbortController().signal);
-      expect(read).toMatchObject({ kind: "state", state: { state: "done" } });
+  tools = new AgentToolHub({ dir, acp: new AcpChildren(join(dir, "acp")), sidebar: h.status.sidebarTurns,
+    setting: () => ({ level: "view", depth: 1, harnesses: [] }),
+    core: { get: async () => ({ ...t }), events: () => () => {}, send: async () => ({ turn: 0, started: false, status: "idle" }), run: unused, kill: unused, interrupt: unused } });
+  return { h, pane, frames, pushed: () => pushed, restart: () => { identity = "daemon-B"; },
+    snapshot: async () => {
+      const row = (await h.snapshot()).panes[0];
+      if (!row) throw new Error("Missing sidebar row");
+      return row;
     },
-  };
+    chat: (agent = "claude") => tools.chatSent("t4", agent, "hello", "window", Date.now()),
+    device: () => tools.device({ contract: "fap/1", verb: "send", args: { session: "t4", task: "hello" } }, { id: "phone", role: "drive" }, new AbortController().signal),
+    end: async (id: string) => {
+      tools.hookTurn("t4", { turn: "ended", prompt: "mine" });
+      t.status = { state: "done" }; t.turn = 1;
+      const result = await tools.device({ contract: "fap/1", verb: "read", args: { session: "t4", turn: id, what: "state" } }, { id: "window", role: "watch" }, new AbortController().signal);
+      expect(result).toMatchObject({ state: { state: "done" } });
+    } };
 }
 
-const pane = { pane_id: "t4", terminal_id: "t4", workspace_id: "ws", tab_id: "tab", agent: "claude", revision: 0, agent_status: "unknown" };
-
-it("shows a sent chat turn as working before hc reports, without granting delivery", async () => {
-  const h = hub(), t = terminal(pane.pane_id);
-  h.herdrSays(pane);
-  expect((await h.snapshot()).panes[0]?.agent_status).toBe("unknown");
-  t.send();
-  handlers.onStatus(pane.pane_id, "unknown", "claude");
-  expect(h.last().status).toBe("working");
-  expect((await h.snapshot()).panes[0]?.agent_status).toBe("working");
-  expect((await h.status.deliverySnapshot()).panes[0]?.agent_status).toBe("unknown");
+it.each(["idle", "done", "unknown"])("pushes work on a chat send over %s, until hc reports working", async status => {
+  const f = await fixture(status);
+  f.chat();
+  expect(f.frames).toEqual(["working"]); // no poll or hc event between send and frame
+  expect(shownStatus(await f.snapshot(), null)).toBe("working");
+  expect((await f.h.status.deliverySnapshot()).panes[0]?.agent_status).toBe(status);
+  expect(f.h.alerts).toEqual([]);
+  handlers.onStatus("t4", "working", "claude");
+  handlers.onStatus("t4", "idle", "claude");
+  expect(f.frames.at(-1)).toBe("done");
 });
 
-it.each([
-  { failed: false, reported: "unknown", shown: "done", finish: 1 },
-  { failed: true, reported: "done", shown: "idle", finish: 0 },
-])("shows $shown for the confirmed hook end when hc shows $reported", async ({ failed, reported, shown, finish }) => {
-  const h = hub(), t = terminal(pane.pane_id);
-  const sent = t.send();
-  if (!sent) throw new Error("No chat turn");
-  await t.end(sent.turn_id, failed);
-  h.herdrSays({ ...pane, agent_status: reported, revision: 1 });
-  expect((await h.snapshot()).panes[0]).toMatchObject({ agent_status: shown, finish_id: finish });
-  handlers.onStatus(pane.pane_id, reported, pane.agent);
-  expect(h.last().status).toBe(shown);
-  expect((await h.snapshot()).panes[0]?.finish_id).toBe(finish);
-
-  // The next turn was typed in the terminal, so the row is still the previous one.
-  handlers.onStatus(pane.pane_id, "working", pane.agent);
-  expect(h.last().status).toBe("working");
-  h.herdrSays({ ...pane, agent_status: "done", revision: 2 });
-  expect((await h.snapshot()).panes[0]?.agent_status).toBe("done");
+it("pushes expiry of a confirmed device send even with no hc event or sidebar poll", async () => {
+  const f = await fixture("idle");
+  jest.useFakeTimers();
+  expect(await f.device()).toMatchObject({ kind: "accepted" });
+  jest.advanceTimersByTime(14_999);
+  expect(f.frames).toEqual(["working"]);
+  jest.advanceTimersByTime(1);
+  expect(f.frames).toEqual(["working", "idle"]);
 });
 
-it("keeps a background Claude's transcript rest while its FAP turn is open", async () => {
-  const h = await workingClaude();
-  terminal(h.pane.pane_id).send();
-  h.rest(); h.poll();
-  expect((await h.snapshot()).panes[0]).toMatchObject({ agent_status: "done", background_wait: true });
+it("restores the same unread answer on FAP end and gives a new finish ID only to hc's next finish", async () => {
+  const f = await fixture("done");
+  const sent = f.chat();
+  if (!sent) throw new Error("Missing send receipt");
+  expect(shownStatus(f.pushed(), null)).toBe("working");
+  expect(f.pushed()).toMatchObject({ agent_status: "done", finish_id: 1 });
+  await f.end(sent.turn_id);
+  expect(f.frames).toEqual(["working", "done"]);
+  expect(shownStatus(f.pushed(), { t4: 1 })).toBe("idle");
+  expect((await f.snapshot()).finish_id).toBe(1);
+  expect(f.h.alerts).toEqual([]);
+  handlers.onStatus("t4", "working", "claude");
+  handlers.onStatus("t4", "done", "claude");
+  expect(f.pushed().finish_id).toBe(2);
+  expect(shownStatus(f.pushed(), { t4: 1 })).toBe("done");
 });
 
-it("does not infer work from a chat send on a terminal-only turn-end wire", async () => {
-  const h = hub();
-  terminal(pane.pane_id, "pi").send();
-  h.herdrSays({ ...pane, agent: "pi" });
-  expect((await h.snapshot()).panes[0]?.agent_status).toBe("unknown");
-});
-
-it("shows the SDK end of a restored child, then follows the person's new chat turn instead", async () => {
-  const h = hub();
-  const t = terminal("t4", "codex", {
-    id: "child", run: "r2", parent: "t1", starter: "0102030405060708", created: 0, drive: "terminal", terminal: "t4",
-    harness: "codex", version: "0.171.0", sdk: true, held: false,
-    turns: [{ key: null, n: 1, seq: 0, end: "end_turn", term: { base: 0, at: 0, text: "first", began: null,
-      hook: null, ended_at: null, sdk: true, end_from: "sdk", turn_end: "strong" } }],
-  });
-  // The SDK ended the turn it started; the TUI still shows working on the same revision.
-  h.herdrSays({ ...pane, agent: "codex", agent_status: "working" });
-  expect((await h.snapshot()).panes[0]).toMatchObject({ agent_status: "done", finish_id: 1 });
-  t.send();
-  h.herdrSays({ ...pane, agent: "codex" });
-  expect((await h.snapshot()).panes[0]?.agent_status).toBe("working");
+it.each(["revision", "identity", "agent"])("drops the send window on a changed %s at the same pane address", async change => {
+  const f = await fixture("idle");
+  f.chat();
+  expect(shownStatus(await f.snapshot(), null)).toBe("working");
+  if (change === "identity") f.restart();
+  if (change === "agent") {
+    f.h.herdrSays({ ...f.pane, agent: "pi" });
+    await f.snapshot();
+    f.chat("pi"); // the replacement has no structured terminal turn end
+    expect(shownStatus(await f.snapshot(), null)).toBe("idle");
+  }
+  f.h.herdrSays({ ...f.pane, revision: change === "revision" ? 1 : 0 });
+  expect(shownStatus(await f.snapshot(), null)).toBe("idle");
+  if (change === "revision") expect(f.frames.at(-1)).toBe("idle");
 });
