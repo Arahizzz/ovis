@@ -36,7 +36,8 @@ export function useTypedKeys(deps: TypedKeysDeps) {
   const pressKey = useCallback((item: KeyBarKeyItem, repeat = false) => {
     const term = termRef.current;
     if (!term) return;
-    // a word still composed goes out first (commitPendingText), then the key
+    // a stale grid is told first, as before; a word still composed goes out next (commitPendingText), then the key
+    reassertIfStaleRef.current();
     commitPendingText();
     if (composingRef.current || compositionCommitPendingRef.current) return;
     const active = item.modifiers ?? modifiersRef.current;
@@ -45,7 +46,6 @@ export function useTypedKeys(deps: TypedKeysDeps) {
     const input = (modified ? navigationSequence(item.key, active) : null)
       ?? keyBarInputSequence(item.key, term.modes.applicationCursorKeysMode);
     if (input === null) return;
-    reassertIfStaleRef.current();
     barKeyRef.current = { key: item.key, chord };
     try { term.input(input); } finally { barKeyRef.current = null; }
     if (item.modifiers === undefined && !repeat) consumeModifiers();

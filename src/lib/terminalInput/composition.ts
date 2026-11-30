@@ -278,11 +278,8 @@ export class CompositionHelper {
    */
   public commitNow(): void {
     this.finishReplacement();
-    if (this._isComposing) {
-      // the whole preedit, also before the update's own timer has caught its end up
-      this._compositionPosition.end = this._textarea.value.length;
-      this._finalizeComposition(false);
-    }
+    // up to the caret, also before the update's own timer has caught the preedit's end up (_finalizeComposition)
+    if (this._isComposing) this._finalizeComposition(false);
     this.flushCommits();
   }
 
