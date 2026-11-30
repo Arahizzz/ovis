@@ -130,6 +130,23 @@ it("closes a person's pane and tells it on the device's events", async () => {
   expect(lines.map(line => line.kind === "event" ? `${line.type}:${line.session}` : line.kind)).toEqual(["missed", "turn_started:t7", "session_closed:t7"]);
 });
 
+it("an agent's child a person closes in Ovis is written as their close and leaves the agent's list at once", async () => {
+  const lines: Record<string, any>[] = [];
+  const stop = new AbortController();
+  const following = hub.deviceEvents("phone", undefined, () => true, line => lines.push(line as Record<string, any>), stop.signal);
+  // the pane was closed already (POST /api/pane/close): nothing is killed again here
+  hub.personClosed("t5", "phone");
+  expect(killed).toEqual([]);
+  expect(audit().at(-1)).toMatchObject({ verb: "close", principal: "device", run: "device:phone", child: "t5", parent: "t1" });
+  expect(JSON.parse(readFileSync(join(dir, "children.json"), "utf8"))).toEqual([]);
+  expect(await lineCall(hub.address, { id: 1, contract: FAP_CONTRACT, token, verb: "send", args: { session: "t5", task: "x" } }, 2000)).toMatchObject({ error: { code: "unknown_session" } });
+  // a person's own pane holds no child: closing it writes nothing
+  hub.personClosed("t7", "phone");
+  expect(audit().filter(row => row.verb === "close").map(row => row.child)).toEqual(["t5"]);
+  stop.abort(); await following;
+  expect(lines.filter(line => line.kind === "event").map(line => `${line.type}:${line.session}`)).toEqual(["session_closed:t5"]);
+});
+
 it("a Stop naming a turn that is over presses nothing, though a newer turn typed in the terminal runs", async () => {
   const typed = hub.chatSent("t7", "claude", "fix the build", "window", clock)!;
   clock += 16_000;

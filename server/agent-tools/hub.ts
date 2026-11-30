@@ -511,6 +511,17 @@ export class AgentToolHub {
     this.watchCore();
     return this.terminal.typedByPerson(row, `device:${who}`, text, at);
   }
+  /**
+   * A person closed a pane in Ovis (POST /api/pane/close): an agent's child there is written as a device's close is (its
+   * audit row, its row and token dropped, session_closed), not kept until its parent closes it. A pane no agent
+   * opened through FAP keeps no row for it either.
+   */
+  personClosed(pane: string, who: string): void {
+    if (this.closed) return;
+    this.terminal.release(pane);
+    const child = this.ledger.children.get(pane);
+    if (child && !child.remote) this.drop({ ...child, starter: `device:${who}`, principal: "device" });
+  }
   /** A person's Stop on an ACP child (the chat's hold, design 2.5 step 2), written as their interrupt: its receipt. */
   personHeld(pane: string, who: string): object | null {
     const child = this.options.acp.forPane(pane);
