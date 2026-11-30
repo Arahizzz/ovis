@@ -698,17 +698,23 @@ export function PaneTerminal({
   // an agent the terminal driver knows (its description has a terminal wire) stops through FAP, on a PC that has it:
   // the key goes only while its turn runs. A dialog open (Esc would answer it: Codex reads it as "No") or a person's
   // hold is said here (a notice in Chat, the banner in Terminal) and no key goes; another refusal, or an older PC,
-  // presses the Stop key here as before. The next Stop, or another pane, clears it
+  // presses the Stop key here as before. The next Stop, or another pane, clears it, and a refusal that answers an
+  // earlier Stop or another pane is not shown
   const [stopRefused, setStopRefused] = useState<string | null>(null);
-  useEffect(() => { setStopRefused(null); }, [paneId]);
+  const stopRequestRef = useRef(0);
+  useEffect(() => { stopRequestRef.current++; setStopRefused(null); }, [paneId, machineId]);
   const abortTurn = acpChild && paneId !== null
     ? () => { setAcpError(null); void holdAcpChild(paneId, machineId).catch(() => abortTyped()); }
     : paneId !== null && agent !== null && TERMINAL_HARNESSES.includes(agent) && socketRef.current?.drivesFap()
       ? () => {
+        const request = ++stopRequestRef.current;
         setStopRefused(null);
-        void fapInterrupt(paneId, machineId, abortTyped, (why) => setStopRefused(why === "waiting_human"
-          ? t("Not stopped: the agent is waiting for an answer in the terminal. Answer it first.")
-          : t("Not stopped: a person took this session over. Check the terminal.")));
+        void fapInterrupt(paneId, machineId, abortTyped, (why) => {
+          if (stopRequestRef.current !== request) return;
+          setStopRefused(why === "waiting_human"
+            ? t("Not stopped: the agent is waiting for an answer in the terminal. Answer it first.")
+            : t("Not stopped: a person took this session over. Check the terminal."));
+        });
       }
       : abortTyped;
 
