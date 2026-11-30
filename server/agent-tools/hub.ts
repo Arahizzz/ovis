@@ -408,6 +408,8 @@ export class AgentToolHub {
       if (verb === "send") return isRecord(args.answer) ? driver.answer(row, args.answer) : driver.send(row, args);
       const refused = await driver.close(row, signal);
       if (refused) return refused;
+      // a person's close in Ovis that landed while the kill ran wrote it already: not again here
+      if (this.ledger.children.get(session) !== row) return refuse("unknown_session", "The child has ended.");
       return this.drop(row, call.legacy === "stop" ? "stop" : "close");
     });
   }
