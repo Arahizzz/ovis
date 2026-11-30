@@ -501,6 +501,20 @@ export function PaneTerminal({
   // reassertGrid leaves the grid alone, and onData drops the focus report (DECSET
   // 1004's ESC [ I / ESC [ O) xterm fires synchronously from inside that focus() or blur()
   const keyboardToggleFocusRef = useRef(false);
+  // A key-bar key, modifier or panel pressed while the keyboard still composes a word (a Korean syllable
+  // half typed): the word goes out first, once, then the key. A blur and a focus end the word in the input
+  // method too, the keyboard left up; its own end of it then sends nothing (CompositionHelper.commitNow)
+  const commitComposing = useCallback(() => {
+    commitPendingText();
+    const term = termRef.current;
+    if (!composingRef.current || !term) return;
+    compositionCommitPendingRef.current = true;
+    try { term.commitComposition(); } finally { compositionCommitPendingRef.current = false; }
+    setComposing(false);
+    keyboardToggleFocusRef.current = true;
+    try { term.blur(); term.focus(); } finally { keyboardToggleFocusRef.current = false; }
+    compositionCommitPendingRef.current = false;
+  }, [commitPendingText, setComposing]);
   const keyboardInstance = useId();
   const keyboardOwner = `${keyboardInstance}:${paneId === null ? "" : paneStorageId(machineId, paneId)}`;
   const keyboardOwnerRef = useRef(keyboardOwner);
@@ -689,7 +703,7 @@ export function PaneTerminal({
     socketRef.current?.setMode(role);
   }, [role]);
 
-  const { pressKey, toggleModifier, abortTurn: abortTyped, dropSecondEscape } = useTypedKeys({ agent, agentStatus, barKeyRef, coarseRef, commitPendingText, compositionCommitPendingRef, composingRef, inputLineRef, modifiersRef, lockedRef, setLatch, consumeModifiers, paneId, reassertIfStaleRef, setInputError, socketRef, stopKeyRef, tRef, termRef });
+  const { pressKey, toggleModifier, abortTurn: abortTyped, dropSecondEscape } = useTypedKeys({ agent, agentStatus, barKeyRef, coarseRef, commitPendingText: commitComposing, compositionCommitPendingRef, composingRef, inputLineRef, modifiersRef, lockedRef, setLatch, consumeModifiers, paneId, reassertIfStaleRef, setInputError, socketRef, stopKeyRef, tRef, termRef });
   const { sendDraft, discardDraft, submitComposerMessage, sendComposerText, sendTerminalLine, insertTerminalText, reassertGrid, pressEnter, toggleDirect } = useTerminalSends({ activeRef, agent, cancelTouchRef, chatView, coarse, composingRef, directTyping, draft, draftHeldForRef, heldRef, hostRef, inputLine, inputRowNow, keyboardHeld, keyboardOwnerRef, keyboardToggleFocusRef, lineFocus: lineRef, knownOutcomes, lineComposingRef, machineId, modifiersRef, consumeModifiers, onChatSuggestion, onImmediateSubmit: dropSecondEscape, paneId, paneRef, pendingEpochRef, pendingSubmissionsRef, reassertIfStaleRef, redrawGreeting, releaseRef, secretRef, sessionRef, setChatRefresh, setChatSent, setChatUnsent, setDraft, showSentCommand, socketRef, stillOpenNote, stillOpenRef, submitRetention, tRef, termRef, updateSettings });
   // an ACP child's Stop is a person's hold (server/dispatch.ts): its turn is cancelled and the agent that called it gets no new turn
   // a PC whose Ovis has no hold yet, or a child whose real TUI has the conversation, takes the Stop key instead
@@ -745,9 +759,10 @@ export function PaneTerminal({
   }, []);
   // a quick reply from the key bar's Quick replies key: a line sent as the input line sends one
   const sendReply = useCallback((reply: string) => {
+    commitComposing();
     const sent = sendTerminalLine(reply);
     if (sent !== false) void sent.then((result) => { if (result !== true) setInputError(result); });
-  }, [sendTerminalLine]);
+  }, [commitComposing, sendTerminalLine]);
   // Lean and All keys have no Input line switch while typing goes straight to the terminal (a
   // Custom bar keeps it), so their Paste reads the clipboard in the tap and opens the input line
   // with the text in it: still never typed into the grid, and nothing sent
@@ -759,6 +774,7 @@ export function PaneTerminal({
   const secretActiveRef = useRef(secretActive);
   secretActiveRef.current = secretActive;
   const pasteFromBar = useCallback(() => {
+    commitComposing();
     const pane = paneRef.current;
     if (inputLineRef.current || lineSwitch || pane === null) {
       pasteIntoLine();
@@ -778,7 +794,7 @@ export function PaneTerminal({
       if (paneRef.current !== pane || secretActiveRef.current || clean === "") return;
       writeTerminalDraft(owner, (readTerminalDraft(owner) + clean).slice(0, TERMINAL_LINE_LIMIT));
     }, () => setInputError(t("Paste is not available here. Use the keyboard's own paste in the input line.")));
-  }, [lineSwitch, machineId, pasteIntoLine, t, toggleDirect]);
+  }, [commitComposing, lineSwitch, machineId, pasteIntoLine, t, toggleDirect]);
   // the key bar's History and text keys: text put into the input line, opened for it when typing goes
   // straight to the terminal, after what the line already holds; nothing is sent
   const sentLines = useSyncExternalStore(subscribeSentHistory, () => sentHistory(machineId));
@@ -788,6 +804,7 @@ export function PaneTerminal({
   const historyKey = keyBarShown && settings.keyBarItems.some((item) => item.type === "panel" && item.panel === "history");
   useEffect(() => { setSentHistoryRecording(historyKey); }, [historyKey]);
   const putInLine = useCallback((text: string) => {
+    commitComposing();
     const pane = paneRef.current;
     if (pane === null) return;
     if (secretActiveRef.current) {
@@ -799,16 +816,16 @@ export function PaneTerminal({
     writeTerminalDraft(owner, (held === "" || /\s$/.test(held) ? held + text : `${held} ${text}`).slice(0, TERMINAL_LINE_LIMIT));
     if (inputLineRef.current) lineRef.current?.focus();
     else toggleDirect();
-  }, [machineId, t, toggleDirect]);
+  }, [commitComposing, machineId, t, toggleDirect]);
   const typeText = useCallback((item: KeyBarTextItem) => {
+    // a word still composed goes out first, as before any key-bar key
+    commitComposing();
     if (item.enter) { sendReply(item.text); return; }
     if (inputLineRef.current) { putInLine(item.text); return; }
-    // a Safari preedit still open types first, as before any key-bar key
-    commitPendingText();
     const typed = insertTerminalText(item.text);
     if (typed === false) setInputError(t("Not sent. Reconnect and try again."));
     else void typed.then((result) => { if (result !== true) setInputError(result); });
-  }, [commitPendingText, insertTerminalText, putInLine, sendReply, t]);
+  }, [commitComposing, insertTerminalText, putInLine, sendReply, t]);
   // a terminal asking for a password takes nothing that was said: kept in the draft, it would be
   // stored in the clear, so it is dropped (the mic is hidden while one asks, but a take can end there)
   const holdDictation = useCallback((text: string, owner: string) => {
@@ -1472,7 +1489,7 @@ export function PaneTerminal({
         {secretInput ?? (!chatView && lineSlot && !secretActive && <TerminalInput key={paneId} ref={lineRef} active={active} owner={paneStorageId(machineId, paneId)} onComposing={setLineComposing} connected={connected && !held} onSend={sendTerminalLine} onEnter={pressEnter} onInsert={insertTerminalText} pasteTarget={pasteTarget} onPasting={setLinePasting} uploadFile={uploadImage} attach={settings.terminalAttachButton} onFocus={reassertGrid} keyboardHeld={keyboardHeld}
           {...(foldKeys ? { keyControls: <LineKeysButton open={keysOpen} onToggle={() => setKeysOpen((open) => !open)} /> } : {})} />)}
       </div>}
-      {presented && paneId !== null && !secretField && !observing && !chatView && (!foldKeys || keysOpen) && <KeyBar disabled={composing || !connected || !inputReady || held || ended || viewOnly} onKey={pressKey}
+      {presented && paneId !== null && !secretField && !observing && !chatView && (!foldKeys || keysOpen) && <KeyBar disabled={!connected || !inputReady || held || ended || viewOnly} onKey={pressKey}
         holdScope={`${paneStorageId(machineId, paneId)}:${view}`}
         onKeyHoldEnd={consumeModifiers}
         modifiers={modifiers} lockedModifiers={lockedModifiers} onToggleModifier={toggleModifier} items={settings.keyBarItems}

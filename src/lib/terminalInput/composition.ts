@@ -273,6 +273,29 @@ export class CompositionHelper {
   }
 
   /**
+   * Sends what the composition in progress holds now, at once (a key that must follow it, pressed
+   * outside the keyboard), and ends it here: the input method's own end of it later sends nothing.
+   */
+  public commitNow(): void {
+    this.finishReplacement();
+    if (this._isComposing) this._finalizeComposition(false);
+  }
+
+  /** What the composition in progress holds that has not been sent, '' with none in progress. */
+  public unsentComposition(): string {
+    if (!this._isComposing) return '';
+    return this._textarea.value.substring(Math.max(this._compositionPosition.start, this._sentUpTo));
+  }
+
+  /**
+   * The composition's text so far went out another way (as a chord): its commit sends none of it,
+   * whenever the input method lets it out, and only text composed after it goes as typed.
+   */
+  public markCompositionSent(): void {
+    this._sentUpTo = Math.max(this._sentUpTo, this._textarea.value.length);
+  }
+
+  /**
    * Handles the compositionstart event, activating the composition view.
    */
   public compositionstart(): void {

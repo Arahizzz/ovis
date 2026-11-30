@@ -146,6 +146,16 @@
   background: var(--accent-tint);
 }
 
+/* a locked modifier says so on its cap: it stays on for every key until tapped again */
+.key .key-lock {
+  position: absolute;
+  top: var(--space-half);
+  right: var(--space-half);
+  width: var(--icon-size-xs);
+  height: var(--icon-size-xs);
+  color: var(--accent);
+}
+
 .key.is-locked::after {
   content: "";
   position: absolute;

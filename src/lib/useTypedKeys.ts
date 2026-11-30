@@ -36,6 +36,8 @@ export function useTypedKeys(deps: TypedKeysDeps) {
   const pressKey = useCallback((item: KeyBarKeyItem, repeat = false) => {
     const term = termRef.current;
     if (!term) return;
+    // a word still composed goes out first (commitPendingText), then the key
+    commitPendingText();
     if (composingRef.current || compositionCommitPendingRef.current) return;
     const active = item.modifiers ?? modifiersRef.current;
     const modified = (item.key !== "ctrl-c" || item.modifiers !== undefined) && (hasModifiers(active) || item.modifiers !== undefined);
@@ -44,7 +46,6 @@ export function useTypedKeys(deps: TypedKeysDeps) {
       ?? keyBarInputSequence(item.key, term.modes.applicationCursorKeysMode);
     if (input === null) return;
     reassertIfStaleRef.current();
-    commitPendingText();
     barKeyRef.current = { key: item.key, chord };
     try { term.input(input); } finally { barKeyRef.current = null; }
     if (item.modifiers === undefined && !repeat) consumeModifiers();
@@ -52,6 +53,7 @@ export function useTypedKeys(deps: TypedKeysDeps) {
   }, [commitPendingText]);
 
   const toggleModifier = useCallback((modifier: keyof StickyModifiers) => {
+    commitPendingText();
     if (composingRef.current) return;
     setLatch(stepModifier({ held: modifiersRef.current, locked: lockedRef.current }, modifier));
     if (!inputLineRef.current && !coarseRef.current) termRef.current?.focus();

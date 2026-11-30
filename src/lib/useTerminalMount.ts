@@ -2,7 +2,7 @@ import { useContext, useLayoutEffect, useRef, type Dispatch, type RefObject, typ
 import { HerdrSocket, markTyped } from "./ws.ts";
 import { sendInOrder } from "./sendInOrder.ts";
 import { MachineSession, type MachineSessionRegistry } from "./machineSession.ts";
-import { clipboardKey, hasModifiers, physicalKey, terminalChord, navigationSequence, keyFromData, altOtherKeySequence, ctrlEnterSequence, mirroredCtrlEnterKey, modifyOtherKeysLevel, NO_STICKY_MODIFIERS, type StickyModifiers } from "./keys.ts";
+import { clipboardKey, controlCode, hasModifiers, physicalKey, terminalChord, navigationSequence, keyFromData, altOtherKeySequence, ctrlEnterSequence, mirroredCtrlEnterKey, modifyOtherKeysLevel, NO_STICKY_MODIFIERS, type StickyModifiers } from "./keys.ts";
 import { EMPTY_DRAFT, applyToDraft, draftIsEmpty, holdBefore, type InputDraft } from "./draft.ts";
 import { pendingMessages } from "./pendingMessages.ts";
 import { FrameGate } from "./inputRow.ts";
@@ -313,8 +313,28 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
           compositionCommitPendingRef.current = false;
         }, 0);
       };
+      // A phone keyboard that composes even Latin words (predictive text) lets a letter typed under the key bar's
+      // Ctrl or Alt out only with the whole word, as text: the letter goes out at once as its chord, and the
+      // composition's text so far counts as sent, so the word's commit, whenever it comes, sends none of it.
+      // The blur and focus then start the input method afresh with the keyboard left up. Only a Latin letter:
+      // a Korean jamo says nothing of the key it was typed on (a multi-tap layout's first tap is another jamo)
+      let composedChord: { letter: string; chord: string } | null = null;
+      const composedUnderModifier = (event: Event): void => {
+        if (!(event instanceof InputEvent) || event.inputType !== "insertCompositionText") return;
+        const modifiers = modifiersRef.current;
+        if (!coarseRef.current || !(modifiers.ctrl || modifiers.alt) || term.options.disableStdin) return;
+        const letter = term.unsentComposition();
+        const chord = /^[a-zA-Z]$/.test(letter) ? terminalChord(letter, modifiers) : null;
+        if (chord === null) return;
+        composedChord = { letter, chord };
+        try { term.input(letter); } finally { composedChord = null; }
+        term.markCompositionSent();
+        keyboardToggleFocusRef.current = true;
+        try { term.blur(); term.focus(); } finally { keyboardToggleFocusRef.current = false; }
+      };
       host.addEventListener("compositionstart", compositionStart);
       host.addEventListener("compositionend", compositionEnd);
+      host.addEventListener("input", composedUnderModifier);
       // iOS repeats a held ⌫ only while the field has text and wraps (#862). These run after
       // xterm's own capturing listeners on its textarea, so they refill it once xterm emptied it.
       const textarea = term.textarea;
@@ -1696,7 +1716,12 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
       };
       // the key bar's History keeps a line typed here once Enter sends it (sentHistory.ts); a mouse report is no typing
       const noteSentTyped = (current: string, typed: Typed): void => {
-        if (typed.automatic !== true && !/^\x1b\[(<|M)/.test(typed.input)) noteTyped(machineId, paneStorageId(machineId, current), typed.input, typed.secret, onCursorLine);
+        if (typed.automatic === true || /^\x1b\[(<|M)/.test(typed.input)) return;
+        // a chord is its key's control, never the letter it was typed with: Ctrl+C or Ctrl+U starts a fresh line,
+        // any other chord leaves the line unknown
+        const letter = typed.chord ? /^ctrl\+([a-z])$/.exec(typed.keys?.[0] ?? "")?.[1] : undefined;
+        const input = !typed.chord ? typed.input : (letter !== undefined ? controlCode(letter) : null) ?? "\x1b";
+        noteTyped(machineId, paneStorageId(machineId, current), input, typed.secret, onCursorLine);
       };
       // the line is on screen as Enter goes: a prompt that does not echo (a password) never shows it
       const onCursorLine = (line: string): boolean => echoed(beforeCursor(term.buffer.active), line);
@@ -1773,7 +1798,8 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         const secret = secretRef.current !== null || promptUnknownFor === current;
         const input = data;
         const key = keyFromData(data);
-        const chord = enterChord ?? (!pasting && !composingRef.current && !compositionCommitPendingRef.current
+        const composed = composedChord !== null && input === composedChord.letter ? composedChord.chord : null;
+        const chord = enterChord ?? composed ?? (!pasting && !composingRef.current && !compositionCommitPendingRef.current
           ? barKey !== null ? barKey.chord
             : physicalChord ?? (hasModifiers(modifiersRef.current) && key !== null ? terminalChord(key, modifiersRef.current) : null)
           : null);
@@ -2814,6 +2840,7 @@ export function useTerminalMount(deps: TerminalMountDeps): void {
         off();
         if (!machineSessions) session.close();
         host.removeEventListener("compositionstart", compositionStart);
+        host.removeEventListener("input", composedUnderModifier);
         host.removeEventListener("compositionend", compositionEnd);
         if (compositionEndTimer !== null) window.clearTimeout(compositionEndTimer);
         compositionCommitPendingRef.current = false;
