@@ -5907,15 +5907,21 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
 - A herdr-core server (`terminal-history`) has no viewport to scroll, so there the browser keeps
   the history, as VS Code's and Zed's terminals keep their own: xterm holds 2,000 lines, each
   attach clears them and replays hc's last 2,000 first, and xterm's own scrollbar shows in the
-  column the fit leaves it. The wheel and scrollbar scroll it natively, a swipe through
-  `scrollLines`; a program that reads the mouse, or the alternate screen, still gets the wheel, as
-  in those terminals. Find and the scroll buttons need herdr's own viewport, so herdr-core has
-  neither.
+  column the fit leaves it. The wheel and scrollbar scroll it natively, a swipe and its glide
+  through `scrollPixels`, pixel by pixel under the finger; a program that reads the mouse, or the
+  alternate screen, still gets the wheel, as in those terminals. Find and the scroll buttons need
+  herdr's own viewport, so herdr-core has neither.
 - An attached touch swipe sends its wheel reports from animation frames, at most 6 per frame and in
   order, with at most 64 waiting: a fast flick that derived up to 24 reports in one frame now spreads
-  them over the next few, and a two-screen swipe has drained within 300 ms of the lift. Every step
-  the swipe derives (`wheelSteps`, then `finalStep` at the lift) still arrives; only travel beyond
-  64 waiting reports is dropped, and the terminal counts it in `data-touch-wheel-dropped`. A new
+  them over the next few. Queued steps are discarded if the pane, attach, input role, scroll route,
+  screen or mouse mode changes, and a program that switches its screen or mouse mode mid-swipe gets
+  none of the travel or glide made before the switch. The terminal counts queue overflow in
+  `data-touch-wheel-dropped`.
+  The normal three-row step matches herdr's default. On herdr-core, a Codex or Claude Code pane on
+  the alternate screen with mouse reporting gets one report per row of touch travel instead: both
+  scroll their transcript one row a report, so the three-row step moved the text a third as far as
+  the finger, a row every 51 px. herdr's attach is on the alternate screen with mouse reporting
+  whatever the pane runs, so there every pane keeps the three-row step, as do other apps. A new
   touch (a second finger anywhere on the page too), a key typed in the terminal, the key bar or the
   input line, a disconnect, another pane, a role acknowledgement, an attach held or released and
   unmount all drop what is left of the swipe, queued reports and unsent travel alike, and each
@@ -5931,9 +5937,12 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   `VelocityTracker` horizon and stopped time), at most 8 px/ms (Android's maximum fling), and it
   decays by 0.998 per millisecond (UIScrollView's normal deceleration), so a glide travels about
   half a second of the lift's speed. Each frame's travel becomes wheel steps through the same
-  `wheelSteps` and pacer as the finger's, and the last half step goes when the glide ends. A slow
-  drag still ends where the finger does. Anything that drops a swipe's queued reports stops the
-  glide too, and a glide reaches only the pane and attach its touch began on: a pane switched
+  `wheelSteps` and pacer as the finger's, and the last half step goes when the glide ends. A glide
+  of one-row steps (fullscreen Codex and Claude Code) stops instead once its speed
+  falls below one row per 90 ms, without rounding a leftover half row: its slow tail would be a
+  string of isolated one-row jumps. herdr's three-row step keeps its whole glide. A slow drag still
+  ends where the finger does. Anything that drops a swipe's queued reports stops the glide too,
+  and a glide reaches only the pane and attach its touch began on: a pane switched
   before the lift gets nothing. Termux's terminal view flings its scrollback the same way. A pan of
   folded rows or an oversized mirror, done in the browser, does not glide. The wheel speed setting
   is for wheels and trackpads only: the finger keeps the text under it.
@@ -6031,8 +6040,8 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   keys at least `--touch-target` wide and high, growing to fill the row: Ctrl (its latch drawn as
   on every bar), Esc and Tab as text, then Arrow pad (`Move`), Quick replies (`TextQuote`),
   History (`History`) and Paste; the mic and the keyboard control (`KeyboardOff` / `Keyboard`)
-  are pinned at its right end. It has
-  no Input line switch (Settings → Terminal input mode keeps it), so with typing going straight to
+  are pinned at its right end. It shows the Input line switch only while the input line is on
+  (Settings → Terminal input mode keeps it), so with typing going straight to
   the terminal its Paste reads the clipboard in the tap and opens the input line with the text in
   it, never typing into the grid and sending nothing. Its mic (`KeyBarMic`) shows only where
   dictation is on; while typing goes straight to the terminal it holds what is said until the take
@@ -6051,14 +6060,14 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   that turns into the row's scroll brings no click and cancels a held key's repeat; the mic's
   recording pill above it is never clipped by the scroller.
 - On a touch screen the row starts with controls that are not keys: the **Input line** switch
-  (the keyboard glyph, `aria-pressed` while the input line is on) and **Paste** (below). Lean and
+  (`TextCursorInput`, the input line's own glyph, `aria-pressed` while the input line is on) and **Paste** (below). Lean and
   All keys show the switch only while the input line is on, to put it away: typing straight into
   the terminal keeps Korean and Japanese composition, and Settings → Terminal input mode and Chat
   keep the line reachable. Their Paste, with typing going straight in, reads the clipboard in the
   tap and opens the input line with it (Lean's below). A Custom bar keeps the switch. Pinned at
   the right end, **Show keyboard** / **Hide keyboard** (#1046), which moves the soft keyboard without changing the input mode. Its glyph
-  is the panel at the screen's bottom with the way it goes next (`PanelBottomOpen` to show,
-  `PanelBottomClose` to hide), its name says the same, and its `aria-pressed` is its tap's word
+  is the same on every layout and says what the tap does next (`Keyboard` to show, `KeyboardOff`
+  to hide; a keyboard glyph like the iPad's own keyboard-dismiss key), its name says the same, and its `aria-pressed` is its tap's word
   (lib/keyboardControl.ts): a tap turns the control to what it will do next the moment it lands, the
   measurement confirms that word once the keyboard, measured after the tap, has held still for the
   quiet window (a value that already agreed before it, the last animation still in flight, is no
@@ -6182,8 +6191,8 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   device setting `terminalAttachButton`, off by default and offered on a touch screen only, so the
   input line and the key bar stay as they were). On, the input line gets **Attach**
   (`.terminal-input-attach`, lucide paperclip, caption "Attach") before Insert, outlined as Insert
-  is, and direct typing gets a key (`[data-key="attach"]`, "Attach files") right after the
-  keyboard control; both live in rows that already exist, so no height is added. Each opens the
+  is, and direct typing gets a key (`[data-key="attach"]`, "Attach files") in the row that scrolls,
+  before the pinned keyboard control; both live in rows that already exist, so no height is added. Each opens the
   system picker (`<input type="file" multiple>`); the picked files take the paths a paste or a drop
   already takes: into the line at its caret under the paste's staleness rule with "Uploading
   file…" meanwhile, or pasted into the grid as a drop is, never with Enter. It follows the
