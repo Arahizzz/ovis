@@ -30,16 +30,18 @@ afterEach(() => {
 });
 
 it.each([
-  [{ kind: "interrupted", session: "t7", outcome: "stopped" }, "handled"],
-  [{ error: { code: "unavailable" } }, "handled"],
+  ["an outcome", Response.json({ kind: "interrupted", session: "t7", outcome: "stopped" }), []],
+  ["unavailable", Response.json({ error: { code: "unavailable" } }), []],
   // a dialog is open (Esc would answer it: Codex reads it as "No") or a person holds the session: no Stop key may go
-  [{ error: { code: "waiting_human" } }, "waiting_human"],
-  [{ error: { code: "taken_over" } }, "taken_over"],
-  [{ error: { code: "unsupported" } }, "press"],
-] as const)("a person's Stop through FAP answering %j comes back as %s", async (body, expected) => {
-  const requests: unknown[] = [];
-  globalThis.fetch = (async (url: string, init: RequestInit) => { requests.push([url, JSON.parse(String(init.body))]); return Response.json(body); }) as typeof fetch;
-  expect(await fapInterrupt("t7")).toBe(expected);
+  ["waiting_human", Response.json({ error: { code: "waiting_human" } }), ["refused waiting_human"]],
+  ["taken_over", Response.json({ error: { code: "taken_over" } }), ["refused taken_over"]],
+  ["another refusal", Response.json({ error: { code: "unsupported" } }), ["key"]],
+  ["an older PC", Response.json({ error: { code: "not_found" } }, { status: 404 }), ["key"]],
+] as const)("a person's Stop through FAP answered with %s presses the Stop key only where FAP left it to the client", async (_answer, response, expected) => {
+  const requests: unknown[] = [], done: string[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => { requests.push([url, JSON.parse(String(init.body))]); return response.clone(); }) as typeof fetch;
+  await fapInterrupt("t7", "local", () => done.push("key"), (why) => done.push(`refused ${why}`));
+  expect(done).toEqual([...expected]);
   expect(requests).toEqual([["/api/fap", { contract: "fap/1", verb: "interrupt", args: { session: "t7" } }]]);
 });
 
