@@ -139,7 +139,8 @@
 /* the name, the place, what the row waits for and its tokens are not the app's words and can be of any length:
    past three tenths of the screen (of what a keyboard leaves of it, as the sheet's own height is) the head
    scrolls as one box, from the name down, so the actions and Cancel stay in reach on the shortest phone (#3439).
-   The gap under it is a margin, which stays where padding would scroll away with the words */
+   The gap under it is a margin, which stays where padding would scroll away with the words. While it scrolls it
+   takes the keyboard's focus (RowMenu.tsx), in the rows' ring and corners */
 .row-sheet-head {
   display: flex;
   flex: 0 0 auto;
@@ -150,6 +151,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: var(--space-1) var(--space-2) 0;
+  border-radius: var(--radius-md);
 }
 
 .row-sheet-title {
@@ -312,6 +314,7 @@
 .row-sheet-aside:active { outline: none; }
 
 .row-sheet-aside:focus-visible,
+.row-sheet-head:focus-visible,
 .row-sheet-item:focus-visible {
   outline: var(--ring);
   outline-offset: calc(var(--ring-offset) * -1);

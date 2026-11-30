@@ -180,6 +180,17 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterT
         const { pin, cancel, scrolls } = await sheetReach(page);
         if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-long-name.png") });
         assert.deepEqual({ pin, cancel, scrolls }, { pin: true, cancel: true, scrolls: true }, "on a short phone a long name scrolls in the sheet's head and leaves the actions and Cancel in reach");
+        // a keyboard reaches the rest of the name: the head that scrolls is a named stop of Tab, and its own keys scroll it
+        const focusIs = (selector: string): Promise<boolean> => page.evaluate((target) => document.activeElement?.matches(target) === true, selector);
+        assert.ok(await focusIs(".row-sheet-item"), "the sheet still opens on its first action");
+        const stops = await page.locator(".row-sheet-item, .row-sheet-aside, .row-sheet-cancel").count();
+        for (let press = 0; press < stops; press += 1) await page.keyboard.press("Tab");
+        assert.ok(await focusIs('.row-sheet-head[role="region"][aria-label]'), "Tab goes from Cancel round to the head, a region with a name");
+        await page.keyboard.press("ArrowDown");
+        await page.waitForFunction(() => (document.querySelector(".row-sheet-head")?.scrollTop ?? 0) > 0);
+        if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-long-name-keyboard.png") });
+        await page.keyboard.press("Tab");
+        assert.ok(await focusIs(".row-sheet-item"), "and Tab goes on from the head to the first action");
         await page.locator(".row-sheet-cancel").click();
         await page.locator(".row-sheet").waitFor({ state: "detached" });
         await name(panes.api, given);

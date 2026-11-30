@@ -4,4 +4,5 @@
   shows under the line at once, and moves up with the others once the pointer and the focus leave.
   The line counts the rows it still holds.
 - On a short phone, a long agent title or workspace path no longer pushes a row menu's actions and
-  Cancel off the screen: the top of the sheet scrolls instead of growing.
+  Cancel off the screen: the top of the sheet scrolls instead of growing, by touch, wheel or
+  keyboard.

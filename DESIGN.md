@@ -1441,7 +1441,10 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   the head (`.row-sheet-head`) scrolls as one box from the name down, over a `--space-3` gap
   that stays, so the actions and Cancel stay in reach on the shortest phone (#3439). Nothing in
   the head scrolls by itself: a box that scrolls inside one that scrolls leaves a thumb two
-  things to move. The popover a
+  things to move. While the head scrolls, a keyboard reaches the rest of its words: it is a
+  region named by the sheet's title (`role="region"`) and a stop of Tab, before the first
+  action, with the rows' focus ring, and its own keys scroll it. The sheet still opens with the
+  focus on its first action, and a head that fits is no stop at all. The popover a
   wider screen opens says it too, under its header (`.row-menu-alert`, `--fs-meta`, wrapped and
   whole): a touch screen too wide for the sheet has no tooltip either. There it is the menu's
   description (`aria-describedby`): a screen reader inside a menu reads the items alone. The
@@ -1907,8 +1910,10 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   does not wait for the hand to leave: an agent that starts to wait for the reader shows through
   the closed line in the place it holds, as the selected one does, and moves up with the rest
   when the hold ends (#3439). The line counts the rows under it that do not wait, and is not
-  drawn when none is left. It is the rule the helpers' fold keeps (below): a row that needs the
-  reader is never folded out of sight.
+  drawn when none is left; a keyboard focus it held then goes to the row that took its place
+  (else to the Agents head), since no blur tells of a control that is gone and the list would
+  stay held after the focus had left it. It is the rule the helpers' fold keeps (below): a row
+  that needs the reader is never folded out of sight.
 - Screen readers can browse the named status badges and the transcript without their DOM changes
   speaking. Following T3 Code, separate polite regions announce completed replies in the open chat
   and transitions to input needed or done in other panes, with the agent and workspace named.
