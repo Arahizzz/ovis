@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FAP_CONTRACT } from "../../shared/harness-tool.ts";
@@ -143,6 +143,19 @@ it("an agent's child a person closes in Ovis is written as their close and leave
   // a person's own pane holds no child: closing it writes nothing
   hub.personClosed("t7", "phone");
   expect(audit().filter(row => row.verb === "close").map(row => row.child)).toEqual(["t5"]);
+  stop.abort(); await following;
+  expect(lines.filter(line => line.kind === "event").map(line => `${line.type}:${line.session}`)).toEqual(["session_closed:t5"]);
+});
+
+it("a closed child whose audit cannot be written still leaves the agent's list, its token and its event", async () => {
+  rmSync(join(dir, "audit.jsonl"), { force: true });
+  mkdirSync(join(dir, "audit.jsonl"));
+  const lines: Record<string, any>[] = [];
+  const stop = new AbortController();
+  const following = hub.deviceEvents("phone", undefined, () => true, line => lines.push(line as Record<string, any>), stop.signal);
+  expect(() => hub.personClosed("t5", "phone")).toThrow();
+  expect(JSON.parse(readFileSync(join(dir, "children.json"), "utf8"))).toEqual([]);
+  expect(await lineCall(hub.address, { id: 1, contract: FAP_CONTRACT, token, verb: "send", args: { session: "t5", task: "x" } }, 2000)).toMatchObject({ error: { code: "unknown_session" } });
   stop.abort(); await following;
   expect(lines.filter(line => line.kind === "event").map(line => `${line.type}:${line.session}`)).toEqual(["session_closed:t5"]);
 });

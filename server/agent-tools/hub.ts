@@ -379,7 +379,8 @@ export class AgentToolHub {
     const driver = this.driverOf(row);
     // a child that ended by itself is still closed by its parent: its row, token and events end with it
     // (an ovis-harness/0 stop answered unknown_session there, and still does)
-    if (!(await driver.ready(row, signal))) return verb === "close" && !call.legacy ? this.drop(row) : refuse("unknown_session", "The child has ended.");
+    // a row another close dropped while the check ran (a person's in Ovis) was written by that close: not again here
+    if (!(await driver.ready(row, signal))) return verb === "close" && !call.legacy && this.ledger.children.get(session) === row ? this.drop(row) : refuse("unknown_session", "The child has ended.");
     if (!allowed()) return deny();
     if (verb === "read") {
       if (args.what === "state" || args.wait_s !== undefined) {
@@ -419,11 +420,15 @@ export class AgentToolHub {
   }
   /** Drops a closed child: its audit row, its row and token, and its session_closed unless its end already told it. */
   private drop(row: ToolChild, verb: "close" | "stop" = "close") {
-    const record = this.ledger.audit(row, verb, null);
-    if (!this.closedBy.has(row.terminal)) this.events.emit({ session: row.terminal, type: "session_closed" });
-    this.ledger.children.delete(row.terminal); this.ledger.save(); this.runs.revoke(row.run);
-    if (!row.remote) this.terminalOf(row).forget(row.terminal);
-    for (const wake of this.wakes) wake();
+    let record: ReturnType<Ledger["audit"]>;
+    // the row, its token and its event end even where the audit cannot be written: the child is closed either way
+    try { record = this.ledger.audit(row, verb, null); }
+    finally {
+      if (!this.closedBy.has(row.terminal)) this.events.emit({ session: row.terminal, type: "session_closed" });
+      this.ledger.children.delete(row.terminal); this.ledger.save(); this.runs.revoke(row.run);
+      if (!row.remote) this.terminalOf(row).forget(row.terminal);
+      for (const wake of this.wakes) wake();
+    }
     return answer("closed", { session: row.terminal, closed: true, receipt: receiptOf(record, "close", null, false, "confirmed") });
   }
   /**
@@ -514,12 +519,13 @@ export class AgentToolHub {
   /**
    * A person closed a pane in Ovis (POST /api/pane/close): an agent's child there is written as a device's close is (its
    * audit row, its row and token dropped, session_closed), not kept until its parent closes it. A person's own pane
-   * keeps its row until hc tells it gone, so a turn the chat sent there still ends on the device's events.
+   * keeps its row until hc tells it gone, so a turn the chat sent there still ends on the device's events; an ACP
+   * child ends with its keeper, as before.
    */
   personClosed(pane: string, who: string): void {
     if (this.closed) return;
     const child = this.ledger.children.get(pane);
-    if (child && !child.remote) this.drop({ ...child, starter: `device:${who}`, principal: "device" });
+    if (child?.drive === "terminal" && !child.remote) this.drop({ ...child, starter: `device:${who}`, principal: "device" });
   }
   /** A person's Stop on an ACP child (the chat's hold, design 2.5 step 2), written as their interrupt: its receipt. */
   personHeld(pane: string, who: string): object | null {
