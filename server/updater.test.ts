@@ -245,12 +245,56 @@ describe("managed source updates with real Git repositories and builds", () => {
   it("gives a check's tag fetch five minutes: a shallow checkout's first one is slow (#5056)", async () => {
     await release("second", "v0.2.0");
     const timers = jest.spyOn(globalThis, "setTimeout");
+    const longTimers = () => timers.mock.calls.filter((call) => call[1] === 5 * 60_000).length;
+    class Timed extends Updater {
+      during: number | null = null;
+      protected tagFetch(betas: string[]): Promise<string> {
+        const before = longTimers();
+        const fetched = super.tagFetch(betas);
+        this.during = longTimers() - before;
+        return fetched;
+      }
+    }
+    const timed = new Timed({ ...updater.options, stateDir: join(directory, "timed-state") });
     try {
-      await updater.request("check");
-      expect(updater.status).toMatchObject({ error: null, available: true });
-      expect(timers.mock.calls.filter((call) => call[1] === 5 * 60_000)).toHaveLength(1);
+      await timed.initialize();
+      await timed.request("check");
+      expect(timed.status).toMatchObject({ error: null, available: true });
+      expect({ during: timed.during, all: longTimers() }).toEqual({ during: 1, all: 1 });
     } finally {
       timers.mockRestore();
+      timed.stop();
+    }
+  });
+
+  it("ends a check's tag fetch in flight when its install is cancelled, and says the install was cancelled", async () => {
+    const offered = await release("offered", "v0.2.0");
+    // a git whose tag fetch never ends, as one on a stalled link
+    const stalled = join(directory, "stalled-git");
+    mkdirSync(stalled);
+    writeFileSync(join(stalled, "git"), `#!/bin/sh\ncase "$*" in *refs/tags/v*) exec sleep 600;; esac\nexec ${Bun.which("git")} "$@"\n`, { mode: 0o755 });
+    const fetching = Promise.withResolvers<void>();
+    class Watched extends Updater {
+      protected tagFetch(betas: string[]): Promise<string> {
+        const fetched = super.tagFetch(betas);
+        fetching.resolve();
+        return fetched;
+      }
+    }
+    const watched = new Watched({ ...updater.options, stateDir: join(directory, "cancel-state") });
+    const path = process.env["PATH"];
+    process.env["PATH"] = `${stalled}:${path ?? ""}`;
+    try {
+      await watched.initialize();
+      const installing = watched.request("install", true, offered, "install-1");
+      await fetching.promise;
+      expect(watched.cancel("install-1")).toBe(true);
+      await installing;
+      expect(watched.status).toMatchObject({ phase: "error", error_code: "update_cancelled" });
+    } finally {
+      if (path === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = path;
+      watched.stop();
     }
   });
 

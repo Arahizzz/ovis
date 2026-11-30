@@ -215,6 +215,7 @@ export class Updater {
   installed: InstalledNotes = noInstalledNotes();
   private busy = false;
   private installing: AbortController | null = null;
+  private fetching: AbortController | null = null;
   private cancelledRevision: string | null = null;
   private cancelPending = false;
   private runId: string | null = null;
@@ -440,8 +441,15 @@ export class Updater {
     }
   }
 
-  protected tagFetch(betas: string[]): Promise<string> {
-    return runCommand(this.options.root, ["git", "fetch", "--no-tags", "origin", "+refs/tags/v*:refs/tags/v*", ...betas], this.controller.signal, TAG_FETCH_TIMEOUT_MS);
+  /** A cancelled install's check waits for its tag fetch no longer than for an ordinary command: cancel() ends one in flight. */
+  protected async tagFetch(betas: string[]): Promise<string> {
+    const fetching = this.fetching = new AbortController();
+    try {
+      return await runCommand(this.options.root, ["git", "fetch", "--no-tags", "origin", "+refs/tags/v*:refs/tags/v*", ...betas],
+        AbortSignal.any([this.controller.signal, fetching.signal]), this.cancelPending ? undefined : TAG_FETCH_TIMEOUT_MS);
+    } finally {
+      this.fetching = null;
+    }
   }
 
   protected async unshallowFetch(timeout: number, run: typeof runCommand = runCommand): Promise<string> {
@@ -455,7 +463,7 @@ export class Updater {
   cancel(installId: string): boolean {
     if (!this.runId || installId !== this.runId) return false;
     if (this.installing && this.status.phase === "building") { this.installing.abort(new Error("Update cancelled")); return true; }
-    if (this.busy && this.status.phase === "checking") { this.cancelPending = true; return true; }
+    if (this.busy && this.status.phase === "checking") { this.cancelPending = true; this.fetching?.abort(new Error("Update cancelled")); return true; }
     return false;
   }
 
@@ -550,8 +558,8 @@ export class Updater {
       }
       this.patch({ phase: "idle", step: null });
     } catch (error) {
-      if (this.installing?.signal.aborted && !this.controller.signal.aborted) {
-        this.cancelledRevision = attempted;
+      if ((this.installing?.signal.aborted || this.cancelPending) && !this.controller.signal.aborted) {
+        this.cancelledRevision = attempted ?? expectedRevision ?? null;
         this.patch({ phase: "error", step: null, error_code: "update_cancelled", error: "The update was cancelled before it was installed." });
         return;
       }
