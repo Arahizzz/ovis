@@ -1109,7 +1109,7 @@ export class FakeAccountService {
     return problem(404, "not_found", "Unknown request");
   }
 
-  /** Without a sign-in family this is the PC's view. A signed-in reader must also have an older live key. */
+  /** The directory knows account order, not the PC's local approvals. Only the PC can authorize a signer. */
   private waitingApprovals(account: string, family?: string) {
     const rows = this.registry(account).devices;
     const own = family && [...rows].find(([key, row]) => !row.removed && this.keyFamily.get(key) === family)?.[1];

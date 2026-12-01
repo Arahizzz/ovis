@@ -4,9 +4,21 @@ import { accountDeviceId } from "../../shared/account-records.ts";
 import { ACCOUNT_APPROVAL, ACCOUNT_OPENS_ALL_FEATURE, FrameType } from "../../shared/relay-mux.ts";
 import { relayConnection } from "../relay/test-helpers.ts";
 import { ACCOUNT, pressInto } from "./listed-pc.test-helpers.ts";
-import { pairingPc, phone } from "./pairing.test-helpers.ts";
+import { pairingPc, phone, type Pc, type Phone } from "./pairing.test-helpers.ts";
+import { JOIN_HOLD_MS } from "./join-hold.ts";
 import { AccountService } from "../../src/lib/account/service.ts";
-import { memoryAccountStore, memoryLock, newKey } from "../../src/lib/account/store.ts";
+import { memoryAccountStore, memoryLock } from "../../src/lib/account/store.ts";
+
+async function connectListedBeforeSwitch(p: Pc, pc: string, device: Phone): Promise<void> {
+  expect(await p.app.context.services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + JOIN_HOLD_MS + 1);
+  try {
+    const id = accountDeviceId(pc, device.spki);
+    const link = await relayConnection(p, { serverId: pc });
+    expect(await link.auth({ id, keys: device.keys, publicKey: device.spki }, [ACCOUNT_OPENS_ALL_FEATURE])).toMatchObject({ device_id: id });
+    link.stop();
+  } finally { clock.mockRestore(); }
+}
 
 test("a waiting client's request reaches an older client and its signed reply survives a transient PC hold", async () => {
   const p = await pairingPc({ server: { accountOpensAll: true } });
@@ -16,14 +28,16 @@ test("a waiting client's request reaches an older client and its signed reply su
     const pc = services.relay.currentIdentity()?.server_id;
     if (!pc) throw new Error("Missing PC identity");
     const client = async (label: string, skew = 0) => {
-      const store = memoryAccountStore(), key = await newKey();
+      const store = memoryAccountStore(), device = await phone();
+      const key = { public_spki: device.spki, private_key: device.keys.privateKey };
       const token = p.account.issueToken(ACCOUNT), no = p.account.registerSessionKey(token, key.public_spki, label);
       await store.set("session", { service: "https://account.test", account: ACCOUNT, provider: "github", access_token: token,
         refresh_token: "unused", expires_at: Date.now()+3_600_000, sign_in_id: label });
       await store.set("signin_key", { key, account: ACCOUNT, no, sign_in_id: label });
-      return { key: key.public_spki, service: new AccountService({ store, fetch: p.account.fetch, lock: memoryLock(), now: () => Date.now()+skew }) };
+      return { device, key: key.public_spki, service: new AccountService({ store, fetch: p.account.fetch, lock: memoryLock(), now: () => Date.now()+skew }) };
     };
     const older = await client("older", 2000);
+    await connectListedBeforeSwitch(p, pc, older.device);
     p.devices.setListedApproval(true);
     const target = await client("phone"), newer = await client("newer");
     expect(await services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
@@ -51,7 +65,7 @@ test("a waiting client's request reaches an older client and its signed reply su
   } finally { await p.close(); }
 });
 
-test.each(["older", "newer", "unlisted", "expired", "another PC", "another key", "previous request", "bad signature", "own window"])(
+test.each(["older", "older waiting", "paired here", "watch pairing", "newer", "unlisted", "expired", "another PC", "another key", "previous request", "bad signature", "own window"])(
   "a listed hold is released only by its own PC or a fresh scoped older-device signature: %s", async source => {
     let mail: unknown = null;
     const p = await pairingPc({ server: { accountOpensAll: true }, accountFetch: async (req, service) => {
@@ -69,10 +83,23 @@ test.each(["older", "newer", "unlisted", "expired", "another PC", "another key",
       if (!server_id) throw new Error("missing PC ID");
       const admin = (body: unknown, headers = {}) => p.local("/api/account/approval", { method: "POST", headers: { "x-herdr-machine": "1", ...headers }, body });
       expect((await p.local("/api/account/approval")).body).toMatchObject({ required: false });
-      expect((await admin({ required: true })).body).toMatchObject({ required: true });
       const older = await phone(), target = await phone(), newer = await phone(), unlisted = await phone();
-      for (const [key, label] of [[older.spki,"Older"], [target.spki,"Target"], [newer.spki,"Newer"]] as const) p.account.registerDevice(ACCOUNT, key, label);
+      p.account.registerDevice(ACCOUNT, older.spki, "Older");
+      if (source === "paired here" || source === "watch pairing") {
+        const pair = p.devices.pairRelayApproved("Older", older.spki, { path: "code" });
+        if (!pair) throw new Error("Missing local pairing");
+        if (source === "watch pairing") p.devices.update(pair.device.id, { role: "watch" });
+      } else if (source !== "older waiting") await connectListedBeforeSwitch(p, server_id, older);
+      expect((await admin({ required: true })).body).toMatchObject({ required: true });
+      for (const [key, label] of [[target.spki,"Target"], [newer.spki,"Newer"]] as const) p.account.registerDevice(ACCOUNT, key, label);
       expect(await services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
+      if (source === "older waiting") expect(p.devices.listedApprovals().map(r => r.key)).toContain(older.spki);
+      if (source === "newer") {
+        const own = p.devices.listedApprovals().find(r => r.key === newer.spki);
+        if (!own) throw new Error("Missing approval for the newer signer");
+        expect((await admin({ request: own.request, key: newer.spki })).status).toBe(200);
+        expect(p.devices.sessionRow(accountDeviceId(server_id, newer.spki))?.role).toBe("drive");
+      }
       const request = p.devices.listedApprovals().find(r => r.key === target.spki)?.request;
       if (!request) throw new Error("missing target approval");
       const id = accountDeviceId(server_id, target.spki);
@@ -105,7 +132,7 @@ test.each(["older", "newer", "unlisted", "expired", "another PC", "another key",
           } finally { clock.mockRestore(); }
         } else await services.accountMailbox.pullForRefusedSignIn();
       }
-      if (source === "older" || source === "own window") expect(p.devices.sessionRow(id)).toMatchObject({ key: target.spki, role: "drive" });
+      if (source === "older" || source === "paired here" || source === "own window") expect(p.devices.sessionRow(id)).toMatchObject({ key: target.spki, role: "drive" });
       else expect(p.devices.sessionRow(id)).toBeNull();
     } finally { await p.close(); }
   });

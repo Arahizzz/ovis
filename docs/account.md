@@ -52,7 +52,7 @@ are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
    that PC does. A replayed `add` for a removed key is refused.
 6. **A signer adds only keys it checked itself**, by comparing digits or from a QR code, never a key
    the account service handed it. Releasing a PC's hold on a key already on the account's list is
-   not an `add`. An older listed device can press **Allow** without comparing digits. Its signed
+   not an `add`. An older listed device already allowed to drive this PC can press **Allow** without comparing digits. Its signed
    `allow` releases only that request for that key on that PC; it grants no membership elsewhere.
 7. **The account service can hide records, never forge them.** It stores the PC directory
    (`server_id`, a name, the PC's relay public key and the relay it is reached through; no account
@@ -1452,7 +1452,12 @@ in that PC's mailbox. Its signature covers the UTF-8 JSON array
 `["ovis-account-allow/1", account, server_id, key, request, signer, issued_at]` (no
 whitespace), ECDSA P-256/SHA-256, raw signature in unpadded base64url. The PC accepts
 it for five minutes and only for the matching pending request, after a whole snapshot
-confirms both keys eligible and the signer strictly older. It never overrides a local
+confirms both keys eligible and the signer strictly older. The signer must already have
+a live, non-waiting listed row here or a usable drive pairing made on this PC. A device
+waiting for its own approval cannot approve another. Only the PC knows this local state:
+the account service shows candidate requests by account order, and queuing an `allow`
+does not mean that the PC accepted it. If no existing device qualifies, use the PC's own screen.
+An approval never overrides a local
 denial. A signer clock up to 60 seconds ahead is accepted. An older app that understands
 account holds but does not offer `account-approval-1` sees `catching_up` and does not notify
 other devices: approve on this PC's own screen or update the waiting app. A client without
@@ -1765,9 +1770,9 @@ Clients:
 
 | request | body | answer |
 |---|---|---|
-| `GET /v1/pcs` | | `{ "pcs": [{ "server_id", "label", "public_key", "relay", "added_at", "last_seen_at" }] }`; also `approval_waiting: true` when this older device can answer an outstanding request on a current listing, otherwise absent |
+| `GET /v1/pcs` | | `{ "pcs": [{ "server_id", "label", "public_key", "relay", "added_at", "last_seen_at" }] }`; also `approval_waiting: true` when the caller has an older registered key and a candidate request on a current listing, otherwise absent. This is not proof of access to the PC. |
 | `POST /v1/approval-requests` | `{ "server_id", "key", "request", "os"? }` | `{ "ok": true }`: the waiting sign-in announces its own registered key and the PC-issued request ID; retries within ten minutes do not ring again |
-| `GET /v1/approval-requests` | | `{ "requests": [{ "request", "server_id", "key", "pc", "label", "os", "city", "country", "at" }] }`: unanswered requests for the current listing that this older key can answer; `at` is ISO UTC |
+| `GET /v1/approval-requests` | | `{ "requests": [{ "request", "server_id", "key", "pc", "label", "os", "city", "country", "at" }] }`: unanswered requests for the current listing seen by an older registered key; `at` is ISO UTC. Only the target PC checks that the signer was already let in there. |
 | `POST /v1/approval-requests/allow` | signed `allow`: `{ "kind", "account", "server_id", "key", "request", "signer", "issued_at", "signature" }` | `{ "queued": 1 }`: consume this request and put the record in this PC's mailbox; the PC still checks its whole snapshot before releasing the hold |
 | `PUT /v1/pcs/{server_id}` | `{ "label", "public_key", "relay", "challenge_id"?, "proof"? }` | `{ "pc": … }`: adds or renames a PC in the directory. 400 `server_key_mismatch` unless `public_key` (X25519, 64 hex) gives `server_id` (`deriveServerId`), 400 `invalid_relay` unless `relay` is a `wss:` origin. For 30 days after the PC left the account (`POST /v1/pcs/{server_id}/leave`, sent by `ovis logout` with the PC's proof), 409 `pc_left` with `left_at` unless the body carries the PC's own fresh proof (`/api/account/pc-proof`; 401 `proof_invalid` when it fails), which lists it again and ends the mark. The app then says **Sign in on this PC to add it again** |
 | `DELETE /v1/pcs/{server_id}` | | `204` |

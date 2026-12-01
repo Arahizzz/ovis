@@ -7,7 +7,7 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const DEVICES_JA: Record<string, string> = {
-  "Approve this device on {pc} or an older device.": "{pc}か先に登録した端末で接続を許可してください。",
+  "Approve on {pc} or an older device already allowed on it.": "{pc}または、このPCへの接続が許可されている先に登録した端末で承認してください。",
   "Online": "オンライン",
   "Sign in to this PC's account.": "この PC のアカウントにサインインしてください。",
   "This PC is in your account.": "この PC はあなたのアカウントに接続されています。",

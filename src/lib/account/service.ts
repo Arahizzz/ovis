@@ -805,11 +805,12 @@ export class AccountService {
     const devices = await this.call("GET", "/v1/devices");
     const rows: unknown[] = isRecord(devices) && Array.isArray(devices.devices) ? devices.devices : [];
     const order = (spki: string) => {
-      const row = rows.find(r => isRecord(r) && r.key === spki && r.eligible === true && r.removed === false);
+      const row = rows.find(r => isRecord(r) && r.key === spki && r.eligible === true && r.signed_in === true && r.removed === false);
       return isRecord(row) && typeof row.no === "number" && Number.isSafeInteger(row.no) && row.no > 0 ? row.no : null;
     };
     const signer = order(key.public_spki), target = order(shown.key);
-    if (signer === null || target === null || signer >= target) throw new AccountServiceError(403, "older_device", "An older listed device must approve");
+    // The account can check eligibility and order, not this PC's live rows or local pairings.
+    if (signer === null || target === null || signer >= target) throw new AccountServiceError(403, "older_device", "Use an older device already allowed on this PC");
     const current = (await this.listedApprovals()).find(r => r.request === shown.request && r.server_id === shown.server_id);
     if (!current || JSON.stringify(current) !== JSON.stringify(shown)) throw new AccountServiceError(409, "request_changed", "The request has changed");
     const record = await signAllow({ kind: "allow", account: session.account, server_id: shown.server_id, key: shown.key,

@@ -2488,6 +2488,14 @@ export class DeviceStore {
       this.joinedRows?.allowListed?.(key, request, by) === true;
   }
 
+  private mayApproveListedKey(key: string): boolean {
+    const listed = this.joinedRows?.rowsByKey(key)[0];
+    // Do not use access() alone: it can finish a timer. The signer must already be live.
+    if (listed) return listed.state === "live" && listed.approval === undefined && this.canSpeak(listed.id);
+    return this.devices.some(row => row.relay_public_key === key && row.role === "drive" && !row.held &&
+      keepsPairingOnUnlist(row) && !this.stale(row) && this.canSpeak(row.id));
+  }
+
   applyListedAllow(record: AccountAllow, snapshot: AccountSnapshot): "applied" | "refused" | "retry" {
     if (record.account !== this.account() || record.account !== snapshot.account || record.server_id !== snapshot.server_id ||
       snapshot.removed.some(row => row.key === record.signer || row.key === record.key) ||
@@ -2495,7 +2503,8 @@ export class DeviceStore {
     const signer = snapshot.devices.find(row => row.key === record.signer && row.eligible);
     const target = snapshot.devices.find(row => row.key === record.key && row.eligible);
     if (!signer || !target || signer.no >= target.no || this.accountOrder?.late(signer.key) !== false ||
-      !this.admitsFromList(signer.key, record.account) || !this.admitsFromList(target.key, record.account)) return "refused";
+      !this.admitsFromList(signer.key, record.account) || !this.admitsFromList(target.key, record.account) ||
+      !this.mayApproveListedKey(signer.key)) return "refused";
     const row = this.joinedRows?.rowsByKey(target.key)[0];
     if (!row || row.approval !== record.request || this.accountRowStale(row)) return "refused";
     return this.allowListed(target.key, record.request, signer.key) ? "applied" : "retry";
