@@ -3,7 +3,7 @@ import { ACCOUNT_OS_NAMES } from "../../shared/account-asker.ts";
 import { newRecordId, signAccountRecord, signSafetyRecord } from "../../shared/account-records.ts";
 import { LOCAL_MACHINE, machinePath } from "../../shared/machines.ts";
 import { desktopAccount } from "../lib/account/desktop.ts";
-import { shellAccountActions } from "../lib/account/hostedSignIn.ts";
+import { shellAccountActions, type Shown } from "../lib/account/hostedSignIn.ts";
 import type { RegisteredDevice } from "../lib/account/registeredDevices.ts";
 import { AccountServiceError, indexedAccountService, sameSignIn } from "../lib/account/service.ts";
 import { signInKey } from "../lib/account/signInKey.ts";
@@ -28,12 +28,14 @@ async function refreshConnectedPcs(): Promise<void> {
     Promise.allSettled(machines.filter((pc) => pc.id !== LOCAL_MACHINE && pc.state === "connected" && !pc.view_only).map((pc) => pull(pc.id))))]);
 }
 
-export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedOut }: {
+export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedOut, onLeave }: {
   account: string; pcHere: boolean; settling: boolean; legacy: ReactNode; onSignedOut?: (() => void) | undefined;
+  onLeave?: ((shown: Shown) => Promise<void>) | undefined;
 }) {
   const t = useT();
   const [list, setList] = useState<List>("loading");
-  const [asked, setAsked] = useState<{ row: RegisteredDevice; session: AccountSession } | null>(null);
+  // null row: a hosted sign-in with PC pairings but no registered sign-in key.
+  const [asked, setAsked] = useState<{ row: RegisteredDevice | null; session: AccountSession } | null>(null);
   const [again, setAgain] = useState<AccountSession | null>(null);
   const [signing, setSigning] = useState(false);
   const [link, setLink] = useState<string | null>(null);
@@ -59,18 +61,25 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
   useEffect(() => () => attempt.current?.abort(), []);
   if (list === "legacy") return <>{legacy}</>;
   const name = (row: RegisteredDevice) => row.label || t("Device {number}", { number: row.no });
-  const remove = async (row: RegisteredDevice, session: AccountSession) => {
+  const remove = async (row: RegisteredDevice | null, session: AccountSession) => {
     const stored = await signInOfAccount(indexedAccountService, account);
     if (!sameSignIn(stored, session)) { setAsked(null); await read(); return; }
+    if ((row === null || row.current) && onLeave) {
+      // The hosted sheet closes on success, or stays open to name PCs that kept a pairing.
+      await onLeave({ account });
+      setAsked(null);
+      return;
+    }
+    if (row === null) { setAsked(null); await read(); return; }
     const service = indexedAccountService.forSignIn(session);
     try {
       const key = await signInKey(indexedAccountStore, service, session, thisDeviceLabel());
-      if (!key || row.current !== (key.key.public_spki === row.key)) throw new Error("Registration changed");
+      if (!key || row.current !== (key.key.public_spki === row.key)) { setAsked(null); await read(); return; }
       if (row.current) {
         const record = await signAccountRecord({ v: 1, kind: "remove", account, key: row.key, signer: row.key,
           id: newRecordId(), issued_at: new Date().toISOString() }, key.key.private_key);
         await service.removeRegisteredDevice(record);
-        onSignedOut?.();
+        if (onSignedOut) onSignedOut(); else await read();
       } else {
         const record = await signSafetyRecord({ v: 1, kind: "block", account, target: row.key, target_no: row.no,
           signer: key.key.public_spki, signer_no: key.no, signed_at: new Date().toISOString(), nonce: newRecordId() }, key.key.private_key);
@@ -84,20 +93,20 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
       if (error instanceof AccountServiceError) {
         if (error.code === "reauth_required" || error.code === "session_not_fresh") { setAgain(session); setAsked(null); return; }
         if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
-        if (error.code === "target_removed") { setAsked(null); await read(); return; }
+        if (error.code === "target_removed" || error.code === "session_has_key") { setAsked(null); await read(); return; }
       }
-      throw new Error(t("{name} could not be disconnected. Try again.", { name: name(row) }));
+      throw new Error(t("{name} could not be removed. Try again.", { name: name(row) }));
     }
   };
   const signIn = async (session: AccountSession) => {
-    if (!shell?.freshSignIn && !signInHere) { shell?.signInAgain?.(session.provider); return; }
+    if (!shell?.freshSignIn && !signInHere) { shell?.signInAgain?.(session.provider, "remove-older-device"); return; }
     const controller = new AbortController();
     attempt.current = controller;
     setSigning(true);
     setFailed(false);
     try {
-      const fresh = shell?.freshSignIn ? await shell.freshSignIn(session, setLink) :
-        await signInHere?.(session, { signal: controller.signal, wanted: () => !controller.signal.aborted, blocked: setLink });
+      const fresh = shell?.freshSignIn ? await shell.freshSignIn(session, setLink, "remove-older-device") :
+        await signInHere?.(session, { signal: controller.signal, wanted: () => !controller.signal.aborted, blocked: setLink, purpose: "remove-older-device" });
       if (!fresh || fresh.account !== account) { setFailed(true); return; }
       setAgain(null);
       await read();
@@ -108,9 +117,13 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
   return <section className="account-manage-part" aria-label={t("My devices")}>
     <h3 className="account-manage-h">{t("My devices")}</h3>
     <ul className="account-manage-list" data-testid="account-devices">
+      {typeof list === "object" && onLeave && !list.rows.some((row) => row.current) && <li className="account-manage-row">
+        <span className="account-manage-name">{t("This device")}</span>
+        <button type="button" className="btn account-head-btn" onClick={() => setAsked({ row: null, session: list.session })}>{t("Disconnect")}</button>
+      </li>}
       {list === "loading" ? <li role="status">{t("Loading…")}</li> : list === "failed"
         ? <li role="alert">{t("Devices could not be loaded.")} <button type="button" className="btn" onClick={() => void read()}>{t("Try again")}</button></li>
-        : list.rows.length === 0 ? <li className="account-manage-dim">{t("No registered devices.")}</li>
+        : list.rows.length === 0 && !onLeave ? <li className="account-manage-dim">{t("No registered devices.")}</li>
         : list.rows.map((row) => <li key={row.key} className="account-manage-row">
           <span className="account-manage-name">{name(row)}{row.current && <> · {t("This device")}</>}
             <small className="account-device-meta">{[row.os && ACCOUNT_OS_NAMES[row.os], row.lastUse ? t("Last used {date}", { date: row.lastUse }) : t("Last use unknown")].filter(Boolean).join(" · ")}</small>
@@ -118,8 +131,8 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
           {(row.current || (canManage && !settling)) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session }); }}>{t("Remove")}</button>}
         </li>)}
     </ul>
-    {asked && <ConfirmDialog title={t("Remove {name} from your account?", { name: name(asked.row) })}
-      body={t("This signs the device out. Pairings outside the account stay.")} confirmLabel={t("Remove")}
+    {asked && <ConfirmDialog title={asked.row ? t("Remove {name} from your account?", { name: name(asked.row) }) : t("Remove this device?")}
+      body={onLeave && (asked.row === null || asked.row.current) ? t("Every PC of the account removes this device. QR pairings outside the account stay.") : t("This signs the device out. Pairings outside the account stay.")} confirmLabel={asked.row ? t("Remove") : t("Disconnect")}
       onClose={() => setAsked(null)} onConfirm={() => remove(asked.row, asked.session)} />}
     {again && <div className="pc-removal-sign-in" role="status">
       {failed ? t("The sign-in did not finish. Try again.") : signing ? t("Finish signing in in your browser.") : t("To remove an older device, sign in again with two-step verification.")}

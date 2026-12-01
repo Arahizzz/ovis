@@ -4,7 +4,7 @@
  * page finishes the sign-in itself with the PKCE verifier it kept, as a browser tab does.
  */
 import { AccountService } from "./service.ts";
-import { beginSignIn, finishOwnSignIn } from "./signin.ts";
+import { beginSignIn, finishOwnSignIn, type SignInPurpose } from "./signin.ts";
 import { ACCOUNT_PROVIDERS } from "./store.ts";
 import type { AccountProvider, AccountSession, AccountStore } from "./store.ts";
 
@@ -30,10 +30,11 @@ export function desktopProviders(bridge: DesktopAccountBridge): AccountProvider[
 export interface DesktopMethodLink { readonly linkToken: string; readonly bearer: string; readonly generation?: string }
 
 /** `link`: adds the provider to the signed-in account (AccountService.addMethod), redeemed with its access token. */
-export async function desktopSignIn(provider: AccountProvider, bridge: DesktopAccountBridge, store: AccountStore, link?: DesktopMethodLink): Promise<AccountSession> {
+export async function desktopSignIn(provider: AccountProvider, bridge: DesktopAccountBridge, store: AccountStore, intent?: DesktopMethodLink | SignInPurpose): Promise<AccountSession> {
+  const link = typeof intent === "object" ? intent : undefined;
   const generation = link?.generation ?? await AccountService.signInGeneration(store);
   const redirectUri = () => bridge.start();
-  const url = await beginSignIn(provider, { store, service: bridge.service, redirectUri, generation, ...(link ? { linkToken: link.linkToken } : {}) });
+  const url = await beginSignIn(provider, { store, service: bridge.service, redirectUri, generation, purpose: typeof intent === "string" ? intent : undefined, ...(link ? { linkToken: link.linkToken } : {}) });
   await AccountService.checkGeneration(store, generation);
   return finishOwnSignIn(url, await bridge.open(url), { store, ...(link ? { bearer: link.bearer } : {}) });
 }

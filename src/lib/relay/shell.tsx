@@ -353,7 +353,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
   // the PC page this shell opens acts on the account through these: Settings → Devices and PCs → Manage account
   keepShellAccount(account.enabled ? {
     signOut: account.signOut, leave: account.leave,
-    signInAgain: (provider) => account.signInAgain(provider, entry.serverId ?? undefined),
+    signInAgain: (provider, purpose) => account.signInAgain(provider, entry.serverId ?? undefined, purpose),
     signInAgainForMethod: (shown, add) => account.signInAgainForMethod(shown, add, entry.serverId ?? undefined),
     signOutEverywhere: (confirmed) => account.signOutEverywhere(entry.serverId ?? undefined, confirmed),
     freshSignIn: account.freshSignIn,

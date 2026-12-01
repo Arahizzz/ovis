@@ -1762,7 +1762,7 @@ device's subscription as it stood before the write. The app asks connected PCs t
 account confirms; other online PCs learn the removal on their existing five-minute read. A PC
 offline at removal learns it on reconnect. The original **Not me** action remains older-to-newer
 only. Both the Ovis sign-in and Google's signed `auth_time` must be within the window.
-A Google sign-in again asks for fresh authentication (`max_age=0`); a freshly issued token is
+Only a Google sign-in again for an older device removal asks for fresh authentication (`max_age=0`); a freshly issued token is
 not proof of fresh authentication. Currently Google can attest two factors on the particular sign-in; an absent claim,
 GitHub's account-level two-step setting and Apple's enrollment requirement do not attest that.
 On a freshness refusal, **Sign in again** uses the app's usual in-place or browser redirect flow;

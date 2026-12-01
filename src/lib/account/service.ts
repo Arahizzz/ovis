@@ -946,20 +946,33 @@ export class AccountService {
    */
   async signOutEverywhere(): Promise<void> {
     const started = await this.snapshot();
-    // this device's doorbell goes first, while its sign-in can still remove it: a refusal below leaves the sign-in, and
-    // the next sync puts the doorbell again
-    let doorbell = false;
-    await this.options.store.update("doorbell", (current) => {
-      doorbell = holdsDoorbell(current, started.session);
-      return doorbell ? undefined : current;
-    });
-    if (doorbell) {
-      await doorbellPut;
-      await this.forSnapshot(started).call("DELETE", "/v1/push", undefined, undefined, undefined, 204).catch(() => undefined);
-    }
+    await this.removeDoorbell(started, false);
     // only the documented 204 ended them: any other success leaves this sign-in as it was
     await this.forSnapshot(started).call("POST", "/v1/signout/all", {}, undefined, undefined, 204);
     await this.forgetEnded(started);
+  }
+
+  private async removeDoorbell(started: SignInSnapshot, required: boolean): Promise<void> {
+    // this device's doorbell goes first, while its sign-in can still remove it: a refusal below leaves the sign-in, and
+    // the next sync puts the doorbell again
+    let doorbell: Doorbell | undefined;
+    await this.options.store.update("doorbell", (current) => {
+      if (!holdsDoorbell(current, started.session)) return current;
+      doorbell = current;
+      return undefined;
+    });
+    if (doorbell) {
+      await doorbellPut;
+      try { await this.forSnapshot(started).call("DELETE", "/v1/push", undefined, undefined, undefined, 204); }
+      catch (error) {
+        if (!required) return;
+        // Removal must be retryable without forgetting a subscription whose DELETE was not confirmed.
+        const retry = { ...doorbell, confirmed: false };
+        await this.options.store.updateMany(["session", "doorbell"], (current) =>
+          current.session && sameSignIn(current.session, started.session) && !current.doorbell ? { ...current, doorbell: retry } : current);
+        throw error;
+      }
+    }
   }
 
   private async forgetEnded(started: SignInSnapshot): Promise<void> {
@@ -1008,6 +1021,7 @@ export class AccountService {
 
   async removeRegisteredDevice(record: BlockRecord | RemoveRecord): Promise<void> {
     const started = await this.snapshot();
+    if (record.kind === "remove") await this.removeDoorbell(started, true);
     const receipt = await this.forSnapshot(started).call("POST", "/v1/devices/remove", { record }, AbortSignal.timeout(8_000), undefined, 200);
     if (!isRecord(receipt) || receipt.id !== record.id) throw new AccountServiceError(502, "invalid_answer", "Device removal was not confirmed");
     if (record.kind === "remove") await this.forgetEnded(started);

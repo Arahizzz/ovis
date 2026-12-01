@@ -48,7 +48,7 @@ export function offlinePc(pc: { readonly last_seen_at: string | null; readonly a
 export function AccountManageLists({ account, watching, pcHere = true, settling = false, onLeave, onSignedOut }: { readonly account: string; readonly watching: boolean; readonly pcHere?: boolean; readonly settling?: boolean; readonly onLeave?: (shown: Shown) => Promise<void>; readonly onSignedOut?: () => void }) {
   return (
     <>
-      <RegisteredDevices account={account} pcHere={pcHere} settling={settling} onSignedOut={onSignedOut}
+      <RegisteredDevices account={account} pcHere={pcHere} settling={settling} onSignedOut={onSignedOut} onLeave={onLeave}
         legacy={<AccountDevices account={account} pcHere={pcHere} {...(onLeave ? { onLeave } : {})} />} />
       <AccountPcs account={account} watching={watching} settling={settling} />
     </>

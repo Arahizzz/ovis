@@ -36,7 +36,7 @@ class FakeService {
   async listPcs() { if (readsFail) throw new Error("503 from the service"); return pcs; }
   async ownSignIn() { return own; }
   async listUnconfirmedPcs() { return waiting; }
-  async session() { return { account: "acct" }; }
+  async session() { return SESSION; }
   forSignIn(signIn: { sign_in_id?: string }) { return { registeredDevices: async () => registered, deletePc: async (id: string, listing?: string) => {
     if (deleteFails) throw new Error("502 from the service");
     if (refuseStale && signIn.sign_in_id !== "fresh") throw new Service.AccountServiceError(403, "reauth_required", "Sign in again first");
@@ -365,6 +365,25 @@ it("PCR-1: a removal that wants a fresh sign-in closes the confirm, and Sign in 
   it("closes the sheet once this device left everywhere", async () => {
     const root = await leaveFromSheet(async () => ({ left: true, message: null }));
     expect(sheets(root)).toHaveLength(0);
+  });
+
+  it.each([true, false])("keeps the hosted disconnect and closes its sheet, registered self: %s", async (hasRegistration) => {
+    registered = hasRegistration ? [{ key: MY_KEY, no: 1, label: "Phone", current: true, os: "ios", lastUse: null }] : [];
+    const leave = mock(async () => ({ left: true, message: null }));
+    const root = await openSheet(hosted(leave));
+    await act(async () => { one(root, '[data-testid="account-devices"] button').click(); });
+    expect(leave).not.toHaveBeenCalled();
+    await act(async () => { press(root, hasRegistration ? "Remove" : "Disconnect"); });
+    expect(leave).toHaveBeenCalledWith({ account: "acct" });
+    expect(sheets(root)).toHaveLength(0);
+  });
+
+  it("keeps the hosted sheet to name a PC that still has this device after registered self-removal", async () => {
+    registered = [{ key: MY_KEY, no: 1, label: "Phone", current: true, os: "ios", lastUse: null }];
+    const root = await openSheet(hosted(async () => ({ left: true, message: "Desk still has this device" })));
+    await act(async () => { one(root, '[data-testid="account-devices"] button').click(); });
+    await act(async () => { press(root, "Remove"); });
+    expect(textOf(one(one(root, '[data-testid="manage-account"]'), '[role="alert"]'))).toBe("Desk still has this device");
   });
 
   it("draws the account's ways to sign in first in the hosted sheet, with only its Account ID above them", async () => {

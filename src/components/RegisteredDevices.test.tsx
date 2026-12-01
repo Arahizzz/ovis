@@ -1,0 +1,142 @@
+import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
+import { act } from "react";
+import { parseSafetyRecord, readAccountRecord, verifySafetyRecord } from "../../shared/account-records.ts";
+import { indexedAccountStore, newKey } from "../lib/account/store.ts";
+import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
+import { openPage, type Page } from "../lib/page.fixture.ts";
+import { SettingsProvider } from "../lib/settings.ts";
+import { nativeTransport, setTransport } from "../lib/transport.ts";
+import { RegisteredDevices } from "./RegisteredDevices.tsx";
+
+const SERVICE = "https://account.example";
+const session = { account: "acct", sign_in_id: "phone", service: SERVICE, access_token: "access", refresh_token: "refresh",
+  expires_at: Date.now() + 3_600_000, provider: "google" } as const;
+const own = await newKey(), lost = await newKey();
+const phone = { key: own.public_spki, no: 7, label: "Phone", current: true, removed: false };
+const tablet = { key: lost.public_spki, no: 2, label: "Tablet", current: false, removed: false };
+let rows = [phone, tablet];
+let page: Page;
+let posted: ReturnType<typeof Promise.withResolvers<{ id: string; kind: string }>>;
+let answer: ReturnType<typeof Promise.withResolvers<Response>>;
+let opened: ReturnType<typeof Promise.withResolvers<URL>>;
+const signedOut = mock(() => {});
+const pulls: string[] = [];
+const globals = new Map<string, PropertyDescriptor | undefined>();
+
+beforeEach(async () => {
+  page = openPage("https://pc.example/");
+  for (const key of ["indexedDB", "HTMLElement", "Event"]) {
+    globals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value: key === "indexedDB" ? fakeIndexedDB().factory : key === "Event" ? page.window.Event : page.window.HTMLElement });
+  }
+  opened = Promise.withResolvers();
+  Object.defineProperty(page.window, "ovisAccount", { value: { service: SERVICE, start: async () => "http://127.0.0.1:4321/callback", open: async (address: string) => {
+    const url = new URL(address);
+    opened.resolve(url);
+    return `?error=access_denied&state=${url.searchParams.get("state")}`;
+  } } });
+  await indexedAccountStore.set("session", session);
+  await indexedAccountStore.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id, key: own, no: phone.no });
+  posted = Promise.withResolvers(); answer = Promise.withResolvers();
+  signedOut.mockClear(); pulls.length = 0; rows = [phone, tablet];
+  const send = async (input: Request | string | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input, SERVICE);
+    if (url.pathname === "/v1/devices") return Response.json({ device_removal: true, devices: rows });
+    if (url.pathname === "/v1/devices/remove") {
+      posted.resolve(JSON.parse(String(init?.body)).record);
+      return answer.promise;
+    }
+    if (url.searchParams.has("fresh")) pulls.push(url.pathname);
+    return Response.json({ machines: [] });
+  };
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(send, { preconnect: fetch.preconnect }));
+  setTransport({ ...nativeTransport, fetch: send });
+  await page.render(<SettingsProvider><RegisteredDevices account="acct" pcHere settling={false} legacy={null} onSignedOut={signedOut} /></SettingsProvider>);
+});
+
+afterEach(async () => {
+  answer.resolve(Response.json({}, { status: 500 }));
+  await page.close();
+  setTransport(nativeTransport); mock.restore();
+  for (const [key, descriptor] of globals) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
+});
+
+async function ask(label: string) {
+  const button = [...page.container.querySelectorAll("li")].find((row) => row.textContent?.includes(label))?.querySelector("button");
+  if (!button) throw new Error(`No removal for ${label}`);
+  await act(async () => { button.click(); });
+  const confirm = document.querySelector<HTMLButtonElement>('[role="alertdialog"] .btn-danger');
+  if (!confirm) throw new Error("No confirmation");
+  return confirm;
+}
+
+async function submit(label: string) {
+  const confirm = await ask(label);
+  await act(async () => { confirm.click(); await posted.promise; });
+  return posted.promise;
+}
+
+it.each([true, false])("signs the displayed target, contacts the PC only after a matching receipt (self: %s)", async (self) => {
+  const record = await submit(self ? "Phone" : "Tablet");
+  if (self) {
+    expect(await readAccountRecord(record)).toMatchObject({ kind: "remove", key: own.public_spki, signer: own.public_spki, account: session.account });
+  } else {
+    const block = parseSafetyRecord(record);
+    if (block.kind !== "block") throw new Error("Expected a block");
+    expect(await verifySafetyRecord(block)).toBe(true);
+    expect(block).toMatchObject({ target: lost.public_spki, target_no: 2, signer: own.public_spki, signer_no: 7, account: session.account });
+  }
+  expect(pulls).toEqual([]);
+  expect(signedOut).not.toHaveBeenCalled();
+  rows = self ? [tablet] : [phone];
+  await act(async () => { answer.resolve(Response.json({ id: record.id })); });
+  expect(pulls).toEqual(["/api/account/status"]);
+  expect(signedOut).toHaveBeenCalledTimes(self ? 1 : 0);
+  expect(await indexedAccountStore.get("session")).toEqual(self ? undefined : session);
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  if (!self) expect(page.container.textContent).not.toContain("Tablet");
+});
+
+it("keeps the current registration and its confirmation on an unrelated receipt", async () => {
+  await submit("Phone");
+  await act(async () => { answer.resolve(Response.json({ id: "another-receipt" })); });
+  expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toBe("Phone could not be removed. Try again.");
+  expect(await indexedAccountStore.get("session")).toEqual(session);
+  expect(signedOut).not.toHaveBeenCalled();
+  expect(pulls).toEqual([]);
+});
+
+it.each(["reauth_required", "session_not_fresh", "two_step_required", "target_removed"])("handles %s without telling a PC that removal succeeded", async (code) => {
+  await submit("Tablet");
+  if (code === "target_removed") rows = [phone];
+  await act(async () => { answer.resolve(Response.json({ error: { code } }, { status: code === "target_removed" ? 409 : 403 })); });
+  expect(pulls).toEqual([]);
+  if (code === "target_removed") {
+    expect(page.container.textContent).not.toContain("Tablet");
+    expect(page.container.textContent).toContain("Phone");
+  } else if (code === "two_step_required") {
+    expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("two-step verification");
+  } else {
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect([...page.container.querySelectorAll("button")].map((el) => el.textContent)).toContain("Sign in again");
+    if (code === "reauth_required") {
+      const again = [...page.container.querySelectorAll("button")].find((el) => el.textContent === "Sign in again");
+      await act(async () => { again?.click(); await opened.promise; });
+      expect((await opened.promise).searchParams.get("reauth")).toBe("1");
+    }
+  }
+});
+
+it("reads the new registration instead of sending a removal when the key changed after confirmation opened", async () => {
+  const confirm = await ask("Phone");
+  await indexedAccountStore.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id, key: lost, no: 2 });
+  rows = [{ ...tablet, current: true }];
+  await act(async () => { confirm.click(); });
+  expect(page.container.textContent).not.toContain("Phone");
+  expect(page.container.textContent).toContain("Tablet · This device");
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(pulls).toEqual([]);
+});

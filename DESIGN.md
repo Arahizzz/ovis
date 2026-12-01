@@ -5435,6 +5435,10 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   the plan, when known; **My devices**, each registered sign-in's name, system when reported,
   last use and one confirmed **Remove**. The current sign-in is marked inline; no live status is
   inferred from a past use. An older service keeps its PC-based **Devices** and **Disconnect**.
+  In the hosted app, removing this device still disconnects its PC pairings and closes the sheet,
+  unless a PC kept a pairing and needs to be named. A plain browser on a PC's own address does
+  not offer Remove for other devices: it does not hold the hosted app's registered-key and
+  device-removal reauthentication flow.
   **PCs**, a dot and the name on each PC in the directory, with **Remove** only on one
   not heard from for 15 minutes; **Delete account** last. Each action asks once in a
   `ConfirmDialog` ("Disconnect {name}?", "Remove {name} from your account?"); Delete account on the

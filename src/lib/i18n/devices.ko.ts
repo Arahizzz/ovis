@@ -312,7 +312,7 @@ export const DEVICES_KO: Record<string, string> = {
   "Ask to turn strict mode off": "엄격 모드 끄기 요청",
   "Phone QR code": "폰 연결 QR",
   "Sign in on this PC's own screen, or in the Ovis app.": "이 PC 화면이나 Ovis 앱에서 로그인하세요.",
-  "{name} could not be removed. Try again.": "{name} PC를 제거하지 못했습니다. 다시 시도하세요.",
+  "{name} could not be removed. Try again.": "{name} 제거에 실패했습니다. 다시 시도하세요.",
   "Devices": "기기",
   "Remove this device?": "이 기기를 뺄까요?",
   "Every PC of the account removes this device. QR pairings outside the account stay.": "계정의 모든 PC에서 이 기기가 빠집니다. 계정 밖에서 QR로 페어링한 PC는 남습니다.",
