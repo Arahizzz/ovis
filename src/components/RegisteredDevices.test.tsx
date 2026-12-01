@@ -6,6 +6,8 @@ import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { nativeTransport, setTransport } from "../lib/transport.ts";
+import { indexedDeviceStore } from "../lib/relay/device.ts";
+import { AccountManageLists } from "./AccountManage.tsx";
 import { RegisteredDevices } from "./RegisteredDevices.tsx";
 
 const SERVICE = "https://account.example";
@@ -15,6 +17,9 @@ const own = await newKey(), lost = await newKey();
 const phone = { key: own.public_spki, no: 7, label: "Phone", current: true, removed: false };
 const tablet = { key: lost.public_spki, no: 2, label: "Tablet", current: false, removed: false };
 let rows = [phone, tablet];
+let listReads = 0;
+let api: ((path: string, init?: RequestInit) => Promise<Response>) | undefined;
+const registrationCalls: string[] = [];
 let page: Page;
 let posted: ReturnType<typeof Promise.withResolvers<{ id: string; kind: string }>>;
 let answer: ReturnType<typeof Promise.withResolvers<Response>>;
@@ -30,7 +35,7 @@ beforeEach(async () => {
     Object.defineProperty(globalThis, key, { configurable: true, value: key === "indexedDB" ? fakeIndexedDB().factory : key === "Event" ? page.window.Event : page.window.HTMLElement });
   }
   opened = Promise.withResolvers();
-  Object.defineProperty(page.window, "ovisAccount", { value: { service: SERVICE, start: async () => "http://127.0.0.1:4321/callback", open: async (address: string) => {
+  Object.defineProperty(page.window, "ovisAccount", { configurable: true, value: { service: SERVICE, start: async () => "http://127.0.0.1:4321/callback", open: async (address: string) => {
     const url = new URL(address);
     opened.resolve(url);
     return `?error=access_denied&state=${url.searchParams.get("state")}`;
@@ -39,14 +44,23 @@ beforeEach(async () => {
   await indexedAccountStore.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id, key: own, no: phone.no });
   posted = Promise.withResolvers(); answer = Promise.withResolvers();
   signedOut.mockClear(); pulls.length = 0; rows = [phone, tablet];
+  listReads = 0; api = undefined; registrationCalls.length = 0;
   const send = async (input: Request | string | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input, SERVICE);
-    if (url.pathname === "/v1/devices") return Response.json({ device_removal: true, devices: rows });
+    if (url.pathname === "/v1/devices/challenge" || (url.pathname === "/v1/devices" && init?.method === "POST")) {
+      registrationCalls.push(url.pathname);
+      return Response.json({}, { status: 403 });
+    }
+    if (url.pathname === "/v1/devices") {
+      listReads++;
+      return Response.json({ device_removal: true, devices: [null, ...rows, { ...phone, no: "bad" }] });
+    }
     if (url.pathname === "/v1/devices/remove") {
       posted.resolve(JSON.parse(String(init?.body)).record);
       return answer.promise;
     }
     if (url.searchParams.has("fresh")) pulls.push(url.pathname);
+    if (api) return api(url.pathname, init);
     return Response.json({ machines: [] });
   };
   spyOn(globalThis, "fetch").mockImplementation(Object.assign(send, { preconnect: fetch.preconnect }));
@@ -139,4 +153,53 @@ it("reads the new registration instead of sending a removal when the key changed
   expect(page.container.textContent).toContain("Tablet · This device");
   expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   expect(pulls).toEqual([]);
+});
+
+it("does not offer a dead sign-in button if the sign-in surface is gone when the refusal arrives", async () => {
+  await submit("Tablet");
+  Reflect.deleteProperty(page.window, "ovisAccount");
+  await act(async () => { answer.resolve(Response.json({ error: { code: "reauth_required" } }, { status: 403 })); });
+  expect(page.container.querySelector('[role="status"]')?.textContent).toContain("two-step verification");
+  expect([...page.container.querySelectorAll("button")].map(button => button.textContent)).not.toContain("Sign in again");
+});
+
+it("skips malformed siblings and never registers a missing key to remove a device", async () => {
+  expect(page.container.querySelectorAll("li")).toHaveLength(2);
+  const confirm = await ask("Tablet");
+  await indexedAccountStore.set("signin_key", undefined);
+  const before = listReads;
+  await act(async () => { confirm.click(); });
+  expect(listReads).toBeGreaterThan(before);
+  expect(registrationCalls).toEqual([]);
+  expect(await indexedAccountStore.get("signin_key")).toBeUndefined();
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+});
+
+it("removes the matching PC pairing only after the registered removal receipt; a same-name pairing keeps its own Disconnect", async () => {
+  const member = await indexedAccountStore.key();
+  const independent = await newKey();
+  const paired = new Set([lost.public_spki, independent.public_spki]);
+  const applied = Promise.withResolvers<void>();
+  spyOn(indexedDeviceStore, "list").mockResolvedValue([]);
+  api = async (path, init) => {
+    if (path === "/api/devices") return Response.json({ devices: [
+      { id: "me", account: session.account, account_key: member.public_spki, current: true, role: "drive" },
+      ...[...paired].map(key => ({ id: key, account: session.account, account_key: key, current: false, label: "Tablet", role: "drive" })),
+    ] });
+    if (path === "/api/account/records") {
+      const record = await readAccountRecord(JSON.parse(String(init?.body)).records[0]);
+      if (!record || record.kind !== "remove" || record.signer !== member.public_spki || record.account !== session.account) return Response.json({}, { status: 403 });
+      paired.delete(record.key);
+      applied.resolve();
+      return Response.json({ results: [{ id: record.id, outcome: "applied" }] });
+    }
+    return Response.json({ pcs: [], machines: [] });
+  };
+  await page.render(<SettingsProvider><AccountManageLists account={session.account} watching={false} /></SettingsProvider>);
+  const record = await submit("Tablet");
+  expect(paired.size).toBe(2);
+  rows = [phone];
+  await act(async () => { answer.resolve(Response.json({ id: record.id })); await applied.promise; });
+  expect([...paired]).toEqual([independent.public_spki]);
+  expect(page.container.querySelector('[data-testid="account-pairings"]')?.textContent).toContain("TabletDisconnect");
 });

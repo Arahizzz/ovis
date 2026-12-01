@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const DEVICES_KO: Record<string, string> = {
+  "Sign-in removed. Check this device's pairings on your PCs.": "로그인을 종료했습니다. 각 PC에서 이 기기의 페어링을 확인하세요.",
   "My devices": "내 기기",
   "Device {number}": "기기 {number}",
   "Last used {date}": "마지막 사용 {date}",

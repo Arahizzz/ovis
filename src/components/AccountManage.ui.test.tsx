@@ -31,19 +31,23 @@ const SESSION = { account: "acct", provider: "github", service: "https://account
 
 await mock.module("../lib/api.ts", () => ({ ...Api, fetchDevices: async () => { deviceReads++; if (readsFail) throw new Error("503 from the PC"); return devices; } }));
 await mock.module("../lib/account/leave.ts", () => ({ ...Leave, removeFromAccount: async (options: { key: string }) => { calls.push(`disconnect ${options.key}`); return { remove: {}, unconfirmed: [], queued: [] }; } }));
-await mock.module("../lib/account/store.ts", () => ({ ...Store, indexedAccountStore: { ...Store.indexedAccountStore, key: async () => ({ public_spki: MY_KEY }), get: async (name: string) => name === "session" ? SESSION : undefined } }));
+await mock.module("../lib/account/store.ts", () => ({ ...Store, indexedAccountStore: { ...Store.indexedAccountStore, key: async () => ({ public_spki: MY_KEY }), get: async (name: string) => name === "session" ? SESSION : name === "key" ? { public_spki: MY_KEY } : undefined } }));
 class FakeService {
   async listPcs() { if (readsFail) throw new Error("503 from the service"); return pcs; }
   async ownSignIn() { return own; }
   async listUnconfirmedPcs() { return waiting; }
-  async session() { return SESSION; }
-  forSignIn(signIn: { sign_in_id?: string }) { return { registeredDevices: async () => registered, deletePc: async (id: string, listing?: string) => {
+  async session() { return signedOutHere ? undefined : SESSION; }
+  forSignIn(signIn: { sign_in_id?: string }) { return { registeredDevices: async () => {
+    if (accountUnavailable) throw new Error("503 from the account");
+    return registered;
+  }, deletePc: async (id: string, listing?: string) => {
     if (deleteFails) throw new Error("502 from the service");
     if (refuseStale && signIn.sign_in_id !== "fresh") throw new Service.AccountServiceError(403, "reauth_required", "Sign in again first");
     calls.push(`remove ${id}${listing === undefined ? "" : ` listing ${listing}`}`);
   } }; }
 }
 let registered: readonly import("../lib/account/registeredDevices.ts").RegisteredDevice[] | null = null;
+let signedOutHere = false, accountUnavailable = false;
 await mock.module("../lib/account/service.ts", () => ({ ...Service, AccountService: FakeService, indexedAccountService: new FakeService() }));
 let inShell = false;
 await mock.module("../lib/useRelay.ts", () => ({ ...UseRelay, inRelayShell: () => inShell }));
@@ -68,6 +72,8 @@ describe("Manage account's devices and PCs", () => {
     refuseStale = false;
     readsFail = false;
     registered = null;
+    signedOutHere = false;
+    accountUnavailable = false;
     deviceReads = 0;
     waiting = [];
     own = true;
@@ -146,6 +152,13 @@ describe("Manage account's devices and PCs", () => {
     expect(shown[1]).toContain("This device");
     expect(shown[1]).toContain("Last used 2026-11-30");
     expect(deviceReads).toBe(0);
+  });
+
+  it.each(["signed-out", "unreachable"])("keeps this PC's paired-device list when the account is %s", async (reason) => {
+    signedOutHere = reason === "signed-out";
+    accountUnavailable = reason === "unreachable";
+    const root = await mount();
+    expect(rows(root, "account-devices")).toEqual(["OfflineLost phoneDisconnect"]);
   });
 
   it("lists a PC a sign-in code listed and no one added, whose card may be closed, and removes that listing after one confirm, forgetting no pairing", async () => {

@@ -6,18 +6,17 @@ import { desktopAccount } from "../lib/account/desktop.ts";
 import { shellAccountActions, type Shown } from "../lib/account/hostedSignIn.ts";
 import type { RegisteredDevice } from "../lib/account/registeredDevices.ts";
 import { AccountServiceError, indexedAccountService, sameSignIn } from "../lib/account/service.ts";
-import { signInKey } from "../lib/account/signInKey.ts";
 import { indexedAccountStore, type AccountSession } from "../lib/account/store.ts";
 import { fetchMachines } from "../lib/api.ts";
 import { apiFetch } from "../lib/api-request-id.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
-import { useT } from "../lib/i18n.ts";
-import { thisDeviceLabel } from "../lib/phone.ts";
+import { currentLocale, useT } from "../lib/i18n.ts";
+import { availableFrom } from "../lib/account/methodSettling.ts";
 import { signInOfAccount } from "./AccountPcs.tsx";
 import { useSignInAgainHere } from "./AccountSection.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 
-type List = "loading" | "failed" | "legacy" | { session: AccountSession; rows: readonly RegisteredDevice[] };
+type List = "loading" | "failed" | "legacy" | { session: AccountSession; rows: readonly RegisteredDevice[]; hasSigner: boolean };
 
 /** Each connected PC pulls its own account state. In particular a reverse-order block is never handed
  * to a PC as a local freeze line. No account key, token or list is sent across those connections. */
@@ -28,9 +27,11 @@ async function refreshConnectedPcs(): Promise<void> {
     Promise.allSettled(machines.filter((pc) => pc.id !== LOCAL_MACHINE && pc.state === "connected" && !pc.view_only).map((pc) => pull(pc.id))))]);
 }
 
-export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedOut, onLeave }: {
+export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedOut, onLeave, revokePairings, otherPairings }: {
   account: string; pcHere: boolean; settling: boolean; legacy: ReactNode; onSignedOut?: (() => void) | undefined;
   onLeave?: ((shown: Shown) => Promise<void>) | undefined;
+  revokePairings?: (key: string, session: AccountSession) => Promise<void>;
+  otherPairings?: (managedKeys: readonly string[]) => ReactNode;
 }) {
   const t = useT();
   const [list, setList] = useState<List>("loading");
@@ -47,8 +48,10 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
     const mine = ++reads.current;
     try {
       const session = await signInOfAccount(indexedAccountService, account);
-      const rows = await indexedAccountService.forSignIn(session).registeredDevices();
-      if (reads.current === mine) setList(rows === null ? "legacy" : { session, rows });
+      const [rows, key] = await Promise.all([indexedAccountService.forSignIn(session).registeredDevices(), indexedAccountStore.get("signin_key")]);
+      const hasSigner = key !== undefined && key.sign_in_id === session.sign_in_id && key.account === account && key.no !== null
+        && rows?.some(row => row.current && row.no === key.no && row.key === key.key.public_spki) === true;
+      if (reads.current === mine) setList(rows === null ? "legacy" : { session, rows, hasSigner });
     } catch { if (reads.current === mine) setList("failed"); }
   }, [account]);
   useEffect(() => {
@@ -59,7 +62,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
   }, [read]);
   const attempt = useRef<AbortController | null>(null);
   useEffect(() => () => attempt.current?.abort(), []);
-  if (list === "legacy") return <>{legacy}</>;
+  if (list === "legacy" || (pcHere && list === "failed")) return <>{legacy}</>;
   const name = (row: RegisteredDevice) => row.label || t("Device {number}", { number: row.no });
   const remove = async (row: RegisteredDevice | null, session: AccountSession) => {
     const stored = await signInOfAccount(indexedAccountService, account);
@@ -73,8 +76,9 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
     if (row === null) { setAsked(null); await read(); return; }
     const service = indexedAccountService.forSignIn(session);
     try {
-      const key = await signInKey(indexedAccountStore, service, session, thisDeviceLabel());
-      if (!key || row.current !== (key.key.public_spki === row.key)) { setAsked(null); await read(); return; }
+      const key = await indexedAccountStore.get("signin_key");
+      if (!key || key.account !== account || key.sign_in_id !== session.sign_in_id || key.no === null ||
+          row.current !== (key.key.public_spki === row.key)) { setAsked(null); await read(); return; }
       if (row.current) {
         const record = await signAccountRecord({ v: 1, kind: "remove", account, key: row.key, signer: row.key,
           id: newRecordId(), issued_at: new Date().toISOString() }, key.key.private_key);
@@ -84,6 +88,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
         const record = await signSafetyRecord({ v: 1, kind: "block", account, target: row.key, target_no: row.no,
           signer: key.key.public_spki, signer_no: key.no, signed_at: new Date().toISOString(), nonce: newRecordId() }, key.key.private_key);
         await service.removeRegisteredDevice(record);
+        await revokePairings?.(row.key, session);
       }
       if (pcHere) void refreshConnectedPcs();
       setAgain(null);
@@ -93,6 +98,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
       if (error instanceof AccountServiceError) {
         if (error.code === "reauth_required" || error.code === "session_not_fresh") { setAgain(session); setAsked(null); return; }
         if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
+        if (error.code === "method_settling" && error.until !== null) throw new Error(availableFrom(t, currentLocale(), error.until));
         if (error.code === "target_removed" || error.code === "session_has_key") { setAsked(null); await read(); return; }
       }
       throw new Error(t("{name} could not be removed. Try again.", { name: name(row) }));
@@ -114,7 +120,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
     finally { setSigning(false); setLink(null); }
   };
   const canManage = !!shell || desktopAccount() !== null;
-  return <section className="account-manage-part" aria-label={t("My devices")}>
+  return <><section className="account-manage-part" aria-label={t("My devices")}>
     <h3 className="account-manage-h">{t("My devices")}</h3>
     <ul className="account-manage-list" data-testid="account-devices">
       {typeof list === "object" && onLeave && !list.rows.some((row) => row.current) && <li className="account-manage-row">
@@ -128,7 +134,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
           <span className="account-manage-name">{name(row)}{row.current && <> · {t("This device")}</>}
             <small className="account-device-meta">{[row.os && ACCOUNT_OS_NAMES[row.os], row.lastUse ? t("Last used {date}", { date: row.lastUse }) : t("Last use unknown")].filter(Boolean).join(" · ")}</small>
           </span>
-          {(row.current || (canManage && !settling)) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session }); }}>{t("Remove")}</button>}
+          {(row.current ? (onLeave || list.hasSigner) : canManage && list.hasSigner && !settling) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session }); }}>{t("Remove")}</button>}
         </li>)}
     </ul>
     {asked && <ConfirmDialog title={asked.row ? t("Remove {name} from your account?", { name: name(asked.row) }) : t("Remove this device?")}
@@ -136,8 +142,8 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
       onClose={() => setAsked(null)} onConfirm={() => remove(asked.row, asked.session)} />}
     {again && <div className="pc-removal-sign-in" role="status">
       {failed ? t("The sign-in did not finish. Try again.") : signing ? t("Finish signing in in your browser.") : t("To remove an older device, sign in again with two-step verification.")}
-      {!signing && <button className="btn" type="button" onClick={() => void signIn(again)}>{t("Sign in again")}</button>}
+      {!signing && (shell?.freshSignIn || shell?.signInAgain || signInHere) && <button className="btn" type="button" onClick={() => void signIn(again)}>{t("Sign in again")}</button>}
       {link && <ExternalLink kind="sign-in" href={link}>{t("Open the sign-in page")}</ExternalLink>}
     </div>}
-  </section>;
+  </section>{typeof list === "object" && otherPairings?.(canManage && list.hasSigner && !settling ? list.rows.map(row => row.key) : [])}</>;
 }

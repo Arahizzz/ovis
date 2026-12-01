@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const DEVICES_ZH: Record<string, string> = {
+  "Sign-in removed. Check this device's pairings on your PCs.": "已退出登录。请在各台 PC 上检查此设备的配对。",
   "My devices": "我的设备",
   "Device {number}": "设备 {number}",
   "Last used {date}": "上次使用 {date}",

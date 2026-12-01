@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const DEVICES_JA: Record<string, string> = {
+  "Sign-in removed. Check this device's pairings on your PCs.": "サインアウトしました。各 PC でこのデバイスのペアリングを確認してください。",
   "My devices": "自分のデバイス",
   "Device {number}": "デバイス {number}",
   "Last used {date}": "最終使用日 {date}",

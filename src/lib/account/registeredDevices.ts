@@ -16,11 +16,11 @@ export function registeredDevices(value: unknown): RegisteredDevice[] | null {
   if (!("device_removal" in value) || value.device_removal !== true) return null;
   const rows: RegisteredDevice[] = [];
   for (const row of value.devices as unknown[]) {
-    if (!row || typeof row !== "object" || !("removed" in row) || typeof row.removed !== "boolean") throw new TypeError("Invalid device");
+    if (!row || typeof row !== "object" || !("removed" in row) || typeof row.removed !== "boolean") continue;
     if (row.removed) continue;
     if (!("key" in row) || typeof row.key !== "string" || !isAccountKeyEncoding(row.key) ||
         !("no" in row) || typeof row.no !== "number" || !Number.isSafeInteger(row.no) || row.no < 1 ||
-        !("current" in row) || typeof row.current !== "boolean") throw new TypeError("Invalid device identity");
+        !("current" in row) || typeof row.current !== "boolean") continue;
     rows.push({ no: row.no, key: row.key, current: row.current, label: "label" in row && typeof row.label === "string" ? accountLabel(row.label) : "",
       os: accountOsOf("os" in row ? row.os : null), lastUse: "last_used_day" in row && typeof row.last_used_day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(row.last_used_day) ? row.last_used_day : null });
   }
