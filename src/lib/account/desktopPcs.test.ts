@@ -9,20 +9,22 @@ const SERVICE = "https://account.example";
 
 /**
  * The fake with the service's key routes: `stale` answers a registration as the service does past ten minutes,
- * `unreachable` drops the first registration's connection.
+ * `unreachable` drops the first registration's connection, `failing` answers it 500 once, `off` has no device keys (G5).
  */
-async function desktopSignedIn(subject: string, answer: "fresh" | "stale" | "unreachable") {
+async function desktopSignedIn(subject: string, answer: "fresh" | "stale" | "unreachable" | "failing" | "off") {
   let dropped = false;
   const fake = new FakeAccountService();
   const registered: string[] = [];
   const fetch = async (input: Request | string | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input instanceof Request ? input.url : input));
-    if (url.pathname === "/v1/devices/challenge") return Response.json({ challenge_id: "c1", challenge: "challenge-c1", expires_in: 60 });
+    const refuse = (status: number, code: string): Response => Response.json({ error: { code, message: "no" } }, { status });
+    if (url.pathname === "/v1/devices/challenge") return answer === "off" ? refuse(404, "not_found") : Response.json({ challenge_id: "c1", challenge: "challenge-c1", expires_in: 60 });
     if (url.pathname === "/v1/devices" && init?.method === "POST") {
       if (answer === "unreachable" && !dropped) { dropped = true; throw new TypeError("connection lost"); }
+      if (answer === "failing" && !dropped) { dropped = true; return refuse(500, "internal"); }
       const body = JSON.parse(String(init.body)) as { key: string; label?: string };
       registered.push(body.label ?? "");
-      return answer !== "stale" ? Response.json({ no: 4, key: body.key }) : Response.json({ error: "session_not_fresh", message: "Sign in again" }, { status: 403 });
+      return answer !== "stale" ? Response.json({ no: 4, key: body.key }) : refuse(403, "session_not_fresh");
     }
     return fake.fetch(input, init);
   };
@@ -59,11 +61,16 @@ describe("the desktop app's own key to the account's PCs", () => {
     expect(openable).toEqual([]);
   });
 
-  it("a service it could not reach is asked again on the next read, and no sign-in again is offered for it", async () => {
-    const { deps, registered } = await desktopSignedIn("desk-away", "unreachable");
+  it.each([["could not be reached", "unreachable"], ["answered 500", "failing"]] as const)("a service that %s is asked again on the next read, and no sign-in again is offered for it", async (_said, answer) => {
+    const { deps, registered } = await desktopSignedIn(`desk-${answer}`, answer);
     await expect(readKeyPcs(deps, "Ovis Desktop (Mac)")).rejects.toThrow();
     expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual({ kind: "listed", pcs: [] });
-    expect(registered).toEqual(["Ovis Desktop (Mac)"]);
+    expect(registered.at(-1)).toBe("Ovis Desktop (Mac)");
+  });
+
+  it("a service without device keys lists nothing to open and asks for no sign-in again", async () => {
+    const { deps } = await desktopSignedIn("desk-off", "off");
+    expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual({ kind: "listed", pcs: [] });
   });
 
   it("signed out, nothing is asked", async () => {

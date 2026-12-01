@@ -7,13 +7,13 @@
  * at most once a minute unless the person asks again. A sign-in with no key of its own (made before the app registered
  * keys: the service takes one only within ten minutes of a sign-in) is told once to sign in again (`signInAgain`).
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { PcStatus, ProbeTarget } from "../relay/pcStatus.ts";
 import type { RelayDevice } from "../relay/device.ts";
 import { thisDeviceLabel } from "../phone.ts";
 import { myPcs } from "./myPcs.ts";
-import { AccountServiceError, indexedAccountService, type AccountService } from "./service.ts";
+import { AccountServiceError, indexedAccountService, SIGN_IN_AGAIN_CODES, type AccountService } from "./service.ts";
 import { signInKey } from "./signInKey.ts";
 import { ACCOUNT_SESSION_EVENT, indexedAccountStore, type AccountSession, type AccountStore } from "./store.ts";
 
@@ -45,11 +45,13 @@ export async function readKeyPcs(deps: Omit<KeyPcsDeps, "check">, label: string)
   if (!registered) {
     const signIn = `${session.account} ${session.sign_in_id}`;
     if (refused.has(signIn)) return { kind: "no-key", session };
-    // a service that could not be reached, or a sign-in that ended meanwhile, throws: the next read asks again
+    // only a refusal a sign-in again answers ends here; any other failure (a service that could not be reached or
+    // answered 5xx or 429, a sign-in that ended meanwhile) throws, and the next read asks again
     try {
-      if (await signInKey(deps.store, deps.service, session, label) === null) return { kind: "no-key", session };
+      // a service without device keys yet (G5): nothing to open by key, and signing in again would not change that
+      if (await signInKey(deps.store, deps.service, session, label) === null) return { kind: "listed", pcs: [] };
     } catch (error) {
-      if (!(error instanceof AccountServiceError)) throw error;
+      if (!(error instanceof AccountServiceError && SIGN_IN_AGAIN_CODES.includes(error.code))) throw error;
       refused.add(signIn);
       return { kind: "no-key", session };
     }
@@ -140,8 +142,9 @@ export function useDesktopKeyPcs(on: boolean, shown: boolean, load: () => Promis
     if (shown) for (const pc of targets) check(pc, false);
   }, [targets, shown]);
 
+  const pcs = useMemo(() => targets.map((pc) => ({ server_id: pc.server_id, name: pc.name ?? null })), [targets]);
   return {
-    pcs: targets.map((pc) => ({ server_id: pc.server_id, name: pc.name ?? null })),
+    pcs,
     status,
     recheck: (serverId) => { const pc = targets.find((target) => target.server_id === serverId); if (pc !== undefined && visible.current) check(pc, true); },
     signInAgain,

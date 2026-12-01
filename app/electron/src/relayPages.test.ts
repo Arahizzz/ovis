@@ -22,6 +22,11 @@ it("widens only connect-src, media-src and frame-src of the server's policy", ()
   expect(withRelays(withRelays(policy, ["wss://relay.ovis.sh"]), ["wss://relay.ovis.sh"])).toBe(widened.join("; "));
 });
 
+it("widens each of several policies a header joins with commas on its own", () => {
+  expect(withRelays("connect-src 'self', sandbox allow-scripts; default-src 'none'", ["wss://relay.ovis.sh"]))
+    .toBe("connect-src 'self' wss://relay.ovis.sh, sandbox allow-scripts; default-src 'none'");
+});
+
 it("rewrites the policy header in whatever case it came, and nothing else", () => {
   const headers = { "Content-Security-Policy": ["connect-src 'self'"], "Content-Type": ["text/html"] };
   expect(widenedHeaders(headers, ["wss://relay.ovis.sh"])).toEqual({ "Content-Security-Policy": ["connect-src 'self' wss://relay.ovis.sh"], "Content-Type": ["text/html"] });
