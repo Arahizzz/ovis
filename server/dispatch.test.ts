@@ -447,3 +447,16 @@ it.each([["relay", true], ["socket", false]] as const)("asks the other PC for th
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+it.each(["/api/browser/live?tab=T1", "/api/machines/remote/browser/live?tab=T1"])("refuses a live watch a page of another site opens: %s", async (path) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-live-origin-"));
+  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false });
+  const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout: () => {}, upgrade: () => { throw new Error("Unexpected WebSocket upgrade"); } };
+  try {
+    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}${path}`, { headers: { host: `127.0.0.1:${app.port}`, origin: "https://elsewhere.example", "sec-fetch-site": "cross-site" } }), ctx);
+    expect(response?.status).toBe(403);
+  } finally {
+    app.stop();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

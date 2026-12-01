@@ -17,6 +17,9 @@ export function liveTarget(endpoint: string, search: string, relayed: boolean): 
   return target.href;
 }
 
+/** how soon a picture held back for a full socket is tried again */
+const FLUSH_RETRY_MS = 100;
+
 /** the viewer's words before the other PC answered: an ack and a resume at most */
 const EARLY = 4;
 
@@ -24,6 +27,9 @@ export class LiveProxy implements LiveEnd {
   private upstream: WebSocket | null = null;
   private early: string[] = [];
   private closed = false;
+  /** the newest picture while the viewer's socket still holds the one before: older ones are dropped, never queued */
+  private picture: Uint8Array | null = null;
+  private retry: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private url: string, private token: string) {}
 
@@ -35,7 +41,13 @@ export class LiveProxy implements LiveEnd {
       for (const message of this.early) upstream.send(message);
       this.early = [];
     };
-    upstream.onmessage = (event) => { socket.send(typeof event.data === "string" ? event.data : new Uint8Array(event.data as ArrayBuffer)); };
+    upstream.onmessage = (event) => {
+      if (typeof event.data === "string") socket.send(event.data);
+      else {
+        this.picture = new Uint8Array(event.data as ArrayBuffer);
+        this.flush(socket);
+      }
+    };
     upstream.onclose = (event) => {
       if (this.closed) return;
       this.closed = true;
@@ -55,6 +67,18 @@ export class LiveProxy implements LiveEnd {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.retry !== null) clearTimeout(this.retry);
     this.upstream?.close();
+  }
+
+  /** the other PC paces by its own link to this one: the viewer's socket, through the relay maybe, is paced here */
+  private flush(socket: LiveSocket): void {
+    if (this.closed || this.picture === null || this.retry !== null) return;
+    if (socket.getBufferedAmount() > 0) {
+      this.retry = setTimeout(() => { this.retry = null; this.flush(socket); }, FLUSH_RETRY_MS);
+      return;
+    }
+    socket.send(this.picture);
+    this.picture = null;
   }
 }

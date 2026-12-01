@@ -626,6 +626,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     const liveOn = /^\/api\/machines\/([^/]+)\/browser\/live$/.exec(pathname)?.[1];
     if (liveOn !== undefined && liveOn !== "local") {
       setRequestRoute("/api/browser");
+      if (!sameOrigin(request)) return jsonResponse({ error: { code: "invalid_origin", message: "Use the browser from this app" } }, 403);
       const endpoint = machines.endpoint(liveOn);
       if (!endpoint) return jsonResponse({ error: { code: "machine_unavailable", message: "This PC is disconnected" } }, 404);
       const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly });
@@ -810,6 +811,8 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     if (!bridgeAuthorized && (access.level !== "full" || access.via === "open" || access.via === "portal")) return jsonResponse({ error: { code: "forbidden", message: "Only a device of this PC's sees its browser" } }, 403);
     // a tab as it changes, on a socket of its own: through the relay, few small pictures (server/browser-host/live.ts)
     if (pathname === LIVE_PATH) {
+      // as /ws: a page of another site never opens it, whatever let its visitor in
+      if (!sameOrigin(request)) return jsonResponse({ error: { code: "invalid_origin", message: "Use the browser from this app" } }, 403);
       const tab = url.searchParams.get("tab") ?? "";
       const browser = ctx.services.serverBrowser;
       if (browser === null || !browser.enabled || !/^[A-Za-z0-9_-]{1,64}$/.test(tab)) return jsonResponse({ error: { code: "no_server_browser", message: "This PC runs no browser of its own" } }, 404);

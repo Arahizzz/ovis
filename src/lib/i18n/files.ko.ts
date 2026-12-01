@@ -236,6 +236,7 @@ export const FILES_KO: Record<string, string> = {
   "This tab is gone.": "이 탭이 없습니다.",
   "Too many devices are watching this tab.": "이 탭을 보는 기기가 너무 많습니다.",
   "Watching stopped after 30 minutes.": "30분이 지나 보기를 멈췄습니다.",
+  "This page is too large to show through the relay.": "이 페이지는 릴레이로 보여 주기에 너무 큽니다.",
   "The connection to this tab was lost.": "이 탭과의 연결이 끊겼습니다.",
   "Keep watching": "계속 보기",
   "No agent uses this browser yet: choose Ovis built-in browser as its browser tool in Settings → Agents.": "아직 이 브라우저를 쓰는 에이전트가 없습니다. 설정 → 에이전트에서 브라우저 도구로 Ovis 내장 브라우저를 고르세요.",

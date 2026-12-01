@@ -25,7 +25,10 @@ const WAKES_A_MINUTE = 700;
 describe.skipIf(program === null)("watching a server browser's tab through the relay", () => {
   it("wakes the relay's Durable Object at most a few hundred times a minute, with each picture under the relay's size", async () => {
     const f = relayFixture();
-    const site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("<!doctype html><title>Live</title><body>live", { headers: { "content-type": "text/html" } }) });
+    // a page full of text, headings and color, as an agent reads: at 960 px it is over the relay's size at any quality
+    const words = "The quick brown fox jumps over the lazy dog while the agent reads a long article about browsers, relays and pictures. ".repeat(60);
+    const article = Array.from({ length: 12 }, (_, i) => `<h2>Section ${i}</h2><p>${words.slice(i * 50, i * 50 + 900)}</p><div style="height:40px;background:hsl(${i * 30},70%,60%)"></div>`).join("");
+    const site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(`<!doctype html><title>Live</title><body style="font:15px system-ui;margin:24px"><p id="n"></p>${article}`, { headers: { "content-type": "text/html" } }) });
     const { preferences, serverBrowser } = f.app.context.services;
     let agent: Awaited<ReturnType<typeof chromium.connectOverCDP>> | undefined;
     try {
@@ -41,7 +44,7 @@ describe.skipIf(program === null)("watching a server browser's tab through the r
       const page = await agent.contexts()[0]!.newPage();
       await page.goto(`http://a.localhost:${site.port}/`);
       // a page that keeps changing as fast as a busy one would, so the browser always has a picture to send
-      await page.evaluate(() => { let n = 0; setInterval(() => { document.body.textContent = String(n++); document.body.style.background = n % 2 ? "#fff" : "#ddd"; }, 30); });
+      await page.evaluate(() => { let n = 0; setInterval(() => { document.getElementById("n")!.textContent = String(n++); }, 30); });
       const id = (await serverBrowser!.tabs())[0]!.id;
 
       const device = await relayDevice(f, "watch");
@@ -61,7 +64,7 @@ describe.skipIf(program === null)("watching a server browser's tab through the r
         if (sizes.length === 10) enough.resolve();
       };
       const started = performance.now();
-      const timer = setTimeout(() => enough.reject(new Error(`${sizes.length} pictures in time`)), 30_000);
+      const timer = setTimeout(() => enough.reject(new Error(`${sizes.length} pictures in time`)), 60_000);
       await enough.promise;
       clearTimeout(timer);
       const seconds = (performance.now() - started) / 1000;

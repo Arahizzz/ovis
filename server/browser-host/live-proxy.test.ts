@@ -49,4 +49,39 @@ describe("a live watch carried to another PC", () => {
       other.stop(true);
     }
   });
+
+  it("holds pictures back while the viewer's socket still has the one before, sending only the newest once it is free", async () => {
+    let speak: ((message: Uint8Array | string) => void) | null = null;
+    const opened = Promise.withResolvers<void>();
+    const other = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch(request, server) { return server.upgrade(request) ? undefined : new Response(null, { status: 400 }); },
+      websocket: { open(ws) { speak = (message) => ws.send(message); opened.resolve(); }, message() {} },
+    });
+    try {
+      const sent: (number | string)[] = [];
+      let buffered = 1;
+      const delivered = Promise.withResolvers<void>();
+      const worded = Promise.withResolvers<void>();
+      const proxy = new LiveProxy(`ws://127.0.0.1:${other.port}/api/browser/live?tab=T1`, "bridge-token");
+      proxy.open({ send: (message) => {
+        if (typeof message === "string") { sent.push(message); worded.resolve(); }
+        else { sent.push(message[0]!); delivered.resolve(); }
+      }, close: () => {}, getBufferedAmount: () => buffered });
+      await opened.promise;
+      speak!(new Uint8Array([1]));
+      speak!(new Uint8Array([2]));
+      speak!(new Uint8Array([3]));
+      // words pass at once, after the pictures before them reached the proxy: none of those went to the full socket
+      speak!("paused");
+      await worded.promise;
+      expect(sent).toEqual(["paused"]);
+      buffered = 0;
+      await delivered.promise;
+      expect(sent).toEqual(["paused", 3]);
+      proxy.close();
+    } finally {
+      other.stop(true);
+    }
+  });
 });

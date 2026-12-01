@@ -21,6 +21,7 @@ export function ServerBrowserLive({ machineId, pcName, tab, onClose, panelStart 
     none: t("This tab is gone."),
     busy: t("Too many devices are watching this tab."),
     time: t("Watching stopped after 30 minutes."),
+    large: t("This page is too large to show through the relay."),
     lost: t("The connection to this tab was lost."),
   };
   return (

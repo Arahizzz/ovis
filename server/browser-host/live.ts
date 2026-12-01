@@ -9,7 +9,7 @@
  * few, small pictures, a pause after IDLE_MS until it says `{"type":"resume"}`, and an end after MAX_MS.
  *
  * Told to the viewer as text: first `{"type":"hello","ack":boolean}` (whether it acks), then
- * `{"type":"paused","reason":"slow"|"idle"}` and `{"type":"ended","reason":"closed"|"time"|"busy"|"none"}`.
+ * `{"type":"paused","reason":"slow"|"idle"}` and `{"type":"ended","reason":"closed"|"time"|"busy"|"none"|"large"}` (`large`: no picture fits RELAY's size, even the smallest).
  */
 export const LIVE_PATH = "/api/browser/live";
 
@@ -33,6 +33,10 @@ export const RELAY: LiveLimits = { fps: 2, ack: false, maxWidth: 960, quality: 4
 export const ACK_WAIT_MS = 5000;
 /** at most this many viewers of one tab */
 export const MAX_VIEWERS = 4;
+/** pictures too large in a row, with the browser at its smallest, before the watch ends */
+export const TOO_LARGE_IN_A_ROW = 5;
+
+export type LiveEndReason = "closed" | "time" | "busy" | "none" | "large";
 
 /** one end of a live watch on a socket of its own: a viewer here, or the way to another PC's (server/browser-host/live-proxy.ts) */
 export interface LiveEnd {
@@ -52,8 +56,8 @@ export interface LiveSocket {
 export interface LiveSource {
   /** the viewer took a picture: the browser may draw the next */
   ready(): void;
-  /** a picture was too large for a viewer: ask for smaller ones */
-  smaller(): void;
+  /** a picture was too large for a viewer: ask for smaller ones; false when they are as small as they go */
+  smaller(): boolean;
   leave(viewer: LiveViewer): void;
 }
 
@@ -77,6 +81,7 @@ export class LiveViewer implements LiveEnd {
   private idleTimer: unknown = null;
   private endTimer: unknown = null;
   private ended = false;
+  private tooLarge = 0;
 
   /** `join`: the tab's pictures for this viewer, or why there are none */
   constructor(readonly tab: string, readonly limits: LiveLimits, private join: (viewer: LiveViewer) => LiveSource | "none" | "busy", private clock: LiveClock = realClock) {}
@@ -116,19 +121,23 @@ export class LiveViewer implements LiveEnd {
     }
   }
 
-  /** the tab's newest picture: sent when the viewer takes one and the pace allows, else kept over the one before */
-  offer(picture: Uint8Array): void {
-    if (this.ended) return;
+  /** the tab's newest picture: sent when the viewer takes one and the pace allows, else kept over the one before; false when not taken */
+  offer(picture: Uint8Array): boolean {
+    if (this.ended) return false;
     if (picture.length > this.limits.maxFrameBytes) {
-      this.source?.smaller();
-      return;
+      const shrinking = this.source?.smaller() ?? false;
+      this.tooLarge = shrinking ? 0 : this.tooLarge + 1;
+      if (this.tooLarge >= TOO_LARGE_IN_A_ROW) this.end("large");
+      return false;
     }
+    this.tooLarge = 0;
     this.pending = picture;
     this.pump();
+    return true;
   }
 
   /** the tab went away, or the server stops */
-  end(reason: "closed" | "time" | "busy" | "none"): void {
+  end(reason: LiveEndReason): void {
     if (this.ended) return;
     this.ended = true;
     for (const timer of [this.pumpTimer, this.ackTimer, this.idleTimer, this.endTimer]) this.clock.clearTimeout(timer);

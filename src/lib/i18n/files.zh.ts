@@ -236,6 +236,7 @@ export const FILES_ZH: Record<string, string> = {
   "This tab is gone.": "此标签页已不存在。",
   "Too many devices are watching this tab.": "观看此标签页的设备太多。",
   "Watching stopped after 30 minutes.": "已观看 30 分钟，已停止。",
+  "This page is too large to show through the relay.": "此页面太大，无法通过中继显示。",
   "The connection to this tab was lost.": "与此标签页的连接已断开。",
   "Keep watching": "继续观看",
   "No agent uses this browser yet: choose Ovis built-in browser as its browser tool in Settings → Agents.": "还没有 Agent 使用这个浏览器：请在 设置 → Agent 中把浏览器工具选为 Ovis 内置浏览器。",

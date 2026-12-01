@@ -16,7 +16,7 @@ import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type
 import { decide, shownAddress, type BrowserPolicy } from "../../shared/browser-policy.ts";
 import { CdpError, ChromePipe, type CdpMessage } from "./chrome.ts";
 import { PolicyProxy, type ProxyRules } from "./proxy.ts";
-import { LiveViewer, MAX_VIEWERS, type LiveLimits, type LiveSource } from "./live.ts";
+import { LiveViewer, MAX_VIEWERS, type LiveEndReason, type LiveLimits, type LiveSource } from "./live.ts";
 
 export const MAX_AGENT_TABS = 8;
 export const MAX_TABS = 24;
@@ -38,6 +38,8 @@ interface TargetInfo {
 
 /** the widest picture of a tab the right panel is sent (shared/browser-tabs.ts) */
 export const PICTURE_WIDTH = 480;
+/** the narrowest a live picture gets to fit the relay's size */
+const SMALLEST_WIDTH = 480;
 const PICTURE_WAIT_MS = 3000;
 
 /** an agent's tab as the right panel lists it: no query or fragment of its address, which may carry a token */
@@ -144,6 +146,8 @@ class Running {
         const owner = this.owners.get(info.targetId);
         if (owner !== undefined) {
           for (const client of this.clients) if (client.grant.grant === owner) client.changed(info);
+          // a watched tab on a page refused now is watched no more
+          if (info.url !== "about:blank" && !decide(info.url, this.policy()).allowed) this.casts.get(info.targetId)?.end("none");
           return;
         }
         // a popup of a launch's tab is that launch's, within its limits
@@ -183,6 +187,8 @@ class Running {
 class TabCast implements LiveSource {
   private readonly viewers = new Set<LiveViewer>();
   private session: Promise<string> | null = null;
+  private starts: Promise<void> = Promise.resolve();
+  private started: { quality: number; width: number } | null = null;
   private held: number | null = null;
   private quality = 0;
   private width = 0;
@@ -216,21 +222,26 @@ class TabCast implements LiveSource {
     void this.session.then((sessionId) => this.running.pipe.send("Page.screencastFrameAck", { sessionId: frame }, sessionId)).catch(() => {});
   }
 
-  smaller(): void {
+  smaller(): boolean {
+    // the quality first, then the width: a page full of text is over the relay's size at 960 px even at the lowest quality
     if (this.quality > 20) this.restart(this.quality - 10, this.width);
+    else if (this.width > SMALLEST_WIDTH) this.restart(this.quality, Math.max(SMALLEST_WIDTH, this.width - 160));
+    else return false;
+    return true;
   }
 
-  /** the tab went away: every viewer is told */
-  end(): void {
-    for (const viewer of [...this.viewers]) viewer.end("closed");
+  /** the tab went away, or its page is refused now: every viewer is told */
+  end(reason: LiveEndReason = "closed"): void {
+    for (const viewer of [...this.viewers]) viewer.end(reason);
   }
 
   /** the smallest any viewer takes; a quality lowered for a picture too large is kept unless `anew` */
   private limits(anew = false): Pick<LiveLimits, "quality" | "maxWidth"> {
     const all = [...this.viewers].map((viewer) => viewer.limits);
-    return { quality: Math.min(...all.map((each) => each.quality), anew ? Infinity : this.quality || Infinity), maxWidth: Math.min(...all.map((each) => each.maxWidth)) };
+    return { quality: Math.min(...all.map((each) => each.quality), anew ? Infinity : this.quality || Infinity), maxWidth: Math.min(...all.map((each) => each.maxWidth), anew ? Infinity : this.width || Infinity) };
   }
 
+  /** the browser draws at these limits from now; one start after another, each with the limits asked for last */
   private restart(quality: number, maxWidth: number): void {
     this.quality = quality;
     this.width = maxWidth;
@@ -240,9 +251,14 @@ class TabCast implements LiveSource {
       this.running.own.set(sessionId, (message) => this.heard(message));
       return sessionId;
     });
-    void this.session.then(async (sessionId) => {
+    const session = this.session;
+    this.starts = this.starts.then(async () => {
+      if (this.session !== session || (this.started?.quality === this.quality && this.started.width === this.width)) return;
+      const sessionId = await session;
+      const asked = { quality: this.quality, width: this.width };
       await this.running.pipe.send("Page.stopScreencast", {}, sessionId).catch(() => {});
-      await this.running.pipe.send("Page.startScreencast", { format: "jpeg", quality, maxWidth, maxHeight: maxWidth, everyNthFrame: 1 }, sessionId);
+      await this.running.pipe.send("Page.startScreencast", { format: "jpeg", quality: asked.quality, maxWidth: asked.width, maxHeight: asked.width, everyNthFrame: 1 }, sessionId);
+      this.started = asked;
     }).catch(() => this.end());
   }
 
@@ -252,14 +268,16 @@ class TabCast implements LiveSource {
     const picture = Buffer.from(params.data, "base64");
     // held before any viewer takes it: a viewer without acks tells the browser to go on as it sends
     this.held = params.sessionId;
-    for (const viewer of this.viewers) viewer.offer(picture);
-    // a viewer that can take the next one: the browser draws it now; else once one has taken this
-    if ([...this.viewers].some((viewer) => viewer.waiting)) this.ready();
+    const taken = [...this.viewers].map((viewer) => viewer.offer(picture)).some(Boolean);
+    // a viewer that can take the next one: the browser draws it now; else once one has taken this. One no viewer took
+    // (too large) is not acked: the browser starts anew at a smaller size
+    if (taken && [...this.viewers].some((viewer) => viewer.waiting)) this.ready();
   }
 
   private async stop(): Promise<void> {
     const session = this.session;
     this.session = null;
+    this.started = null;
     const sessionId = session === null ? null : await session.catch(() => null);
     if (sessionId === null) return;
     this.running.own.delete(sessionId);

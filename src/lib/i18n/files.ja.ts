@@ -236,6 +236,7 @@ export const FILES_JA: Record<string, string> = {
   "This tab is gone.": "このタブはありません。",
   "Too many devices are watching this tab.": "このタブを見ている端末が多すぎます。",
   "Watching stopped after 30 minutes.": "30分たったので表示を止めました。",
+  "This page is too large to show through the relay.": "このページはリレー経由で表示するには大きすぎます。",
   "The connection to this tab was lost.": "このタブとの接続が切れました。",
   "Keep watching": "表示を続ける",
   "No agent uses this browser yet: choose Ovis built-in browser as its browser tool in Settings → Agents.": "このブラウザを使うエージェントはまだありません。設定 → エージェントでブラウザツールに Ovis 内蔵ブラウザを選んでください。",

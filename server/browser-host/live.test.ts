@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { ACK_WAIT_MS, DIRECT, LiveViewer, RELAY, type LiveClock, type LiveLimits, type LiveSource } from "./live.ts";
+import { ACK_WAIT_MS, DIRECT, LiveViewer, RELAY, TOO_LARGE_IN_A_ROW, type LiveClock, type LiveLimits, type LiveSource } from "./live.ts";
 
 /** a clock the test moves by hand */
 function handClock() {
@@ -25,11 +25,11 @@ function handClock() {
   return { clock, advance };
 }
 
-function watch(limits: LiveLimits, joined: "none" | "busy" | null = null) {
+function watch(limits: LiveLimits, joined: "none" | "busy" | null = null, shrinks = true) {
   const { clock, advance } = handClock();
   const sent: (string | number)[] = [];
   const told = { ready: 0, smaller: 0, left: 0, closed: null as string | null };
-  const source: LiveSource = { ready: () => { told.ready += 1; }, smaller: () => { told.smaller += 1; }, leave: () => { told.left += 1; } };
+  const source: LiveSource = { ready: () => { told.ready += 1; }, smaller: () => { told.smaller += 1; return shrinks; }, leave: () => { told.left += 1; } };
   const socket = { buffered: 0 };
   const viewer = new LiveViewer("T1", limits, () => joined ?? source, clock);
   viewer.open({ send: (message) => { sent.push(typeof message === "string" ? message : message.length); }, close: (_code, reason) => { told.closed = reason ?? ""; }, getBufferedAmount: () => socket.buffered });
@@ -78,11 +78,15 @@ describe("a live viewer of a server browser's tab", () => {
     expect(sent.at(-1)).toBe(2);
   });
 
-  it("asks for smaller pictures instead of sending one past the relay's size", () => {
+  it("asks for smaller pictures instead of sending one past the relay's size, and ends once they go no smaller", () => {
     const { viewer, sent, told } = watch(RELAY);
-    viewer.offer(picture(RELAY.maxFrameBytes + 1));
-    expect(sent).toEqual([]);
-    expect(told.smaller).toBe(1);
+    expect(viewer.offer(picture(RELAY.maxFrameBytes + 1))).toBe(false);
+    expect([sent, told.smaller]).toEqual([[], 1]);
+    const smallest = watch(RELAY, null, false);
+    for (let at = 1; at < TOO_LARGE_IN_A_ROW; at++) smallest.viewer.offer(picture(RELAY.maxFrameBytes + 1));
+    expect(smallest.sent).toEqual([]);
+    smallest.viewer.offer(picture(RELAY.maxFrameBytes + 1));
+    expect(smallest.sent).toEqual([JSON.stringify({ type: "ended", reason: "large" })]);
   });
 
   it("through the relay takes no acks: the next picture goes once the socket holds none of the one before", () => {

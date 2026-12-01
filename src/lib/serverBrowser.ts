@@ -88,7 +88,7 @@ export async function serverBrowserPicture(machineId: string, id: string): Promi
   }
 }
 
-export type LiveEnd = "closed" | "time" | "busy" | "none" | "lost";
+export type LiveEnd = "closed" | "time" | "busy" | "none" | "large" | "lost";
 
 export interface LiveView {
   /** the newest picture of the tab (an object URL), null before the first */
@@ -140,7 +140,7 @@ export function useServerBrowserLive(machineId: string, tab: string): LiveView &
       if (told.type === "ended") {
         ended = true;
         const reason = told.reason;
-        setView((before) => ({ ...before, ended: reason === "closed" || reason === "time" || reason === "busy" || reason === "none" ? reason : "lost" }));
+        setView((before) => ({ ...before, ended: reason === "closed" || reason === "time" || reason === "busy" || reason === "none" || reason === "large" ? reason : "lost" }));
       }
     };
     opened.onclose = () => { if (!ended) setView((before) => ({ ...before, ended: "lost" })); };
