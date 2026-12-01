@@ -32,7 +32,7 @@ class FakeCore implements HcTransport {
   private nextChannel = 1;
   private readonly frames = makeFrameReader((frame) => this.onFrame(frame.channel, frame.kind, frame.payload), () => {});
 
-  constructor(readonly handlers: Record<string, Handler>, readonly answerHello = true) {
+  constructor(readonly handlers: Record<string, Handler>, readonly answerHello = true, readonly version = "0.1.14") {
     this.readable = new ReadableStream({ start: (controller) => { this.controller = controller; } });
     const { promise, resolve } = Promise.withResolvers<unknown>();
     this.exited = promise;
@@ -43,7 +43,7 @@ class FakeCore implements HcTransport {
     if (this.plain) {
       this.plain = false;
       if (!this.answerHello) return;
-      this.controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ id: 0, jsonrpc: "2.0", result: { generation: 1, framed: true, version: "0.1.14", core: { id: "c1", name: "lab" }, methods: Object.keys(this.handlers), features: [] } })}\n`));
+      this.controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ id: 0, jsonrpc: "2.0", result: { generation: 1, framed: true, version: this.version, core: { id: "c1", name: "lab" }, methods: Object.keys(this.handlers), features: [] } })}\n`));
       return;
     }
     this.frames(bytes);
@@ -135,7 +135,7 @@ for (const method of ["call", "open"] as const) {
     }
   });
 }
-async function setup(terminals: HcTerminal[], extra: Record<string, Handler> = {}, observeSeen?: SeenObserver, machine?: string, pc: Pick<AdapterOptions, "platform" | "processTable" | "terminalEnv"> = {}) {
+async function setup(terminals: HcTerminal[], extra: Record<string, Handler> = {}, observeSeen?: SeenObserver, machine?: string, { coreVersion, ...pc }: Pick<AdapterOptions, "platform" | "processTable" | "terminalEnv"> & { coreVersion?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ovis-hc-"));
   const socket = join(dir, "herdr.sock");
   const cores: FakeCore[] = [];
@@ -155,7 +155,7 @@ async function setup(terminals: HcTerminal[], extra: Record<string, Handler> = {
     ...extra,
   };
   const spawn = () => {
-    const core = new FakeCore(handlers);
+    const core = new FakeCore(handlers, true, coreVersion);
     cores.push(core);
     return core;
   };
@@ -1983,13 +1983,13 @@ describe("herdr-core adapter, agents on Windows", () => {
 
   /**
    * A pane whose own program is `argv`, at `path`, which hc names in front of itself whatever runs
-   * in it, as it does on Windows; this PC's process table is `table` for what was typed so far.
+   * in it, as older Windows cores do; this PC's process table is `table` for what was typed so far.
    */
   async function windows(argv: string[], table: (typed: string) => ProcessRow[] | Promise<ProcessRow[]>, path = POWERSHELL) {
     let cores: FakeCore[] = [];
     const typed = () => cores[0]?.typed.map((write) => write.text).join("") ?? "";
     const front = { pid: 10, name: path.split("\\").pop()!, argv: [path, ...argv.slice(1)] };
-    const ready = await setup([terminal("t1", { cwd: "C:\\work", pid: 10, argv, foreground: front })], {}, undefined, undefined, { platform: "win32", processTable: async () => await table(typed()) });
+    const ready = await setup([terminal("t1", { cwd: "C:\\work", pid: 10, argv, foreground: front })], {}, undefined, undefined, { platform: "win32", coreVersion: "0.1.20", processTable: async () => await table(typed()) });
     cores = ready.cores;
     return { ...ready, typed };
   }
@@ -2024,6 +2024,24 @@ describe("herdr-core adapter, agents on Windows", () => {
     const settings = "C:\\Users\\R&D\\AppData\\Local\\ovis\\claude settings\\a.json";
     await agentStart({ name: "claude-1", kind: "claude", paneId: "t1", args: ["--settings", settings] }, socket);
     expect(typed()).toBe(`& 'claude' '--settings' '${settings}'\r`);
+  });
+
+  it.each(["0.1.21", "0.1.23"])("starts Codex from hc %s's Windows foreground without reading the PC's process table", async (coreVersion) => {
+    const cwd = "C:\\work";
+    const shell = { pid: 10, name: "powershell.exe", argv: HC_SHELL, cwd };
+    const agent = { pid: 11, name: "node.exe", argv: ["C:\\Program Files\\nodejs\\node.exe", "C:\\Users\\u\\npm\\node_modules\\@openai/Codex/bin/Codex.js"], cwd };
+    const record = terminal("t1", { cwd, pid: shell.pid, argv: shell.argv, foreground: shell });
+    const holder: { cores?: FakeCore[] } = {};
+    let tableReads = 0;
+    const { socket, cores } = await setup([record], {
+      "terminal.get": () => ({ ...record, foreground: holder.cores?.[0]?.typed.length ? agent : shell }),
+    }, undefined, undefined, { platform: "win32", coreVersion, processTable: async () => { tableReads++; return []; } });
+    holder.cores = cores;
+
+    await agentStart({ name: "codex-1", kind: "codex", paneId: "t1" }, socket);
+
+    expect(cores[0]?.typed.map(({ text }) => text).join("")).toBe("& 'codex'\r");
+    expect(tableReads).toBe(0);
   });
 
   it("types into no pane whose own program runs a program: the app's own, a script, cmd /c, and no cmd that expands !", async () => {

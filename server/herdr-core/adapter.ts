@@ -747,17 +747,13 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
     return run;
   };
 
-  /**
-   * What runs in a pane's shell, each program by the parts of the words that name it (its name, then
-   * argv), or null when that cannot be read. hc names the program in front of the shell, but on
-   * Windows only ever the shell (live-verified, hc 0.1.17: a running claude.exe was the shell's
-   * child, and the shell was in front): there it is what is below the shell in this PC's process
-   * table, in lower case as Windows takes a name in any.
-   */
-  const running = async (record: HcTerminal, timeoutMs: number): Promise<string[][] | null> => {
-    if (platform !== "win32") {
+  /** What runs in the shell, or null when the legacy Windows process table cannot be read. */
+  const running = async (record: HcTerminal, timeoutMs: number, legacyWindows: boolean): Promise<string[][] | null> => {
+    if (!legacyWindows) {
       const front = record.foreground;
-      return front && front.pid !== record.pid ? [[front.name, ...(front.argv ?? []).slice(0, 2)].flatMap((part) => part.split("/"))] : [];
+      if (!front || front.pid === record.pid) return [];
+      const words = [front.name, ...(front.argv ?? []).slice(0, 2)];
+      return [words.flatMap((word) => platform === "win32" ? word.toLowerCase().split(/[\\/]/) : word.split("/"))];
     }
     if (!record.pid) return null;
     const rows = await processTable(timeoutMs);
@@ -925,6 +921,8 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
       const agentProgram = params["agent_program"];
       if (agentProgram !== undefined && (typeof agentProgram !== "string" || !isAbsolute(agentProgram) || /[\u0000-\u001f\u007f]/.test(agentProgram))) throw new AdapterError("invalid_params", "agent_program must be an absolute path");
       const run = program ?? agentProgram ?? command;
+      // Before 0.1.21 hc only names the shell on Windows; hello has no feature for this change.
+      const legacyWindows = platform === "win32" && !programsUnseen && !Bun.semver.satisfies((await hc.hello()).version, ">=0.1.21");
       // only into the pane's own shell, once hc has seen it in front: a running program would take
       // the line as its input (agent-launch.ts retries a busy pane while a new shell comes up). The
       // pane's input turn is held for the check and the typing only, so nothing typed after waits on the start.
@@ -951,16 +949,15 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
           : startLine(shell, run, agentArgs);
         // and a plain shell in front now: a program it runs, or one it `exec`ed (same pid, `exec bash -c …` too), would take the line
         if (!ready.pid || front?.pid !== ready.pid || startShellOf(frontArgv, platform) === null) throw new AdapterError("agent_pane_busy", `pane ${paneId} has no idle shell in front`);
-        // on Windows the shell is in front whatever it runs: what it runs is below it
-        if (platform === "win32") {
-          const programs = await running(ready, AGENT_START_MS);
+        if (legacyWindows) {
+          const programs = await running(ready, AGENT_START_MS, legacyWindows);
           if (programs === null) throw new AdapterError("agent_pane_busy", `what runs in pane ${paneId} could not be read`);
           if (programs.length > 0) throw new AdapterError("agent_pane_busy", `pane ${paneId} has no idle shell in front`);
         }
         await type(paneId, line);
       });
       // started means the agent itself came up in front (hc samples it about twice a second), or
-      // below the shell on Windows: a program or script named for the kind (`claude`,
+      // below the shell on older Windows cores: a program or script named for the kind (`claude`,
       // `node …/claude-code/cli.js`, `codex-x86_64-…`, `claude.exe`). Not any program: a shell's
       // command-not-found handler runs in front too, and then the shell is back
       const deadline = Date.now() + AGENT_START_MS;
@@ -969,7 +966,7 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
       for (;;) {
         // a table that could not be read answers neither way
         const record = await terminal(paneId);
-        const programs = await running(record, Math.max(500, deadline - Date.now()));
+        const programs = await running(record, Math.max(500, deadline - Date.now()), legacyWindows);
         if (programs?.length) {
           const installedHermes = kind === "hermes" && platform !== "win32" && isHermesInstalledLauncher(record.foreground?.argv ?? []);
           const front = record.foreground;
@@ -981,7 +978,7 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
           // it reads the typed line (#5061): only one the line ran, or a command-not-found handler named for it
           // (`… -- amp`, `command not found: amp`), ends the start. A word naming the kind whole (`claude`,
           // `claude.exe`), not one only starting with it (`claude-tools`)
-          left ||= platform === "win32" || [front?.name ?? "", ...(front?.argv ?? [])].some((word) => word === run
+          left ||= legacyWindows || [front?.name ?? "", ...(front?.argv ?? [])].some((word) => word === run
             || word.split(/[\\/\s:]/).some((part) => part === runName || part.toLowerCase() === command || part.toLowerCase().startsWith(`${command}.`)));
         } else if (programs && left) throw new AdapterError("agent_start_failed", `${kind} did not start in pane ${paneId}`);
         if (Date.now() > deadline) throw new AdapterError("agent_start_failed", `${kind} did not come up in pane ${paneId}`);
