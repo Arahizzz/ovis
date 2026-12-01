@@ -44,7 +44,8 @@ async function panel({ newContext, baseUrl, evidence }: DemoBrowserSession, serv
   await page.goto(baseUrl);
   await page.locator(".conn-live").waitFor();
   const aside = page.locator(".browser-side-panel");
-  if (server) await aside.locator(".browser-side-card img").first().waitFor();
+  // in the page once the PC answered with its picture
+  if (server) await aside.locator(".browser-side-card img").first().waitFor({ state: "attached" });
   const shown = await aside.count() > 0;
   const cards = shown ? await aside.locator(".browser-side-card").evaluateAll((all) => all.map((card) => card.getAttribute("aria-label") ?? "")) : [];
   const pictures = shown ? await aside.locator(".browser-side-card img").count() : 0;
