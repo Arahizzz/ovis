@@ -5,6 +5,8 @@
 import { useEffect, useState } from "react";
 import { machinePath } from "../../shared/machines.ts";
 import { apiFetch } from "./api-request-id.ts";
+import { useHostsBrowser } from "./desktopBrowser.ts";
+import type { MachineSessionRegistry } from "./machineSession.ts";
 
 /** how often the tabs and each card's picture are read again while they show */
 export const SERVER_BROWSER_POLL_MS = 4000;
@@ -32,8 +34,11 @@ export function serverBrowserTabs(value: unknown): ServerBrowserTab[] | null {
   });
 }
 
-/** the agents' tabs of `machineId`'s own browser while it runs one with its setting on; null otherwise or while not asked */
-export function useServerBrowserTabs(machineId: string | null): ServerBrowserTab[] | null {
+/** the agents' tabs of `candidate`'s own browser while it runs one with its setting on; null otherwise or while not asked */
+export function useServerBrowserTabs(candidate: string | null, sessions?: MachineSessionRegistry): ServerBrowserTab[] | null {
+  // asked only of a PC that says it runs one, once it has said so
+  const hosts = useHostsBrowser(candidate, sessions);
+  const machineId = hosts ? candidate : null;
   const [tabs, setTabs] = useState<ServerBrowserTab[] | null>(null);
   useEffect(() => {
     setTabs(null);

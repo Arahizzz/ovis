@@ -6,6 +6,7 @@
  */
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useMachineSessions } from "./machineSessionContext.tsx";
+import type { MachineSessionRegistry } from "./machineSession.ts";
 
 export type DesktopBrowserProfile = "mine" | "agent";
 
@@ -87,7 +88,25 @@ export function builtInBrowserForAgents(): boolean {
  * desktop app lends its built-in one: Settings offers it in the built-in browser's place.
  */
 export function useServerBrowser(): boolean {
-  return useMachineSessions()?.peek("local")?.socket.hostsBrowser() === true && !inDesktopApp();
+  return useHostsBrowser("local") && !inDesktopApp();
+}
+
+/**
+ * Whether `machineId`'s server runs a browser of its own, followed as its connection says so: the feature arrives with
+ * the connection's features frame, which may come after this page first draws, so the answer is state, not a read.
+ */
+export function useHostsBrowser(machineId: string | null, given?: MachineSessionRegistry): boolean {
+  // App draws the sessions' provider itself, so it hands its registry in; a page inside it reads the provider's
+  const provided = useMachineSessions();
+  const sessions = given ?? provided;
+  const socket = machineId === null ? undefined : sessions?.peek(machineId)?.socket;
+  const [hosts, setHosts] = useState(() => socket?.hostsBrowser() === true);
+  useEffect(() => {
+    setHosts(socket?.hostsBrowser() === true);
+    if (socket === undefined) return;
+    return socket.on((message) => { if (message.type === "features" || message.type === "snapshot") setHosts(socket.hostsBrowser()); });
+  }, [socket]);
+  return hosts;
 }
 
 /** the running agents given the built-in browser and holding it now (their pane, and the agent it was issued for) */

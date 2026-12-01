@@ -20,7 +20,7 @@ async function withAgentsPage({ installed, pathProblem, recheck, antigravity, se
   const page = openPage();
   if (antigravity) page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ showUsage: true }));
   if (serverBrowser !== undefined) page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ builtInBrowser: true }));
-  const sessions = { peek: (id: string) => id === "local" ? { socket: { hostsBrowser: () => serverBrowser === true } } : undefined, retainMachines: () => {}, closeAll: () => {} } as unknown as MachineSessionRegistry;
+  const sessions = { peek: (id: string) => id === "local" ? { socket: { hostsBrowser: () => serverBrowser === true, on: () => () => {} } } : undefined, retainMachines: () => {}, closeAll: () => {} } as unknown as MachineSessionRegistry;
   const agents = AGENT_CATALOG.filter(({ id }) => id === "claude" || id === "codex" || (id === "agy" && antigravity)).map((entry) => {
     const present = entry.id === "codex" ? installed : true;
     return catalogRow(entry, "linux", {

@@ -513,7 +513,7 @@ export function App() {
   const desktopBrowser = useDesktopBrowser();
   // the browser the selected PC's server runs for its agents (server/browser-host/host.ts), where it runs one
   // read only while the panel can show (a wide window, not the inbox)
-  const serverBrowserTabs = useServerBrowserTabs(filePanelAvailable && !inMode && machineSessions.peek(selectedMachineId)?.socket.hostsBrowser() === true ? selectedMachineId : null);
+  const serverBrowserTabs = useServerBrowserTabs(filePanelAvailable && !inMode ? selectedMachineId : null, machineSessions);
   // a herdr not heard from yet (or a server that predates the flag) counts as attach-capable; a failed
   // health read keeps this PC's last answer (lib/healthPresentation.ts)
   const terminalAttach = targetHerdr?.terminal_attach !== false || targetHerdr?.terminal_mirror === true;
