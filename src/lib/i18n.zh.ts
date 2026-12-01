@@ -315,6 +315,7 @@ const BASE: Record<string, string> = {
   "Require approval for new devices": "新设备连接前需要批准",
   "Allow {device} on {pc}?": "允许 {device} 连接到 {pc} 吗？",
   "Could not approve. Try again.": "未能批准，请重试。",
+  "The device connects once this PC confirms.": "此电脑确认后，设备才会连接。",
   "Answers": "有响应",
   "Same Wi-Fi, direct": "同一 Wi-Fi 直连",
   "Tailscale, direct": "Tailscale 直连",

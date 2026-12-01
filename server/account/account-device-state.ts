@@ -32,6 +32,7 @@ export interface AccountRowSource {
   /** An eligible "It's me" answers the notice, ending the hold if one remains. */
   itsMe(id: string, sayer: Sayer): boolean;
   allowListed?(key: string, request: string, by: string | null): boolean;
+  renewListedApproval?(key: string, request: string): void;
   /** Authenticated use of the row on this PC (P9): a proved sign-in, or a request of its session. */
   seen(id: string): void;
   /** Called only after relay proof: scopes readmission to the refused sign-in's read. */

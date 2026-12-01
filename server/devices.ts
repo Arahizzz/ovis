@@ -2497,16 +2497,18 @@ export class DeviceStore {
   }
 
   applyListedAllow(record: AccountAllow, snapshot: AccountSnapshot): "applied" | "refused" | "retry" {
-    if (record.account !== this.account() || record.account !== snapshot.account || record.server_id !== snapshot.server_id ||
-      snapshot.removed.some(row => row.key === record.signer || row.key === record.key) ||
-      !allowIsFresh(record, Date.now())) return "refused";
+    if (record.account !== this.account() || record.account !== snapshot.account || record.server_id !== snapshot.server_id) return "refused";
+    const row = this.joinedRows?.rowsByKey(record.key)[0];
+    if (!row || row.approval !== record.request) return "refused";
     const signer = snapshot.devices.find(row => row.key === record.signer && row.eligible);
     const target = snapshot.devices.find(row => row.key === record.key && row.eligible);
-    if (!signer || !target || signer.no >= target.no || this.accountOrder?.late(signer.key) !== false ||
+    if (this.accountRowStale(row) || !allowIsFresh(record, Date.now()) || snapshot.removed.some(r => r.key === record.signer || r.key === record.key) ||
+      !signer || !target || signer.no >= target.no || this.accountOrder?.late(signer.key) !== false ||
       !this.admitsFromList(signer.key, record.account) || !this.admitsFromList(target.key, record.account) ||
-      !this.mayApproveListedKey(signer.key)) return "refused";
-    const row = this.joinedRows?.rowsByKey(target.key)[0];
-    if (!row || row.approval !== record.request || this.accountRowStale(row)) return "refused";
+      !this.mayApproveListedKey(signer.key)) {
+      this.joinedRows?.renewListedApproval?.(record.key, record.request);
+      return "refused";
+    }
     return this.allowListed(target.key, record.request, signer.key) ? "applied" : "retry";
   }
 

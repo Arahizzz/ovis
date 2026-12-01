@@ -1142,6 +1142,7 @@ export class FakeAccountService {
       const signer = devices.get(allow.signer), target = devices.get(allow.key);
       if (!row || !signer || !target || signer.removed || signer.no >= target.no ||
         this.keyFamily.get(allow.signer) !== family || queue.length >= MAILBOX_MAX) return problem(409, "allow_unavailable", "This request cannot be approved now");
+      // Answered at the service, not admitted by the PC. A refusal is retried under a fresh PC-issued ID.
       row.answered = true;
       queue.push({ seq: ++this.seq, at: this.now(), record: allow });
       this.mailboxes.set(queueKey, queue);

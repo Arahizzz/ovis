@@ -20,7 +20,7 @@ async function connectListedBeforeSwitch(p: Pc, pc: string, device: Phone): Prom
   } finally { clock.mockRestore(); }
 }
 
-test("a waiting client's request reaches an older client and its signed reply survives a transient PC hold", async () => {
+test("after a refused reply the waiting client gets a fresh request that an admitted client can approve", async () => {
   const p = await pairingPc({ server: { accountOpensAll: true } });
   try {
     const { services } = p.app.context;
@@ -39,7 +39,7 @@ test("a waiting client's request reaches an older client and its signed reply su
     const older = await client("older", 2000);
     await connectListedBeforeSwitch(p, pc, older.device);
     p.devices.setListedApproval(true);
-    const target = await client("phone"), newer = await client("newer");
+    const waiting = await client("waiting"), target = await client("phone"), newer = await client("newer");
     expect(await services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
     const request = p.devices.listedApprovals().find(r => r.key === target.key)?.request;
     if (!request) throw new Error("Missing pending request");
@@ -50,9 +50,25 @@ test("a waiting client's request reaches an older client and its signed reply su
     expect(card).toMatchObject({ request, server_id: pc, key: target.key, label: "phone", os: "android" });
     expect(await newer.service.listedApprovals()).toEqual([]);
     await expect(newer.service.allowRequest(card)).rejects.toMatchObject({ code: "older_device" });
-    await older.service.allowRequest(card);
+    await waiting.service.allowRequest(card);
     expect(await older.service.listedApprovals()).toEqual([]);
     const id = accountDeviceId(pc, target.key);
+    await services.accountMailbox.pull();
+    expect(p.devices.sessionRow(id)).toBeNull();
+    const reconnect = await relayConnection(p, { serverId: pc });
+    let replacement = "";
+    reconnect.onFrame = frame => {
+      if (frame.type === FrameType.SESSION_ERROR && frame.payload.hold?.reason === "approval") replacement = frame.payload.hold.request;
+    };
+    await expect(reconnect.auth({ id, keys: target.device.keys, publicKey: target.key }, [ACCOUNT_OPENS_ALL_FEATURE, ACCOUNT_APPROVAL])).rejects.toThrow();
+    expect(await reconnect.serverError).toBe("held");
+    expect(replacement).toMatch(/^[a-f0-9]{32}$/);
+    expect(replacement).not.toBe(request);
+    await target.service.askListedApproval(pc, replacement, target.key, "android");
+    const [fresh] = await older.service.listedApprovals();
+    expect(fresh).toMatchObject({ request: replacement, server_id: pc, key: target.key });
+    if (!fresh) throw new Error("Missing replacement request");
+    await older.service.allowRequest(fresh);
     const release = p.devices.allowListed.bind(p.devices);
     const wait = spyOn(p.devices, "allowListed").mockImplementationOnce((key, request, signer) => {
       services.accountRows?.store()?.waitForRead(new Set([id]));

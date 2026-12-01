@@ -161,7 +161,14 @@ export class AccountDeviceStore implements AccountRowSource {
     return true;
   }
 
-  /** Only the original, published admission can be answered. It must still pass every local guard. */
+  /** The service has closed this request. A retrying phone learns its replacement from access(). */
+  renewListedApproval(key: string, request: string): void {
+    const row = this.rowsByKey(key)[0];
+    if (row?.state !== "hold" || row.approval !== request || !this.ports.requiresApproval?.()) return;
+    this.write({ ...this.file, devices: this.file.devices.map(r => r === row ? { ...r, approval: newRecordId() } : r) });
+  }
+
+  /** Only the current, published admission can be answered. It must still pass every local guard. */
   allowListed(key: string, request: string, by: string | null): boolean {
     const row = this.rowsByKey(key)[0];
     if (!row || row.approval !== request || row.hold_until === null || row.state !== "hold" ||

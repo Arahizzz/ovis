@@ -77,11 +77,13 @@ export function AccountDeviceApproval({ own }: { own?: { serverId: string; reque
   const [shown, setShown] = useState<{ session: AccountSession; rows: PcApprovalRequest[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [revision, setRevision] = useState(0);
   useEffect(() => {
     let seq = 0;
+    let deferred = false;
     const read = async () => {
+      deferred = document.hidden;
       if (document.hidden) return;
+      setFailed(false);
       const mine = ++seq;
       try {
         const session = await indexedAccountService.session();
@@ -89,13 +91,19 @@ export function AccountDeviceApproval({ own }: { own?: { serverId: string; reque
         if (mine === seq) setShown(session && rows ? { session, rows } : null);
       } catch { if (mine === seq) setShown(null); }
     };
-    const changed = () => { setFailed(false); void read(); };
-    changed();
-    const events = ["focus", ACCOUNT_SESSION_EVENT, ACCOUNT_RING_EVENT, "ovis-account-approval-waiting"];
-    for (const event of events) window.addEventListener(event, changed);
-    document.addEventListener("visibilitychange", changed);
-    return () => { seq++; for (const event of events) window.removeEventListener(event, changed); document.removeEventListener("visibilitychange", changed); };
-  }, [revision]);
+    const visible = () => { if (deferred && !document.hidden) void read(); };
+    const reset = () => { seq++; deferred = false; setFailed(false); setShown(null); };
+    const events = [ACCOUNT_RING_EVENT, "ovis-account-approval-waiting"];
+    for (const event of events) window.addEventListener(event, read);
+    window.addEventListener(ACCOUNT_SESSION_EVENT, reset);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      seq++;
+      for (const event of events) window.removeEventListener(event, read);
+      window.removeEventListener(ACCOUNT_SESSION_EVENT, reset);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, []);
   if (!shown) return null;
   const { session } = shown;
   const row = shown.rows.find(r => r.server_id !== own?.serverId || r.request !== own.request);
@@ -103,12 +111,17 @@ export function AccountDeviceApproval({ own }: { own?: { serverId: string; reque
   const locale = currentLocale();
   const allow = async () => {
     setBusy(true); setFailed(false);
-    try { await indexedAccountService.forSignIn(session).allowRequest(row); setRevision(n => n + 1); }
+    try {
+      await indexedAccountService.forSignIn(session).allowRequest(row);
+      setShown(current => current && current.session.sign_in_id === session.sign_in_id
+        ? { ...current, rows: current.rows.filter(r => r.server_id !== row.server_id || r.request !== row.request) } : current);
+    }
     catch { setFailed(true); } finally { setBusy(false); }
   };
   return <div className="update-notice is-paired device-notice" role="status">
     <Smartphone aria-hidden="true" /><span className="device-notice-text">
       <span>{t("Allow {device} on {pc}?", { device: row.label || t("Device"), pc: row.pc })}</span>
+      <span>{t("The device connects once this PC confirms.")}</span>
       <span>{[row.os && ACCOUNT_OS_NAMES[row.os], placeName(locale, row) ?? t("Network location unknown"), new Date(row.at).toLocaleString(locale)].filter(Boolean).join(" · ")}</span>
       {failed && <span role="alert">{t("Could not approve. Try again.")}</span>}
     </span><button type="button" className="btn" disabled={busy} onClick={() => void allow()}>{t("Allow")}</button>

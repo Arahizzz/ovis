@@ -1,7 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
+import { act } from "react";
 import { openPage } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { AccountService, indexedAccountService } from "../lib/account/service.ts";
+import { ACCOUNT_RING_EVENT } from "../lib/account/doorbell.ts";
 import { AccountDeviceApproval } from "./PcDeviceApproval.tsx";
 
 test("the local card replaces only the account card for the same PC and request", async () => {
@@ -17,10 +19,16 @@ test("the local card replaces only the account card for the same PC and request"
     page.render(<SettingsProvider><AccountDeviceApproval own={{ serverId, request }} /></SettingsProvider>);
   try {
     await render("another-pc", card.request);
+    await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
+    expect(listed).not.toHaveBeenCalled();
+    await act(async () => { page.window.dispatchEvent(new page.window.Event("ovis-account-approval-waiting")); });
     expect(page.container.querySelector("button")?.textContent).toBe("Allow");
     await render(card.server_id, card.request);
     expect(page.container.querySelector("button")).toBeNull();
     await render(card.server_id, "another-request");
     expect(page.container.querySelector("button")?.textContent).toBe("Allow");
+    listed.mockResolvedValue([]);
+    await act(async () => { page.window.dispatchEvent(new page.window.Event(ACCOUNT_RING_EVENT)); });
+    expect(page.container.querySelector("button")).toBeNull();
   } finally { listed.mockRestore(); session.mockRestore(); await page.close(); }
 });

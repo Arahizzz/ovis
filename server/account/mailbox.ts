@@ -10,7 +10,7 @@ import { writePrivateState } from "../private-state.ts";
 import { logAccess } from "../connection-diagnostics.ts";
 import { accountServiceOff, DEFAULT_ACCOUNT_SERVICE } from "../../shared/web-policy.ts";
 import { ACCOUNT_RECORDS_MAX, isAccountKeyEncoding, isIsoTime } from "../../shared/account-records.ts";
-import { allowIsFresh, readAllow, type AccountAllow } from "../../shared/account-allow.ts";
+import { readAllow, type AccountAllow } from "../../shared/account-allow.ts";
 import { accountLabel, accountOsOf, type AccountAsker } from "../../shared/account-asker.ts";
 import { importPublicKey, importSecretKey } from "../../shared/relay-e2ee.ts";
 import { parseRelayPass } from "../../shared/relay-pass.ts";
@@ -1083,7 +1083,7 @@ export class AccountMailbox {
           const record = batch[0];
           if (opensAll && isAllow(record)) {
             const allow = await readAllow(record);
-            if (allow && allow.account === account && allow.server_id === identity.server_id && allowIsFresh(allow, Date.now()) &&
+            if (allow && allow.account === account && allow.server_id === identity.server_id &&
               early.length + this.pending.length < PENDING_MAX && !early.some(value => isAllow(value) && JSON.stringify(value) === JSON.stringify(allow))) early.push(allow);
             continue;
           }
@@ -1208,7 +1208,11 @@ export class AccountMailbox {
 
   private async page(identity: RelayIdentity, account: string, ack: number | null): Promise<{ entries: { seq: number; record: unknown }[]; waiting: { key: string; at: string }[]; listing: string | null | undefined; admitted: boolean | undefined }> {
     const details = this.options.devices.requiresListedApproval();
-    const mailbox = (await this.proved(identity, "/v1/pc/mailbox", { account, ack, with_listing_id: true, ...(details ? { with_approval_requests: true } : {}) }))!;
+    const path = "/v1/pc/mailbox", body = { account, ack, with_listing_id: true };
+    const mailbox = (await this.proved(identity, path, details ? { ...body, with_approval_requests: true } : body).catch(error => {
+      if (!details || !(error instanceof AccountServiceRefusal) || error.path !== path || error.status !== 400) throw error;
+      return this.proved(identity, path, body);
+    }))!;
     if (details && Array.isArray(mailbox.approval_requests)) {
       const next = new Map<string, AccountAsker & { at: string }>();
       for (const row of mailbox.approval_requests.slice(0, 100)) {
