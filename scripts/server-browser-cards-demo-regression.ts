@@ -29,9 +29,23 @@ function serverBrowserTabs(): void {
     }
     return fetched(input, init);
   }) as typeof window.fetch;
+  // the PC's live socket for a tab: its hello, then the same picture, as a PC sends them (server/browser-host/live.ts)
+  const Demo = window.WebSocket;
+  const Live = function (url: string | URL, protocols?: string | string[]) {
+    if (!String(url).includes("/browser/live")) return new Demo(url, protocols);
+    const socket = { readyState: 1, bufferedAmount: 0, binaryType: "blob", onopen: null, onmessage: null as ((event: MessageEvent) => void) | null, onclose: null, onerror: null,
+      send() {}, close() { socket.readyState = 3; }, addEventListener() {}, removeEventListener() {} };
+    setTimeout(() => {
+      socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "hello", ack: true }) }));
+      socket.onmessage?.(new MessageEvent("message", { data: Uint8Array.from(atob(picture), (char) => char.charCodeAt(0)).buffer }));
+    }, 0);
+    return socket;
+  };
+  for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"] as const) Object.defineProperty(Live, name, { value: Demo[name] });
+  window.WebSocket = Live as unknown as typeof WebSocket;
 }
 
-async function panel({ newContext, baseUrl, evidence }: DemoBrowserSession, server: boolean, picture: string, shot: string | null): Promise<{ shown: boolean; cards: string[]; pictures: number }> {
+async function panel({ newContext, baseUrl, evidence }: DemoBrowserSession, server: boolean, picture: string, shot: string | null): Promise<{ shown: boolean; cards: string[]; pictures: number; live: boolean }> {
   const context = await newContext({ viewport: { width: 1440, height: 900 }, locale: "ko-KR", colorScheme: "light" });
   await context.addInitScript(({ on, jpeg }) => {
     localStorage.setItem("ovis:settings", JSON.stringify({ language: "ko", theme: "light" }));
@@ -50,8 +64,16 @@ async function panel({ newContext, baseUrl, evidence }: DemoBrowserSession, serv
   const cards = shown ? await aside.locator(".browser-side-card").evaluateAll((all) => all.map((card) => card.getAttribute("aria-label") ?? "")) : [];
   const pictures = shown ? await aside.locator(".browser-side-card img").count() : 0;
   if (shot !== null && evidence !== null) await page.screenshot({ path: join(evidence, shot) });
+  let live = false;
+  if (server) {
+    // a card opens its tab large, as it changes
+    await aside.locator(".browser-side-card-open").first().click();
+    await page.locator(".browser-panel .browser-panel-live").waitFor();
+    live = true;
+    if (shot !== null && evidence !== null) await page.screenshot({ path: join(evidence, shot.replace(".png", "-live.png")) });
+  }
   await context.close();
-  return { shown, cards, pictures };
+  return { shown, cards, pictures, live };
 }
 
 await withDemoBrowser({ tempPrefix: "ovis-server-browser-cards-demo-", prefix: "/", afterTransport: `\n<script>(${serverBrowserFeature.toString()})();(${serverBrowserTabs.toString()})()</script>` }, async (session) => {
@@ -69,5 +91,6 @@ await withDemoBrowser({ tempPrefix: "ovis-server-browser-cards-demo-", prefix: "
   assert.ok(withCards.shown, "a PC whose server runs a browser shows its panel");
   assert.deepEqual(withCards.cards, ["Ovis test shop", "https://github.com/devswha/ovis/pulls"], "each agent tab is a card, a tab without a title named by its address");
   assert.equal(withCards.pictures, 2, "each card has the picture the PC took of it");
+  assert.ok(withCards.live, "a card opens its tab large, drawn from the PC's live pictures");
 });
 console.log("server browser cards demo regression passed");

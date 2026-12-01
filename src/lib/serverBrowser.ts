@@ -2,11 +2,13 @@
  * The browser a PC's server runs for its agents (server/browser-host/host.ts) as the right panel shows it: the agents'
  * tabs of the selected PC, read again every few seconds while the page is in sight, and a still picture of each.
  */
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { machinePath } from "../../shared/machines.ts";
 import { apiFetch } from "./api-request-id.ts";
 import { useHostsBrowser } from "./desktopBrowser.ts";
 import type { MachineSessionRegistry } from "./machineSession.ts";
+import { getTransport } from "./transport.ts";
+import type { WebSocketLike } from "./transport.ts";
 
 /** how often the tabs and each card's picture are read again while they show */
 export const SERVER_BROWSER_POLL_MS = 4000;
@@ -59,6 +61,19 @@ export function useServerBrowserTabs(candidate: string | null, sessions?: Machin
   return tabs;
 }
 
+/**
+ * The right panel's view of the selected PC's own browser: its tabs (`useServerBrowserTabs`, while `machineId` is
+ * given), and the one of them shown large, while that PC still lists it.
+ */
+export function useServerBrowserPanel(machineId: string | null) {
+  const tabs = useServerBrowserTabs(machineId);
+  const [shown, setShown] = useState<{ machineId: string; id: string } | null>(null);
+  const live = machineId !== null && shown?.machineId === machineId ? tabs?.find((tab) => tab.id === shown.id) ?? null : null;
+  const open = useCallback((id: string) => { if (machineId !== null) setShown({ machineId, id }); }, [machineId]);
+  const close = useCallback(() => setShown(null), []);
+  return { tabs, live, open, close };
+}
+
 /** a still picture of one of those tabs as a data URL, kept nowhere; null when the server has none */
 export async function serverBrowserPicture(machineId: string, id: string): Promise<string | null> {
   try {
@@ -71,4 +86,78 @@ export async function serverBrowserPicture(machineId: string, id: string): Promi
   } catch {
     return null;
   }
+}
+
+export type LiveEnd = "closed" | "time" | "busy" | "none" | "lost";
+
+export interface LiveView {
+  /** the newest picture of the tab (an object URL), null before the first */
+  picture: string | null;
+  paused: "slow" | "idle" | null;
+  ended: LiveEnd | null;
+}
+
+/**
+ * The tab as it changes (server/browser-host/live.ts), while the page is in sight: its socket closes when the page is
+ * hidden, so no picture is drawn for nobody, and opens again when it shows. `drawn` says the shown picture was drawn
+ * (an ack, where the PC asked for them); `resume` goes on after a pause for a viewer that said nothing for a while.
+ */
+export function useServerBrowserLive(machineId: string, tab: string): LiveView & { drawn: () => void; resume: () => void } {
+  const [view, setView] = useState<LiveView>({ picture: null, paused: null, ended: null });
+  const [shown, setShown] = useState(() => document.visibilityState !== "hidden");
+  const socket = useRef<WebSocketLike | null>(null);
+  const acks = useRef(false);
+  useEffect(() => {
+    const seen = () => setShown(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", seen);
+    return () => document.removeEventListener("visibilitychange", seen);
+  }, []);
+  useEffect(() => {
+    if (!shown) return;
+    setView({ picture: null, paused: null, ended: null });
+    const url = `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}${machinePath(machineId, "browser/live")}?tab=${encodeURIComponent(tab)}`;
+    const opened = getTransport().openSocket(url);
+    opened.binaryType = "arraybuffer";
+    socket.current = opened;
+    let picture: string | null = null;
+    let ended = false;
+    opened.onmessage = (event) => {
+      if (typeof event.data !== "string") {
+        const next = URL.createObjectURL(new Blob([event.data as ArrayBuffer], { type: "image/jpeg" }));
+        if (picture !== null) URL.revokeObjectURL(picture);
+        picture = next;
+        setView((before) => ({ ...before, picture: next, paused: null }));
+        return;
+      }
+      let told: { type?: unknown; ack?: unknown; reason?: unknown };
+      try {
+        told = JSON.parse(event.data) as typeof told;
+      } catch {
+        return;
+      }
+      if (told.type === "hello") acks.current = told.ack === true;
+      if (told.type === "paused" && (told.reason === "slow" || told.reason === "idle")) setView((before) => ({ ...before, paused: told.reason as "slow" | "idle" }));
+      if (told.type === "ended") {
+        ended = true;
+        const reason = told.reason;
+        setView((before) => ({ ...before, ended: reason === "closed" || reason === "time" || reason === "busy" || reason === "none" ? reason : "lost" }));
+      }
+    };
+    opened.onclose = () => { if (!ended) setView((before) => ({ ...before, ended: "lost" })); };
+    return () => {
+      ended = true;
+      socket.current = null;
+      opened.close();
+      if (picture !== null) URL.revokeObjectURL(picture);
+    };
+  }, [machineId, tab, shown]);
+  const say = useCallback((type: "ack" | "resume") => {
+    if (socket.current?.readyState === WebSocket.OPEN) socket.current.send(JSON.stringify({ type }));
+  }, []);
+  const drawn = useCallback(() => { if (acks.current) say("ack"); }, [say]);
+  const resume = useCallback(() => {
+    setView((before) => ({ ...before, paused: null }));
+    say("resume");
+  }, [say]);
+  return { ...view, drawn, resume };
 }

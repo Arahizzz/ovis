@@ -41,6 +41,15 @@
   background: var(--surface-canvas);
 }
 
+/* a tab of a PC's own browser as it changes (ServerBrowserLive.tsx): the whole page, scaled to the panel */
+.browser-panel-live {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: top center;
+}
+
 .browser-panel-still {
   position: absolute;
   inset: 0;

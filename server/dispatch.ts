@@ -105,6 +105,8 @@ import type { VoiceService } from "./voice.ts";
 import type { MemoryStore } from "./memory/store.ts";
 import type { ServerBrowser } from "./browser-host/host.ts";
 import { handleServerBrowserRequest } from "./browser-host/routes.ts";
+import { DIRECT, LIVE_PATH, RELAY } from "./browser-host/live.ts";
+import { LiveProxy } from "./browser-host/live-proxy.ts";
 
 type PortalStartup = { ok: true } | { ok: false; error: unknown };
 
@@ -261,7 +263,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // the same server runs the move to herdr-core here for the person on its side (docs/runtime-move.md,
   // "On another PC"); each move route still asks for the app's own header and no query (updateRequestAllowed)
   const bridgeMovePath = RUNTIME_MOVE_ROUTE.test(pathname);
-  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || (request.method === "GET" && pathname.startsWith("/api/browser/tabs")) || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
+  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || (request.method === "GET" && (pathname.startsWith("/api/browser/tabs") || pathname === LIVE_PATH)) || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
   const ip = relayPeer === undefined ? ctx.requestIP(request) : null;
   const loopback = ip !== null && isLoopbackAddress(ip.address);
   const forwarded = relayPeer === undefined && cameThroughProxy(request.headers);
@@ -620,10 +622,23 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       return jsonResponse({ error: { code: "forbidden", message: "Only a device of this PC's sees its browser" } }, 403);
     }
     if (!machines) return jsonResponse({ error: { code: "bridge_only", message: "Manage PCs on the connection server" } }, 404);
+    // another PC's tab as it changes: a socket to that PC's own live path, carried as it is (browser-host/live-proxy.ts)
+    const liveOn = /^\/api\/machines\/([^/]+)\/browser\/live$/.exec(pathname)?.[1];
+    if (liveOn !== undefined && liveOn !== "local") {
+      setRequestRoute("/api/browser");
+      const endpoint = machines.endpoint(liveOn);
+      if (!endpoint) return jsonResponse({ error: { code: "machine_unavailable", message: "This PC is disconnected" } }, 404);
+      const target = new URL(endpoint.url.replace("http:", "ws:") + LIVE_PATH);
+      target.search = url.search;
+      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly });
+      data.browserLive = new LiveProxy(target.href, endpoint.token);
+      const upgraded = ctx.upgrade(request, { data });
+      return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
+    }
     if (pathname.startsWith("/api/machines/local/")) {
       if (!sameOrigin(request) || (request.method !== "GET" && request.headers.get("x-herdr-machine") !== "1")) return jsonResponse({ error: { code: "invalid_origin", message: "Use PC controls from this app" } }, 403);
       pathname = pathname.replace("/api/machines/local/", "/api/");
-      if (!/^\/api\/(session|agents|agent-catalog$|agent-catalog\/(?:install|sign-in)$|integrations|pane\/|workspace\/|worktree\/|tab\/|layout\/ratio$|agent\/(?:rename|commands)$|plugins\/actions$|plugin\/action$|sessions\/(?:history|resume)$|browser\/tabs(?:\/[A-Za-z0-9_-]{1,64}\/picture)?$)/.test(pathname)) return badRequest("invalid_route", "Unknown PC endpoint");
+      if (!/^\/api\/(session|agents|agent-catalog$|agent-catalog\/(?:install|sign-in)$|integrations|pane\/|workspace\/|worktree\/|tab\/|layout\/ratio$|agent\/(?:rename|commands)$|plugins\/actions$|plugin\/action$|sessions\/(?:history|resume)$|browser\/tabs(?:\/[A-Za-z0-9_-]{1,64}\/picture)?$|browser\/live$)/.test(pathname)) return badRequest("invalid_route", "Unknown PC endpoint");
       url.pathname = pathname;
     } else {
       // a worktree made with an agent waits on git and then agent.start, up to 150 s on the PC, and a
@@ -795,6 +810,17 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     setRequestRoute("/api/browser");
     // the connection server asks for another PC's cards with that PC's bridge token (machine-api.ts)
     if (!bridgeAuthorized && (access.level !== "full" || access.via === "open" || access.via === "portal")) return jsonResponse({ error: { code: "forbidden", message: "Only a device of this PC's sees its browser" } }, 403);
+    // a tab as it changes, on a socket of its own: through the relay, few small pictures (server/browser-host/live.ts)
+    if (pathname === LIVE_PATH) {
+      const tab = url.searchParams.get("tab") ?? "";
+      const browser = ctx.services.serverBrowser;
+      if (browser === null || !browser.enabled || !/^[A-Za-z0-9_-]{1,64}$/.test(tab)) return jsonResponse({ error: { code: "no_server_browser", message: "This PC runs no browser of its own" } }, 404);
+      const viewer = browser.viewer(tab, ctx.peer.kind === "relay" ? RELAY : DIRECT);
+      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly });
+      data.browserLive = viewer;
+      const upgraded = ctx.upgrade(request, { data });
+      return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
+    }
     return handleServerBrowserRequest(request, pathname, ctx.services.serverBrowser);
   }
   // Settings → Memory: every change is a person's on a screen; the bridge token never reaches it (not a bridge path)

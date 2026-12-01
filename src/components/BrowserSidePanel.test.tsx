@@ -206,3 +206,14 @@ test("shows another PC's server browser tabs under its name, each with a picture
   expect(asked).toEqual(["/api/machines/p620/browser/tabs/T1/picture"]);
   expect(card.querySelector("img")?.getAttribute("src")).toStartWith("data:image/jpeg;base64,");
 });
+
+test("opens another PC's tab large from its card", async () => {
+  jest.useRealTimers();
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(null, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
+  const asked: string[] = [];
+  const tabs = [{ id: "T1", title: "Ovis test shop", address: "http://shop.localhost:47812/", owner: null, agent: "claude" }];
+  await page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server: { machineId: "p620", name: "P620", tabs }, pane: null, agentOf: () => null, onOpen: () => {}, onOpenServer: (id: string) => asked.push(id) }) }));
+  await act(async () => { page.one<HTMLButtonElement>('article[aria-label="Ovis test shop"] .browser-side-card-open').click(); });
+  expect(asked).toEqual(["T1"]);
+  expect(page.container.querySelector('article[aria-label="Ovis test shop"] .browser-side-card-close')).toBeNull();
+});

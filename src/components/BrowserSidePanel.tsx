@@ -53,12 +53,12 @@ interface CardTab {
  * drive, as small cards: the desktop app's own, or those of the browser the selected PC's server runs. Like the Claude
  * and Codex apps' artifact rail, it lists outputs beside the conversation rather than inside it.
  */
-export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen }: { browser: DesktopBrowser | null; server?: ServerBrowserTabs | null; pane: BrowserSidePanelPane | null; agentOf: (paneId: string) => string | null; onOpen: (tab: number) => void }) {
+export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen, onOpenServer }: { browser: DesktopBrowser | null; server?: ServerBrowserTabs | null; pane: BrowserSidePanelPane | null; agentOf: (paneId: string) => string | null; onOpen: (tab: number) => void; onOpenServer?: (tab: string) => void }) {
   const t = useT();
   const locale = useLocale();
   const artifacts = usePaneArtifacts(pane?.agent === "claude" ? pane.id : null, pane?.status, false);
   const cards: CardTab[] = server !== null
-    ? server.tabs.map((tab) => ({ key: tab.id, title: tab.title, address: tab.address, loading: false, held: false, agent: tab.agent, picture: () => serverBrowserPicture(server.machineId, tab.id) }))
+    ? server.tabs.map((tab) => ({ key: tab.id, title: tab.title, address: tab.address, loading: false, held: false, agent: tab.agent, picture: () => serverBrowserPicture(server.machineId, tab.id), ...(onOpenServer ? { open: () => onOpenServer(tab.id) } : {}) }))
     : (browser?.tabs ?? []).filter((tab) => tab.profile === "agent").map((tab) => ({
       key: String(tab.id), title: tab.title, address: tab.address, loading: tab.loading, held: tab.held, agent: tab.owner === null ? null : agentOf(tab.owner),
       picture: () => browserTabThumbnail(tab.id), close: () => closeBrowserTab(tab.id), open: () => onOpen(tab.id),

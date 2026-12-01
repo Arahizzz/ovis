@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
 import { chromeProgram } from "./chrome.ts";
 import { IDLE_MS, MAX_AGENT_TABS, PICTURE_WIDTH, ServerBrowser } from "./host.ts";
+import { DIRECT } from "./live.ts";
 
 /** a JPEG's width, from its frame header */
 function jpegWidth(bytes: Uint8Array): number {
@@ -146,6 +147,45 @@ describe.skipIf(program === null)("a server's own browser behind the agents' end
       expect(performance.now() - asked).toBeLessThan(5000);
       await dialog.dismiss();
       await alerted;
+    } finally {
+      await a.close();
+    }
+  }, 60_000);
+
+  it("draws a watched tab's pictures one taken at a time, for at most four viewers, and tells them when the tab goes", async () => {
+    const a = await connect(tokens.a);
+    try {
+      const page = await a.contexts()[0]!.newPage();
+      await page.goto(`http://a.localhost:${site.port}/live`);
+      // a page that keeps changing, so the browser keeps drawing
+      await page.evaluate(() => { let n = 0; setInterval(() => { document.title = String(n++); document.body.style.background = n % 2 ? "#fff" : "#eee"; }, 50); });
+      const id = (await host.tabs()).find((tab) => tab.address === `http://a.localhost:${site.port}/live`)!.id;
+      const watchers = [0, 1, 2, 3, 4].map(() => {
+        const got: (string | Uint8Array)[] = [];
+        let heard: () => void = () => {};
+        const viewer = host.viewer(id, DIRECT);
+        viewer.open({ send: (message) => { got.push(message); heard(); }, close: () => {}, getBufferedAmount: () => 0 });
+        const until = (told: () => boolean) => told() ? Promise.resolve() : new Promise<void>((done, failed) => {
+          const timer = setTimeout(() => failed(new Error(`not told: ${JSON.stringify(got.map((each) => typeof each === "string" ? each : each.length))}`)), 10_000);
+          heard = () => { if (told()) { clearTimeout(timer); done(); } };
+        });
+        const next = (count: number) => until(() => got.length >= count);
+        return { viewer, got, next, until };
+      });
+      const hello = JSON.stringify({ type: "hello", ack: true });
+      expect(watchers[4]!.got).toEqual([hello, JSON.stringify({ type: "ended", reason: "busy" })]);
+      const [first] = watchers;
+      await first!.next(2);
+      const shot = first!.got[1] as Uint8Array;
+      expect([shot[0], shot[1]]).toEqual([0xff, 0xd8]);
+      // nothing more until it is taken
+      await watchers[1]!.next(2);
+      expect(first!.got).toHaveLength(2);
+      first!.viewer.message(JSON.stringify({ type: "ack" }));
+      await first!.next(3);
+      expect(first!.got[2]).toBeInstanceOf(Uint8Array);
+      await page.close();
+      for (const each of watchers.slice(0, 4)) await each.until(() => each.got.at(-1) === JSON.stringify({ type: "ended", reason: "closed" }));
     } finally {
       await a.close();
     }

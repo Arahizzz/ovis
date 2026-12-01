@@ -16,6 +16,7 @@ import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type
 import { decide, shownAddress, type BrowserPolicy } from "../../shared/browser-policy.ts";
 import { CdpError, ChromePipe, type CdpMessage } from "./chrome.ts";
 import { PolicyProxy, type ProxyRules } from "./proxy.ts";
+import { LiveViewer, MAX_VIEWERS, type LiveLimits, type LiveSource } from "./live.ts";
 
 export const MAX_AGENT_TABS = 8;
 export const MAX_TABS = 24;
@@ -100,6 +101,10 @@ class Running {
   readonly pictures = new Map<string, Promise<string>>();
   /** tabs a picture is being taken of now */
   readonly picturing = new Set<string>();
+  /** the server's own sessions (pictures, live pictures): id -> what hears their events */
+  readonly own = new Map<string, (message: CdpMessage) => void>();
+  /** the tabs someone watches live */
+  readonly casts = new Map<string, TabCast>();
   idleSince: number;
 
   constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, now: number) {
@@ -127,7 +132,8 @@ class Running {
       const client = this.sessions.get(message.sessionId);
       if (message.method === "Target.attachedToTarget" && client && typeof params["sessionId"] === "string") this.sessions.set(params["sessionId"], client);
       if (message.method === "Target.detachedFromTarget" && typeof params["sessionId"] === "string") this.sessions.delete(params["sessionId"]);
-      client?.tell(message);
+      if (client) client.tell(message);
+      else this.own.get(message.sessionId)?.(message);
       return;
     }
     switch (message.method) {
@@ -154,6 +160,7 @@ class Running {
         this.targets.delete(targetId);
         this.pictures.delete(targetId);
         this.owners.delete(targetId);
+        this.casts.get(targetId)?.end();
         if (owner !== undefined) for (const client of this.clients) if (client.grant.grant === owner) client.destroyed(targetId);
         return;
       }
@@ -165,6 +172,91 @@ class Running {
         return;
       }
     }
+  }
+}
+
+/**
+ * One tab watched live (server/browser-host/live.ts): the browser draws its pictures (`Page.startScreencast`) while at
+ * least one viewer watches, at the smallest size and quality any viewer takes, and is told to draw the next
+ * (`Page.screencastFrameAck`) only once a viewer can take one.
+ */
+class TabCast implements LiveSource {
+  private readonly viewers = new Set<LiveViewer>();
+  private session: Promise<string> | null = null;
+  private held: number | null = null;
+  private quality = 0;
+  private width = 0;
+
+  constructor(private running: Running, private targetId: string) {}
+
+  add(viewer: LiveViewer): LiveSource | "busy" {
+    if (this.viewers.size >= MAX_VIEWERS) return "busy";
+    this.viewers.add(viewer);
+    const { quality, maxWidth } = this.limits();
+    if (this.session === null || quality < this.quality || maxWidth < this.width) this.restart(quality, maxWidth);
+    return this;
+  }
+
+  leave(viewer: LiveViewer): void {
+    if (!this.viewers.delete(viewer) || this.viewers.size > 0) return;
+    this.running.casts.delete(this.targetId);
+    void this.stop();
+  }
+
+  ready(): void {
+    if (this.held === null || this.session === null) return;
+    const frame = this.held;
+    this.held = null;
+    void this.session.then((sessionId) => this.running.pipe.send("Page.screencastFrameAck", { sessionId: frame }, sessionId)).catch(() => {});
+  }
+
+  smaller(): void {
+    if (this.quality > 20) this.restart(this.quality - 10, this.width);
+  }
+
+  /** the tab went away: every viewer is told */
+  end(): void {
+    for (const viewer of [...this.viewers]) viewer.end("closed");
+  }
+
+  private limits(): Pick<LiveLimits, "quality" | "maxWidth"> {
+    const all = [...this.viewers].map((viewer) => viewer.limits);
+    return { quality: Math.min(...all.map((each) => each.quality), this.quality || Infinity), maxWidth: Math.min(...all.map((each) => each.maxWidth)) };
+  }
+
+  private restart(quality: number, maxWidth: number): void {
+    this.quality = quality;
+    this.width = maxWidth;
+    this.held = null;
+    this.session ??= this.running.pipe.send("Target.attachToTarget", { targetId: this.targetId, flatten: true }).then((answer) => {
+      const sessionId = answer["sessionId"] as string;
+      this.running.own.set(sessionId, (message) => this.heard(message));
+      return sessionId;
+    });
+    void this.session.then(async (sessionId) => {
+      await this.running.pipe.send("Page.stopScreencast", {}, sessionId).catch(() => {});
+      await this.running.pipe.send("Page.startScreencast", { format: "jpeg", quality, maxWidth, maxHeight: maxWidth, everyNthFrame: 1 }, sessionId);
+    }).catch(() => this.end());
+  }
+
+  private heard(message: CdpMessage): void {
+    if (message.method !== "Page.screencastFrame") return;
+    const params = message.params as { data: string; sessionId: number };
+    const picture = Buffer.from(params.data, "base64");
+    for (const viewer of this.viewers) viewer.offer(picture);
+    this.held = params.sessionId;
+    // a viewer that can take the next one: the browser draws it now; else once one has taken this
+    if ([...this.viewers].some((viewer) => viewer.waiting)) this.ready();
+  }
+
+  private async stop(): Promise<void> {
+    const session = this.session;
+    this.session = null;
+    const sessionId = session === null ? null : await session.catch(() => null);
+    if (sessionId === null) return;
+    this.running.own.delete(sessionId);
+    await this.running.pipe.send("Page.stopScreencast", {}, sessionId).catch(() => {});
+    await this.running.pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {});
   }
 }
 
@@ -297,6 +389,8 @@ class Client implements CdpSession {
 export class ServerBrowser {
   readonly door: CdpDoor;
   private running: Promise<Running> | null = null;
+  /** the browser once it has started, while it runs */
+  private current: Running | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly now: () => number;
 
@@ -337,6 +431,7 @@ export class ServerBrowser {
   close(): void {
     const running = this.running;
     this.running = null;
+    this.ended(this.current);
     void running?.then((each) => {
       each.pipe.close();
       each.proxy.stop();
@@ -390,6 +485,25 @@ export class ServerBrowser {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * A viewer of an agent's tab as it changes (server/browser-host/live.ts), within `limits`: it finds no tab when the
+   * browser does not run, the tab is no agent's or its page is refused, and `busy` past MAX_VIEWERS.
+   */
+  viewer(tab: string, limits: LiveLimits): LiveViewer {
+    return new LiveViewer(tab, limits, (viewer) => {
+      const running = this.current;
+      const info = running?.targets.get(tab);
+      if (!running || !running.owners.has(tab) || info === undefined) return "none";
+      if (info.url !== "about:blank" && !decide(info.url, running.policy()).allowed) return "none";
+      let cast = running.casts.get(tab);
+      if (cast === undefined) {
+        cast = new TabCast(running, tab);
+        running.casts.set(tab, cast);
+      }
+      return cast.add(viewer);
+    });
   }
 
   private async takePicture(running: Running, session: Promise<string>): Promise<Blob | null> {
@@ -447,11 +561,20 @@ export class ServerBrowser {
     const running = new Running(pipe, proxy, policy, this.now());
     void pipe.exited.then(() => {
       proxy.stop();
+      this.ended(running);
       if (this.running !== null) void this.running.then((current) => { if (current === running) this.running = null; }, () => {});
     });
     await pipe.send("Target.setDiscoverTargets", { discover: true });
     await pipe.send("Browser.setDownloadBehavior", { behavior: "deny" });
+    this.current = running;
     return running;
+  }
+
+  /** the browser stopped: whoever watched one of its tabs is told */
+  private ended(running: Running | null): void {
+    if (running === null) return;
+    if (this.current === running) this.current = null;
+    for (const cast of [...running.casts.values()]) cast.end();
   }
 
   /**
