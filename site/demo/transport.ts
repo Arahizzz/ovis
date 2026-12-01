@@ -1046,6 +1046,7 @@ function usageReport(): UsageReport {
 /** No real credential is involved anywhere. */
 const DEVICE_STATE = new URLSearchParams(location.search).get("demo_devices");
 const ACCOUNT_MEMBER = new URLSearchParams(location.search).get("demo_account") === "member";
+let demoApprovalRequired = false;
 const CONNECTION_DROPS = new URLSearchParams(location.search).get("demo_connection") === "drops";
 let connectionLost = false;
 if (new URLSearchParams(location.search).get("demo_connection") === "switch") Object.assign(globalThis, {
@@ -1202,6 +1203,15 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
     return json({ seen: true }, 200, { "cache-control": "no-store" });
   }
   if (path === "/api/account/status" && ACCOUNT_MEMBER) return json({ account: "demo-account", unlinked: [], removals: [], adds: [], blocked: [] }, 200, { "cache-control": "no-store" });
+  if (path === "/api/account/approval") {
+    if (!ACCOUNT_MEMBER || demoAuth.role === "watch") return error("not_found", "Unavailable on this PC", 404);
+    if (method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (typeof body?.required !== "boolean") return error("request_changed", "No device is waiting", 409);
+      demoApprovalRequired = body.required;
+    }
+    return json({ required: demoApprovalRequired, requests: [] }, 200, { "cache-control": "no-store" });
+  }
   if (DEVICE_STATE !== null) {
     if (path === "/api/devices") {
       if (deviceListHeld) await deviceListHeld;

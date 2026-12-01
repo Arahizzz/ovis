@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const DEVICES_KO: Record<string, string> = {
+  "Approve this device on {pc} or an older device.": "{pc} 또는 먼저 등록한 기기에서 연결을 허락하세요.",
   "Online": "온라인",
   "Sign in to this PC's account.": "이 PC의 계정으로 로그인하세요.",
   "This PC is in your account.": "이 PC는 내 계정에 있습니다.",

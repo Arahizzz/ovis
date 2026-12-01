@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { admissionPosition, compareAdmission, compareAdmissionPositions, isRowOrigin, legacyOrigin, type AdmissionPosition, type RowOrigin } from "./account/admission-order.ts";
 import { type AccountBinding, type AccountClear, type ClearReason, PcAccountState } from "./account/pc-binding.ts";
 import { isAccountId } from "../shared/pc-invite.ts";
+import { allowIsFresh, type AccountAllow } from "../shared/account-allow.ts";
+import type { AccountSnapshot } from "../shared/account-snapshot.ts";
 import { unusedUntil } from "./account/row-expiry.ts";
 import type { BlockAsOf, LiftCause, SafetyGot, SafetyLog, SafetyState } from "./account/safety-log.ts";
 import type { RemovalEvidence } from "./account/removal-evidence.ts";
@@ -703,6 +705,7 @@ export class DeviceStore {
   private denyProblem: string | null = null;
   private readonly revokeAllPath: string;
   private readonly stateDirPath: string;
+  private approvalRequired: boolean;
   private readonly revokeAllIntent: RevokeAllIntent | null;
   /** A restored file is not part of this process's view until the next open. */
   private waitingForListedRestore = false;
@@ -716,6 +719,11 @@ export class DeviceStore {
     // a clear from before the add-at-the-PC rule is dated now, before anything this run admits
     this.pc?.addAtPcSince();
     this.stateDirPath = stateDir;
+    try {
+      this.approvalRequired = JSON.parse(readFileSync(join(stateDir, "account-approval.json"), "utf8")) !== false;
+    } catch (error) {
+      this.approvalRequired = !(error instanceof Error && "code" in error && error.code === "ENOENT");
+    }
     this.revokeAllPath = join(stateDir, "revoke-all.json");
     this.evidence = account.removals ?? null;
     this.accountHeld = account.held;
@@ -1800,6 +1808,8 @@ export class DeviceStore {
     // (a promoted hold, as a pairing over a listed row keeps it), and one that expired or is denied stays so
     const holds: { readonly held: string; readonly until: string | null }[] = [];
     if (this.joinedRows?.account?.() === from) for (const row of this.joinedRows.rows()) {
+      // A pending approval is for the old account's admission, not a pairing to carry.
+      if (row.approval && this.approvalRequired) { ids.push(row.id); continue; }
       const held = next.find(device => device.id === row.id || device.relay_public_key === row.key);
       if (held) {
         if (held.relay_public_key === row.key) ids.push(row.id);
@@ -2459,6 +2469,35 @@ export class DeviceStore {
    */
   attachAccountRows(source: AccountRowSource | null): void { this.joinedRows = source; }
 
+  requiresListedApproval(): boolean { return this.approvalRequired; }
+
+  setListedApproval(required: boolean): void {
+    writePrivateState(join(this.stateDirPath, "account-approval.json"), required);
+    this.approvalRequired = required;
+  }
+
+  listedApprovals() {
+    return (this.joinedRows?.rows() ?? []).flatMap(row => row.approval && this.approvalRequired &&
+      !this.accountRowStale(row) && row.hold_until !== null
+      ? [{ request: row.approval, key: row.key, label: row.label, at: row.origin.at }] : []);
+  }
+
+  allowListed(key: string, request: string, by: string | null): boolean {
+    const row = this.joinedRows?.rowsByKey(key)[0];
+    return this.accountPolicyActive() && !this.accountRowsMoving() && !!row && !this.accountRowStale(row) &&
+      this.joinedRows?.allowListed?.(key, request, by) === true;
+  }
+
+  applyListedAllow(record: AccountAllow, snapshot: AccountSnapshot): boolean {
+    if (record.account !== this.account() || record.account !== snapshot.account || record.server_id !== snapshot.server_id ||
+      snapshot.removed.some(row => row.key === record.signer || row.key === record.key) ||
+      !allowIsFresh(record, Date.now())) return false;
+    const signer = snapshot.devices.find(row => row.key === record.signer && row.eligible);
+    const target = snapshot.devices.find(row => row.key === record.key && row.eligible);
+    return !!signer && !!target && signer.no < target.no && this.accountOrder?.late(signer.key) === false && this.admitsFromList(signer.key, record.account) &&
+      this.allowListed(target.key, record.request, signer.key);
+  }
+
   /** An account row as the order, evidence and freeze checks see a row: its key, this PC's account, its admission order. */
   private joinedAsStored(row: AccountRow): StoredDevice {
     return { id: row.id, label: row.label, role: "drive", token_hash: "", relay_public_key: row.key, created_at: row.confirmed_at, last_seen_at: null, account: this.account() ?? undefined, origin: row.origin };
@@ -2820,6 +2859,7 @@ export class DeviceStore {
     const rows = initial.relay_public_key ? this.joinedRows?.rowsByKey(initial.relay_public_key) ?? [] : [];
     // The list ID is derived from the key and unique on this PC; a pairing may choose a different member ID.
     const joined = rows[0];
+    if (joined?.approval && this.approvalRequired && !path.confirm && initial.origin?.from !== "pc") throw new AdmissionRefusedError();
     const at = this.evidence === null ? initial.created_at : this.nextStamp(Date.parse(initial.created_at));
     const admitted = { ...initial, created_at: at, ...(joined && initial.origin ? { origin: { ...initial.origin, at } } : {}) };
     const notice = joined && this.listNotice(joined);

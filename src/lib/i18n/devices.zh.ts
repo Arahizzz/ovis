@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const DEVICES_ZH: Record<string, string> = {
+  "Approve this device on {pc} or an older device.": "请在 {pc} 或较早注册的设备上批准连接。",
   "Online": "在线",
   "Sign in to this PC's account.": "请登录这台 PC 所在的账号。",
   "This PC is in your account.": "这台 PC 已连接到你的账号。",

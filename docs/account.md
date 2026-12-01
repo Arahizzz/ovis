@@ -51,7 +51,9 @@ are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
    tombstone for its key. No account record clears a tombstone; only a pairing or revoke done on
    that PC does. A replayed `add` for a removed key is refused.
 6. **A signer adds only keys it checked itself**, by comparing digits or from a QR code, never a key
-   the account service handed it.
+   the account service handed it. Releasing a PC's hold on a key already on the account's list is
+   not an `add`. An older listed device can press **Allow** without comparing digits. Its signed
+   `allow` releases only that request for that key on that PC; it grants no membership elsewhere.
 7. **The account service can hide records, never forge them.** It stores the PC directory
    (`server_id`, a name, the PC's relay public key and the relay it is reached through; no account
    or device keys), a mailbox of signed records per PC, and admission requests. First-link
@@ -1434,6 +1436,24 @@ is what authenticates the PC.
   ([What this does not protect against](#what-this-does-not-protect-against)).
 
 ### Turning Step 2 off
+
+**Settings → PCs & devices → Require approval for new devices** is a separate, per-PC
+switch, off by default. Off keeps the existing ten-second join hold and first-device
+exception. On, each new listed key waits for explicit approval, including the first key.
+An unpublished notice still has no timer; the outstanding approval has its own random
+request ID and survives a restart. Already admitted devices keep their access. A retry
+uses the same rate-limited mailbox pull as other pending sign-ins.
+
+On this PC, press **Allow** on the request. Alternatively, on an older device of the
+account, check the device, system, location, time and PC, then press **Allow**. The
+requesting app posts its request to `POST /v1/approval-requests`; other devices read
+`GET /v1/approval-requests`. `POST /v1/approval-requests/allow` queues the signed reply
+in that PC's mailbox. Its signature covers the UTF-8 JSON array
+`["ovis-account-allow/1", account, server_id, key, request, signer, issued_at]` (no
+whitespace), ECDSA P-256/SHA-256, raw signature in unpadded base64url. The PC accepts
+it for five minutes and only for the matching pending request, after a whole snapshot
+confirms both keys eligible and the signer strictly older. It never overrides a local
+denial. This switch neither replaces strict mode nor enables Step 2 when it is off.
 
 Phones paired before Step 2 keep their existing connection across upgrades and offline restarts,
 subject to the PC's local denials. The old credential does not confer Step 2 authority before a

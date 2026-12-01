@@ -4,6 +4,8 @@
  * edge; a token is never logged or put in an error's text.
  */
 import { accountLabel, accountOsOf, type AccountAsker, type AccountOs } from "../../../shared/account-asker.ts";
+import { signAllow } from "../../../shared/account-allow.ts";
+import { isAccountKeyEncoding } from "../../../shared/account-records.ts";
 import type { AccountLimits } from "../../../shared/protocol.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
@@ -17,6 +19,11 @@ import type { AccountKey, AccountLock, AccountProvider, AccountSession, AccountS
 import { ACCOUNT_PROVIDERS, accountLock, indexedAccountStore } from "./store.ts";
 
 export type { AccountIdentity, AccountIdentityChange, AccountIdentityList } from "./identityAnswers.ts";
+
+export interface PcApprovalRequest extends AccountAsker {
+  readonly request: string; readonly key: string; readonly server_id: string;
+  readonly label: string; readonly pc: string; readonly at: string;
+}
 
 /**
  * The account service this page signs in with, from `<meta name="ovis-account-service">`: an https
@@ -536,6 +543,7 @@ export class AccountService {
     const body = await this.call("GET", "/v1/pcs", undefined, signal, again);
     const pcs = isRecord(body) && Array.isArray(body.pcs) ? body.pcs : null;
     if (pcs === null) throw new AccountServiceError(502, "invalid_answer", "The account service sent no PC list");
+    if (isRecord(body) && body.approval_waiting === true && typeof window !== "undefined") window.dispatchEvent(new Event("ovis-account-approval-waiting"));
     // a row the service marks unconfirmed is never the account's here, whatever asked for it
     return pcs.map(parsePc).filter((pc): pc is DirectoryPc => pc !== null && pc.unconfirmed !== true);
   }
@@ -769,6 +777,44 @@ export class AccountService {
         : { country: null, city: null };
       return [{ key: entry.key, label, server_id: entry.server_id, at: entry.at, os: accountOsOf(entry.os), ...place }];
     });
+  }
+
+  async askListedApproval(server_id: string, request: string, key: string, os: AccountOs | null): Promise<void> {
+    await this.call("POST", "/v1/approval-requests", { server_id, request, key, os });
+  }
+
+  async listedApprovals(): Promise<PcApprovalRequest[]> {
+    if (!await this.registeredKey(await this.bound())) return [];
+    const body = await this.call("GET", "/v1/approval-requests");
+    if (!isRecord(body) || !Array.isArray(body.requests)) return [];
+    return body.requests.slice(0, 100).flatMap(r => {
+      if (!isRecord(r) || typeof r.request !== "string" || !/^[a-f0-9]{32}$/.test(r.request) ||
+        typeof r.server_id !== "string" || !/^[a-f0-9]{32}$/.test(r.server_id) ||
+        !isAccountKeyEncoding(r.key) || !isIsoTime(r.at) || typeof r.pc !== "string") return [];
+      return [{ request: r.request, server_id: r.server_id, key: r.key, at: r.at,
+        pc: accountLabel(r.pc) || r.server_id.slice(0, 8), label: typeof r.label === "string" ? accountLabel(r.label) : "",
+        os: accountOsOf(r.os), city: typeof r.city === "string" ? accountLabel(r.city) : null,
+        country: typeof r.country === "string" && /^[A-Z]{2}$/.test(r.country) ? r.country : null }];
+    });
+  }
+
+  async allowRequest(shown: PcApprovalRequest): Promise<void> {
+    const session = await this.bound();
+    const key = await this.registeredKey(session);
+    if (!key) throw new SignedOutError();
+    const current = (await this.listedApprovals()).find(r => r.request === shown.request && r.server_id === shown.server_id);
+    if (!current || JSON.stringify(current) !== JSON.stringify(shown)) throw new AccountServiceError(409, "request_changed", "The request has changed");
+    const devices = await this.call("GET", "/v1/devices");
+    const rows: unknown[] = isRecord(devices) && Array.isArray(devices.devices) ? devices.devices : [];
+    const order = (spki: string) => {
+      const row = rows.find(r => isRecord(r) && r.key === spki && r.eligible === true && r.removed === false);
+      return isRecord(row) && typeof row.no === "number" && Number.isSafeInteger(row.no) && row.no > 0 ? row.no : null;
+    };
+    const signer = order(key.public_spki), target = order(shown.key);
+    if (signer === null || target === null || signer >= target) throw new AccountServiceError(403, "older_device", "An older listed device must approve");
+    const record = await signAllow({ kind: "allow", account: session.account, server_id: shown.server_id, key: shown.key,
+      request: shown.request, signer: key.public_spki, issued_at: new Date(this.now()).toISOString() }, key.private_key);
+    await this.call("POST", "/v1/approval-requests/allow", record);
   }
 
   /** The account service's VAPID key (GET /v1/push/key), which a phone registers at the push relay for: no sign-in is sent. */

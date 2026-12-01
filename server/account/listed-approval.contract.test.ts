@@ -1,0 +1,66 @@
+import { expect, spyOn, test } from "bun:test";
+import { signAllow } from "../../shared/account-allow.ts";
+import { accountDeviceId } from "../../shared/account-records.ts";
+import { ACCOUNT_APPROVAL, ACCOUNT_OPENS_ALL_FEATURE, FrameType } from "../../shared/relay-mux.ts";
+import { relayConnection } from "../relay/test-helpers.ts";
+import { ACCOUNT, pressInto } from "./listed-pc.test-helpers.ts";
+import { pairingPc, phone } from "./pairing.test-helpers.ts";
+
+test.each(["older", "newer", "unlisted", "expired", "another PC", "another key", "previous request", "bad signature", "own window"])(
+  "a listed hold is released only by its own PC or a fresh scoped older-device signature: %s", async source => {
+    let mail: unknown = null;
+    const p = await pairingPc({ server: { accountOpensAll: true }, accountFetch: async (req, service) => {
+      const mailbox = new URL(req.url).pathname === "/v1/pc/mailbox";
+      const body = mailbox ? await req.clone().json() : null;
+      const res = await service.fetch(req);
+      if (!mailbox || mail === null || !res.ok) return res;
+      if (body.ack !== null) { mail = null; return res; }
+      return Response.json({ ...await res.json(), records: [{ seq: 1, record: mail }] });
+    } });
+    try {
+      const { services } = p.app.context;
+      await pressInto(p.account, services);
+      const server_id = services.relay.currentIdentity()?.server_id;
+      if (!server_id) throw new Error("missing PC ID");
+      const admin = (body: unknown, headers = {}) => p.local("/api/account/approval", { method: "POST", headers: { "x-herdr-machine": "1", ...headers }, body });
+      expect((await p.local("/api/account/approval")).body).toMatchObject({ required: false });
+      expect((await admin({ required: true })).body).toMatchObject({ required: true });
+      const older = await phone(), target = await phone(), newer = await phone(), unlisted = await phone();
+      for (const [key, label] of [[older.spki,"Older"], [target.spki,"Target"], [newer.spki,"Newer"]] as const) p.account.registerDevice(ACCOUNT, key, label);
+      expect(await services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
+      const request = p.devices.listedApprovals().find(r => r.key === target.spki)?.request;
+      if (!request) throw new Error("missing target approval");
+      const id = accountDeviceId(server_id, target.spki);
+      expect(p.devices.sessionRow(id)).toBeNull();
+      if (source === "own window") {
+        expect((await admin({ request, key: target.spki }, { "x-forwarded-for": "10.0.0.9" })).status).toBe(401);
+        expect(p.devices.sessionRow(id)).toBeNull();
+        expect((await admin({ request, key: target.spki })).status).toBe(200);
+      } else {
+        const features = [ACCOUNT_OPENS_ALL_FEATURE, ACCOUNT_APPROVAL];
+        const credentials = { id, publicKey: target.spki, keys: target.keys };
+        if (source === "older") {
+          const attempt = await relayConnection(p, { serverId: server_id });
+          const errorFrame = Promise.withResolvers<unknown>();
+          attempt.onFrame = frame => { if (frame.type === FrameType.SESSION_ERROR) errorFrame.resolve(frame.payload); };
+          await Promise.all([expect(attempt.auth(credentials, features)).rejects.toThrow(), attempt.serverError]);
+          expect(await errorFrame.promise).toMatchObject({ code: "held", hold: { reason: "approval", request } });
+        }
+        const signer = source === "newer" ? newer : source === "unlisted" ? unlisted : older;
+        const record = await signAllow({ kind: "allow", account: ACCOUNT, signer: signer.spki, key: source === "another key" ? newer.spki : target.spki,
+          request: source === "previous request" ? "f".repeat(32) : request, server_id: source === "another PC" ? "a".repeat(32) : server_id,
+          issued_at: new Date(Date.now() - (source === "expired" ? 300_001 : 0)).toISOString() }, signer.keys.privateKey);
+        mail = source === "bad signature" ? { ...record, signer: unlisted.spki } : record;
+        if (source === "older") {
+          const clock = spyOn(Date, "now").mockReturnValue(Date.now()+60_001);
+          try {
+            const retry = await relayConnection(p, { serverId: server_id });
+            expect(await retry.auth(credentials, features)).toMatchObject({ device_id: id });
+            retry.stop();
+          } finally { clock.mockRestore(); }
+        } else await services.accountMailbox.pullForRefusedSignIn();
+      }
+      if (source === "older" || source === "own window") expect(p.devices.sessionRow(id)).toMatchObject({ key: target.spki, role: "drive" });
+      else expect(p.devices.sessionRow(id)).toBeNull();
+    } finally { await p.close(); }
+  });

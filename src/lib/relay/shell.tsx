@@ -748,6 +748,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
       console.warn("Ovis: this session was not written to the device's record of its PCs", error instanceof Error ? error.name : error);
     }
   };
+  let lastApproval: { request: string; asked: number } | undefined;
   const failed = async (error: unknown, attempt: Attempt): Promise<void> => {
     if (last !== attempt) return;
     comparison = null;
@@ -778,6 +779,11 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
         case "wait": {
           show({ kind: "connecting", name: attempt.offer.name ?? null, hold: step.hold });
           if (step.hold.reason === "frozen") return;
+          if (step.hold.reason === "approval" && attempt.accountOpen && (lastApproval?.request !== step.hold.request || Date.now() - lastApproval.asked >= 60_000)) {
+            lastApproval = { request: step.hold.request, asked: Date.now() };
+            void account.askListedApproval(attempt.offer.server_id, step.hold.request, attempt.accountOpen)
+              .catch((reason: unknown) => console.warn("Ovis: could not notify the other devices", reason instanceof Error ? reason.name : reason));
+          }
           const remainingMs = holdWaitMs(step.hold, Date.now()) ?? 0;
           const retryMs = attempt.holdRetryMs ?? HOLD_RETRY_MIN_MS;
           // The refusal closes the channel, so retry to learn if It's me ended the hold early (OD3).
