@@ -8,7 +8,7 @@ import { ACCOUNT_SIGN_OUT_EVENT, indexedAccountService, sameSignIn, SignedOutErr
 import { blockSignin, canBlockSignin, type ConnectedFleet } from "../lib/account/signinBlock.ts";
 import { SIGN_IN_KEY_REGISTERED_EVENT } from "../lib/account/signInKey.ts";
 import { ACCOUNT_SESSION_EVENT, indexedAccountStore, type AccountSession, type SignInKey } from "../lib/account/store.ts";
-import { refusalShown } from "../lib/account/unsentBlocks.ts";
+import { postKept, refusalShown, unsentBlocks } from "../lib/account/unsentBlocks.ts";
 import { useLocale, useT } from "../lib/i18n.ts";
 import { PROVIDER_NAMES } from "./AccountPcs.tsx";
 
@@ -17,6 +17,7 @@ import "./UpdateControls.css";
 
 export interface DeviceSigninFeed { session: AccountSession; own: SignInKey | undefined; rows: readonly DeviceSignin[] }
 const closedKey = (session: AccountSession, no: number) => `ovis:device-signin:${JSON.stringify([session.service, session.account, no])}`;
+export const signinNoticeClosed = (session: AccountSession, no: number) => pcNoticeClosed(closedKey(session, no));
 
 export function useDeviceSignins() {
   const [feed, setFeed] = useState<DeviceSigninFeed | null | undefined>(null);
@@ -25,20 +26,22 @@ export function useDeviceSignins() {
     let active = false;
     const read = async () => {
       const mine = ++version;
+      let session: AccountSession | undefined;
       try {
-        const session = await indexedAccountStore.get("session");
+        session = await indexedAccountStore.get("session");
         if (mine !== version) return;
         active = session !== undefined;
         if (!session) { setFeed(undefined); return; }
+        const here = session;
         setFeed(prior => {
-          if (!prior || prior.session.service !== session.service || prior.session.account !== session.account) return null;
-          return sameSignIn(prior.session, session) ? prior : { ...prior, session, own: undefined };
+          if (!prior || prior.session.service !== here.service || prior.session.account !== here.account) return null;
+          return sameSignIn(prior.session, here) ? prior : { ...prior, session: here, own: undefined };
         });
         const [rows, own] = await Promise.all([indexedAccountService.forSignIn(session).deviceSignins(AbortSignal.timeout(5000)), indexedAccountStore.get("signin_key")]);
-        if (mine === version) setFeed(rows == null ? rows : { session, rows, own });
+        if (mine === version && rows !== null) setFeed(rows === undefined ? undefined : { session, rows, own });
       } catch (error) {
         if (mine !== version) return;
-        setFeed(null);
+        if (!session || error instanceof SignedOutError) setFeed(null);
         if (!(error instanceof SignedOutError)) console.warn("Ovis: could not read device sign-ins", error instanceof Error ? error.name : error);
       }
     };
@@ -61,7 +64,8 @@ export function useDeviceSignins() {
   return feed;
 }
 
-function SigninCard({ row, feed, close, fleet }: { row: DeviceSignin; feed: DeviceSigninFeed; close: () => void; fleet?: ConnectedFleet | undefined }) {
+type ConfirmSignin = (session: AccountSession, key: string) => Promise<void>;
+function SigninCard({ row, feed, close, fleet, onConfirm }: { row: DeviceSignin; feed: DeviceSigninFeed; close: () => void; fleet?: ConnectedFleet; onConfirm?: ConfirmSignin }) {
   const t = useT();
   const locale = useLocale();
   const [state, setState] = useState<"idle" | "sending" | "failed">("idle");
@@ -89,14 +93,17 @@ function SigninCard({ row, feed, close, fleet }: { row: DeviceSignin; feed: Devi
     </span>
     <div className="device-paired-actions">
       {refusal !== null ? <button type="button" className="btn" onClick={() => void refusalShown(indexedAccountStore, feed.session.account, [refusal]).then(close)}>{t("OK")}</button> : <>
-        <button type="button" className="btn" disabled={state === "sending"} onClick={close}>{t("That was me")}</button>
+        <button type="button" className="btn" disabled={state === "sending"} onClick={() => {
+          close();
+          void onConfirm?.(feed.session, row.key).catch((error: unknown) => console.warn("Ovis: could not confirm the PC admission", error instanceof Error ? error.name : error));
+        }}>{t("That was me")}</button>
         {canBlockSignin(row, feed.own, feed.session) && <button type="button" className="btn" disabled={state === "sending"} onClick={() => void block()}>{state === "failed" ? t("Try again") : t("Not me")}</button>}
       </>}
     </div>
   </div>;
 }
 
-export function DeviceSigninNotice({ feed, fleet }: { feed: DeviceSigninFeed | null | undefined; fleet?: ConnectedFleet }) {
+export function DeviceSigninNotice({ feed, fleet, onConfirm }: { feed: DeviceSigninFeed | null | undefined; fleet?: ConnectedFleet; onConfirm?: ConfirmSignin }) {
   const [, redraw] = useReducer(n => n + 1, 0);
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => {
@@ -109,12 +116,31 @@ export function DeviceSigninNotice({ feed, fleet }: { feed: DeviceSigninFeed | n
     !closed.has(closedKey(feed.session, item.no)) && !pcNoticeClosed(closedKey(feed.session, item.no)));
   if (!row) return null;
   const key = closedKey(feed.session, row.no);
-  return <SigninCard key={`${key}:${feed.session.sign_in_id}`} row={row} feed={feed} fleet={fleet} close={() => {
+  return <SigninCard key={`${key}:${feed.session.sign_in_id}`} row={row} feed={feed} fleet={fleet} onConfirm={onConfirm} close={() => {
     closePcNotice(key);
     setClosed(prior => new Set([...prior, key]));
   }} />;
 }
 
 export function ShellDeviceSigninNotice() {
+  useEffect(() => {
+    let live = true;
+    const resend = async () => {
+      const session = await indexedAccountService.session();
+      if (!live || !session) return;
+      const service = indexedAccountService.forSignIn(session);
+      for (const entry of await unsentBlocks(indexedAccountStore, session)) {
+        if (!live) return;
+        if (entry.refused) continue;
+        try { await postKept(indexedAccountStore, session, entry.records, record => service.postSafetyRecord(record)); }
+        catch (error) {
+          if (error instanceof SignedOutError) return;
+          console.warn("Ovis: the account did not confirm the saved block", error instanceof Error ? error.name : error);
+        }
+      }
+    };
+    void resend().catch((error: unknown) => console.warn("Ovis: could not resend the account block", error instanceof Error ? error.name : error));
+    return () => { live = false; };
+  }, []);
   return <DeviceSigninNotice feed={useDeviceSignins()} />;
 }

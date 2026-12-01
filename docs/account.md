@@ -1797,7 +1797,9 @@ with nothing about which device or PC.
 
 **A new device signed in** appears on the account's other devices, even before the new device
 opens a PC. The card shows its name and OS, approximate network location, registration time and
-sign-in method. **That was me** closes it on this device only; it approves nothing on any PC.
+sign-in method. **That was me** closes the card here and sends **It's me** to each connected PC
+with an open list admission for this account and key. Each PC decides its own notice; a PC that
+did not accept the answer still offers its own controls. A seen notice alone is not a decision.
 Only a device with an older registered key offers **Not me**: its signed block removes the key,
 ends that sign-in and goes to connected PCs. An offline PC learns it on its next account read.
 A service from before these notices keeps the existing per-PC prompts.

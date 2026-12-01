@@ -17,7 +17,7 @@ import { itsMeAnswer } from "../lib/relay/joinHold.ts";
 import { useDeviceNotices, type NoticeSocket } from "../lib/useDeviceNotices.ts";
 import { BlockOutcomes, NotMeButton } from "./BlockOutcomes.tsx";
 import { DeviceNotices } from "./DevicePairedNotice.tsx";
-import type { DeviceSigninFeed } from "./DeviceSigninNotice.tsx";
+import { signinNoticeClosed, type DeviceSigninFeed } from "./DeviceSigninNotice.tsx";
 import { ItsMeButton } from "./JoinWait.tsx";
 
 const ANSWER_TIMEOUT_MS = 5000;
@@ -280,20 +280,21 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
   }, []);
   const feed = useDeviceNotices(sockets, selectedMachineId, onClose);
   const shown = feed.byPc.get(selectedMachineId);
-  const keys = new Set(deviceSignins?.rows.map(row => row.key));
-  const covered = (notice: DeviceNotice) => notice.kind === "admit" && notice.how === "list" &&
-    notice.account === deviceSignins?.session.account && notice.key !== null && keys.has(notice.key);
-  // Both hidden and visible rows use the same cumulative cursor. Neither may skip an uncovered list admission.
-  let firstUncovered = deviceSignins === null ? 0 : Infinity;
-  for (const notice of shown?.notices ?? []) {
-    if (deviceSignins && notice.kind === "admit" && notice.how === "list" && !covered(notice)) firstUncovered = Math.min(firstUncovered, notice.seq);
-  }
-  const quietThrough = shown?.notices.reduce((seq, notice) => notice.seq < firstUncovered && covered(notice) ? Math.max(seq, notice.seq) : seq, 0) ?? 0;
+  const registrations = new Map(deviceSignins?.rows.map(row => [row.key, row]));
+  const registration = (notice: DeviceNotice) => notice.kind === "admit" && notice.how === "list" &&
+    notice.account === deviceSignins?.session.account && notice.key !== null ? registrations.get(notice.key) : undefined;
+  const covered = (notice: DeviceNotice) => {
+    const row = registration(notice);
+    // If the account card was closed elsewhere or the PC did not accept its answer, leave the PC's action available.
+    return !!(row && deviceSignins && (row.revoked || !notice.open || !signinNoticeClosed(deviceSignins.session, row.no)));
+  };
+  // A seen cursor never decides an open admission: the PC replays it even past the cursor.
+  const quietThrough = shown?.notices.reduce((seq, notice) => {
+    const row = registration(notice);
+    return row && (!notice.open || row.revoked) ? Math.max(seq, notice.seq) : seq;
+  }, 0) ?? 0;
   const { acknowledgeShown } = feed;
-  const acknowledge = useCallback((seq: number) => {
-    if (seq < firstUncovered) acknowledgeShown(seq);
-  }, [acknowledgeShown, firstUncovered]);
-  useEffect(() => { if (quietThrough) acknowledge(quietThrough); }, [acknowledge, quietThrough]);
+  useEffect(() => { if (quietThrough) acknowledgeShown(quietThrough); }, [acknowledgeShown, quietThrough]);
   // A block can close its notice or the socket before the account replies. Keep the result at App scope.
   const [results, setResults] = useState<ReadonlyMap<string, BlockResult>>(new Map());
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
@@ -423,7 +424,18 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
 
   const pc = machines.find((machine) => machine.id === selectedMachineId);
   const socket = sockets.find(({ id }) => id === selectedMachineId)?.socket;
-  if (pc === undefined) return null;
+  const confirmSignin = async (session: AccountSession, key: string) => {
+    const current = await indexedAccountStore.get("session");
+    if (!current || !sameAnswerSignIn(session, current) || !registrations.has(key)) return;
+    for (const { id, socket } of sockets) {
+      if (!socket.accountOpensAll()) continue;
+      for (const notice of feed.byPc.get(id)?.notices ?? []) {
+        if (notice.account === session.account && notice.key === key && notice.open && registration(notice)) socket.sendNotice(itsMeAnswer(notice));
+      }
+    }
+    answersChanged();
+  };
+  if (pc === undefined) return { notices: null, confirmSignin };
   const notices = new Map(shown?.notices.map((notice) => [notice.id, notice]));
   const detachedRetries: [string, BlockResult][] = [];
   for (const [id, result] of results) {
@@ -454,12 +466,12 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
       },
     })} />;
   };
-  if (notices.size === 0 && feed.cut === 0 && detachedRetries.length === 0 && (unsent.size === 0 || !capable)) return null;
-  return <>
+  if (notices.size === 0 && feed.cut === 0 && detachedRetries.length === 0 && (unsent.size === 0 || !capable)) return { notices: null, confirmSignin };
+  return { confirmSignin, notices: <>
     <DeviceNotices key={pc.id} pc={pc.name} notices={[...notices.values()]} cut={feed.cut}
       onDismiss={(notice) => feed.dismiss(pc.id, notice)}
       onHide={(notice) => setHidden((current) => new Set([...current, noticeKey(pc.id, notice.id)]))}
-      onShown={acknowledge}
+      onShown={acknowledgeShown}
       actions={(notice) => {
         const id = noticeKey(pc.id, notice.id);
         const result = results.get(id);
@@ -473,5 +485,5 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
     />
     {detachedRetries.map(([id, result]) => <div key={id} role="status">{renderOutcomes(id, result, true)}</div>)}
     {capable && [...unsent].map(([id, retry]) => <div key={id} role="status"><BlockOutcomes outcomes={[]} names={new Map()} {...(retry === null ? { accountFailed: true, onRefusalShown: seen(signIn?.split("\n")[0], id.split(","), () => setUnsent((now) => { const next = new Map(now); next.delete(id); return next; })) } : { accountRetry: retry })} /></div>)}
-  </>;
+  </> };
 }

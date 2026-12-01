@@ -1221,8 +1221,8 @@ export function App() {
         {/* always there: it keeps what an approval left to say after its request is gone from this PC */}
         <AccountApprovals pairings={remotePairings} />
         {pairedNotices.length > 0 && <DevicePairedNotice events={pairedNotices} onDismiss={dismissPairedNotice} onOpen={(event) => { dismissPairedNotice(event); setSettingsLinkPage("environments"); setSettingsOpen(true); }} />}
-        {deviceNotices}
-        <DeviceSigninNotice feed={deviceSignins} fleet={{ machines, machineSessions }} />
+        {deviceNotices.notices}
+        <DeviceSigninNotice feed={deviceSignins} fleet={{ machines, machineSessions }} onConfirm={deviceNotices.confirmSignin} />
         {health !== null && <JoinedNotice />}
         {/* the hosted app's sign-in again comes back to this page, which goes on with the add */}
         {health !== null && <UnconfirmedPcNotices enabled={machineSessions.peek("local")?.socket?.accountOpensAll() === true}

@@ -143,7 +143,7 @@ it.each([
     socket: id === LOCAL_MACHINE ? socket : new HerdrSocket(`ws://localhost/ws?pc=${id}`),
   }));
   function Probe() {
-    return useAccountDeviceNotices({ machines, machineSessions, selectedMachineId: LOCAL_MACHINE, pageServerId: serverId });
+    return useAccountDeviceNotices({ machines, machineSessions, selectedMachineId: LOCAL_MACHINE, pageServerId: serverId }).notices;
   }
   try {
     machineSessions.get(LOCAL_MACHINE);
@@ -277,7 +277,7 @@ async function setupItsMe({
   desk.open();
   if (!localOnly) lab.open();
   function Notices({ selected }: { selected: string }) {
-    return useAccountDeviceNotices({ machines, machineSessions: registry, selectedMachineId: selected, pageServerId: undefined });
+    return useAccountDeviceNotices({ machines, machineSessions: registry, selectedMachineId: selected, pageServerId: undefined }).notices;
   }
   await view.render(<SettingsProvider><Notices selected="local" /></SettingsProvider>);
   const select = (selected: string) => view.render(<SettingsProvider><Notices selected={selected} /></SettingsProvider>);
@@ -611,7 +611,7 @@ async function notMePage(options: {
     // drawn: false is the App behind its access gate, which runs the hook but draws none of it
     function Probe() {
       const drawn = useAccountDeviceNotices({ machines, machineSessions: sessions, selectedMachineId: LOCAL_MACHINE, pageServerId: "a".repeat(32) });
-      return options.drawn === false ? null : drawn;
+      return options.drawn === false ? null : drawn.notices;
     }
     sessions.get(LOCAL_MACHINE);
     await page.render(<SettingsProvider><Probe /></SettingsProvider>);

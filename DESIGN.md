@@ -46,8 +46,9 @@ Messages say only what the person needs now, not everything the app knows:
 - One situation, one message, one place.
 - A registered device signing in is one account event, not one question per PC. Use the existing
   device notice row: the sign-in first, its name, system, place, time and method below. **That was
-  me** closes it here; **Not me** is available only to an older device. Keep both controls in
-  place while sending. Unlike an agent permission prompt, this card approves no command or access.
+  me** closes it here and confirms matching open admissions on connected PCs; **Not me** is
+  available only to an older device. Keep both controls in place while sending. Each PC decides
+  whether to accept its admission answer; the card does not authorize commands.
 - The resting screen is calm: a destructive control looks neutral until it asks to confirm;
   danger color is for the moment of risk. PC removal is the exception: its red tint and border
   stay visible before and after the first click arms the second, so the destructive consequence is
