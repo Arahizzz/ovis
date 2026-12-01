@@ -85,6 +85,8 @@ export function useDesktopKeyPcs(on: boolean, shown: boolean, load: () => Promis
   const [reads, setReads] = useState(0);
   const deps = useRef<KeyPcsDeps | null>(null);
   const checkedAt = useRef(new Map<string, number>());
+  // each PC's latest check: an earlier one that ends later says nothing over it
+  const latest = useRef(new Map<string, number>());
   const visible = useRef(shown);
   visible.current = shown;
 
@@ -92,13 +94,15 @@ export function useDesktopKeyPcs(on: boolean, shown: boolean, load: () => Promis
     const now = Date.now();
     if (deps.current === null || (!force && now - (checkedAt.current.get(pc.server_id) ?? -Infinity) < RECHECK_MS)) return;
     checkedAt.current.set(pc.server_id, now);
+    const asked = (latest.current.get(pc.server_id) ?? 0) + 1;
+    latest.current.set(pc.server_id, asked);
     setStatus((current) => {
       const before = current.get(pc.server_id);
       const previous = before?.kind === "checking" ? before.previous : before;
       return new Map(current).set(pc.server_id, previous === undefined ? { kind: "checking" } : { kind: "checking", previous });
     });
     void deps.current.check(pc).catch((): PcStatus => ({ kind: "offline", reason: "relay", at: Date.now() }))
-      .then((found) => setStatus((current) => new Map(current).set(pc.server_id, found)));
+      .then((found) => { if (latest.current.get(pc.server_id) === asked) setStatus((current) => new Map(current).set(pc.server_id, found)); });
   };
 
   useEffect(() => {

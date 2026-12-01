@@ -5,7 +5,7 @@ import type { RelayOffer } from "../../../shared/relay-offer.ts";
 import { dropKnownPcs, keepKnownPcs, knownPcs } from "../account/knownPcs.ts";
 import { myPcs } from "../account/myPcs.ts";
 import { trySignInKey } from "../account/signInKey.ts";
-import { desktopAccount, desktopSignIn } from "../account/desktop.ts";
+import { desktopAccount, desktopSignIn, DesktopSignInNotWanted } from "../account/desktop.ts";
 import { AccountService, AccountServiceError, AccountServiceUnreachableError, accountProvidersOf, indexedAccountService, offeredProviders, sameSignIn, shellAccountServiceOf, SignedOutError } from "../account/service.ts";
 import type { DirectoryPc } from "../account/service.ts";
 import { indexedAccountStore } from "../account/store.ts";
@@ -511,10 +511,10 @@ export function createAccountController(mount: RelayShellMount, view: {
         await refresh(true, false, pairing === undefined ? session : undefined);
       }, (error: unknown) => error instanceof SignInNotWanted ? unwanted() : Promise.reject(error));
     // the desktop app's window: the system browser, through the app, as its own page signs in
-    const desktop = (from: NonNullable<typeof bridge>): Promise<void> => desktopSignIn(provider, from, accountStore).then(async (session) => {
+    const desktop = (from: NonNullable<typeof bridge>): Promise<void> => desktopSignIn(provider, from, accountStore, undefined, wanted).then(async (session) => {
       if (pairing === undefined) await registerSignIn(session);
       await refresh(true, false, pairing === undefined ? session : undefined);
-    });
+    }, (error: unknown) => error instanceof DesktopSignInNotWanted ? unwanted() : Promise.reject(error));
     const inPlace = (run: () => Promise<void>): Promise<void> => wanted === undefined ? run() : Promise.resolve(wanted()).then((go) => go ? run() : unwanted());
     // a press starts as before; a start that asks `wanted` waits on it before it starts, and again before the page (or
     // the app's sheet) leaves for the provider (the link entry, shell.tsx)
