@@ -379,6 +379,9 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** the address the window's page is on its way to, until it commits or fails: a close meanwhile leaves a PC's page too */
+let loadingTo: string | null = null;
+
 function createWindow(): void {
   window = new BrowserWindow({
     width: 1280,
@@ -399,13 +402,17 @@ function createWindow(): void {
     event.preventDefault();
     cancelHide?.();
     cancelHide = window ? hideWindow(window, process.platform) : null;
-    // another PC of the account is reached only while the window is open: its page goes, and its relay session with it
-    if (server && window && onPcPage(window.webContents.getURL(), serverOrigin())) void window.loadURL(server.url).catch((error: unknown) => console.error(`Opening ${server?.url} failed: ${message(error)}`));
+    // another PC of the account is reached only while the window is open: its page goes, and its relay session with it,
+    // also one still loading (a PC chosen just before the close), whose load the app's own page replaces
+    const pcPage = (url: string | null): boolean => url !== null && onPcPage(url, serverOrigin());
+    if (server && window && (pcPage(window.webContents.getURL()) || pcPage(loadingTo))) void window.loadURL(server.url).catch((error: unknown) => console.error(`Opening ${server?.url} failed: ${message(error)}`));
   });
   window.on("closed", () => { window = null; cancelHide = null; });
   guard(window.webContents);
   window.webContents.on("did-finish-load", () => tellLink(true));
-  window.webContents.on("did-start-navigation", (details) => { if (details.isMainFrame && !details.isSameDocument) { browser?.hide(); tabsShowable = false; } });
+  window.webContents.on("did-start-navigation", (details) => { if (details.isMainFrame && !details.isSameDocument) { loadingTo = details.url; browser?.hide(); tabsShowable = false; } });
+  window.webContents.on("did-navigate", () => { loadingTo = null; });
+  window.webContents.on("did-fail-load", (_event, _code, _description, _url, isMainFrame) => { if (isMainFrame) loadingTo = null; });
   void window.loadFile(connectPage);
 }
 
