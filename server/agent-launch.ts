@@ -163,9 +163,8 @@ function doorUrl(host: BuiltInBrowserHost): string | null {
 /**
  * A token for the built-in browser, under a key made for this launch and named for its agent (`<kind>-<random>`,
  * shared/browser-tools.ts BROWSER_TOKENS_DIR): the token file and, beside it, the pane that owns it, written now or, for a
- * pane not made yet, by `bind`. A pane moved keeps
- * its key and only that owner changes, so a later pane given the old id never meets this agent's token. The app answers
- * a token only while its file and its pane are there.
+ * pane not made yet, by `bind`. A pane moved keeps its key and only that owner changes, so a later pane given the old id
+ * never meets this agent's token. The app answers a token only while its file and its pane are there.
  */
 function builtInLaunch(host: BuiltInBrowserHost, kind: string, paneId: string | null): (BuiltInBrowserLaunch & { key: string; bind: (pane: string) => void }) | null {
   // no endpoint where the app said it would be (the app not up): the agent starts without the tool, and no token is written
@@ -344,7 +343,7 @@ export async function agentLaunch(paneId: string, agent: AgentPayload, launched?
     await markLocalAgentLaunch(paneId, options.platform ?? process.platform);
     if (shell && !coreCmd) {
       const shellOptions = locator ? { locator } : {};
-      // an agent that did not start takes no token with it (OmO is given the built-in browser this way, by its extension and environment)
+      // OmO is given the built-in browser this way, by its launch extension and its environment
       const builtIn = builtInBrowserFor(kind, paneId);
       tool = kind === "dsh-tui" ? null : launchHarnessTool(paneId, kind, { args, platform: options.platform ?? process.platform, browsers: browserTools?.read(), builtIn });
       const env = {
@@ -357,7 +356,8 @@ export async function agentLaunch(paneId: string, agent: AgentPayload, launched?
           : await startShellAgent(kind, paneId, tool?.args ?? args, Object.keys(env).length > 0 ? { ...shellOptions, env } : shellOptions);
         if (pid !== null) launched?.(pid);
       } catch (error) {
-        if (builtIn) dropBuiltInKey(browserTools!.builtIn!, builtIn.key);
+        // an agent that did not start takes no token with it
+        if (builtIn) dropBuiltInBrowserLaunch(builtIn.key);
         throw error;
       }
       await tool?.confirmed();
