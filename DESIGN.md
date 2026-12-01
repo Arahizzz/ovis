@@ -3579,6 +3579,11 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   **You have control** in `--accent` while a person holds the tab.
 - Empty sections say what will show there in one dim line. The panel never polls the browser:
   it follows main's change events.
+- Settings → Agents → **Browser tool** with **Ovis built-in browser** chosen says under its command,
+  in one `.settings-condition` line, how many of that agent's running launches hold the browser now
+  (read from main when the row opens and when the window comes back to the front, never polled), or
+  that none does yet and a new one has to be started from Ovis. Claude Code's `/mcp` list follows the
+  same idea: a configured server is not shown as working until a running session has it.
 
 ### Header context and connection
 - A selected pane shows agent mark + title (`--fs-md`), then on the same line the crumb

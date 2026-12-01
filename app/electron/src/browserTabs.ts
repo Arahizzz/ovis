@@ -277,29 +277,42 @@ export class BrowserTabs {
   }
 
   /**
-   * Keeps an agent tab a CDP client works on drawing while nobody looks at it: a page off screen runs no animation
-   * frames, which a client such as Playwright waits for before a click. It goes in the window beside the place it
-   * would be seen, out of its sight, until the last client lets go (the returned call).
+   * Keeps an agent tab a CDP client works on drawing while nobody looks at it: a page off screen is hidden and runs no
+   * animation frames, which a client such as Playwright waits for before a click. It goes on the stage (where there is
+   * one, else in the window beside the place it would be seen, out of its sight), with its background throttling off
+   * (which in Electron also keeps the page visible to itself), until the last client lets go
+   * (the returned call).
    */
   drive(id: number): () => void {
     const tab = this.tabs.get(id);
     const window = this.window();
     if (!tab || tab.profile !== "agent" || !window || window.isDestroyed()) return () => {};
+    const first = !this.driven.has(id);
     this.driven.set(id, (this.driven.get(id) ?? 0) + 1);
+    if (first) tab.view.webContents.setBackgroundThrottling(false);
     if (this.shown !== id) this.outOfSight(tab, window);
     return () => {
       const left = (this.driven.get(id) ?? 1) - 1;
       if (left > 0) return void this.driven.set(id, left);
-      if (!this.driven.delete(id) || this.shown === id) return;
+      if (!this.driven.delete(id)) return;
+      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.setBackgroundThrottling(true);
+      if (this.shown === id) return;
+      if (this.onStage(tab)) this.stage!.contentView.removeChildView(tab.view);
       const now = this.window();
       if (now && !now.isDestroyed()) now.contentView.removeChildView(tab.view);
     };
   }
 
   private outOfSight(tab: Tab, window: BrowserWindow): void {
-    if (this.stage && !this.stage.isDestroyed()) this.stage.contentView.removeChildView(tab.view);
     const placed = tab.view.getBounds();
     const size = placed.width < MIN_PICTURED || placed.height < MIN_PICTURED ? DESKTOP_SIZE : { width: placed.width, height: placed.height };
+    const stage = this.stageWindow();
+    if (stage !== null) {
+      window.contentView.removeChildView(tab.view);
+      tab.view.setBounds({ x: 0, y: 0, ...size });
+      stage.contentView.addChildView(tab.view);
+      return;
+    }
     tab.view.setBounds({ x: -size.width - 64, y: 0, ...size });
     window.contentView.addChildView(tab.view, 0);
   }
@@ -351,7 +364,7 @@ export class BrowserTabs {
       }
       return null;
     } finally {
-      if (this.onStage(tab)) this.stage?.contentView.removeChildView(tab.view);
+      if (this.onStage(tab) && !this.driven.has(tab.id)) this.stage?.contentView.removeChildView(tab.view);
     }
   }
 

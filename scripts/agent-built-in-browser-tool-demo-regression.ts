@@ -1,6 +1,7 @@
 /**
  * The built-in browser as an agent's browser tool (Settings, Agents, Claude Code): offered only in the desktop app
- * while its Built-in browser setting is on and the app can let agents in (not on Windows yet), with its own description. The desktop bridge is stood in by the page.
+ * while its Built-in browser setting is on and the app can let agents in (not on Windows yet), with its own description and how many
+ * running launches of that agent hold it now. The desktop bridge is stood in by the page.
  * UI_EVIDENCE_DIR keeps captures.
  */
 import assert from "node:assert/strict";
@@ -11,7 +12,8 @@ async function row({ newContext, baseUrl: origin, evidence }: DemoBrowserSession
   const context = await newContext({ viewport: { width: 1280, height: 820 }, locale: "ko-KR", colorScheme: "light" });
   await context.addInitScript((stored) => localStorage.setItem("ovis:settings", stored), JSON.stringify({ language: "ko", theme: "light", ...settings }));
   if (bridge) await context.addInitScript((tools) => {
-    (window as unknown as { ovisBrowser: unknown }).ovisBrowser = { agentTools: tools, current: async () => ({ tabs: [], results: [] }), onChange: () => () => {}, close: () => {} };
+    (window as unknown as { ovisBrowser: unknown }).ovisBrowser = { agentTools: tools, current: async () => ({ tabs: [], results: [] }), onChange: () => () => {}, close: () => {},
+      agents: async () => [{ pane: "w1-p1", kind: "claude" }, { pane: "w1-p2", kind: "codex" }] };
   }, agentTools);
   const page = await context.newPage();
   await page.goto(origin);
@@ -24,7 +26,9 @@ async function row({ newContext, baseUrl: origin, evidence }: DemoBrowserSession
   const options = await select.locator("option").evaluateAll((all) => all.map((option) => option.textContent + ((option as HTMLOptionElement).disabled ? " (disabled)" : "")));
   if (shot !== null) {
     await select.selectOption("ovis");
-    await page.getByText("에이전트가 이 앱의 내장 브라우저에서 자기 탭을 씁니다.", { exact: false }).waitFor();
+    await page.getByText("에이전트가 이 앱의 내장 브라우저에서 자기 탭을 조종합니다.", { exact: false }).waitFor();
+    // a Codex holding it is not counted for Claude Code
+    await page.getByText("지금 이 브라우저를 받아 실행 중: 1", { exact: true }).waitFor();
     if (evidence !== null) await page.screenshot({ path: join(evidence, shot) });
   }
   await context.close();

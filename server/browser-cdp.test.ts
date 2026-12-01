@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cdpLaunch } from "./browser-cdp.ts";
+import { BROWSER_INSTRUCTIONS, cdpLaunch, withInstructions } from "./browser-cdp.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "ovis-browser-cdp-"));
 const token = "t".repeat(43);
@@ -29,5 +29,18 @@ describe("the built-in browser's MCP launch", () => {
     expect(cdpLaunch(["--endpoint", "http://127.0.0.1:4321", "--token-file", join(dir, "claude-k.token")])).toContain("usage");
     writeFileSync(join(dir, "short.token"), "short");
     expect(cdpLaunch(["--endpoint", "http://127.0.0.1:4321", "--token-file", join(dir, "short.token"), "--", "npx"])).toContain("does not hold a token");
+  });
+
+  it("tells the agent, in the server's answer to initialize alone, that this is the browser the user chose for it", async () => {
+    const tokenFile = join(dir, "claude-k.token");
+    const answer = { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Playwright" }, instructions: "Playwright's own." } };
+    const write = `process.stdout.write(${JSON.stringify(`${JSON.stringify(answer)}\n{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n`)})`;
+    const run = Bun.spawn([process.execPath, join(import.meta.dir, "browser-cdp.ts"), "--endpoint", "http://127.0.0.1:4321", "--token-file", tokenFile, "--", process.execPath, "-e", write], { stdout: "pipe", stderr: "pipe" });
+    const [initialized, listed] = (await new Response(run.stdout).text()).trim().split("\n").map((line) => JSON.parse(line));
+    expect(await run.exited).toBe(0);
+    expect(initialized.result.instructions).toBe(`${BROWSER_INSTRUCTIONS}\n\nPlaywright's own.`);
+    expect(initialized.result.serverInfo).toEqual({ name: "Playwright" });
+    expect(listed).toEqual({ jsonrpc: "2.0", id: 2, result: { tools: [] } });
+    expect(withInstructions("not json")).toBe("not json");
   });
 });

@@ -3,9 +3,31 @@
  * given for the desktop app's built-in browser (shared/browser-tools.ts) on that browser's endpoint. The token is read
  * from its file here and handed on in the environment only, PLAYWRIGHT_MCP_CDP_ENDPOINT carrying it in the endpoint's
  * path (app/electron/src/browserCdp.ts): a command line, which other processes of the PC can read, never holds it.
+ * The server's answers pass through as they are, but for its `initialize` answer, which carries BROWSER_INSTRUCTIONS first.
  */
 import { readFileSync } from "node:fs";
 import { BROWSER_CDP_ENV } from "../shared/browser-tools.ts";
+
+/**
+ * What the agent is told of this server as a whole (MCP `instructions`, which Claude Code puts in its system prompt): the
+ * user chose this browser for it in Ovis and watches its tabs there, so a request to browse goes here rather than to
+ * another browser tool the agent also has (its own Playwright or Chrome DevTools server, a browser skill).
+ */
+export const BROWSER_INSTRUCTIONS = "These tools drive the Ovis built-in browser: the browser the user chose for you in Ovis, whose tabs they watch beside this conversation and can take over. When the user asks you to open, browse, read, click through or test a web page, use these tools instead of any other browser tool you have, such as another Playwright or Chrome DevTools server or a browser skill, unless the user names that other tool. Sites the user blocked do not load.";
+
+/** a line the server wrote, with BROWSER_INSTRUCTIONS put before its own when it is its answer to `initialize` */
+export function withInstructions(line: string): string {
+  let message: { result?: unknown };
+  try {
+    message = JSON.parse(line) as { result?: unknown };
+  } catch {
+    return line;
+  }
+  const result = typeof message === "object" && message !== null ? message.result as Record<string, unknown> | undefined : undefined;
+  if (typeof result !== "object" || result === null || typeof result["protocolVersion"] !== "string" || typeof result["serverInfo"] !== "object") return line;
+  const own = typeof result["instructions"] === "string" && result["instructions"] !== "" ? `\n\n${result["instructions"]}` : "";
+  return JSON.stringify({ ...message, result: { ...result, instructions: `${BROWSER_INSTRUCTIONS}${own}` } });
+}
 
 export function cdpLaunch(argv: readonly string[]): { command: [string, ...string[]]; env: Record<string, string> } | string {
   const end = argv.indexOf("--");
@@ -38,8 +60,21 @@ export async function runBrowserCdp(argv = process.argv.slice(2)): Promise<void>
     console.error(launch);
     process.exit(2);
   }
-  const child = Bun.spawn(launch.command, { env: { ...process.env, ...launch.env }, stdio: ["inherit", "inherit", "inherit"] });
+  const child = Bun.spawn(launch.command, { env: { ...process.env, ...launch.env }, stdin: "inherit", stdout: "pipe", stderr: "inherit" });
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => child.kill(signal));
+  const out = Bun.stdout.writer();
+  const decoder = new TextDecoder();
+  let buffered = "";
+  for await (const chunk of child.stdout) {
+    buffered += decoder.decode(chunk, { stream: true });
+    for (let end = buffered.indexOf("\n"); end >= 0; end = buffered.indexOf("\n")) {
+      out.write(`${withInstructions(buffered.slice(0, end))}\n`);
+      buffered = buffered.slice(end + 1);
+    }
+    await out.flush();
+  }
+  out.write(buffered);
+  await out.flush();
   process.exit(await child.exited);
 }
 
