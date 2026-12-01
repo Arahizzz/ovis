@@ -12,7 +12,7 @@
  */
 
 import type { HcMethod, HcMethods } from "./hc-api.generated.ts";
-import { logoutWarning } from "./logout-protection.ts";
+import { logoutWarning } from "../../shared/logout-warning.ts";
 
 export type HcStreamMethod = "terminal.attach" | "events.subscribe";
 

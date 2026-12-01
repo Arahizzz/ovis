@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { entryCommand, ROOT } from "../entries.ts";
 import type { HcConnection } from "./connection.ts";
 import { hcBin } from "./runtime.ts";
-import { logoutWarning } from "./logout-protection.ts";
+import { logoutWarning } from "../../shared/logout-warning.ts";
 import type { LogoutWarning } from "../../shared/protocol.ts";
 
 /**

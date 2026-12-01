@@ -1,4 +1,4 @@
-import type { LogoutWarning } from "../../shared/protocol.ts";
+import type { LogoutWarning } from "./protocol.ts";
 
 /** Only an explicit false means systemd ends the programs. Older cores omit the fields. */
 export function logoutWarning(fields: object): LogoutWarning | undefined {
