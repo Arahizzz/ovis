@@ -21,6 +21,7 @@ import { debuggingSwitch, ownAddresses, readBrowserState, serverFrame } from "./
 import { homedir, networkInterfaces } from "node:os";
 import { commandState, installCommand, READ_TERMINAL_PATH, SHELL_PATH_SCRIPT, shellPath, writeLauncher, type CommandHost } from "./terminalCommand.ts";
 import { BrowserBroker, brokerPath } from "./browserBroker.ts";
+import { BrowserCdpDoor } from "./browserCdp.ts";
 import { readStagingProfile } from "./stagingProfile.ts";
 import { BROWSER_TOKENS_DIR } from "../../../shared/browser-broker.ts";
 import { BUILT_IN_LINK_BROWSER } from "../../../shared/browser-policy.ts";
@@ -104,6 +105,8 @@ let stateWatched = false;
 /** the agents' way into it (browserBroker.ts), open only while it is on; none where there is no local-only socket (Windows) */
 const brokerSocket = brokerPath(app.getPath("userData"), process.platform);
 const broker = brokerSocket === null ? null : new BrowserBroker(() => browser, join(stateDir, BROWSER_TOKENS_DIR), brokerSocket);
+/** SPIKE: the agent tabs behind a CDP endpoint (browserCdp.ts); its port is written beside the broker's socket */
+const cdpDoor = brokerSocket === null ? null : new BrowserCdpDoor(() => browser, join(stateDir, BROWSER_TOKENS_DIR), join(brokerSocket, "..", "cdp.json"));
 
 const accountService = accountServiceOf(process.env);
 /** the `ovis` command (terminalCommand.ts): written on each start, linked onto the PATH from Settings → About */
@@ -196,6 +199,8 @@ function updateBrowser(): void {
     browser = new BrowserTabs(() => window, state.policy, join(app.getPath("userData"), "browser-downloads"), tellBrowser, () => ownAddresses(networkInterfaces()));
     broker?.start().catch((error: unknown) => console.error(`The built-in browser's agent socket did not open: ${message(error)}`));
   }
+  if (state.cdp && browser && !quitting) void broker?.start().then(() => cdpDoor?.start()).then(() => console.log(`The built-in browser's CDP door listens on 127.0.0.1:${cdpDoor?.address}`)).catch((error: unknown) => console.error(`The built-in browser's CDP door did not open: ${message(error)}`));
+  else cdpDoor?.stop();
   if (was !== (browser !== null)) tellBrowser();
 }
 

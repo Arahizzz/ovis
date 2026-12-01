@@ -136,6 +136,8 @@ export class BrowserTabs {
   private waitingPictures = new Map<string, Promise<string | null>>();
   /** the sessions this BrowserTabs has guarded: webRequest and permission handlers replace the previous ones */
   private guarded = new Set<Session>();
+  /** told of every change of the tabs beside `changed` (browserCdp.ts's connections) */
+  private listeners = new Set<() => void>();
 
   constructor(
     private window: () => BrowserWindow | null,
@@ -431,6 +433,35 @@ export class BrowserTabs {
     if (moved) this.tell();
   }
 
+  /**
+   * An empty agent tab for `agent` (CDP's Target.createTarget for about:blank, which the policy refuses as a first
+   * address with no frame behind it): listed at once, its next address decided as every other.
+   */
+  async openBlankFor(agent: AgentGrant): Promise<number | null> {
+    if ([...this.tabs.values()].filter((tab) => tab.profile === "agent").length >= MAX_BROWSER_TABS) return null;
+    const partition = sessions.fromPartition(PARTITION.agent);
+    this.guard(partition, "agent");
+    const view = new WebContentsView({ webPreferences: { session: partition, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, devTools: false, safeDialogs: true } });
+    view.setBounds({ x: 0, y: 0, ...DESKTOP_SIZE });
+    const tab: Tab = { id: this.nextId++, profile: "agent", owner: agent.pane, grant: agent.grant, view, allowed: { allowed: true, url: "about:blank", origin: "about:blank" } as Allowed, title: "", held: false };
+    this.tabs.set(tab.id, tab);
+    this.watch(tab);
+    await view.webContents.loadURL("about:blank").catch(() => {});
+    this.tell();
+    return this.tabs.has(tab.id) ? tab.id : null;
+  }
+
+  /** a launch's tab's page whether or not the person holds it (a CDP connection attaches to it either way) */
+  agentContents(grant: string, id: number): WebContents | null {
+    const tab = this.tabs.get(id);
+    return tab && tab.grant === grant && tab.allowed !== null ? tab.view.webContents : null;
+  }
+
+  listen(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
   /** A launch's tab its tools may use now, or the reason they may not. */
   agentTab(grant: string, id: number): AgentTab | string {
     const tab = this.tabs.get(id);
@@ -477,6 +508,7 @@ export class BrowserTabs {
 
   tell(): void {
     this.changed(this.list());
+    for (const listener of this.listeners) listener();
   }
 
   /** The profile's own guards, once per session: requests, permissions and downloads. */
@@ -536,6 +568,8 @@ export class BrowserTabs {
       return { action: "deny" };
     });
     const committed = (url: string) => {
+      // an empty tab made for a CDP client (openBlankFor) commits about:blank first
+      if (url === "about:blank" && tab.profile === "agent" && tab.allowed !== null) return;
       const decision = this.decide(url, null);
       if (!decision.allowed) {
         this.close(tab.id);
