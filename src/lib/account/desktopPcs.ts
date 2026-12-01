@@ -13,8 +13,8 @@ import type { PcStatus, ProbeTarget } from "../relay/pcStatus.ts";
 import type { RelayDevice } from "../relay/device.ts";
 import { thisDeviceLabel } from "../phone.ts";
 import { myPcs } from "./myPcs.ts";
-import { indexedAccountService, type AccountService } from "./service.ts";
-import { trySignInKey } from "./signInKey.ts";
+import { AccountServiceError, indexedAccountService, type AccountService } from "./service.ts";
+import { signInKey } from "./signInKey.ts";
 import { ACCOUNT_SESSION_EVENT, indexedAccountStore, type AccountSession, type AccountStore } from "./store.ts";
 
 /** A PC is checked again at most this often by a read; Check again asks at once. */
@@ -34,8 +34,8 @@ export type KeyPcsRead =
   | { readonly kind: "no-key"; readonly session: AccountSession }
   | { readonly kind: "listed"; readonly pcs: readonly ProbeTarget[] };
 
-/** The sign-ins whose key this page asked the service for: once each, so a stale sign-in is not asked on every read. */
-const asked = new Set<string>();
+/** The sign-ins whose key the service refused in this page: refused once, not asked on every read. */
+const refused = new Set<string>();
 
 export async function readKeyPcs(deps: Omit<KeyPcsDeps, "check">, label: string): Promise<KeyPcsRead> {
   const session = await deps.service.session();
@@ -44,9 +44,15 @@ export async function readKeyPcs(deps: Omit<KeyPcsDeps, "check">, label: string)
   const registered = kept !== undefined && kept.account === session.account && kept.sign_in_id === session.sign_in_id && kept.no !== null;
   if (!registered) {
     const signIn = `${session.account} ${session.sign_in_id}`;
-    if (asked.has(signIn)) return { kind: "no-key", session };
-    asked.add(signIn);
-    if (await trySignInKey(deps.store, deps.service, session, label) === null) return { kind: "no-key", session };
+    if (refused.has(signIn)) return { kind: "no-key", session };
+    // a service that could not be reached, or a sign-in that ended meanwhile, throws: the next read asks again
+    try {
+      if (await signInKey(deps.store, deps.service, session, label) === null) return { kind: "no-key", session };
+    } catch (error) {
+      if (!(error instanceof AccountServiceError)) throw error;
+      refused.add(signIn);
+      return { kind: "no-key", session };
+    }
   }
   const [listed, devices] = await Promise.all([deps.service.forSignIn(session).listPcs(), deps.devices()]);
   const now = Date.now();

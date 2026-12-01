@@ -89,6 +89,8 @@ export function createAccountController(mount: RelayShellMount, view: {
   const accountStore = mount.accountStore ?? indexedAccountStore;
   // the desktop app's own window signs in through the app (desktop.ts), on a PC's page of its server as on its own page
   const bridge = desktopAccount();
+  // a sign-in again in place: the phone app's sheet, or the desktop app's system browser; elsewhere the page leaves for it
+  const signsInInPlace = (): boolean => nativeSignInAvailable() || bridge !== null;
   const accountService = mount.accountService === undefined ? bridge?.service ?? shellAccountServiceOf(document, window.location.origin, nativeSignInAvailable()) : mount.accountService;
   const providers = mount.accountProviders ?? accountProvidersOf(document);
   const account = mount.accountStore === undefined && mount.accountFetch === undefined ? indexedAccountService
@@ -338,7 +340,7 @@ export function createAccountController(mount: RelayShellMount, view: {
   };
 
   /**
-   * The phone app's sign-in again in place, for an action that wants a sign-in from the last ten minutes: with the method
+   * The phone app's (or the desktop app's) sign-in again in place, for an action that wants a sign-in from the last ten minutes: with the method
    * `from` used, and stored in its place only while `from` is still the stored sign-in and `current()` holds, and only
    * for the same account. `refused`: the refusal that asked for it, thrown again once the action was called off.
    */
@@ -348,7 +350,8 @@ export function createAccountController(mount: RelayShellMount, view: {
     if (stored === undefined || !sameSignIn(stored, from)) throw new SignedOutError();
     // the sheet's sign-in is not stored by the sheet: only below, once the action is still on and its sign-in still the
     // one stored, so a sign-out or another sign-in while the sheet was open is neither undone nor acted on
-    const again = await nativeSignIn(from.provider, { store: holdingSessionStore(accountStore), service });
+    const again = nativeSignInAvailable() || bridge === null ? await nativeSignIn(from.provider, { store: holdingSessionStore(accountStore), service })
+      : await desktopSignIn(from.provider, bridge, holdingSessionStore(accountStore));
     if (!current()) throw refused;
     if (again.account !== from.account) throw new AnotherAccountError();
     if (!await installSignInAgain(accountStore, from, again, current)) throw new SignedOutError();
@@ -385,7 +388,7 @@ export function createAccountController(mount: RelayShellMount, view: {
       try { await signedOutEverywhere(from); }
       catch (error) {
         if (!(error instanceof AccountServiceError && error.code === "reauth_required") || accountService === null || !current()) throw error;
-        if (nativeSignInAvailable()) {
+        if (signsInInPlace()) {
           const fresh = await signInAgainInPlace(from, accountService, current, error);
           await signedOutEverywhere(fresh);
         }
@@ -409,7 +412,7 @@ export function createAccountController(mount: RelayShellMount, view: {
     return settlingFailure(error) ?? t("The account could not be deleted. Try again.");
   };
   /** PCR-1: a PC's removal wants the same fresh own sign-in: null when none was stored for `from`'s account. */
-  const freshSignIn = accountService !== null && nativeSignInAvailable()
+  const freshSignIn = accountService !== null && signsInInPlace()
     ? (from: AccountSession): Promise<AccountSession | null> => signInAgainInPlace(from, accountService, () => true, new SignedOutError())
       .catch((error: unknown) => error instanceof SignedOutError || error instanceof AnotherAccountError ? null : Promise.reject(error))
     : undefined;
@@ -431,7 +434,7 @@ export function createAccountController(mount: RelayShellMount, view: {
       if (session === undefined) throw new SignedOutError();
       try { await deleteAccountOf({ service: account, accountStore, session }); }
       catch (error) {
-        if (!(error instanceof AccountServiceError && error.code === "reauth_required") || accountService === null || !nativeSignInAvailable() || !current()) throw error;
+        if (!(error instanceof AccountServiceError && error.code === "reauth_required") || accountService === null || !signsInInPlace() || !current()) throw error;
         await deleteAccountOf({ service: account, accountStore, session: await signInAgainInPlace(session, accountService, current, error) });
       }
     }).then(async () => {

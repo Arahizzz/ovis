@@ -1264,7 +1264,10 @@ through the relay when the list is read.
 Only the app's window reaches a relay: its own session adds Ovis's relays (and a staging app's
 `OVIS_RELAY_URL`) to `connect-src` of its server's pages, and `blob:` to `media-src` and
 `frame-src`, while the server's header, which a browser, a LAN device or Portal gets, stays as
-it is (`app/electron/src/relayPages.ts`). A PC on a self-hosted relay does not open there. The window
+it is (`app/electron/src/relayPages.ts`). The app's server also answers each PC page's `~render`
+with the render host app.ovis.sh serves there (`shared/render-host.ts`), under the agent page's own
+sandboxed policy, so a page an agent wrote on that PC draws in the window. A PC on a self-hosted relay
+does not open there. The window
 holds a PC's relay session only while it is open: closing it leaves that PC's page. The service takes
 a key only within ten minutes of a sign-in, so an app signed in before this asks once, in the
 sidebar, to sign in again.

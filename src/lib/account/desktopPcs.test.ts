@@ -7,17 +7,22 @@ import { memoryAccountStore, memoryLock, type AccountStore } from "./store.ts";
 
 const SERVICE = "https://account.example";
 
-/** The fake with the service's key routes: `fresh` false answers a registration as the service does past ten minutes. */
-async function desktopSignedIn(subject: string, fresh: boolean) {
+/**
+ * The fake with the service's key routes: `stale` answers a registration as the service does past ten minutes,
+ * `unreachable` drops the first registration's connection.
+ */
+async function desktopSignedIn(subject: string, answer: "fresh" | "stale" | "unreachable") {
+  let dropped = false;
   const fake = new FakeAccountService();
   const registered: string[] = [];
   const fetch = async (input: Request | string | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     if (url.pathname === "/v1/devices/challenge") return Response.json({ challenge_id: "c1", challenge: "challenge-c1", expires_in: 60 });
     if (url.pathname === "/v1/devices" && init?.method === "POST") {
+      if (answer === "unreachable" && !dropped) { dropped = true; throw new TypeError("connection lost"); }
       const body = JSON.parse(String(init.body)) as { key: string; label?: string };
       registered.push(body.label ?? "");
-      return fresh ? Response.json({ no: 4, key: body.key }) : Response.json({ error: "session_not_fresh", message: "Sign in again" }, { status: 403 });
+      return answer !== "stale" ? Response.json({ no: 4, key: body.key }) : Response.json({ error: "session_not_fresh", message: "Sign in again" }, { status: 403 });
     }
     return fake.fetch(input, init);
   };
@@ -35,7 +40,7 @@ async function desktopSignedIn(subject: string, fresh: boolean) {
 
 describe("the desktop app's own key to the account's PCs", () => {
   it("registers this sign-in's key under the app's name, then reads the PCs that key opens", async () => {
-    const { deps, registered, openable, store } = await desktopSignedIn("desk-fresh", true);
+    const { deps, registered, openable, store } = await desktopSignedIn("desk-fresh", "fresh");
     expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual({ kind: "listed", pcs: [] });
     expect(registered).toEqual(["Ovis Desktop (Mac)"]);
     expect((await store.get("signin_key"))?.no).toBe(4);
@@ -46,7 +51,7 @@ describe("the desktop app's own key to the account's PCs", () => {
   });
 
   it("a sign-in the service no longer takes a key for is asked once, then told to sign in again", async () => {
-    const { deps, registered, openable } = await desktopSignedIn("desk-stale", false);
+    const { deps, registered, openable } = await desktopSignedIn("desk-stale", "stale");
     const first = await readKeyPcs(deps, "Ovis Desktop (Mac)");
     expect(first.kind).toBe("no-key");
     expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual(first);
@@ -54,8 +59,15 @@ describe("the desktop app's own key to the account's PCs", () => {
     expect(openable).toEqual([]);
   });
 
+  it("a service it could not reach is asked again on the next read, and no sign-in again is offered for it", async () => {
+    const { deps, registered } = await desktopSignedIn("desk-away", "unreachable");
+    await expect(readKeyPcs(deps, "Ovis Desktop (Mac)")).rejects.toThrow();
+    expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual({ kind: "listed", pcs: [] });
+    expect(registered).toEqual(["Ovis Desktop (Mac)"]);
+  });
+
   it("signed out, nothing is asked", async () => {
-    const { deps, registered } = await desktopSignedIn("desk-out", true);
+    const { deps, registered } = await desktopSignedIn("desk-out", "fresh");
     await deps.store.set("session", undefined);
     expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual({ kind: "signed-out" });
     expect(registered).toEqual([]);

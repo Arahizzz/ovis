@@ -18,7 +18,7 @@ import { filterSuggestions, machineFilter, sidebarFilter, type SidebarBranchLabe
 import { SidebarFilterProvider, useSidebarFilter } from "../lib/sidebarFilterContext.ts";
 import { UsageMeters } from "./UsageMeters.tsx";
 import { SidebarAccountPcs } from "./SidebarAccountPcs.tsx";
-import { ShellPcs, unlistedShellPcs, useShellPcs } from "./ShellPcs.tsx";
+import { otherPcRows, ShellPcs, useShellPcs } from "./ShellPcs.tsx";
 import { DesktopSignInAgain } from "./DesktopSignInAgain.tsx";
 import { desktopAccount } from "../lib/account/desktop.ts";
 import { useDesktopKeyPcs } from "../lib/account/desktopPcs.ts";
@@ -132,16 +132,11 @@ export function MachineSidebar(props: Props) {
   const listedPcs = props.allMachines ?? props.machines;
   const [accountRows, setAccountRows] = useState<readonly string[]>([]);
   const byKey = useMemo(() => new Set(keyPcs.pcs.map((pc) => pc.server_id)), [keyPcs.pcs]);
-  const shellPcs = useMemo(() => {
-    const here = serverIdOfPath(window.location.pathname);
-    const saved = unlistedShellPcs(pagePcs.pcs, listedPcs, accountRows);
-    const keyed = unlistedShellPcs(keyPcs.pcs, listedPcs).filter((pc) => pc.server_id !== here && !saved.some((own) => own.server_id === pc.server_id));
-    return {
-      pcs: [...saved, ...keyed],
-      status: new Map([...keyPcs.status, ...pagePcs.status]),
-      recheck: (serverId: string) => { if (byKey.has(serverId)) keyPcs.recheck(serverId); else pagePcs.recheck(serverId); },
-    };
-  }, [pagePcs, keyPcs, listedPcs, accountRows, byKey]);
+  const shellPcs = useMemo(() => ({
+    pcs: otherPcRows(pagePcs.pcs, keyPcs.pcs, listedPcs, accountRows, serverIdOfPath(window.location.pathname)),
+    status: new Map([...keyPcs.status, ...pagePcs.status]),
+    recheck: (serverId: string) => { if (byKey.has(serverId)) keyPcs.recheck(serverId); else pagePcs.recheck(serverId); },
+  }), [pagePcs, keyPcs, listedPcs, accountRows, byKey]);
   // the account's rows stand in for this device's own links while those PCs are added: they open them as the links do
   const ownLinks = useMemo(() => new Set(pagePcs.pcs.map((pc) => pc.server_id)), [pagePcs.pcs]);
   // the lone host goes unnamed only while it is drawn without its header: beside other PCs its name is shown, and found
