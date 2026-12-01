@@ -5,16 +5,22 @@ import { AGENT_CATALOG, catalogRow } from "../../shared/agent-catalog.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { SETTINGS_STORAGE_KEY } from "../lib/themeBoot.ts";
+import { MachineSessionsProvider } from "../lib/machineSessionContext.tsx";
+import type { MachineSessionRegistry } from "../lib/machineSession.ts";
 import { AgentsSettings } from "./AgentsSettings.tsx";
 
-async function withAgentsPage({ installed, pathProblem, recheck, antigravity }: {
+async function withAgentsPage({ installed, pathProblem, recheck, antigravity, serverBrowser }: {
   installed: boolean | null;
   pathProblem?: string;
   recheck?: () => Promise<Response>;
   antigravity?: "missing-keyring-tool" | "no-account";
+  /** this page's own PC: whether its server says it runs a browser for its agents, with the Built-in browser setting on */
+  serverBrowser?: boolean;
 }, check: (page: Page) => Promise<void> | void) {
   const page = openPage();
   if (antigravity) page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ showUsage: true }));
+  if (serverBrowser !== undefined) page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ builtInBrowser: true }));
+  const sessions = { peek: (id: string) => id === "local" ? { socket: { hostsBrowser: () => serverBrowser === true } } : undefined, retainMachines: () => {}, closeAll: () => {} } as unknown as MachineSessionRegistry;
   const agents = AGENT_CATALOG.filter(({ id }) => id === "claude" || id === "codex" || (id === "agy" && antigravity)).map((entry) => {
     const present = entry.id === "codex" ? installed : true;
     return catalogRow(entry, "linux", {
@@ -43,9 +49,9 @@ async function withAgentsPage({ installed, pathProblem, recheck, antigravity }: 
   Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: page.window.ResizeObserver });
   try {
     const noop = () => {};
-    await page.render(<SettingsProvider>
+    await page.render(<MachineSessionsProvider machineIds={[]} sessions={sessions}><SettingsProvider>
       <AgentsSettings watching={false} onLocalLogin={noop} onOpenPane={noop} onOpenGuide={noop} />
-    </SettingsProvider>);
+    </SettingsProvider></MachineSessionsProvider>);
     await check(page);
   } finally {
     try {
@@ -115,3 +121,11 @@ test("keeps the withdrawn Codex install status hidden while Check again runs onc
     await act(async () => { (answers[1] as ReturnType<typeof Promise.withResolvers<Response>>).resolve(new Response(null, { status: 503 })); });
   });
 });
+
+test.each([true, false])("offers the browser this PC's server runs as an agent's browser tool only where it runs one (%p)", (serverBrowser) =>
+  withAgentsPage({ installed: true, serverBrowser }, async (page) => {
+    await act(async () => { page.one<HTMLButtonElement>('[data-agent="claude"] .agents-toggle').click(); });
+    const offered = [...page.one<HTMLSelectElement>("#settings-claude-browser-tool").options].map((option) => option.value);
+    expect(offered.includes("ovis")).toBe(serverBrowser);
+    expect(offered).toContain("playwright");
+  }));

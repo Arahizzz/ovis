@@ -9,7 +9,7 @@
  */
 import { join } from "node:path";
 import type { WebContents } from "electron";
-import { CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type CdpSend, type CdpSession } from "../../../shared/browser-cdp-door.ts";
+import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type CdpSend, type CdpSession } from "../../../shared/browser-cdp-door.ts";
 import type { BrowserTab, BrowserTabs } from "./browserTabs.ts";
 
 /** Where the endpoint's port is written while it is open; none on Windows, where agents have no way in yet. */
@@ -20,8 +20,6 @@ export function doorPath(userData: string, platform: string): string | null {
 const BROWSER_TARGET = "ovis-built-in-browser";
 /** the one context every agent tab is in (Playwright asserts a page has one; it is not among Target.getBrowserContexts, so clients take it for the default) */
 const AGENT_CONTEXT = "ovis-agent-tabs";
-/** browser-level methods answered as done without doing anything: they only tune a browser Ovis keeps to its own rules */
-const NOOP = new Set(["Browser.setDownloadBehavior", "Browser.grantPermissions", "Browser.resetPermissions", "Target.activateTarget", "Target.setRemoteLocations", "Browser.setWindowBounds", "Target.exposeDevToolsProtocol", "Storage.getCookies"]);
 /** page-level Target methods a tab's own debugger may take: its frames and workers, never a new page or another tab */
 const PAGE_TARGET = new Set(["Target.setAutoAttach", "Target.attachToTarget", "Target.detachFromTarget", "Target.getTargetInfo", "Target.setDiscoverTargets", "Target.sendMessageToTarget"]);
 
@@ -213,7 +211,7 @@ class CdpClient implements CdpSession {
       case "Browser.getWindowForTarget":
         return { windowId: 1, bounds: { left: 0, top: 0, width: 1280, height: 800, windowState: "normal" } };
       default:
-        if (NOOP.has(command.method)) return {};
+        if (CDP_NOOP.has(command.method)) return {};
         throw Object.assign(new Error(`${command.method} is not offered by the Ovis built-in browser.`), { code: -32601 });
     }
   }

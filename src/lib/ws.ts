@@ -1087,6 +1087,11 @@ export class HerdrSocket {
     return this.features.has("conversation-search");
   }
 
+  /** whether the PC runs a browser of its own for its agents (server/browser-host/host.ts) */
+  hostsBrowser(): boolean {
+    return this.features.has("server-browser");
+  }
+
   /** Whether this connection may take a held pane from another web bridge: a server that knows how, and not observing. */
   canTakeOver(): boolean {
     return this.connected && this.mode === "interact" && this.features.has("take-over");

@@ -13,7 +13,7 @@ import { RelayReceiptIds } from "./machine-relay.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { OrderSequence } from "./order-sequence.ts";
 import { readHerdrProfiles, type HerdrMachineProfile } from "./herdr-profiles.ts";
-import { accessSync, chmodSync, constants, mkdirSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { recordDesktopListener } from "./desktop-listener.ts";
 import { version } from "../package.json";
 import { dirname, join } from "node:path";
@@ -26,6 +26,9 @@ import { PreferenceStore } from "./preferences.ts";
 import { readOmpHeldFilesSetting } from "./omp.ts";
 import { builtInBrowserFor, dropBuiltInBrowserLaunch, readAgentAliases, readBrowserToolSetting, useApprovalHub } from "./agent-launch.ts";
 import { BROWSER_TOKENS_DIR } from "../shared/browser-tools.ts";
+import { addressPcEndpoints, browserBlockedSites, ownAddresses } from "../shared/browser-policy.ts";
+import { chromeProgram } from "./browser-host/chrome.ts";
+import { ServerBrowser } from "./browser-host/host.ts";
 import { entryCommand } from "./entries.ts";
 import { ApprovalHub } from "./approvals/hub.ts";
 import { AgentToolHub } from "./agent-tools/hub.ts";
@@ -106,7 +109,7 @@ import { CLIProxyRoutes } from "./cliproxy-routes.ts";
 import { UsageLoginService } from "./usage-login.ts";
 import { UsageAccountList } from "./usage-account-list.ts";
 import { VoiceService } from "./voice.ts";
-import { hostname as hostName } from "node:os";
+import { hostname as hostName, networkInterfaces } from "node:os";
 import { projectKeyOf } from "./memory/project-key.ts";
 import { knownSecrets } from "./memory/secrets.ts";
 import { MemoryStore } from "./memory/store.ts";
@@ -548,8 +551,37 @@ export function createServer(
   const preferences = new PreferenceStore(stateDir);
   readOmpHeldFilesSetting(() => preferences.get().settings.ompHeldFiles === true);
   // the desktop app names the file its built-in browser's endpoint is in (app/electron/src/children.ts serverEnv); the
-  // agent's browser tool starts through this same program's browser-cdp entry (server/browser-cdp.ts)
-  const browserDoor = process.env["OVIS_DESKTOP_APP"] === "1" ? process.env["OVIS_BROWSER_CDP"] || null : null;
+  // agent's browser tool starts through this same program's browser-cdp entry (server/browser-cdp.ts). Without the app,
+  // the server runs a browser of its own where the PC has one (server/browser-host/host.ts), its endpoint open while
+  // the setting is on
+  const desktopApp = process.env["OVIS_DESKTOP_APP"] === "1";
+  const browserProgram = desktopApp ? null : chromeProgram(process.platform, process.env["PATH"] ?? "");
+  const serverBrowser = browserProgram === null ? null : new ServerBrowser({
+    dir: join(stateDir, "browser"), tokensDir: join(stateDir, BROWSER_TOKENS_DIR), program: browserProgram,
+    enabled: () => preferences.get().settings.builtInBrowser === true,
+    rules: {
+      policy: () => ({
+        blocked: browserBlockedSites(preferences.get().settings.browserBlockedSites),
+        ovis: [
+          ...[server.port, lanHttps?.port].flatMap((port) => typeof port === "number" && port > 0 ? [{ host: "localhost", port }] : []),
+          ...addressPcEndpoints((() => { try { return JSON.parse(readFileSync(join(stateDir, "address-pcs.json"), "utf8")); } catch { return null; } })()),
+        ],
+      }),
+      ownAddresses: () => ownAddresses(networkInterfaces()),
+    },
+  });
+  let serverBrowserOn = false;
+  const followBrowserSetting = (): void => {
+    const on = preferences.get().settings.builtInBrowser === true;
+    if (serverBrowser === null || on === serverBrowserOn) return;
+    serverBrowserOn = on;
+    if (on) serverBrowser.start().catch((error: unknown) => console.error(`The server's browser endpoint did not open: ${error instanceof Error ? error.message : String(error)}`));
+    // turned off: the endpoint closes, and every launch's token with it
+    else serverBrowser.stop(false);
+  };
+  followBrowserSetting();
+  const stopFollowingBrowserSetting = preferences.subscribe(followBrowserSetting);
+  const browserDoor = desktopApp ? process.env["OVIS_BROWSER_CDP"] || null : serverBrowser?.portFile ?? null;
   readBrowserToolSetting(() => preferences.get().settings.agentBrowserTools, join(stateDir, "browser tools"), {
     door: browserDoor,
     enabled: () => preferences.get().settings.builtInBrowser === true,
@@ -677,7 +709,7 @@ export function createServer(
   const shownSnapshot = <S extends SessionSnapshot>(snapshot: S): S => options.bridgeOnly ? snapshot : snapshotWithoutHiddenTokens(herdrSidebar.get(), snapshot);
   const browserSnapshot = options.profile === "machine" ? <S extends SessionSnapshot>(snapshot: S): S => machineSnapshot(shownSnapshot(snapshot)) : shownSnapshot;
   let agentTools: AgentToolHub | null = null;
-  const core = createCore({ options: { ...options, acp, codexServers, stateDir, openCodeState, orderSequence, ...(options.profile === "machine" ? { herdrFailure: machineFailure } : {}), serverId: () => ovisRelay.serverId(), seenMoved: (from, to, renumber) => { void seen.moved(LOCAL_MACHINE, from, to, renumber).catch((error) => console.warn("seen: could not carry local reads:", error)); },
+  const core = createCore({ options: { ...options, acp, codexServers, stateDir, serverBrowser: serverBrowser !== null, openCodeState, orderSequence, ...(options.profile === "machine" ? { herdrFailure: machineFailure } : {}), serverId: () => ovisRelay.serverId(), seenMoved: (from, to, renumber) => { void seen.moved(LOCAL_MACHINE, from, to, renumber).catch((error) => console.warn("seen: could not carry local reads:", error)); },
     hookContextOf: (paneId, kind) => approvals.contextOf(paneId, kind),
     chatLeft: () => approvals.releaseUnwatched(),
     observeHookAgent: (paneId, kind) => approvals.observeContextAgent(paneId, kind),
@@ -1063,6 +1095,9 @@ export function createServer(
       acp?.close();
       useAgentToolHub(null); agentTools?.close(); agentTools = null;
       agentDetector.close();
+      stopFollowingBrowserSetting();
+      // its agents keep running in the core: their tokens and the endpoint's port serve again once the server is back
+      serverBrowser?.stop(true);
       server.stop(true);
       ipv6?.stop(true);
       ownerListener?.stop(true);

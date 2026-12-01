@@ -5,6 +5,7 @@
  * off, where main answers null. Main is the authority on every field; this only reads them.
  */
 import { useEffect, useRef, useState, useCallback } from "react";
+import { useMachineSessions } from "./machineSessionContext.tsx";
 
 export type DesktopBrowserProfile = "mine" | "agent";
 
@@ -79,6 +80,14 @@ export function inDesktopApp(): boolean {
 /** whether this desktop app can give an agent its built-in browser as a tool (no way in on Windows yet) */
 export function builtInBrowserForAgents(): boolean {
   return bridge()?.agentTools === true;
+}
+
+/**
+ * Whether this page's own PC runs a browser of its own for the agents it starts (server/browser-host/host.ts), where no
+ * desktop app lends its built-in one: Settings offers it in the built-in browser's place.
+ */
+export function useServerBrowser(): boolean {
+  return useMachineSessions()?.peek("local")?.socket.hostsBrowser() === true && !inDesktopApp();
 }
 
 /** the running agents given the built-in browser and holding it now (their pane, and the agent it was issued for) */

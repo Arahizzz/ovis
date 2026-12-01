@@ -14,7 +14,7 @@ import { dictationLocale, VOICE_CONFIG_EVENT } from "../lib/voice.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { FILE_PANEL_DOCK_QUERY } from "../lib/filePanelWidth.ts";
 import { canReuseExternalLinkTab } from "../lib/externalLink.ts";
-import { hasDesktopBrowser } from "../lib/desktopBrowser.ts";
+import { hasDesktopBrowser, useServerBrowser } from "../lib/desktopBrowser.ts";
 import { browserBlockedSites } from "../../shared/browser-policy.ts";
 
 function WrapPreview({ wrap }: { wrap: boolean }) {
@@ -24,6 +24,7 @@ const WRAP_PREVIEW_CODE = "const total = items.reduce(sum, 0);";
 
 export function ChatPage() {
   const { settings, update } = useSettings();
+  const serverBrowser = useServerBrowser();
   const t = useT();
   const touch = useMediaQuery("(pointer: coarse)");
   const filePanelAvailable = useMediaQuery(FILE_PANEL_DOCK_QUERY);
@@ -109,7 +110,7 @@ export function ChatPage() {
           <Segmented label={t("Web links")} value={settings.webLinks} onChange={(webLinks) => update({ webLinks })} options={WEB_LINK_TARGETS.map((webLinks) => ({ value: webLinks, label: webLinks === "panel" ? t(filePanelAvailable ? "Beside the pane" : "In the app") : t("In a new tab") }))} />
         </SettingsRow>
         <LinkBrowserRow />
-        {hasDesktopBrowser() && <BuiltInBrowserRows />}
+        {(hasDesktopBrowser() || serverBrowser) && <BuiltInBrowserRows server={serverBrowser} />}
       </SettingsGroup>
 
       <VoiceMain />
@@ -142,8 +143,11 @@ export function ChatPage() {
   );
 }
 
-/** The desktop app's built-in browser (app/electron/src/browserTabs.ts): only the desktop app offers it. */
-function BuiltInBrowserRows() {
+/**
+ * The desktop app's built-in browser (app/electron/src/browserTabs.ts), or, on a PC without the app, the browser its
+ * server runs for its agents (`server`, server/browser-host/host.ts).
+ */
+function BuiltInBrowserRows({ server }: { server: boolean }) {
   const t = useT();
   const { settings, update } = useSettings();
   // what is typed in the blocked-sites box is kept when it goes away too (Settings closed with Escape before a blur);
@@ -157,7 +161,9 @@ function BuiltInBrowserRows() {
     };
   }, []);
   return <>
-    <SettingsRow icon={AppWindow} label={t("Built-in browser")} description={t("Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.")} reset={["builtInBrowser"]}>
+    <SettingsRow icon={AppWindow} label={t("Built-in browser")} description={server
+      ? t("This PC runs a browser without a window for the agents Ovis starts here, one you choose as an agent's browser tool: it signs in to nothing you use elsewhere, and keeps what you sign in to for the next agent.")
+      : t("Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.")} reset={["builtInBrowser"]}>
       <Toggle label={t("Built-in browser")} checked={settings.builtInBrowser} onChange={(builtInBrowser) => update({ builtInBrowser })} />
     </SettingsRow>
     {settings.builtInBrowser && <SettingsRow icon={Ban} label={t("Blocked sites")} description={t("The built-in browser never loads these sites or their subdomains, in your tabs or an agent's. One site per line.")} wide reset={["browserBlockedSites"]}>

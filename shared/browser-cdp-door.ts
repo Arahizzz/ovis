@@ -16,6 +16,9 @@ import { dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import { BROWSER_OWNER_FILE, BROWSER_TOKEN_FILE } from "./browser-tools.ts";
 
+/** browser-level methods answered as done without doing anything: they only tune a browser Ovis keeps to its own rules */
+export const CDP_NOOP = new Set(["Browser.setDownloadBehavior", "Browser.grantPermissions", "Browser.resetPermissions", "Target.activateTarget", "Target.setRemoteLocations", "Browser.setWindowBounds", "Target.exposeDevToolsProtocol", "Storage.getCookies"]);
+
 /** a launch given the Ovis browser: its token's key and the pane its agent runs in now */
 export interface AgentGrant {
   grant: string;

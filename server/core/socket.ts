@@ -44,7 +44,7 @@ function watchablePane(paneId: unknown): paneId is string {
   return typeof paneId === "string" && paneId.length <= 256 && paneId.trim() !== "" && !paneId.trim().startsWith("-") && !/[\u0000-\u001f\u007f]/.test(paneId);
 }
 
-export function createSocket({ clients, present, stopped, admit, setRole, watchable, terminalHistory, terminalModes, watchPane, unwatchPane, end, holdPending, attachments, clientSnapshot, herdrLifetime, browserSnapshot, countVisit, drainOutput, frames, herdrFailure, chatLeft, accountEnabled = accountOpensAll(), notices: noticeHandlers }: {
+export function createSocket({ clients, present, stopped, admit, setRole, watchable, terminalHistory, terminalModes, watchPane, unwatchPane, end, holdPending, attachments, clientSnapshot, herdrLifetime, browserSnapshot, countVisit, drainOutput, frames, herdrFailure, chatLeft, accountEnabled = accountOpensAll(), serverBrowser = false, notices: noticeHandlers }: {
   chatLeft?: () => void;
   herdrFailure?: HerdrFailureView;
   clients: Set<Client>;
@@ -73,6 +73,7 @@ export function createSocket({ clients, present, stopped, admit, setRole, watcha
   drainOutput: (client: Client) => void;
   frames: Omit<FrameHandlers, ConnectionFrame>;
   accountEnabled?: boolean | undefined;
+  serverBrowser?: boolean;
   /** the device journal's notices for a paired device (server/devices.ts), with OVIS_ACCOUNT_OPENS_ALL on */
   notices?: { replay(deviceId: string): NoticeReplay | null; seen(deviceId: string, seq: number): void; block(record: unknown, onApplied: () => void): Promise<BlockReceipt>; mayAnswer(caller: string | undefined, id: string): boolean; open(id: string): { readonly key: string | null; readonly account: string | null } | undefined; decide(id: string, replay: boolean): void; itsMe(deviceId: string, id: string, provedKey: string): boolean };
 }): SocketHandler {
@@ -160,6 +161,7 @@ export function createSocket({ clients, present, stopped, admit, setRole, watcha
       if (terminalModes()) features.push("terminal-modes");
       if (client.data.machineEvents || client.data.localRoster) features.push("machine-events");
       if (accountEnabled) features.push(ACCOUNT_OPENS_ALL_CAPABILITY);
+      if (serverBrowser) features.push("server-browser");
       // a folder OVIS_PASTE_DIR names lets the page read an upload's path whole through it (#2771); a
       // watch-only connection, which may list no folder, is not told where it is
       const pasteDir = client.data.readOnly ? undefined : pasteDirectoryForAll();

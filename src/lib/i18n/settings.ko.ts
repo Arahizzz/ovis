@@ -300,6 +300,7 @@ export const SETTINGS_KO: Record<string, string> = {
   "Built-in browser": "내장 브라우저",
   "Blocked sites": "차단한 사이트",
   "Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.": "웹페이지를 이 앱 안의 탭으로 엽니다. 탭은 사이드바의 '브라우저' 아래에 나오고 패널 옆에 열립니다. 이 탭들은 다른 곳의 로그인을 쓰지 않고, 에이전트 탭은 쿠키를 따로 씁니다.",
+  "This PC runs a browser without a window for the agents Ovis starts here, one you choose as an agent's browser tool: it signs in to nothing you use elsewhere, and keeps what you sign in to for the next agent.": "이 PC가 Ovis에서 시작한 에이전트를 위해 창 없는 브라우저를 돌립니다. 에이전트의 브라우저 도구로 고를 수 있습니다. 다른 곳에서 쓰는 로그인은 없고, 여기서 한 로그인은 다음 에이전트도 씁니다.",
   "The built-in browser never loads these sites or their subdomains, in your tabs or an agent's. One site per line.": "내장 브라우저는 이 사이트와 하위 도메인을 내 탭에서도 에이전트 탭에서도 열지 않습니다. 한 줄에 사이트 하나씩 적습니다.",
   "Density": "밀도",
   "Comfortable": "여유",

@@ -13,8 +13,7 @@ import { basename, join } from "node:path";
 import { BrowserResults, type BrowserResult } from "./browserResults.ts";
 import { stageSupported } from "./browserState.ts";
 import { isIP } from "node:net";
-import { canonicalHost, decide, machineHost, ovisAt, shownAddress, urlPort, type Allowed, type BrowserPolicy } from "../../../shared/browser-policy.ts";
-import { hostForm } from "./browserState.ts";
+import { canonicalHost, decide, hostForm, machineHost, ovisAt, shownAddress, urlPort, type Allowed, type BrowserPolicy } from "../../../shared/browser-policy.ts";
 import type { AgentGrant } from "../../../shared/browser-cdp-door.ts";
 
 export const BROWSER_PROFILES = ["mine", "agent"] as const;

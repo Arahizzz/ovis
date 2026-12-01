@@ -1,0 +1,161 @@
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium, type Browser } from "playwright-core";
+import { chromeProgram } from "./chrome.ts";
+import { IDLE_MS, MAX_AGENT_TABS, ServerBrowser } from "./host.ts";
+
+/**
+ * A server's own browser in a real headless Chrome of this PC, driven by Playwright as an agent's browser tool would be
+ * (connectOverCDP on the endpoint, the token in its path): a launch sees its own tabs only, blocked sites and Ovis's
+ * own ports stay out for every request of a page, nothing reaches past its tabs, and the browser stops when unused.
+ */
+const program = chromeProgram(process.platform, process.env["PATH"] ?? "");
+const keyA = `claude-${"a".repeat(32)}`, keyB = `codex-${"b".repeat(32)}`;
+const tokens = { a: "A".repeat(43), b: "B".repeat(43) };
+const PAGE = `<!doctype html><title>Form</title><input aria-label="Search"><button onclick="document.title = 'clicked'">Press me</button>`;
+let root: string;
+let site: ReturnType<typeof Bun.serve>;
+let own: ReturnType<typeof Bun.serve>;
+let host: ServerBrowser;
+let enabled = true;
+let clock = 0;
+let port: number;
+
+const writeToken = (key: string, token: string, pane: string) => {
+  writeFileSync(join(root, "tokens", `${key}.token`), token, { mode: 0o600 });
+  writeFileSync(join(root, "tokens", `${key}.pane`), pane, { mode: 0o600 });
+};
+/** one browser-level command on a connection of its own, as any CDP client may send it: its error's message */
+async function raw(method: string): Promise<string> {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/devtools/browser/${tokens.a}`);
+  try {
+    await new Promise((open, failed) => { socket.onopen = open; socket.onerror = failed; });
+    const answer = new Promise<{ error?: { message: string } }>((heard) => { socket.onmessage = (event) => heard(JSON.parse(String(event.data))); });
+    socket.send(JSON.stringify({ id: 1, method }));
+    return (await answer).error?.message ?? "answered";
+  } finally {
+    socket.close();
+  }
+}
+const connect = (token: string): Promise<Browser> => chromium.connectOverCDP(`http://127.0.0.1:${port}/${token}`, { timeout: 30_000 });
+
+beforeAll(async () => {
+  if (program === null) return;
+  root = mkdtempSync(join(tmpdir(), "ovis-server-browser-"));
+  mkdirSync(join(root, "tokens"), { mode: 0o700 });
+  writeToken(keyA, tokens.a, "pa");
+  writeToken(keyB, tokens.b, "pb");
+  site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(PAGE, { headers: { "content-type": "text/html" } }) });
+  // this PC's "own address" in the test, serving the same page
+  own = Bun.serve({ port: 0, hostname: "127.0.0.2", fetch: () => new Response(PAGE, { headers: { "content-type": "text/html" } }) });
+  host = new ServerBrowser({
+    dir: join(root, "browser"), tokensDir: join(root, "tokens"), program, enabled: () => enabled, now: () => clock,
+    rules: { policy: () => ({ blocked: ["b.localhost"], ovis: [] }), ownAddresses: () => ["127.0.0.2"] },
+  });
+  await host.start();
+  port = host.door.address!;
+});
+
+afterAll(() => {
+  if (program === null) return;
+  host.stop(false);
+  site.stop(true);
+  own.stop(true);
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe.skipIf(program === null)("a server's own browser behind the agents' endpoint", () => {
+  it("starts the browser only when an agent comes, and answers only a launch's token", async () => {
+    expect(host.started).toBe(false);
+    expect((await fetch(`http://127.0.0.1:${port}/json/version`)).status).toBe(404);
+    expect((await fetch(`http://127.0.0.1:${port}/json/version`, { headers: { authorization: `Bearer ${tokens.a}`, origin: "https://example.com" } })).status).toBe(404);
+    expect(host.started).toBe(false);
+    const version = await (await fetch(`http://127.0.0.1:${port}/${tokens.a}/json/version`)).json() as { Browser: string; webSocketDebuggerUrl: string };
+    expect(version.Browser).toMatch(/Chrome|Edg/);
+    expect(version.webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/devtools/browser/${tokens.a}`);
+    expect(host.started).toBe(true);
+  }, 60_000);
+
+  it("lets Playwright drive its own tabs and keeps another launch's tabs, blocked sites and Ovis's ports out", async () => {
+    const a = await connect(tokens.a);
+    try {
+      const page = await a.contexts()[0]!.newPage();
+      await page.goto(`http://a.localhost:${site.port}/form`);
+      expect(await page.title()).toBe("Form");
+      await page.getByLabel("Search").fill("typed by the agent");
+      await page.getByRole("button", { name: "Press me" }).click();
+      expect(await page.title()).toBe("clicked");
+      // the page going there itself, which no CDP command carries: only the proxy stands between it and a blocked
+      // site, the endpoint, or this PC's own address
+      const visit = async (url: string) => {
+        await Promise.all([page.waitForEvent("load"), page.evaluate((target) => { location.href = target; }, url)]);
+        return page.title();
+      };
+      expect(await visit(`http://a.localhost:${site.port}/again`)).toBe("Form");
+      expect(await visit(`http://b.localhost:${site.port}/`)).not.toBe("Form");
+      expect(await visit(`http://127.0.0.2:${own.port}/`)).not.toBe("Form");
+      expect(await page.content()).toContain("Ovis does not load this address");
+      expect(await visit(`http://localhost:${port}/${tokens.a}/json/version`)).not.toContain("webSocketDebuggerUrl");
+      expect(await page.content()).not.toContain("webSocketDebuggerUrl");
+      await expect(page.goto(`http://b.localhost:${site.port}/`)).rejects.toThrow();
+      await expect(page.goto("file:///etc/hostname")).rejects.toThrow();
+      const b = await connect(tokens.b);
+      try {
+        expect(b.contexts()[0]!.pages()).toHaveLength(0);
+        expect(await (await fetch(`http://127.0.0.1:${port}/json/list`, { headers: { authorization: `Bearer ${tokens.b}` } })).json()).toEqual([]);
+        expect(await (await fetch(`http://127.0.0.1:${port}/json/list`, { headers: { authorization: `Bearer ${tokens.a}` } })).json()).toHaveLength(1);
+      } finally {
+        await b.close();
+      }
+    } finally {
+      await a.close();
+    }
+  }, 60_000);
+
+  it("refuses what reaches past a launch's tabs: closing the browser, a new profile, more tabs than its share", async () => {
+    const a = await connect(tokens.a);
+    try {
+      for (const method of ["Browser.close", "Target.createBrowserContext", "Target.attachToBrowserTarget"]) expect(await raw(method)).toMatch(/not offered/);
+      await expect(a.newContext()).rejects.toThrow();
+      const context = a.contexts()[0]!;
+      while (context.pages().length < MAX_AGENT_TABS) await context.newPage();
+      await expect(context.newPage()).rejects.toThrow(/most tabs/);
+      expect(host.started).toBe(true);
+    } finally {
+      await a.close();
+    }
+  }, 60_000);
+
+  it("ends a connection whose token was taken back, and closes that launch's tabs", async () => {
+    const a = await connect(tokens.a);
+    const ended = new Promise<void>((done) => a.once("disconnected", () => done()));
+    rmSync(join(root, "tokens", `${keyA}.token`));
+    await expect(a.contexts()[0]!.newPage()).rejects.toThrow();
+    await ended;
+    await host.sweep();
+    writeToken(keyA, tokens.a, "pa");
+    const again = await connect(tokens.a);
+    try {
+      expect(again.contexts()[0]!.pages()).toHaveLength(0);
+    } finally {
+      await again.close();
+    }
+  }, 60_000);
+
+  it("closes the browser once nothing used it for a while, or when the setting goes off, and starts it again for the next agent", async () => {
+    await host.sweep();
+    clock += IDLE_MS;
+    await host.sweep();
+    expect(host.started).toBe(false);
+    const a = await connect(tokens.a);
+    expect(host.started).toBe(true);
+    await a.close();
+    enabled = false;
+    await host.sweep();
+    expect(host.started).toBe(false);
+    expect((await fetch(`http://127.0.0.1:${port}/json/version`, { headers: { authorization: `Bearer ${tokens.a}` } })).status).toBe(404);
+    enabled = true;
+  }, 60_000);
+});

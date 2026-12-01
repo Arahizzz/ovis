@@ -1,0 +1,405 @@
+/**
+ * The browser a server runs itself for the agents it starts, where no desktop app is there to lend its own (a PC that
+ * only runs the server): a headless Chrome or Edge of the PC (server/browser-host/chrome.ts) behind the same CDP
+ * endpoint the desktop app's built-in browser has (shared/browser-cdp-door.ts), with the same tokens, and every request
+ * through the policy proxy (server/browser-host/proxy.ts).
+ *
+ * Its one profile (sign-ins made there stay for the next agent, apart from every browser profile of the user's) is
+ * shared by all agents; each connection sees and drives only the tabs its launch opened, and their popups. Commands are
+ * passed to the real browser after a check, never a browser-level one that reaches past them (closing the browser, a
+ * new context, another launch's tab). The browser starts when an agent first comes, and stops when no tab or
+ * connection was there for IDLE_MS, when the setting is turned off, or with the server.
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type CdpPage, type CdpSend, type CdpSession } from "../../shared/browser-cdp-door.ts";
+import { decide, type BrowserPolicy } from "../../shared/browser-policy.ts";
+import { CdpError, ChromePipe, type CdpMessage } from "./chrome.ts";
+import { PolicyProxy, type ProxyRules } from "./proxy.ts";
+
+export const MAX_AGENT_TABS = 8;
+export const MAX_TABS = 24;
+export const IDLE_MS = 10 * 60_000;
+export const MEMORY_CAP = 4 * 1024 ** 3;
+const SWEEP_MS = 30_000;
+
+/** page-level Target methods a tab's session may take: its own frames and workers, never another launch's tab */
+const PAGE_TARGET = new Set(["Target.setAutoAttach", "Target.attachToTarget", "Target.detachFromTarget", "Target.getTargetInfo"]);
+
+interface TargetInfo {
+  targetId: string;
+  type: string;
+  title: string;
+  url: string;
+  openerId?: string;
+  [key: string]: unknown;
+}
+
+export interface ServerBrowserOptions {
+  /** its folder in the server's state folder: the profile, and the endpoint's port file */
+  dir: string;
+  tokensDir: string;
+  program: string;
+  /** the shared Built-in browser setting */
+  enabled(): boolean;
+  /** the policy without the endpoint and the proxy, which are added to its Ovis servers */
+  rules: ProxyRules;
+  /** the summed memory of the browser's processes, null where it cannot be read */
+  memory?(pid: number): number | null;
+  now?(): number;
+}
+
+const refused = (message: string, code = -32000) => new CdpError(message, code);
+
+/** the resident memory of `root` and every process below it, from Linux's /proc; null elsewhere */
+export function processTreeMemory(root: number, proc = "/proc"): number | null {
+  if (!existsSync(join(proc, String(root)))) return null;
+  const children = new Map<number, number[]>();
+  for (const name of readdirSync(proc)) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = readFileSync(join(proc, name, "stat"), "utf8");
+      const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      children.set(parent, [...(children.get(parent) ?? []), Number(name)]);
+    } catch {}
+  }
+  let total = 0;
+  const pending = [root];
+  while (pending.length > 0) {
+    const pid = pending.pop()!;
+    try {
+      total += Number(readFileSync(join(proc, String(pid), "statm"), "utf8").split(" ")[1]) * 4096;
+    } catch {}
+    pending.push(...(children.get(pid) ?? []));
+  }
+  return total;
+}
+
+/** one started browser, its proxy, and who owns which of its tabs */
+class Running {
+  readonly owners = new Map<string, string>();
+  readonly targets = new Map<string, TargetInfo>();
+  readonly clients = new Set<Client>();
+  /** every session a client made or its pages' own (frames, workers): id -> client */
+  readonly sessions = new Map<string, Client>();
+  idleSince: number;
+
+  constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, now: number) {
+    this.idleSince = now;
+    pipe.listen((message) => this.receive(message));
+  }
+
+  pagesOf(grant: string): TargetInfo[] {
+    return [...this.owners].flatMap(([id, owner]) => owner === grant && this.targets.has(id) ? [this.targets.get(id)!] : []);
+  }
+
+  /** a tab is a launch's: its connections are told, and attached where they asked to be */
+  async adopt(targetId: string, grant: string): Promise<void> {
+    this.owners.set(targetId, grant);
+    if (!this.targets.has(targetId)) {
+      const { targetInfo } = await this.pipe.send("Target.getTargetInfo", { targetId }) as { targetInfo: TargetInfo };
+      this.targets.set(targetId, targetInfo);
+    }
+    for (const client of this.clients) if (client.grant.grant === grant) await client.adopted(this.targets.get(targetId)!);
+  }
+
+  private receive(message: CdpMessage): void {
+    const params = message.params ?? {};
+    if (message.sessionId !== undefined) {
+      const client = this.sessions.get(message.sessionId);
+      if (message.method === "Target.attachedToTarget" && client && typeof params["sessionId"] === "string") this.sessions.set(params["sessionId"], client);
+      if (message.method === "Target.detachedFromTarget" && typeof params["sessionId"] === "string") this.sessions.delete(params["sessionId"]);
+      client?.tell(message);
+      return;
+    }
+    switch (message.method) {
+      case "Target.targetCreated":
+      case "Target.targetInfoChanged": {
+        const info = params["targetInfo"] as TargetInfo;
+        this.targets.set(info.targetId, info);
+        const owner = this.owners.get(info.targetId);
+        if (owner !== undefined) {
+          for (const client of this.clients) if (client.grant.grant === owner) client.changed(info);
+          return;
+        }
+        // a popup of a launch's tab is that launch's, within its limits
+        const opener = info.openerId === undefined ? undefined : this.owners.get(info.openerId);
+        if (message.method === "Target.targetCreated" && info.type === "page" && opener !== undefined) {
+          if (this.pagesOf(opener).length >= MAX_AGENT_TABS || this.owners.size >= MAX_TABS) void this.pipe.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
+          else void this.adopt(info.targetId, opener).catch(() => {});
+        }
+        return;
+      }
+      case "Target.targetDestroyed": {
+        const targetId = params["targetId"] as string;
+        const owner = this.owners.get(targetId);
+        this.targets.delete(targetId);
+        this.owners.delete(targetId);
+        if (owner !== undefined) for (const client of this.clients) if (client.grant.grant === owner) client.destroyed(targetId);
+        return;
+      }
+      case "Target.detachedFromTarget": {
+        const sessionId = params["sessionId"] as string;
+        const client = this.sessions.get(sessionId);
+        this.sessions.delete(sessionId);
+        client?.detached(sessionId, params);
+        return;
+      }
+    }
+  }
+}
+
+/** one connection: the tabs of one launch */
+class Client implements CdpSession {
+  private discover = false;
+  private autoAttach = false;
+  /** this connection's sessions on its tabs: id -> target */
+  private pageSessions = new Map<string, string>();
+
+  constructor(private running: () => Promise<Running>, readonly grant: AgentGrant, private send: CdpSend) {}
+
+  dispose(): void {
+    void this.running().then((running) => {
+      running.clients.delete(this);
+      for (const [sessionId, client] of [...running.sessions]) {
+        if (client !== this) continue;
+        running.sessions.delete(sessionId);
+        if (this.pageSessions.has(sessionId)) void running.pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+      }
+    }, () => {});
+  }
+
+  tell(message: CdpMessage): void {
+    this.send({ method: message.method, params: message.params, sessionId: message.sessionId });
+  }
+
+  changed(info: TargetInfo): void {
+    if (this.discover) this.send({ method: "Target.targetInfoChanged", params: { targetInfo: info } });
+  }
+
+  destroyed(targetId: string): void {
+    for (const [sessionId, target] of [...this.pageSessions]) if (target === targetId) this.pageSessions.delete(sessionId);
+    if (this.discover) this.send({ method: "Target.targetDestroyed", params: { targetId } });
+  }
+
+  detached(sessionId: string, params: Record<string, unknown>): void {
+    this.pageSessions.delete(sessionId);
+    this.send({ method: "Target.detachedFromTarget", params });
+  }
+
+  async adopted(info: TargetInfo): Promise<void> {
+    if (this.discover) this.send({ method: "Target.targetCreated", params: { targetInfo: info } });
+    if (this.autoAttach && ![...this.pageSessions.values()].includes(info.targetId)) await this.attach(await this.running(), info.targetId);
+  }
+
+  private own(running: Running, targetId: unknown): TargetInfo {
+    const info = typeof targetId === "string" && running.owners.get(targetId) === this.grant.grant ? running.targets.get(targetId) : undefined;
+    if (info === undefined) throw refused("No such target of yours.");
+    return info;
+  }
+
+  /** a flat session of this connection's own on the tab: it enables its own domains and hears its own events */
+  private async attach(running: Running, targetId: string): Promise<string> {
+    const info = this.own(running, targetId);
+    const { sessionId } = await running.pipe.send("Target.attachToTarget", { targetId, flatten: true }) as { sessionId: string };
+    running.sessions.set(sessionId, this);
+    this.pageSessions.set(sessionId, targetId);
+    this.send({ method: "Target.attachedToTarget", params: { sessionId, targetInfo: { ...info, attached: true }, waitingForDebugger: false } });
+    return sessionId;
+  }
+
+  async handle(command: CdpCommand): Promise<object> {
+    const running = await this.running();
+    running.clients.add(this);
+    if (command.sessionId !== undefined) return this.page(running, command);
+    const params = command.params ?? {};
+    switch (command.method) {
+      case "Browser.getVersion":
+      case "Target.getBrowserContexts":
+        return running.pipe.send(command.method);
+      case "Target.setDiscoverTargets":
+        this.discover = params["discover"] === true;
+        if (this.discover) for (const info of running.pagesOf(this.grant.grant)) this.send({ method: "Target.targetCreated", params: { targetInfo: info } });
+        return {};
+      case "Target.setAutoAttach":
+        this.autoAttach = params["autoAttach"] === true;
+        if (this.autoAttach) {
+          const attached = new Set(this.pageSessions.values());
+          for (const info of running.pagesOf(this.grant.grant)) if (!attached.has(info.targetId)) await this.attach(running, info.targetId);
+        }
+        return {};
+      case "Target.getTargets":
+        return { targetInfos: running.pagesOf(this.grant.grant) };
+      case "Target.getTargetInfo":
+        return params["targetId"] === undefined ? running.pipe.send("Target.getTargetInfo") : { targetInfo: this.own(running, params["targetId"]) };
+      case "Target.attachToTarget":
+        return { sessionId: await this.attach(running, params["targetId"] as string) };
+      case "Target.detachFromTarget": {
+        const sessionId = params["sessionId"];
+        if (typeof sessionId !== "string" || !this.pageSessions.has(sessionId)) throw refused(`No session ${String(sessionId)}.`);
+        return running.pipe.send("Target.detachFromTarget", { sessionId });
+      }
+      case "Target.createTarget": {
+        const url = typeof params["url"] === "string" && params["url"] !== "" ? params["url"] : "about:blank";
+        if (params["browserContextId"] !== undefined) throw refused("The Ovis browser has one profile: open the tab without a browser context.");
+        if (url !== "about:blank" && !decide(url, running.policy()).allowed) throw refused("That address is blocked or is not a web address.");
+        if (running.pagesOf(this.grant.grant).length >= MAX_AGENT_TABS || running.owners.size >= MAX_TABS) throw refused("You have the most tabs there may be: close one first.");
+        const { targetId } = await running.pipe.send("Target.createTarget", { url, ...(params["background"] === true ? { background: true } : {}) }) as { targetId: string };
+        await running.adopt(targetId, this.grant.grant);
+        return { targetId };
+      }
+      case "Target.closeTarget":
+        this.own(running, params["targetId"]);
+        return running.pipe.send("Target.closeTarget", { targetId: params["targetId"] });
+      case "Browser.getWindowForTarget":
+        this.own(running, params["targetId"]);
+        return running.pipe.send("Browser.getWindowForTarget", { targetId: params["targetId"] });
+      default:
+        if (CDP_NOOP.has(command.method)) return {};
+        throw refused(`${command.method} is not offered by the Ovis browser.`, -32601);
+    }
+  }
+
+  private async page(running: Running, command: CdpCommand): Promise<object> {
+    const sessionId = command.sessionId!;
+    if (running.sessions.get(sessionId) !== this) throw refused(`No session ${sessionId}.`);
+    const params = command.params ?? {};
+    const { method } = command;
+    if (method === "Target.setDiscoverTargets" || method === "Page.setDownloadBehavior") return {};
+    if (method.startsWith("Browser.") || (method.startsWith("Target.") && !PAGE_TARGET.has(method))) throw refused(`${method} is not offered on a tab of the Ovis browser.`);
+    if ((method === "Target.attachToTarget" || method === "Target.getTargetInfo") && params["targetId"] !== undefined) this.own(running, params["targetId"]);
+    if (method === "Page.navigate" && params["url"] !== "about:blank" && !decide(String(params["url"]), running.policy()).allowed) {
+      return { frameId: "", errorText: "net::ERR_BLOCKED_BY_CLIENT" };
+    }
+    return running.pipe.send(method, params, sessionId);
+  }
+}
+
+export class ServerBrowser {
+  readonly door: CdpDoor;
+  private running: Promise<Running> | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly now: () => number;
+
+  constructor(private options: ServerBrowserOptions) {
+    this.now = options.now ?? Date.now;
+    this.door = new CdpDoor(() => options.enabled() ? this.back() : null, options.tokensDir, join(options.dir, "cdp.json"));
+  }
+
+  /** the endpoint's port file, which the server's agent launches read (server/agent-launch.ts) */
+  get portFile(): string {
+    return join(this.options.dir, "cdp.json");
+  }
+
+  /** opens the endpoint; the browser itself starts when an agent first comes */
+  async start(): Promise<void> {
+    await this.door.start();
+    this.timer ??= setInterval(() => void this.sweep(), SWEEP_MS);
+    this.timer.unref?.();
+  }
+
+  stop(keep = true): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.door.stop(keep);
+    this.close();
+  }
+
+  get started(): boolean {
+    return this.running !== null;
+  }
+
+  /** closes the browser (its tabs go with it); the next agent that comes starts it again */
+  close(): void {
+    const running = this.running;
+    this.running = null;
+    void running?.then((each) => {
+      each.pipe.close();
+      each.proxy.stop();
+    }, () => {});
+  }
+
+  private back(): CdpBack {
+    return {
+      version: async () => {
+        const version = await (await this.ensure()).pipe.send("Browser.getVersion") as { product: string; userAgent: string; jsVersion: string };
+        return { product: version.product, userAgent: version.userAgent, jsVersion: version.jsVersion };
+      },
+      open: (grant: AgentGrant, send: CdpSend) => new Client(() => this.ensure(), grant, send),
+      pages: async (grant: AgentGrant): Promise<CdpPage[]> => (await this.ensure()).pagesOf(grant.grant).map((info) => ({ id: info.targetId, title: info.title, url: info.url })),
+    };
+  }
+
+  private ensure(): Promise<Running> {
+    this.running ??= this.launch();
+    const running = this.running;
+    // a start that failed is tried again by the next command
+    running.catch(() => { if (this.running === running) this.running = null; });
+    return running;
+  }
+
+  private async launch(): Promise<Running> {
+    const profile = join(this.options.dir, "profile");
+    mkdirSync(profile, { recursive: true, mode: 0o700 });
+    let ports: number[] = [];
+    const policy = (): BrowserPolicy => {
+      const base = this.options.rules.policy();
+      return { ...base, ovis: [...base.ovis, ...ports.map((port) => ({ host: "localhost", port }))] };
+    };
+    const proxy = new PolicyProxy({ ...this.options.rules, policy });
+    const proxyPort = await proxy.start();
+    ports = [proxyPort, ...(this.door.address === null ? [] : [this.door.address])];
+    let pipe: ChromePipe;
+    try {
+      pipe = await ChromePipe.start({ program: this.options.program, profile, proxyPort });
+    } catch (error) {
+      proxy.stop();
+      throw refused(error instanceof Error ? error.message : String(error));
+    }
+    const running = new Running(pipe, proxy, policy, this.now());
+    void pipe.exited.then(() => {
+      proxy.stop();
+      if (this.running !== null) void this.running.then((current) => { if (current === running) this.running = null; }, () => {});
+    });
+    await pipe.send("Target.setDiscoverTargets", { discover: true });
+    await pipe.send("Browser.setDownloadBehavior", { behavior: "deny" });
+    return running;
+  }
+
+  /**
+   * Once in a while: the tabs of a launch whose token was taken back close; the browser closes once no tab or
+   * connection was there for IDLE_MS, or when the setting was turned off; over MEMORY_CAP its heaviest tab closes.
+   */
+  async sweep(): Promise<void> {
+    if (this.running === null) return;
+    let running: Running;
+    try {
+      running = await this.running;
+    } catch {
+      return;
+    }
+    if (!this.options.enabled()) return this.close();
+    for (const [targetId, grant] of running.owners) {
+      if (!existsSync(join(this.options.tokensDir, `${grant}.token`))) await running.pipe.send("Target.closeTarget", { targetId }).catch(() => {});
+    }
+    const now = this.now();
+    if (running.owners.size > 0 || running.clients.size > 0) running.idleSince = now;
+    else if (now - running.idleSince >= IDLE_MS) return this.close();
+    const pid = running.pipe.pid;
+    const used = pid === undefined ? null : (this.options.memory ?? processTreeMemory)(pid);
+    if (used !== null && used > MEMORY_CAP) await this.closeHeaviest(running);
+  }
+
+  private async closeHeaviest(running: Running): Promise<void> {
+    let heaviest: { targetId: string; used: number } | null = null;
+    for (const targetId of running.owners.keys()) {
+      try {
+        const { sessionId } = await running.pipe.send("Target.attachToTarget", { targetId, flatten: true }) as { sessionId: string };
+        const { usedSize } = await running.pipe.send("Runtime.getHeapUsage", {}, sessionId) as { usedSize: number };
+        await running.pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+        if (heaviest === null || usedSize > heaviest.used) heaviest = { targetId, used: usedSize };
+      } catch {}
+    }
+    if (heaviest) await running.pipe.send("Target.closeTarget", { targetId: heaviest.targetId }).catch(() => {});
+  }
+}
