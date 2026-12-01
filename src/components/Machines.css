@@ -54,18 +54,6 @@ button.machine-title:focus-visible { outline-offset: calc(var(--ring-offset) * -
   white-space: nowrap;
 }
 
-.machine-logout-warning {
-  display: inline-flex;
-  flex: none;
-  margin-inline-start: var(--space-1);
-  color: var(--status-blocked);
-}
-
-.machine-logout-warning svg {
-  width: var(--icon-size-xs);
-  height: var(--icon-size-xs);
-}
-
 .machine-rename-input {
   flex: 1 1 auto;
   min-width: 0;

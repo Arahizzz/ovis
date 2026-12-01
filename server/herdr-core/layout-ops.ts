@@ -1,5 +1,5 @@
-import type { PaneInfo, SessionSnapshot } from "../../shared/protocol.ts";
-import { type HcConnection, HcError } from "./connection.ts";
+import type { LogoutWarning, PaneInfo, SessionSnapshot } from "../../shared/protocol.ts";
+import { type HcConnection, HcError, type HelloInfo } from "./connection.ts";
 import type { Terminal } from "./hc-api.generated.ts";
 import { AdapterError } from "./errors.ts";
 import { foreignLayout, leaves, neighbour, OVIS_LAYOUT_DOC, type OvisLayout, type PaneDirection, resizeLeaf, setRatio, type SplitDirection, splitLeaf, swapLeaves, type TabLayout } from "./layout-doc.ts";
@@ -281,6 +281,9 @@ export interface ReadOptions {
   shown?: (terminals: Terminal[]) => HcTerminal[];
 }
 
+// Hello is shared by reads on one connection; null remembers a successful read with no warning.
+const lastLogoutWarning = new WeakMap<HelloInfo, LogoutWarning | null>();
+
 /**
  * The core read once into the snapshot a caller shows, with whether Ovis keeps its layout (ownsLayout) from the
  * same read of the app's document, and the terminals as hc listed them.
@@ -293,7 +296,14 @@ export async function readCore(hc: Pick<HcConnection, "call" | "hello">, read: R
     const hello = await helloAnswer;
     if (!Bun.semver.satisfies(hello.version, ">=0.1.21")) return undefined;
     if (!hello.methods.includes("server.status")) return hello.logoutWarning;
-    return hc.call("server.status", {}, 1000).then(logoutWarning, () => hello.logoutWarning);
+    return hc.call("server.status", {}, 1000).then((status) => {
+      const warning = logoutWarning(status);
+      lastLogoutWarning.set(hello, warning ?? null);
+      return warning;
+    }, () => {
+      const last = lastLogoutWarning.get(hello);
+      return last === undefined ? hello.logoutWarning : last ?? undefined;
+    });
   };
   const [list, app, ovis, hello, warning] = await Promise.all([
     hc.call("terminal.list", read.all ? { all: true } : {}),

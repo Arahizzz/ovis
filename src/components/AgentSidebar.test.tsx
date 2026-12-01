@@ -624,6 +624,8 @@ describe("AgentSidebar fold memory", () => {
     try {
       await page.render(groupedList(inactive, withTime("working")));
       expect(since()).toEqual(["2h"]);
+      await act(async () => { jest.advanceTimersByTime(3_600_000); });
+      expect(since()).toEqual(["3h"]);
       await page.render(groupedList(inactive, withTime("blocked")));
       expect(since()).toEqual([]);
     } finally {

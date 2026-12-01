@@ -170,14 +170,23 @@ async function setup(terminals: HcTerminal[], extra: Record<string, Handler> = {
 describe("herdr-core adapter", () => {
   it("refreshes the host logout warning from server.status instead of keeping the hello result", async () => {
     let safe: boolean | null = false;
+    let failed = false;
     const { socket } = await setup([terminal("t1")], {
       hello: () => ({ version: "0.1.23", keeps_running_after_logout: false, logout_linger_user: "old-user" }),
-      "server.status": () => ({ keeps_running_after_logout: safe, logout_linger_user: "current-user" }),
+      "server.status": () => {
+        if (failed) throw Object.assign(new Error("status timed out"), { kind: "timeout" });
+        return { keeps_running_after_logout: safe, logout_linger_user: "current-user" };
+      },
     });
     expect(await sessionSnapshot(socket)).toMatchObject({ logout_warning: { linger_user: "current-user" } });
+    failed = true;
+    expect(await sessionSnapshot(socket)).toMatchObject({ logout_warning: { linger_user: "current-user" } });
+    failed = false;
     safe = true;
     expect(await sessionSnapshot(socket)).not.toHaveProperty("logout_warning");
     safe = null;
+    expect(await sessionSnapshot(socket)).not.toHaveProperty("logout_warning");
+    failed = true;
     expect(await sessionSnapshot(socket)).not.toHaveProperty("logout_warning");
   });
   it("refuses a second adapter on a live socket and leaves the first serving", async () => {
@@ -213,12 +222,12 @@ describe("herdr-core adapter", () => {
   it("shows agy's plan review at rest, whose input box takes the reply, and its question and approvals blocked", async () => {
     const agy = (msg: string, kind: string) => ({ app: "antigravity", state: "blocked", kind, msg });
     const { socket } = await setup([
-      terminal("t1", { status: agy("Approve plan", "permission") }),
-      terminal("t2", { status: agy("Which name would you like?", "question") }),
-      terminal("t3", { status: agy("Run: rm -rf build", "permission") }),
+      terminal("t1", { status: agy("Approve plan", "permission"), status_ms: 1000 }),
+      terminal("t2", { status: agy("Which name would you like?", "question"), status_ms: 1000 }),
+      terminal("t3", { status: agy("Run: rm -rf build", "permission"), status_ms: 1000 }),
       // a question asked in those very words is still a question
-      terminal("t4", { status: agy("Approve plan", "question") }),
-    ]);
+      terminal("t4", { status: agy("Approve plan", "question"), status_ms: 1000 }),
+    ], { hello: () => ({ version: "0.1.23" }) });
     const snapshot = await sessionSnapshot(socket);
     expect(snapshot.panes.map((p) => [p.pane_id, p.agent_status, p.agent_kind ?? null, p.agent_message ?? null])).toEqual([
       ["t1", "done", null, null],
@@ -226,6 +235,7 @@ describe("herdr-core adapter", () => {
       ["t3", "blocked", "permission", "Run: rm -rf build"],
       ["t4", "blocked", "question", "Approve plan"],
     ]);
+    expect(snapshot.panes.map((pane) => pane.core_status_time)).toEqual([undefined, undefined, undefined, undefined]);
   });
 
   it("sends a prompt into agy's plan review with force, and into any other blocked program without", async () => {
@@ -284,6 +294,7 @@ describe("herdr-core adapter", () => {
     let channel = 0;
     const working = { app: "antigravity", state: "working" };
     const { socket, cores } = await setup([terminal("t1"), terminal("t2")], {
+      hello: () => ({ version: "0.1.23" }),
       "events.subscribe": () => {
         channel = cores.at(-1)!.channel();
         return { channel, seq: 1, terminals: [terminal("t1", { status: working, turn: 1, labels: { "herdr.seen": "1" } }), terminal("t2", { status: working, turn: 1, labels: { "herdr.seen": "1" } })] };
@@ -300,7 +311,7 @@ describe("herdr-core adapter", () => {
     cleanups.push(() => subscription.close());
     await started.promise;
     const core = cores[0]!;
-    const blocked = (kind: string, msg: string) => ({ status: { app: "antigravity", state: "blocked", kind, msg } });
+    const blocked = (kind: string, msg: string) => ({ status: { app: "antigravity", state: "blocked", kind, msg }, status_ms: 1000 });
     core.notify(channel, "event", { seq: 2, type: "status", terminal: "t1", data: blocked("permission", "Approve plan") });
     core.notify(channel, "event", { seq: 3, type: "turn", terminal: "t1", data: { turn: 2, state: "blocked" } });
     core.notify(channel, "event", { seq: 4, type: "labels", terminal: "t1", data: { labels: { "herdr.seen": "2" } } });

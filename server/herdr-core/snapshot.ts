@@ -77,6 +77,8 @@ export function statusTimeSupported(version: string): boolean {
 }
 
 export function coreStatusTime(status: HcStatus | null | undefined, ms: unknown): CoreStatusTime | undefined {
+  // Agy can move between a prompt and plan review without changing hc's raw state or its timestamp.
+  if (status?.app === "antigravity" && status.state === "blocked") return undefined;
   const state = agentStatusOf(status);
   return state !== "unknown" && typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? { state, status_ms: ms } : undefined;
 }

@@ -1,10 +1,11 @@
 import { useState, type HTMLAttributes, type ReactNode, type Ref } from "react";
-import { Monitor, TriangleAlert } from "lucide-react";
+import { Monitor } from "lucide-react";
 
 import type { Machine } from "../../shared/machines.ts";
-import { useT, type Translate } from "../lib/i18n.ts";
+import { useT } from "../lib/i18n.ts";
 import { pcWay, usePcWayWord } from "../lib/pcWay.ts";
 import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
+import { logoutWarningText, MachineLogoutMark, machineLogoutWarning } from "./MachineLogoutMark.tsx";
 
 /**
  * Where a PC's folded header is kept: by its id, and in the hosted app also by the PC whose page this is, as every PC
@@ -45,24 +46,16 @@ export interface MachineHeaderProps {
   menu?: { handlers: HTMLAttributes<HTMLElement>; open: boolean; sheet: boolean; onOpen: (anchor: HTMLElement) => void };
 }
 
-export function logoutWarningText(machine: Machine, t: Translate): string | null {
-  const warning = machine.kind === "hc" ? machine.logout_warning : machine.snapshot?.logout_warning;
-  if (!warning) return null;
-  const user = warning.linger_user;
-  const account = user === null ? "<user>" : /^[\w.-]+$/.test(user) ? user : `'${user.replaceAll("'", "'\\''")}'`;
-  return t("Programs stop at logout. On this PC, run {command}", { command: `sudo loginctl enable-linger -- ${account}` });
-}
-
 export function MachineHeader({ machine, folded, onToggle, compact, agents, dot, current = false, name, titleRef, actions, menu }: MachineHeaderProps) {
   const t = useT();
   const wayWord = usePcWayWord();
   const way = pcWay(machine);
   const foldLabel = folded ? t("Expand {name}", { name: machine.name }) : t("Collapse {name}", { name: machine.name });
-  const warning = logoutWarningText(machine, t);
+  const warning = logoutWarningText(machineLogoutWarning(machine), t);
   const body = <>
     <span className="sidebar-mark" aria-hidden="true"><Monitor /></span>
     {name ?? <span className="machine-name" title={machine.name}>{machine.name}</span>}
-    {name === undefined && warning !== null && <span className="machine-logout-warning" title={warning} aria-hidden="true"><TriangleAlert /></span>}
+    {name === undefined && <MachineLogoutMark text={warning} />}
     {machine.kind === "local" && <span className="machine-kind" title={t("The computer this app runs on")}>{t("Host")}</span>}
     {way !== null && <span className="machine-kind" data-way={way}>{wayWord(way)}</span>}
     {machine.view_only === true && <span className="machine-kind">{t("View only")}</span>}
