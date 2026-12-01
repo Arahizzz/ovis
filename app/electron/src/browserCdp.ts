@@ -118,6 +118,9 @@ class CdpClient {
   private listeners = new Map<number, { contents: WebContents; message: (event: unknown, method: string, params: Record<string, unknown>, child?: string) => void; detach: () => void }>();
   private nextSession = 1;
   private unlisten: () => void;
+  /** each tab's own target id in Chromium, which clients take for its main frame's id (Playwright does) */
+  private ids = new Map<number, string>();
+  private syncing: Promise<void> = Promise.resolve();
 
   constructor(private tabs: BrowserTabs, private grant: AgentGrant, private send: Send, private token: () => boolean) {
     this.unlisten = tabs.listen(() => this.sync());
@@ -142,16 +145,36 @@ class CdpClient {
   }
 
   private targetId(id: number): string {
-    return `ovis-tab-${id}`;
+    return this.ids.get(id) ?? `ovis-tab-${id}`;
   }
 
   private tabOfTarget(targetId: unknown): number | null {
+    for (const [id, target] of this.ids) if (target === targetId) return id;
     const match = typeof targetId === "string" ? /^ovis-tab-(\d+)$/.exec(targetId) : null;
     return match ? Number(match[1]) : null;
   }
 
-  /** tabs come and go (a page's window.open, the person closing one): told as CDP's target events */
-  private sync(): void {
+  private async ensure(id: number): Promise<void> {
+    if (this.ids.has(id)) return;
+    const contents = this.tabs.agentContents(this.grant.grant, id);
+    if (contents === null) return;
+    if (!contents.debugger.isAttached()) contents.debugger.attach("1.3");
+    const { targetInfo } = await contents.debugger.sendCommand("Target.getTargetInfo") as { targetInfo: { targetId: string } };
+    this.ids.set(id, targetInfo.targetId);
+  }
+
+  private async ensureAll(): Promise<void> {
+    for (const tab of this.own()) await this.ensure(tab.id);
+  }
+
+  /** tabs come and go (a page's window.open, the person closing one): told as CDP's target events, one change at a time */
+  private sync(): Promise<void> {
+    this.syncing = this.syncing.then(() => this.syncNow()).catch(() => {});
+    return this.syncing;
+  }
+
+  private async syncNow(): Promise<void> {
+    await this.ensureAll();
     const now = new Map(this.own().map((tab) => [tab.id, tab]));
     for (const [id, tab] of now) {
       if (this.known.has(id)) {
@@ -215,6 +238,7 @@ class CdpClient {
     if (!this.token()) throw new Error("This agent's token for the Ovis built-in browser was taken back.");
     if (command.sessionId !== undefined) return this.page(command);
     const params = command.params ?? {};
+    if (command.method.startsWith("Target.")) await this.ensureAll();
     switch (command.method) {
       case "Browser.getVersion":
         return { protocolVersion: "1.3", product: `Chrome/${process.versions.chrome}`, revision: "", userAgent: `Mozilla/5.0 Chrome/${process.versions.chrome} Ovis`, jsVersion: process.versions.v8 };
@@ -237,6 +261,7 @@ class CdpClient {
       case "Target.getBrowserContexts":
         return { browserContextIds: [] };
       case "Target.attachToTarget": {
+        await this.ensureAll();
         const id = this.tabOfTarget(params["targetId"]);
         const sessionId = id === null ? null : this.attach(id);
         if (sessionId === null) throw new Error("No such target of yours.");
@@ -251,7 +276,7 @@ class CdpClient {
         const url = typeof params["url"] === "string" && params["url"] !== "" ? params["url"] : "about:blank";
         const id = url === "about:blank" ? await this.tabs.openBlankFor(this.grant) : await this.tabs.openFor(this.grant, url);
         if (id === null) throw new Error("That address was not opened: it is blocked, not a web address, failed to load, or you have the most tabs there may be.");
-        this.sync();
+        await this.sync();
         return { targetId: this.targetId(id) };
       }
       case "Target.closeTarget": {
