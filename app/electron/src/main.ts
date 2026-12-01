@@ -14,6 +14,7 @@ import { extractedAppDir, othersRunFrom } from "./appimage.ts";
 import { desktopLocale, desktopText } from "./text.ts";
 import { desktopIconPath, desktopIconTone, isTemplateTrayIcon, latestRefresh, parseWindowsSystemLightTheme, trayIconSize, type DesktopIconTone } from "./desktopIcon.ts";
 import { hideWindow } from "./windowClose.ts";
+import { desktopRelays, onPcPage, widenedHeaders } from "./relayPages.ts";
 import { argvLinkQuery, LINK_SCHEME, openLinkQuery, tellsLink } from "./openLink.ts";
 import { openOutside } from "./openOutside.ts";
 import { choosableLinkBrowser, findBrowsers, linkBrowserChoices, linkBrowserFor, readLinkBrowser, webAddress, writeLinkBrowser, type FoundBrowsers, type LinkBrowser } from "./browsers.ts";
@@ -398,6 +399,8 @@ function createWindow(): void {
     event.preventDefault();
     cancelHide?.();
     cancelHide = window ? hideWindow(window, process.platform) : null;
+    // another PC of the account is reached only while the window is open: its page goes, and its relay session with it
+    if (server && window && onPcPage(window.webContents.getURL(), serverOrigin())) void window.loadURL(server.url).catch((error: unknown) => console.error(`Opening ${server?.url} failed: ${message(error)}`));
   });
   window.on("closed", () => { window = null; cancelHide = null; });
   guard(window.webContents);
@@ -581,6 +584,15 @@ function createMenu(): void {
     ? [{ role: "appMenu" }, { label: text("File"), submenu: [openInBrowser, { type: "separator" }, { role: "close" }] }, { role: "editMenu" }, view, { role: "windowMenu" }]
     : [{ label: text("File"), submenu: [openInBrowser, { type: "separator" }, { label: text("Quit"), accelerator: "CmdOrCtrl+Q", click: () => app.quit() }] }, { role: "editMenu" }, view];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** The server's pages in this window may reach Ovis's relays, for the account's other PCs (relayPages.ts). */
+function admitRelays(): void {
+  const relays = desktopRelays(process.env);
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!ours(details.url) || details.responseHeaders === undefined) { callback({}); return; }
+    callback({ responseHeaders: widenedHeaders(details.responseHeaders, relays) });
+  });
 }
 
 function allowPermissions(): void {
@@ -1012,6 +1024,7 @@ if (!app.requestSingleInstanceLock()) {
     // found before the first link: on Windows that takes several registry reads
     if (savedLinkBrowser) void browsers();
     allowPermissions();
+    admitRelays();
     iconTone = desktopIconTone({ platform: process.platform, systemLightTheme: null, shouldUseDarkColors: nativeTheme.shouldUseDarkColors });
     createMenu();
     createWindow();

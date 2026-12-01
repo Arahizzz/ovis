@@ -1,0 +1,63 @@
+import { describe, expect, it } from "bun:test";
+import { FakeAccountService, WEB_REDIRECT } from "../../../shared/account-service-fake.ts";
+import { readKeyPcs, type KeyPcsDeps } from "./desktopPcs.ts";
+import { AccountService } from "./service.ts";
+import { beginSignIn, finishSignIn, signInReturn } from "./signin.ts";
+import { memoryAccountStore, memoryLock, type AccountStore } from "./store.ts";
+
+const SERVICE = "https://account.example";
+
+/** The fake with the service's key routes: `fresh` false answers a registration as the service does past ten minutes. */
+async function desktopSignedIn(subject: string, fresh: boolean) {
+  const fake = new FakeAccountService();
+  const registered: string[] = [];
+  const fetch = async (input: Request | string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    if (url.pathname === "/v1/devices/challenge") return Response.json({ challenge_id: "c1", challenge: "challenge-c1", expires_in: 60 });
+    if (url.pathname === "/v1/devices" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { key: string; label?: string };
+      registered.push(body.label ?? "");
+      return fresh ? Response.json({ no: 4, key: body.key }) : Response.json({ error: "session_not_fresh", message: "Sign in again" }, { status: 403 });
+    }
+    return fake.fetch(input, init);
+  };
+  const store: AccountStore = memoryAccountStore();
+  fake.signInAs("github", subject);
+  const start = await beginSignIn("github", { store, service: SERVICE, redirectUri: WEB_REDIRECT });
+  await finishSignIn(signInReturn(new URL((await fake.fetch(start)).headers.get("location") ?? "").hash)!, { store, fetch });
+  const openable: Parameters<KeyPcsDeps["openable"]>[0][] = [];
+  const deps = {
+    service: new AccountService({ store, fetch, lock: memoryLock() }), store, devices: async () => [],
+    openable: ((pcs) => { openable.push(pcs); return []; }) as KeyPcsDeps["openable"],
+  };
+  return { deps, store, registered, openable };
+}
+
+describe("the desktop app's own key to the account's PCs", () => {
+  it("registers this sign-in's key under the app's name, then reads the PCs that key opens", async () => {
+    const { deps, registered, openable, store } = await desktopSignedIn("desk-fresh", true);
+    expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual({ kind: "listed", pcs: [] });
+    expect(registered).toEqual(["Ovis Desktop (Mac)"]);
+    expect((await store.get("signin_key"))?.no).toBe(4);
+    expect(openable).toHaveLength(1);
+    // registered once: the next read uses the kept key
+    await readKeyPcs(deps, "Ovis Desktop (Mac)");
+    expect(registered).toHaveLength(1);
+  });
+
+  it("a sign-in the service no longer takes a key for is asked once, then told to sign in again", async () => {
+    const { deps, registered, openable } = await desktopSignedIn("desk-stale", false);
+    const first = await readKeyPcs(deps, "Ovis Desktop (Mac)");
+    expect(first.kind).toBe("no-key");
+    expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual(first);
+    expect(registered).toHaveLength(1);
+    expect(openable).toEqual([]);
+  });
+
+  it("signed out, nothing is asked", async () => {
+    const { deps, registered } = await desktopSignedIn("desk-out", true);
+    await deps.store.set("session", undefined);
+    expect(await readKeyPcs(deps, "Ovis Desktop (Mac)")).toEqual({ kind: "signed-out" });
+    expect(registered).toEqual([]);
+  });
+});

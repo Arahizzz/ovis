@@ -4,7 +4,8 @@ import { newRecordId } from "../../../shared/account-records.ts";
 import type { RelayOffer } from "../../../shared/relay-offer.ts";
 import { dropKnownPcs, keepKnownPcs, knownPcs } from "../account/knownPcs.ts";
 import { myPcs } from "../account/myPcs.ts";
-import { signInKey } from "../account/signInKey.ts";
+import { trySignInKey } from "../account/signInKey.ts";
+import { desktopAccount, desktopSignIn } from "../account/desktop.ts";
 import { AccountService, AccountServiceError, AccountServiceUnreachableError, accountProvidersOf, indexedAccountService, offeredProviders, sameSignIn, shellAccountServiceOf, SignedOutError } from "../account/service.ts";
 import type { DirectoryPc } from "../account/service.ts";
 import { indexedAccountStore } from "../account/store.ts";
@@ -86,7 +87,9 @@ export function createAccountController(mount: RelayShellMount, view: {
 }) {
   const store = mount.store ?? indexedDeviceStore;
   const accountStore = mount.accountStore ?? indexedAccountStore;
-  const accountService = mount.accountService === undefined ? shellAccountServiceOf(document, window.location.origin, nativeSignInAvailable()) : mount.accountService;
+  // the desktop app's own window signs in through the app (desktop.ts), on a PC's page of its server as on its own page
+  const bridge = desktopAccount();
+  const accountService = mount.accountService === undefined ? bridge?.service ?? shellAccountServiceOf(document, window.location.origin, nativeSignInAvailable()) : mount.accountService;
   const providers = mount.accountProviders ?? accountProvidersOf(document);
   const account = mount.accountStore === undefined && mount.accountFetch === undefined ? indexedAccountService
     : new AccountService({ store: accountStore, ...(mount.accountFetch ? { fetch: mount.accountFetch } : {}) });
@@ -477,13 +480,7 @@ export function createAccountController(mount: RelayShellMount, view: {
   };
 
 
-  const registerSignIn = async (session: AccountSession): Promise<SignInKey | null> => {
-    try { return await signInKey(accountStore, account, session, label); }
-    catch (error) {
-      if (error instanceof AccountServiceError || error instanceof AccountServiceUnreachableError || error instanceof SignedOutError) return null;
-      throw error;
-    }
-  };
+  const registerSignIn = (session: AccountSession): Promise<SignInKey | null> => trySignInKey(accountStore, account, session, label);
   const openSignIn = mount.openSignIn ?? ((url: string) => window.location.assign(url));
   const methods = accountMethods(account, {
     store: accountStore, service: accountService, open: openSignIn, changed, refresh: reread, register: registerSignIn,
@@ -510,10 +507,16 @@ export function createAccountController(mount: RelayShellMount, view: {
         if (pairing === undefined) await registerSignIn(session);
         await refresh(true, false, pairing === undefined ? session : undefined);
       }, (error: unknown) => error instanceof SignInNotWanted ? unwanted() : Promise.reject(error));
+    // the desktop app's window: the system browser, through the app, as its own page signs in
+    const desktop = (from: NonNullable<typeof bridge>): Promise<void> => desktopSignIn(provider, from, accountStore).then(async (session) => {
+      if (pairing === undefined) await registerSignIn(session);
+      await refresh(true, false, pairing === undefined ? session : undefined);
+    });
+    const inPlace = (run: () => Promise<void>): Promise<void> => wanted === undefined ? run() : Promise.resolve(wanted()).then((go) => go ? run() : unwanted());
     // a press starts as before; a start that asks `wanted` waits on it before it starts, and again before the page (or
     // the app's sheet) leaves for the provider (the link entry, shell.tsx)
-    const start = (): Promise<void> => nativeSignInAvailable()
-      ? (wanted === undefined ? native() : Promise.resolve(wanted()).then((go) => go ? native() : unwanted()))
+    const start = (): Promise<void> => nativeSignInAvailable() ? inPlace(native)
+      : bridge !== null ? inPlace(() => desktop(bridge))
       : beginSignIn(provider, { store: accountStore, service: accountService, redirectUri: `${window.location.origin}/`,
         ...(pairing ? { pairing } : {}), ...(pc ? { pc } : {}), ...(everywhere ? { signOutEverywhere: everywhere } : {}) })
         .then(async (url) => wanted === undefined || await wanted() ? openSignIn(url) : unwanted());
