@@ -19,6 +19,8 @@ import type { AgentGrant, BrowserTab, BrowserTabs } from "./browserTabs.ts";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_MESSAGE = 16 * 1024 * 1024;
 const BROWSER_TARGET = "ovis-built-in-browser";
+/** the one context every agent tab is in (Playwright asserts a page has one; it is not among Target.getBrowserContexts, so clients take it for the default) */
+const AGENT_CONTEXT = "ovis-agent-tabs";
 /** browser-level methods answered as done without doing anything: they only tune a browser Ovis keeps to its own rules */
 const NOOP = new Set(["Browser.setDownloadBehavior", "Browser.grantPermissions", "Browser.resetPermissions", "Target.activateTarget", "Target.setRemoteLocations", "Browser.setWindowBounds", "Target.exposeDevToolsProtocol", "Storage.getCookies"]);
 /** page-level Target methods a tab's own debugger may take: its frames and workers, never a new page or another tab */
@@ -136,7 +138,7 @@ class CdpClient {
   }
 
   private info(tab: BrowserTab, targetId = this.targetId(tab.id)): object {
-    return { targetId, type: "page", title: tab.title, url: tab.address, attached: [...this.pages.values()].includes(tab.id), canAccessOpener: false, browserContextId: undefined };
+    return { targetId, type: "page", title: tab.title, url: tab.address, attached: [...this.pages.values()].includes(tab.id), canAccessOpener: false, browserContextId: AGENT_CONTEXT };
   }
 
   private targetId(id: number): string {
