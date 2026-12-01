@@ -233,6 +233,7 @@ export const FILES_JA: Record<string, string> = {
   "Published page": "公開ページ",
   "Tabs the agents use": "エージェントが使うタブ",
   "Save to this device": "この端末に保存",
+  "Could not save it": "保存できませんでした",
   "This tab was closed.": "このタブは閉じられました。",
   "This tab is gone.": "このタブはありません。",
   "Too many devices are watching this tab.": "このタブを見ている端末が多すぎます。",

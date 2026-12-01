@@ -233,6 +233,7 @@ export const FILES_ZH: Record<string, string> = {
   "Published page": "发布的页面",
   "Tabs the agents use": "Agent 使用的标签页",
   "Save to this device": "保存到此设备",
+  "Could not save it": "无法保存",
   "This tab was closed.": "此标签页已关闭。",
   "This tab is gone.": "此标签页已不存在。",
   "Too many devices are watching this tab.": "观看此标签页的设备太多。",

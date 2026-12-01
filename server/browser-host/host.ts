@@ -10,7 +10,7 @@
  * new context, another launch's tab). The browser starts when an agent first comes, and stops when no tab or
  * connection was there for IDLE_MS, when the setting is turned off, or with the server.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type CdpPage, type CdpSend, type CdpSession } from "../../shared/browser-cdp-door.ts";
 import { decide, shownAddress, type BrowserPolicy } from "../../shared/browser-policy.ts";
@@ -79,8 +79,9 @@ export interface ServerBrowserOptions {
   rules: ProxyRules;
   /** the summed memory of the browser's processes, null where it cannot be read */
   memory?(pid: number): number | null;
-  /** the largest download kept (MAX_DOWNLOAD_BYTES) */
+  /** the largest download kept (MAX_DOWNLOAD_BYTES), and how many are (MAX_DOWNLOADS) */
   maxDownloadBytes?: number;
+  maxDownloads?: number;
   now?(): number;
 }
 
@@ -127,36 +128,68 @@ class Running {
   readonly casts = new Map<string, TabCast>();
   /** the downloads of this run, newest last, each with the launch whose tab began it */
   readonly downloads = new Map<string, ServerBrowserResult & { grant: string }>();
+  /** a download a launch's page told of on its own session (a frame of the page, say): its tab, before the browser tells it */
+  private readonly begun = new Map<string, string>();
+  /** downloads of a launch's tab refused as they began: its agent hears how they end */
+  private readonly refused = new Map<string, string>();
   idleSince: number;
 
-  constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, now: number, readonly downloadDir: string, private owner: (grant: string) => string | null, private maxDownloadBytes: number) {
-    this.idleSince = now;
+  constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, private clock: () => number, readonly downloadDir: string, private owner: (grant: string) => string | null, private maxDownloadBytes: number, private maxDownloads: number) {
+    this.idleSince = clock();
     pipe.listen((message) => this.receive(message));
   }
 
   /**
-   * A download of an agent's tab is kept in the browser's folder, under its id (`allowAndName`), and told to that
-   * launch's connections as the browser tells it; one of no agent's tab, of a refused address or past
-   * MAX_DOWNLOAD_BYTES is cancelled, and past MAX_DOWNLOADS the oldest goes.
+   * A download of an agent's tab is kept in the browser's folder, under its id (`allowAndName`), told to that launch's
+   * connections as the browser tells it, and copied, once done, where a connection of the launch asked downloads to go
+   * (its Playwright reads them there). One of no agent's tab, of an address refused where it began or past
+   * MAX_DOWNLOAD_BYTES is cancelled; past MAX_DOWNLOADS the oldest finished one goes, and while every kept one still
+   * downloads a new one is cancelled, so none ever goes on unbounded.
    */
   private download(method: string, params: Record<string, unknown>): void {
     const guid = params["guid"] as string;
+    const tell = (grant: string | undefined) => { for (const client of this.clients) if (client.grant.grant === grant) client.tell({ method, params }); };
     const cancel = () => { void this.pipe.send("Browser.cancelDownload", { guid }).catch(() => {}); };
+    // one refused as it began is still its agent's to hear: began, then cancelled
+    const refused = this.refused.get(guid);
+    if (refused !== undefined) {
+      tell(refused);
+      if (params["state"] === "canceled" || params["state"] === "completed") this.refused.delete(guid);
+      return;
+    }
     if (method === "Browser.downloadWillBegin") {
-      const grant = this.owners.get(params["frameId"] as string);
-      if (grant === undefined || !decide(String(params["url"]), this.policy()).allowed) return cancel();
-      const name = String(params["suggestedFilename"] || "download").replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 200);
-      this.downloads.set(guid, { id: guid, name, at: Date.now(), bytes: null, done: false, owner: this.owner(grant), agent: /^([a-z0-9-]+)-[0-9a-f]{32}$/.exec(grant)?.[1] ?? null, grant });
-      for (const old of [...this.downloads.keys()].slice(0, Math.max(0, this.downloads.size - MAX_DOWNLOADS))) this.forget(old);
+      const tab = this.owners.has(params["frameId"] as string) ? params["frameId"] as string : this.begun.get(guid);
+      this.begun.delete(guid);
+      const grant = tab === undefined ? undefined : this.owners.get(tab);
+      const page = tab === undefined ? undefined : this.targets.get(tab)?.url;
+      // a data: or blob: address is decided by the page it began on
+      const origin = page === undefined ? null : (() => { try { return new URL(page).origin; } catch { return null; } })();
+      const refuse = () => {
+        if (grant !== undefined) {
+          this.refused.set(guid, grant);
+          tell(grant);
+        }
+        cancel();
+      };
+      if (grant === undefined || !decide(String(params["url"]), this.policy(), origin).allowed) return refuse();
+      if (this.downloads.size >= this.maxDownloads) {
+        const oldest = [...this.downloads.values()].find((kept) => kept.done);
+        if (oldest === undefined) return refuse();
+        this.forget(oldest.id);
+      }
+      const name = [...String(params["suggestedFilename"] || "download").replace(/[\\/\u0000-\u001f]/g, "_")].slice(0, 200).join("");
+      this.downloads.set(guid, { id: guid, name, at: this.clock(), bytes: null, done: false, owner: this.owner(grant), agent: /^([a-z0-9-]+)-[0-9a-f]{32}$/.exec(grant)?.[1] ?? null, grant });
     } else {
       const kept = this.downloads.get(guid);
       if (kept === undefined) return;
       const total = Number(params["totalBytes"]) || 0, received = Number(params["receivedBytes"]) || 0;
       if (params["state"] === "inProgress" && Math.max(total, received) > this.maxDownloadBytes) return cancel();
-      if (params["state"] === "completed") Object.assign(kept, { done: true, bytes: received });
+      if (params["state"] === "completed") {
+        Object.assign(kept, { done: true, bytes: received });
+        for (const client of this.clients) if (client.grant.grant === kept.grant) client.received(join(this.downloadDir, guid), guid);
+      }
     }
-    const grant = this.downloads.get(guid)?.grant;
-    for (const client of this.clients) if (client.grant.grant === grant) client.tell({ method, params });
+    tell(this.downloads.get(guid)?.grant);
     // a cancelled one is told to its agent first, then gone
     if (params["state"] === "canceled") this.forget(guid);
   }
@@ -184,7 +217,15 @@ class Running {
     const params = message.params ?? {};
     if (message.sessionId !== undefined) {
       const client = this.sessions.get(message.sessionId);
-      if (message.method === "Target.attachedToTarget" && client && typeof params["sessionId"] === "string") this.sessions.set(params["sessionId"], client);
+      if (message.method === "Target.attachedToTarget" && client && typeof params["sessionId"] === "string") {
+        this.sessions.set(params["sessionId"], client);
+        client.child(params["sessionId"], message.sessionId);
+      }
+      // a page's own word of a download names its session, so the tab whose frame began it is known whichever frame it was
+      if (message.method === "Page.downloadWillBegin" && client) {
+        const tab = client.tabOf(message.sessionId);
+        if (tab !== null && typeof params["guid"] === "string") this.begun.set(params["guid"], tab);
+      }
       if (message.method === "Target.detachedFromTarget" && typeof params["sessionId"] === "string") this.sessions.delete(params["sessionId"]);
       if (client) client.tell(message);
       else this.own.get(message.sessionId)?.(message);
@@ -356,6 +397,10 @@ class Client implements CdpSession {
   private autoAttach = false;
   /** this connection's sessions on its tabs: id -> target */
   private pageSessions = new Map<string, string>();
+  /** where this connection asked downloads to go (Playwright's own folder), so it finds them there */
+  private downloadPath: string | null = null;
+  /** the sessions of frames and workers under this connection's pages: id -> tab */
+  private childTabs = new Map<string, string>();
 
   constructor(private running: () => Promise<Running>, readonly grant: AgentGrant, private send: CdpSend) {}
 
@@ -368,6 +413,26 @@ class Client implements CdpSession {
         if (this.pageSessions.has(sessionId)) void running.pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {});
       }
     }, () => {});
+  }
+
+  /** the tab a session of this connection is on, a frame's or worker's session by the page that has it */
+  tabOf(sessionId: string): string | null {
+    return this.pageSessions.get(sessionId) ?? this.childTabs.get(sessionId) ?? null;
+  }
+
+  /** a session the page's own debugger made under `parent` (a frame, a worker): on the tab its parent is on */
+  child(sessionId: string, parent: string): void {
+    const tab = this.tabOf(parent);
+    if (tab !== null) this.childTabs.set(sessionId, tab);
+  }
+
+  /** a download of this launch is done: a copy where this connection asked downloads to go */
+  received(file: string, guid: string): void {
+    if (this.downloadPath === null) return;
+    try {
+      mkdirSync(this.downloadPath, { recursive: true });
+      copyFileSync(file, join(this.downloadPath, guid));
+    } catch {}
   }
 
   tell(message: CdpMessage): void {
@@ -452,6 +517,10 @@ class Client implements CdpSession {
       case "Target.closeTarget":
         this.own(running, params["targetId"]);
         return running.pipe.send("Target.closeTarget", { targetId: params["targetId"] });
+      case "Browser.setDownloadBehavior":
+        // the browser's own behaviour stays Ovis's; where this connection wants its downloads is remembered
+        this.downloadPath = (params["behavior"] === "allow" || params["behavior"] === "allowAndName") && typeof params["downloadPath"] === "string" ? params["downloadPath"] : null;
+        return {};
       case "Browser.getWindowForTarget":
         this.own(running, params["targetId"]);
         return running.pipe.send("Browser.getWindowForTarget", { targetId: params["targetId"] });
@@ -671,7 +740,7 @@ export class ServerBrowser {
     // what a run before kept is no one's now: its list went with it
     rmSync(downloads, { recursive: true, force: true });
     mkdirSync(downloads, { recursive: true, mode: 0o700 });
-    const running = new Running(pipe, proxy, policy, this.now(), downloads, (grant) => this.paneOf(grant), this.options.maxDownloadBytes ?? MAX_DOWNLOAD_BYTES);
+    const running = new Running(pipe, proxy, policy, this.now, downloads, (grant) => this.paneOf(grant), this.options.maxDownloadBytes ?? MAX_DOWNLOAD_BYTES, this.options.maxDownloads ?? MAX_DOWNLOADS);
     void pipe.exited.then(() => {
       proxy.stop();
       this.ended(running);

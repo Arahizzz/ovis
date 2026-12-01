@@ -25,8 +25,9 @@ function jpegWidth(bytes: Uint8Array): number {
 const program = chromeProgram(process.platform, process.env["PATH"] ?? "");
 const keyA = `claude-${"a".repeat(32)}`, keyB = `codex-${"b".repeat(32)}`;
 const tokens = { a: "A".repeat(43), b: "B".repeat(43) };
-/** the largest download the test's browser keeps */
+/** the largest download the test's browser keeps, and how many */
 const LARGEST = 64 * 1024;
+const KEPT = 3;
 const PAGE = `<!doctype html><title>Form</title><input aria-label="Search"><button onclick="document.title = 'clicked'">Press me</button>`;
 let root: string;
 let site: ReturnType<typeof Bun.serve>;
@@ -63,6 +64,10 @@ beforeAll(async () => {
   site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => {
     const path = new URL(request.url).pathname;
     if (path === "/report.txt") return new Response("the agent's report\n", { headers: { "content-type": "text/plain", "content-disposition": "attachment; filename=report.txt" } });
+    // a download whose bytes stop after the first: it stays downloading
+    if (path === "/slow.bin") return new Response(new ReadableStream({ start: (controller) => controller.enqueue(new Uint8Array(1024)), pull: () => new Promise(() => {}) }), { headers: { "content-type": "application/octet-stream", "content-disposition": "attachment; filename=slow.bin" } });
+    if (path === "/framed") return new Response(`<!doctype html><title>Framed</title><iframe src="/inner"></iframe>`, { headers: { "content-type": "text/html" } });
+    if (path === "/inner") return new Response(`<!doctype html><a id="get" href="/report.txt">report</a>`, { headers: { "content-type": "text/html" } });
     // a file past the largest download the test's browser keeps
     if (path === "/huge.bin") return new Response(new Uint8Array(LARGEST * 2), { headers: { "content-type": "application/octet-stream", "content-disposition": "attachment; filename=huge.bin" } });
     return new Response(PAGE, { headers: { "content-type": "text/html" } });
@@ -70,7 +75,7 @@ beforeAll(async () => {
   // this PC's "own address" in the test, serving the same page
   own = Bun.serve({ port: 0, hostname: "127.0.0.2", fetch: () => new Response(PAGE, { headers: { "content-type": "text/html" } }) });
   host = new ServerBrowser({
-    dir: join(root, "browser"), tokensDir: join(root, "tokens"), program, enabled: () => enabled, now: () => clock, maxDownloadBytes: LARGEST,
+    dir: join(root, "browser"), tokensDir: join(root, "tokens"), program, enabled: () => enabled, now: () => clock, maxDownloadBytes: LARGEST, maxDownloads: KEPT,
     rules: { policy: () => ({ blocked: ["b.localhost"], ovis: [] }), ownAddresses: () => ["127.0.0.2"] },
   });
   await host.start();
@@ -264,6 +269,28 @@ describe.skipIf(program === null)("a server's own browser behind the agents' end
       await click(`http://a.localhost:${site.port}/huge.bin`);
       expect(await (await huge).failure()).toBeString();
       expect((await host.results()).map((each) => each.name)).toEqual(["report.txt"]);
+      // the agent's own Playwright finds the file where it asked downloads to go
+      const again = page.waitForEvent("download");
+      await click(`http://a.localhost:${site.port}/report.txt`);
+      expect(await Bun.file(await (await again).path()).text()).toBe("the agent's report\n");
+      // one a frame of the page began, and a data: one the page made: kept as the page's
+      await page.goto(`http://a.localhost:${site.port}/framed`);
+      const framed = page.waitForEvent("download");
+      await page.frames().find((frame) => frame.url().endsWith("/inner"))!.click("#get");
+      expect(await (await framed).failure()).toBeNull();
+      const made = page.waitForEvent("download");
+      await page.evaluate(() => { const link = document.createElement("a"); link.href = "data:text/plain,made%20here"; link.download = "made.txt"; document.body.append(link); link.click(); });
+      expect(await (await made).failure()).toBeNull();
+      expect((await host.results()).map((each) => each.name)).toEqual(["made.txt", "report.txt", "report.txt"]);
+      // full of finished ones, the oldest goes; full of ones still downloading, a new one is cancelled, never let run past the limits
+      const begin = async (href: string) => { const begun = page.waitForEvent("download"); await click(href); return begun; };
+      await begin(`http://a.localhost:${site.port}/slow.bin`);
+      expect((await host.results()).map((each) => each.name)).toEqual(["slow.bin", "made.txt", "report.txt"]);
+      await begin(`http://a.localhost:${site.port}/slow.bin?2`);
+      await begin(`http://a.localhost:${site.port}/slow.bin?3`);
+      const fourth = await begin(`http://a.localhost:${site.port}/slow.bin?4`);
+      expect(await fourth.failure()).toBeString();
+      expect((await host.results()).map((each) => each.name)).toEqual(["slow.bin", "slow.bin", "slow.bin"]);
     } finally {
       await a.close();
     }

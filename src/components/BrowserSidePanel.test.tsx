@@ -5,6 +5,7 @@ import { openPage, type Page } from "../lib/page.fixture.ts";
 import { BrowserSidePanel, type BrowserSidePanelPane } from "./BrowserSidePanel.tsx";
 import { useDesktopBrowser } from "../lib/desktopBrowser.ts";
 import { SettingsProvider } from "../lib/settings.ts";
+import { getTransport, setTransport } from "../lib/transport.ts";
 import { SETTINGS_STORAGE_KEY } from "../lib/themeBoot.ts";
 
 let page: Page;
@@ -232,5 +233,15 @@ test("lists another PC's downloads under Results, a finished one saved to this d
   expect(rows.map((row) => [row.textContent, row.disabled])).toEqual([["report.txt", false], ["big.zip", true]]);
   await act(async () => { rows[0]!.click(); });
   expect(saved).toEqual(["/api/machines/p620/browser/results/G1 report.txt"]);
+  expect(page.container.querySelector('[role="alert"]')).toBeNull();
+  // through a carrier that cannot bring the file, the row says it could not save it
+  const before = getTransport();
+  setTransport({ ...before, kind: "relay", resourceUrl: async () => { throw new TypeError("no route"); } });
+  try {
+    await act(async () => { rows[0]!.click(); await Promise.resolve(); });
+    expect(page.one('[role="alert"]').textContent).toBe("Could not save it");
+  } finally {
+    setTransport(before);
+  }
   click.mockRestore();
 });
