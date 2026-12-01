@@ -306,7 +306,8 @@ class CdpClient {
     const tab = this.tabs.agentTab(this.grant.grant, id);
     // the person holds the tab: the agent waits until they hand it back
     if (typeof tab === "string") throw new Error(tab);
-    return await tab.contents.debugger.sendCommand(command.method, command.params ?? {}, sessionId) as object;
+    const run = () => tab.contents.debugger.sendCommand(command.method, command.params ?? {}, sessionId) as Promise<object>;
+    return command.method.startsWith("Input.") ? this.tabs.asAgentInput(id, run) : run();
   }
 }
 

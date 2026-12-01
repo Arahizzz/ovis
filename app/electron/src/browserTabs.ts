@@ -138,6 +138,8 @@ export class BrowserTabs {
   private guarded = new Set<Session>();
   /** told of every change of the tabs beside `changed` (browserCdp.ts's connections) */
   private listeners = new Set<() => void>();
+  /** each agent tab's Input.* commands of its agent's CDP session in flight: their events are the agent's, not a person's */
+  private agentInput = new Map<number, number>();
 
   constructor(
     private window: () => BrowserWindow | null,
@@ -457,6 +459,18 @@ export class BrowserTabs {
     return tab && tab.grant === grant && tab.allowed !== null ? tab.view.webContents : null;
   }
 
+  /** runs an agent's own input command (CDP Input.*) on its tab: the tab's guard against a person's input lets its events through */
+  async asAgentInput<T>(id: number, work: () => Promise<T>): Promise<T> {
+    this.agentInput.set(id, (this.agentInput.get(id) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const left = (this.agentInput.get(id) ?? 1) - 1;
+      if (left > 0) this.agentInput.set(id, left);
+      else this.agentInput.delete(id);
+    }
+  }
+
   listen(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -591,7 +605,7 @@ export class BrowserTabs {
       else this.tell();
     });
     // an agent's tab takes no input from a person until they hold it
-    const ignored = () => tab.profile === "agent" && !tab.held;
+    const ignored = () => tab.profile === "agent" && !tab.held && !this.agentInput.has(tab.id);
     contents.on("before-input-event", (event) => { if (ignored()) event.preventDefault(); });
     contents.on("before-mouse-event", (event) => { if (ignored()) event.preventDefault(); });
     contents.on("render-process-gone", () => this.close(tab.id));
