@@ -188,6 +188,7 @@ try {
     });
     page.setDefaultTimeout(10_000);
     page.on("pageerror", (error) => errors.push(error.message));
+    // panes drawn since their last attach: a detach takes a pane's paint back
     const painted = new Set<string>();
     const sockets: import("playwright-core").WebSocket[] = [];
     const inputs: Array<{ type: "input" | "submit"; pane_id: string; text: string; delivery?: "immediate" | "queue"; stop?: true }> = [];
@@ -208,6 +209,7 @@ try {
         const { id: _receipt, ...message } = JSON.parse(String(payload));
         if (message.type === "input" || message.type === "submit") inputs.push(message);
         if (message.type === "pending-action") pendingActions.push(message);
+        if (message.type === "detach") painted.delete(message.pane_id);
         if (message.type === "attach" || message.type === "detach") inputStates.set(message.pane_id, { ready: false, at: Date.now(), socket });
       });
     });
@@ -430,7 +432,8 @@ try {
     await agentRow(paneB).locator('.agent-select[aria-current="true"]').waitFor();
     assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem("ovis:selection") ?? "null")),
       { machine_id: "local", pane_id: paneB }, "Agent selection retains its machine and pane target");
-    painted.delete(paneA);
+    // A visited tab's pane may stay attached with its screen drawn (#1061), and a mirrored pane (no PTY host) sends
+    // no output while its screen holds still (#5054): only a pane detached on the way must be attached and drawn again.
     await agentRow(paneA).locator(".agent-select").click();
     await agentRow(paneA).locator('.agent-select[aria-current="true"]').waitFor();
     await until(() => painted.has(paneA), "returning from Agents paints the current pane");
