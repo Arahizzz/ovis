@@ -3,7 +3,7 @@
  * directory of the account's PCs, and the tokens a sign-in gives. Answers are parsed here, at the
  * edge; a token is never logged or put in an error's text.
  */
-import { accountLabel, accountOsOf, type AccountAsker, type AccountOs } from "../../../shared/account-asker.ts";
+import { accountLabel, accountOsOf, deviceOs, type AccountAsker, type AccountOs } from "../../../shared/account-asker.ts";
 import type { AccountLimits } from "../../../shared/protocol.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
@@ -12,6 +12,7 @@ import { isWssOrigin } from "../../../shared/relay-offer.ts";
 import { toBase64Url } from "../../../shared/relay-pair-sas.ts";
 import { GLOBAL_APP } from "../../../shared/relay-regions.ts";
 import { identityAnswer, type AccountIdentityList } from "./identityAnswers.ts";
+import { deviceSignins } from "./deviceSignins.ts";
 import type { PcProofFields } from "./pcProof.ts";
 import type { AccountKey, AccountLock, AccountProvider, AccountSession, AccountStore, Doorbell, LinkSignIn } from "./store.ts";
 import { ACCOUNT_PROVIDERS, accountLock, indexedAccountStore } from "./store.ts";
@@ -771,6 +772,10 @@ export class AccountService {
     });
   }
 
+  async deviceSignins(signal: AbortSignal) {
+    return deviceSignins(await this.call("GET", "/v1/admissions?include=device-signins", undefined, signal));
+  }
+
   /** The account service's VAPID key (GET /v1/push/key), which a phone registers at the push relay for: no sign-in is sent. */
   async pushKey(signal?: AbortSignal): Promise<string> {
     const { session } = await this.snapshot();
@@ -822,7 +827,8 @@ export class AccountService {
     const bytes = registerSigningBytes(started.session.account, key.public_spki, issued.challenge_id, issued.challenge);
     const signature = toBase64Url(new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key.private_key, bytes)));
     const name = accountLabel(label ?? "");
-    const body = await account.call("POST", "/v1/devices", { challenge_id: issued.challenge_id, key: key.public_spki, signature, ...(name === "" ? {} : { label: name }) });
+    const os = issued.accepts_os === true && typeof navigator !== "undefined" ? deviceOs(navigator.userAgent, navigator.maxTouchPoints) : null;
+    const body = await account.call("POST", "/v1/devices", { challenge_id: issued.challenge_id, key: key.public_spki, signature, ...(name === "" ? {} : { label: name }), ...(os ? { os } : {}) });
     if (!isRecord(body) || !Number.isSafeInteger(body.no) || body.key !== key.public_spki) throw new AccountServiceError(502, "invalid_answer", "The account service answered for another key");
     return { no: body.no as number, key: key.public_spki };
   }

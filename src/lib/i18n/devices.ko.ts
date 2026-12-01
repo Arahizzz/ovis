@@ -272,6 +272,8 @@ export const DEVICES_KO: Record<string, string> = {
   "{pc}: not reached; it applies the block at its next check": "{pc}: 연결 안 됨, 다음 확인 때 차단돼요",
   "{pc}: needs an Ovis update to block": "{pc}: 차단하려면 Ovis 업데이트가 필요해요",
   "It's me": "나예요",
+  "That was me": "나 맞아요",
+  "A new device signed in": "새 기기가 로그인했어요",
   "{pc} did not accept It's me from this device.": "{pc}에서 이 기기의 '나예요'를 받지 않았어요.",
   "{pc} opens in {seconds} s": "{seconds}초 후 {pc} 열림",
   "{pc} holds this device after a Not me from another device": "{pc}: 다른 기기에서 '내가 아니에요'를 눌러 멈췄어요",

@@ -29,7 +29,7 @@ afterEach(async () => {
 });
 
 async function withDeviceNotices(
-  options: { readonly no?: number | null; readonly laptopId?: string; readonly remoteNotice?: boolean; readonly deskFeatures?: Parameters<DeviceNoticeWire["snapshot"]>[0]; readonly admission?: Partial<DeviceNotice>; readonly decline?: () => Promise<Response>; readonly role?: () => DeviceRole; readonly ownJoins?: () => Response | Promise<Response> },
+  options: { readonly signInFeed?: boolean; readonly no?: number | null; readonly laptopId?: string; readonly remoteNotice?: boolean; readonly deskFeatures?: Parameters<DeviceNoticeWire["snapshot"]>[0]; readonly admission?: Partial<DeviceNotice>; readonly decline?: () => Promise<Response>; readonly role?: () => DeviceRole; readonly ownJoins?: () => Response | Promise<Response> },
   check: (fixture: { readonly page: Page; readonly laptop: DeviceNoticeWire; readonly desk: DeviceNoticeWire;
     readonly admission: DeviceNotice; readonly blockPosted: Promise<void>;
     readonly delivered: readonly BlockRecord[]; readonly servicePosts: readonly { readonly body: unknown; readonly status: number }[] }) => void | Promise<void>,
@@ -94,6 +94,9 @@ async function withDeviceNotices(
   install("fetch", async (input: string | URL, init?: RequestInit) => {
     const url = new URL(input, location);
     const { pathname } = url;
+    if (options.signInFeed && url.origin === "https://account.example" && pathname === "/v1/admissions") {
+      return Response.json({ admissions: [], device_signins: [{ no: 4, key: target.public_spki, label: "New Mac", os: "macos", country: "KR", city: "Seoul", at: new Date().toISOString(), provider: "github" }] });
+    }
     if (url.origin === "https://account.example" && pathname === "/v1/safety-records" && typeof init?.body === "string") {
       const response = await service.fetch(url, init);
       servicePosts.push({ body: JSON.parse(init.body), status: response.status });
@@ -163,6 +166,33 @@ async function withDeviceNotices(
   });
   await check({ page, get laptop() { return wires.get("local") ?? laptop; }, desk, admission, blockPosted: blockPosted.promise, delivered, servicePosts });
 }
+
+it("one registration replaces both PCs' prompts and its older device can block it across the account", async () => {
+  await withDeviceNotices({ no: 3, signInFeed: true }, async ({ page, delivered, blockPosted, servicePosts }) => {
+    const card = page.container.querySelector("[data-device-signin]");
+    expect(card?.textContent).toContain("New Mac");
+    expect(card?.textContent).toContain("Seoul");
+    expect(page.container.querySelector('[data-testid="device-notice"]')).toBeNull();
+    const press = [...card?.querySelectorAll("button") ?? []].find(node => node.textContent === "Not me");
+    if (!press) throw new Error("The older device cannot block");
+    await act(async () => { press.click(); await blockPosted; });
+    expect(servicePosts.map(({ status }) => status)).toEqual([200]);
+    expect(delivered).toHaveLength(2);
+    expect(delivered[0]).toEqual(delivered[1]);
+    expect(await verifySafetyRecord(delivered[0]!)).toBe(true);
+  });
+});
+
+it.each([5, null])("a device numbered %s can acknowledge but cannot block an earlier registration", async no => {
+  await withDeviceNotices({ no, signInFeed: true }, async ({ page, servicePosts }) => {
+    const card = page.container.querySelector("[data-device-signin]");
+    const buttons = [...card?.querySelectorAll("button") ?? []];
+    expect(buttons.map(node => node.textContent)).toEqual(["That was me"]);
+    await act(async () => { buttons[0]?.click(); page.window.dispatchEvent(new page.window.Event("focus")); });
+    expect(page.container.querySelector("[data-device-signin]")).toBeNull();
+    expect(servicePosts).toEqual([]);
+  });
+});
 
 it("T57, P15: Laptop's pane never shows Desk's device notice", async () => {
   await withDeviceNotices({}, ({ page, laptop, desk }) => {

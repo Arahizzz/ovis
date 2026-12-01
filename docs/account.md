@@ -273,8 +273,9 @@ One rule for every way in: a pairing code, comparing digits, and joining through
   after pairing are exactly those two calls.
 - **A code can name the account it is for** ([A code made for an account](#a-code-made-for-an-account)):
   its devices wait to link in the same way, and only a link into that account makes one a device.
-- **Every admission is announced** on every device connected to the PC: the new device's name and who
-  approved it.
+- Each PC journals its admissions. For a registered account device the account asks about the
+  sign-in once, rather than asking separately on each PC. Pairing notices still name the device
+  and who approved it.
 
 `GET /api/relay/pairings` lists the waiting requests: with their `digits` on the PC itself, and with
 `choices` (three sets of digits, no `digits`) for an account member through the relay, which also
@@ -1788,10 +1789,25 @@ Push (the doorbell), per signed-in device:
 | `PUT /v1/push` | `{ "endpoint", "keys": { "p256dh", "auth" } }` | `204`: this device's subscription, one per signed-in device (a new one replaces it) |
 | `DELETE /v1/push` | | `204` |
 
-The service rings the account's other subscribed devices when a PC joins the directory and on
-`POST /v1/admissions`. Every ring is the same payload,
+The service rings the account's other subscribed devices when a PC joins the directory, on an
+ordinary `POST /v1/admissions`, and when `POST /v1/devices` registers a new key. Repeating a
+registration for the same key does not ring again. Every ring is the same payload,
 `{ "pane_id": null, "title": "Ovis", "body": "Your Ovis account has news", "tag": "ovis-account" }`,
-with nothing about which device or PC: the app asks its PCs.
+with nothing about which device or PC.
+
+**A new device signed in** appears on the account's other devices, even before the new device
+opens a PC. The card shows its name and OS, approximate network location, registration time and
+sign-in method. **That was me** closes it on this device only; it approves nothing on any PC.
+Only a device with an older registered key offers **Not me**: its signed block removes the key,
+ends that sign-in and goes to connected PCs. An offline PC learns it on its next account read.
+A service from before these notices keeps the existing per-PC prompts.
+
+`GET /v1/admissions?include=device-signins` keeps `admissions` and adds `device_signins`:
+`[{ no, key, label, os, country, city, at, provider }]`. The read is authenticated and scoped
+to this account and to registrations after this device joined. It returns at most the latest
+32 within seven days. The location is from the registration request, never an IP address. Unknown
+name, OS or location fields are null. A client sends `os` on `POST /v1/devices` only when its
+challenge answered `accepts_os: true`, so older services still register it.
 
 The phone apps put one ([native-app.md](native-app.md#push-in-the-app), `src/lib/account/doorbell.ts`): signed in,
 with notifications already allowed (it never asks for them; turning a PC's alerts on, which does, puts it too), the

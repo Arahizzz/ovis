@@ -261,8 +261,9 @@ function AdmissionActions({ refusedItsMe, ...props }: Parameters<typeof BlockNot
 }
 
 /** Subscribe alongside the App's roster hooks so opening the pane does not miss a notice replay. */
-export function useAccountDeviceNotices({ machines, machineSessions, selectedMachineId, pageServerId }: NoticeFleet & {
+export function useAccountDeviceNotices({ machines, machineSessions, selectedMachineId, pageServerId, signinAccount }: NoticeFleet & {
   readonly selectedMachineId: string;
+  readonly signinAccount?: string | undefined;
 }) {
   const sockets = machines.flatMap(({ id }) => {
     const socket = machineSessions.peek(id)?.socket;
@@ -278,6 +279,10 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
   }, []);
   const feed = useDeviceNotices(sockets, selectedMachineId, onClose);
   const shown = feed.byPc.get(selectedMachineId);
+  const quietThrough = shown?.notices.reduce((seq, notice) =>
+    notice.kind === "admit" && notice.how === "list" && notice.account === signinAccount ? Math.max(seq, notice.seq) : seq, 0) ?? 0;
+  const { acknowledgeShown } = feed;
+  useEffect(() => { if (quietThrough) acknowledgeShown(quietThrough); }, [acknowledgeShown, quietThrough]);
   // A block can close its notice or the socket before the account replies. Keep the result at App scope.
   const [results, setResults] = useState<ReadonlyMap<string, BlockResult>>(new Map());
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
@@ -419,6 +424,8 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
   // this device's own admission, told to another row it holds on that PC: the notice is for the account's other devices
   const ownSpki = own?.key?.public_spki;
   for (const [id, notice] of notices) {
+    // The account now asks about registrations. Keep local pairings and method changes on their own paths.
+    if (notice.kind === "admit" && notice.how === "list" && notice.account === signinAccount && !results.has(noticeKey(pc.id, id))) notices.delete(id);
     if (hidden.has(noticeKey(pc.id, id)) || (ownSpki !== undefined && notice.key === ownSpki)) notices.delete(id);
   }
   const renderOutcomes = (id: string, result: BlockResult, dismissed = false) => {
