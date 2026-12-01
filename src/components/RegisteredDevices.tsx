@@ -7,11 +7,13 @@ import { desktopAccount } from "../lib/account/desktop.ts";
 import { shellAccountActions } from "../lib/account/hostedSignIn.ts";
 import type { RegisteredDevice } from "../lib/account/registeredDevices.ts";
 import { AccountServiceError, indexedAccountService, sameSignIn } from "../lib/account/service.ts";
+import { signInKey } from "../lib/account/signInKey.ts";
 import { indexedAccountStore, type AccountSession } from "../lib/account/store.ts";
 import { fetchMachines } from "../lib/api.ts";
 import { apiFetch } from "../lib/api-request-id.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
 import { currentLocale, useT } from "../lib/i18n.ts";
+import { thisDeviceLabel } from "../lib/phone.ts";
 import { availableFrom } from "../lib/account/methodSettling.ts";
 import { signInOfAccount } from "./AccountPcs.tsx";
 import { useSignInAgainHere } from "./AccountSection.tsx";
@@ -77,13 +79,16 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
       if (row.current) {
         const record = await signAccountRecord({ v: 1, kind: "remove", account, key: row.key, signer: row.key,
           id: newRecordId(), issued_at: new Date().toISOString() }, key.key.private_key);
-        await service.removeRegisteredDevice(record);
-        keepAddPcWaiting(null);
+        if (await service.removeRegisteredDevice(record)) keepAddPcWaiting(null);
         if (onSignedOut) onSignedOut(); else await read();
       } else {
         const record = await signSafetyRecord({ v: 1, kind: "block", account, target: row.key, target_no: row.no,
           signer: key.key.public_spki, signer_no: key.no, signed_at: new Date().toISOString(), nonce: newRecordId() }, key.key.private_key);
-        await service.removeRegisteredDevice(record);
+        try { await service.removeRegisteredDevice(record); }
+        catch (error) {
+          // A retry can find the target already gone even though its PC pairings still exist.
+          if (!(error instanceof AccountServiceError && error.status === 409 && error.code === "target_removed")) throw error;
+        }
         await revokePairings?.(row.key, session);
       }
       if (pcHere) void refreshConnectedPcs();
@@ -110,6 +115,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
       const fresh = shell?.freshSignIn ? await shell.freshSignIn(session, setLink, "remove-older-device") :
         await signInHere?.(session, { signal: controller.signal, wanted: () => !controller.signal.aborted, blocked: setLink, purpose: "remove-older-device" });
       if (!fresh || fresh.account !== account) { setFailed(true); return; }
+      await signInKey(indexedAccountStore, indexedAccountService, fresh, thisDeviceLabel());
       setAgain(null);
       await read();
     } catch { setFailed(true); }

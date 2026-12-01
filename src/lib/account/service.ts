@@ -974,13 +974,14 @@ export class AccountService {
     }
   }
 
-  private async forgetEnded(started: SignInSnapshot): Promise<void> {
+  private async forgetEnded(started: SignInSnapshot): Promise<boolean> {
     let cleared = false;
     await this.options.store.updateMany(["session", "generation", "doorbell"], (current) => {
       cleared = current.generation === started.generation && current.session !== undefined && sameSignIn(current.session, started.session);
       return cleared ? { generation: crypto.randomUUID(), doorbell: undefined } : current;
     });
     if (cleared && this.options.store === indexedAccountStore) globalThis.window?.dispatchEvent(new Event(ACCOUNT_SIGN_OUT_EVENT));
+    return cleared;
   }
 
   async postRecord(serverIds: readonly string[], record: AccountRecord): Promise<number> {
@@ -1018,12 +1019,13 @@ export class AccountService {
     }
   }
 
-  async removeRegisteredDevice(record: BlockRecord | RemoveRecord): Promise<void> {
+  /** A matching receipt confirms removal. True only when this operation also ended the stored sign-in. */
+  async removeRegisteredDevice(record: BlockRecord | RemoveRecord): Promise<boolean> {
     const started = await this.snapshot();
     if (record.kind === "remove") await this.removeDoorbell(started, true);
     const receipt = await this.forSnapshot(started).call("POST", "/v1/devices/remove", { record }, AbortSignal.timeout(8_000), undefined, 200);
     if (!isRecord(receipt) || receipt.id !== record.id) throw new AccountServiceError(502, "invalid_answer", "Device removal was not confirmed");
-    if (record.kind === "remove") await this.forgetEnded(started);
+    return record.kind === "remove" && await this.forgetEnded(started);
   }
 
   /**
@@ -1150,6 +1152,9 @@ export class AccountService {
       // Deletion and signed safety-record receipts belong to the old account's durable work
       // (S32-1), not the current view. Their callers apply them only to that account/record.
       if (method === "DELETE" && path === "/v1/account" && response.status === 204) return null;
+      // Like a safety receipt, a removal receipt belongs to the signed request, not the current
+      // view. removeRegisteredDevice checks its id and forgetEnded only clears that exact sign-in.
+      if (path === "/v1/devices/remove" && response.status === 200) return response.json();
       const safetyReceipt = path === "/v1/safety-records" && [200, 400, 403, 409].includes(response.status);
       if (!safetyReceipt) await this.current(started);
       if (response.status === 401 && !refreshed) {

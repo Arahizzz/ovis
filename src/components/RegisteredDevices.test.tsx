@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
 import { act } from "react";
 import { parseSafetyRecord, readAccountRecord, verifySafetyRecord } from "../../shared/account-records.ts";
 import { keepAddPcWaiting, readAddPcWaiting } from "../lib/account/addThisPc.ts";
+import { keepShellAccount } from "../lib/account/hostedSignIn.ts";
 import { indexedAccountStore, newKey } from "../lib/account/store.ts";
 import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
@@ -53,6 +54,7 @@ beforeEach(async () => {
     const url = new URL(input instanceof Request ? input.url : input, SERVICE);
     if (url.pathname === "/v1/devices/challenge" || (url.pathname === "/v1/devices" && init?.method === "POST")) {
       registrationCalls.push(url.pathname);
+      if (api) return api(url.pathname, init);
       return Response.json({}, { status: 403 });
     }
     if (url.pathname === "/v1/devices") {
@@ -73,6 +75,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  keepShellAccount(null);
   answer.resolve(Response.json({}, { status: 500 }));
   await page.close();
   setTransport(nativeTransport); mock.restore();
@@ -134,15 +137,11 @@ it("keeps the current registration and its confirmation on an unrelated receipt"
   expect(pulls).toEqual([]);
 });
 
-it.each(["reauth_required", "session_not_fresh", "two_step_required", "target_removed"])("handles %s without telling a PC that removal succeeded", async (code) => {
+it.each(["reauth_required", "session_not_fresh", "two_step_required"])("handles %s without telling a PC that removal succeeded", async (code) => {
   await submit("Tablet");
-  if (code === "target_removed") rows = [phone];
-  await act(async () => { answer.resolve(Response.json({ error: { code } }, { status: code === "target_removed" ? 409 : 403 })); });
+  await act(async () => { answer.resolve(Response.json({ error: { code } }, { status: 403 })); });
   expect(pulls).toEqual([]);
-  if (code === "target_removed") {
-    expect(page.container.textContent).not.toContain("Tablet");
-    expect(page.container.textContent).toContain("Phone");
-  } else if (code === "two_step_required") {
+  if (code === "two_step_required") {
     expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("two-step verification");
   } else {
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
@@ -186,7 +185,7 @@ it("skips malformed siblings and never registers a missing key to remove a devic
   expect(document.querySelector('[role="alertdialog"]')).toBeNull();
 });
 
-it.each([true, false])("after the receipt, disconnects only matching keys and warns when only a separate pairing exists (matching: %s)", async (matching) => {
+it.each([[true, false], [false, false], [true, true], [false, true]])("disconnects only matching keys or warns, including after a lost answer (matching: %s, retry: %s)", async (matching, retry) => {
   const member = await indexedAccountStore.key();
   const independent = await newKey();
   const paired = new Set([independent.public_spki, ...(matching ? [lost.public_spki] : [])]);
@@ -210,10 +209,62 @@ it.each([true, false])("after the receipt, disconnects only matching keys and wa
   const record = await submit("Tablet");
   expect(paired.size).toBe(matching ? 2 : 1);
   rows = [phone];
-  await act(async () => { answer.resolve(Response.json({ id: record.id })); if (matching) await applied.promise; });
+  if (retry) {
+    await act(async () => { answer.reject(new TypeError("Connection lost")); });
+    expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("Try again");
+    expect(paired.size).toBe(matching ? 2 : 1);
+    answer = Promise.withResolvers(); posted = Promise.withResolvers();
+    const confirm = document.querySelector<HTMLButtonElement>('[role="alertdialog"] .btn-danger')!;
+    await act(async () => { confirm.click(); await posted.promise; });
+  }
+  await act(async () => {
+    answer.resolve(retry ? Response.json({ error: { code: "target_removed" } }, { status: 409 }) : Response.json({ id: record.id }));
+    if (matching) await applied.promise;
+  });
   expect([...paired]).toEqual([independent.public_spki]);
+  expect(page.container.querySelector('[data-testid="account-devices"]')?.textContent).not.toContain("Tablet");
   expect(page.container.querySelector('[data-testid="account-pairings"]')?.textContent).toContain("TabletDisconnect");
   if (!matching) expect(page.container.textContent).toContain("Check this device's pairings on your PCs.");
+});
+
+it("accepts the old sign-in's matching receipt without clearing the replacement sign-in or its pending PC addition", async () => {
+  const record = await submit("Phone");
+  const next = { ...session, sign_in_id: "replacement", access_token: "new-access", refresh_token: "new-refresh" };
+  await indexedAccountStore.set("session", next);
+  const waiting = pendingPc();
+  keepAddPcWaiting(waiting);
+  await act(async () => { answer.resolve(Response.json({ id: record.id })); });
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(await indexedAccountStore.get("session")).toEqual(next);
+  expect(readAddPcWaiting()).toEqual(waiting);
+  expect(signedOut).toHaveBeenCalledTimes(1);
+  expect(pulls).toEqual(["/api/account/status"]);
+});
+
+it("after in-place sign-in, waits for the fresh key's registration before reading the list", async () => {
+  const fresh = { ...session, sign_in_id: "fresh", access_token: "fresh-access", refresh_token: "fresh-refresh" };
+  keepShellAccount({ signOut() {}, leave: async () => ({ left: false, message: null }), deleteAccount: async () => null,
+    signOutEverywhere: async () => null, freshSignIn: async () => { await indexedAccountStore.set("session", fresh); return fresh; } });
+  await submit("Tablet");
+  await act(async () => { answer.resolve(Response.json({ error: { code: "reauth_required" } }, { status: 403 })); });
+  const arrived = Promise.withResolvers<void>(), done = Promise.withResolvers<void>();
+  api = async (path, init) => {
+    if (path === "/v1/devices/challenge") return Response.json({ challenge_id: "one", challenge: "challenge" });
+    if (path !== "/v1/devices" || init?.method !== "POST") throw new Error("Unexpected path: " + path);
+    const { key } = JSON.parse(String(init.body));
+    arrived.resolve();
+    await done.promise;
+    rows = [{ ...phone, no: 8, key }, tablet];
+    return Response.json({ no: 8, key });
+  };
+  const before = listReads;
+  const again = [...page.container.querySelectorAll("button")].find(button => button.textContent === "Sign in again")!;
+  await act(async () => { again.click(); await arrived.promise; });
+  expect(listReads).toBe(before);
+  await act(async () => { done.resolve(); });
+  expect(listReads).toBe(before + 1);
+  expect(await indexedAccountStore.get("signin_key")).toMatchObject({ sign_in_id: "fresh", no: 8 });
+  expect([...page.container.querySelectorAll("li")].find(row => row.textContent?.includes("Tablet"))?.querySelector("button")?.textContent).toBe("Remove");
 });
 
 it("limits focus reads to every 30 seconds and offers older removal only on an explicit capability", async () => {

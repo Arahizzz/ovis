@@ -4,7 +4,7 @@ import { accountLabel } from "../../shared/account-asker.ts";
 import type { PairedDevice } from "../../shared/protocol.ts";
 import { removeFromAccount } from "../lib/account/leave.ts";
 import { ACCOUNT_PCS_CHANGED_EVENT, OFFLINE_AFTER_MS } from "../lib/account/myPcs.ts";
-import { AccountService, type DirectoryPc } from "../lib/account/service.ts";
+import { AccountService, sameSignIn, type DirectoryPc } from "../lib/account/service.ts";
 import { indexedAccountStore, type AccountSession } from "../lib/account/store.ts";
 import { fetchDevices } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
@@ -94,6 +94,8 @@ function AccountDevices({ account, pcHere, settling, onLeave, onSignedOut }: { r
   const revokePairings = async (target: string, session: AccountSession): Promise<void> => {
     const check = t("Sign-in removed. Check this device's pairings on your PCs.");
     try {
+      const stored = await indexedAccountStore.get("session");
+      if (!stored || !sameSignIn(stored, session)) { setNote(check); return; }
       const own = await indexedAccountStore.get("key");
       if (!own || own.public_spki === target) { setNote(check); return; }
       const devices = pcHere ? await fetchDevices().catch(() => null) : [];
