@@ -12,6 +12,7 @@ import { fetchRelay } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
 import type { AccountPcEntry } from "../lib/api.ts";
 import { serverScopePath } from "../lib/shellMode.ts";
+import { nameTails } from "../lib/pcNames.ts";
 import { signedInAccount, useAccountPcs, type AccountPcRow as ListedAccountPc, type AccountPcs, type AccountPcsSource } from "../lib/account/useAccountPcs.ts";
 
 /**
@@ -185,14 +186,19 @@ function JoinedAccountPcs({ account, reads, machines, onAdded, onListed, openabl
     void accountPcs.add(next);
   }, [next?.server_id]);
   if (waiting.length === 0) return null;
-  return <>{waiting.map((pc) => <AccountPcRow key={pc.server_id} pc={pc} pcs={accountPcs} declined={declined(pc)} failedWith={failures.get(pc.server_id)} hidden={hidden} opens={openable?.has(pc.server_id) === true} />)}</>;
+  // two PCs of one name, these rows and the PCs listed above them, are told apart by the start of their relay IDs
+  const tails = nameTails([
+    ...machines.map((machine) => ({ key: machine.id, name: machine.name, serverId: machine.relay?.server_id ?? machine.server_id })),
+    ...waiting.map((pc) => ({ key: `pc:${pc.server_id}`, name: pc.name, serverId: pc.server_id })),
+  ]);
+  return <>{waiting.map((pc) => <AccountPcRow key={pc.server_id} pc={pc} tail={tails.get(`pc:${pc.server_id}`)} pcs={accountPcs} declined={declined(pc)} failedWith={failures.get(pc.server_id)} hidden={hidden} opens={openable?.has(pc.server_id) === true} />)}</>;
 }
 
 /**
  * One PC of the account not in this app yet, as a PC group's header with where it is under it. `opens`: this device keeps
  * its own link to it, which the row stands in for while the PC is added, so its name opens it as that link would.
  */
-function AccountPcRow({ pc, hidden, declined, failedWith, opens, pcs: { stateOf, pairing } }: { pc: ListedAccountPc; hidden: boolean; /** a member declined it, in this browser, for this listing */ declined: boolean; /** why its last add failed, until it is tried anew */ failedWith: string | undefined; opens: boolean; pcs: AccountPcs }) {
+function AccountPcRow({ pc, tail, hidden, declined, failedWith, opens, pcs: { stateOf, pairing } }: { pc: ListedAccountPc; /** the start of its relay ID, where another PC listed has its name */ tail: string | undefined; hidden: boolean; /** a member declined it, in this browser, for this listing */ declined: boolean; /** why its last add failed, until it is tried anew */ failedWith: string | undefined; opens: boolean; pcs: AccountPcs }) {
   const t = useT();
   const state = stateOf(pc.server_id);
   const adding = pairing?.server_id === pc.server_id;
@@ -209,6 +215,7 @@ function AccountPcRow({ pc, hidden, declined, failedWith, opens, pcs: { stateOf,
           <span className="sidebar-mark" aria-hidden="true"><Monitor /></span>
           {opens ? <a className="machine-name" title={pc.name} href={serverScopePath(pc.server_id)}>{pc.name}</a>
             : <span className="machine-name" title={pc.name}>{pc.name}</span>}
+          {tail !== undefined && <span className="machine-kind">· {tail}</span>}
           <span className={`machine-dot is-${away ? "disconnected" : "connecting"}`} title={words} aria-hidden="true" />
         </div>
       </header>
