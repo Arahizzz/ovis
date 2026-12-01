@@ -14,11 +14,11 @@ import { PROVIDER_NAMES } from "./AccountPcs.tsx";
 import "./DevicePairedNotice.css";
 import "./UpdateControls.css";
 
-interface Feed { session: AccountSession; own: SignInKey | undefined; rows: readonly DeviceSignin[] }
+export interface DeviceSigninFeed { session: AccountSession; own: SignInKey | undefined; rows: readonly DeviceSignin[] }
 const closedKey = (session: AccountSession, no: number) => `ovis:device-signin:${JSON.stringify([session.service, session.account, no])}`;
 
 export function useDeviceSignins() {
-  const [feed, setFeed] = useState<Feed | null>(null);
+  const [feed, setFeed] = useState<DeviceSigninFeed | null | undefined>(null);
   useEffect(() => {
     let version = 0;
     let active = false;
@@ -28,14 +28,17 @@ export function useDeviceSignins() {
         const session = await indexedAccountStore.get("session");
         if (mine !== version) return;
         active = session !== undefined;
-        if (!session) { setFeed(null); return; }
-        setFeed(prior => prior && sameSignIn(prior.session, session) && session.account === prior.session.account ? prior : null);
+        if (!session) { setFeed(undefined); return; }
+        setFeed(prior => {
+          if (!prior || prior.session.service !== session.service || prior.session.account !== session.account) return null;
+          return sameSignIn(prior.session, session) ? prior : { ...prior, session, own: undefined };
+        });
         const [rows, own] = await Promise.all([indexedAccountService.forSignIn(session).deviceSignins(AbortSignal.timeout(5000)), indexedAccountStore.get("signin_key")]);
-        if (mine === version) setFeed(rows === null ? null : { session, rows, own });
+        if (mine === version) setFeed(rows == null ? rows : { session, rows, own });
       } catch (error) {
         if (mine !== version) return;
-        if (error instanceof SignedOutError) setFeed(null);
-        else console.warn("Ovis: could not read device sign-ins", error instanceof Error ? error.name : error);
+        setFeed(null);
+        if (!(error instanceof SignedOutError)) console.warn("Ovis: could not read device sign-ins", error instanceof Error ? error.name : error);
       }
     };
     const visible = () => { if (document.visibilityState === "visible") void read(); };
@@ -56,7 +59,7 @@ export function useDeviceSignins() {
   return feed;
 }
 
-function SigninCard({ row, feed, close, fleet }: { row: DeviceSignin; feed: Feed; close: () => void; fleet?: ConnectedFleet | undefined }) {
+function SigninCard({ row, feed, close, fleet }: { row: DeviceSignin; feed: DeviceSigninFeed; close: () => void; fleet?: ConnectedFleet | undefined }) {
   const t = useT();
   const locale = useLocale();
   const [state, setState] = useState<"idle" | "sending" | "failed">("idle");
@@ -91,7 +94,7 @@ function SigninCard({ row, feed, close, fleet }: { row: DeviceSignin; feed: Feed
   </div>;
 }
 
-export function DeviceSigninNotice({ feed, fleet }: { feed: Feed | null; fleet?: ConnectedFleet }) {
+export function DeviceSigninNotice({ feed, fleet }: { feed: DeviceSigninFeed | null | undefined; fleet?: ConnectedFleet }) {
   const [, redraw] = useReducer(n => n + 1, 0);
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => {
@@ -100,7 +103,7 @@ export function DeviceSigninNotice({ feed, fleet }: { feed: Feed | null; fleet?:
     return () => window.removeEventListener("storage", changed);
   }, []);
   if (!feed) return null;
-  const row = feed.rows.find(item => item.key !== feed.own?.key.public_spki &&
+  const row = feed.rows.find(item => !item.revoked && item.key !== feed.own?.key.public_spki &&
     !closed.has(closedKey(feed.session, item.no)) && !pcNoticeClosed(closedKey(feed.session, item.no)));
   if (!row) return null;
   const key = closedKey(feed.session, row.no);

@@ -11,7 +11,7 @@ import { keepUnsent, postKept, unsentBlocks, type Delivered } from "./unsentBloc
 export interface ConnectedFleet { machines: readonly Machine[]; machineSessions: MachineSessionRegistry }
 
 export function canBlockSignin(row: DeviceSignin, own: SignInKey | undefined, session: AccountSession): own is SignInKey & { no: number } {
-  return own !== undefined && own.no !== null && own.account === session.account && own.sign_in_id === session.sign_in_id &&
+  return !row.revoked && own !== undefined && own.no !== null && own.account === session.account && own.sign_in_id === session.sign_in_id &&
     own.no < row.no && own.key.public_spki !== row.key;
 }
 

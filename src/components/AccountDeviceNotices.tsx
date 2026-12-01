@@ -17,6 +17,7 @@ import { itsMeAnswer } from "../lib/relay/joinHold.ts";
 import { useDeviceNotices, type NoticeSocket } from "../lib/useDeviceNotices.ts";
 import { BlockOutcomes, NotMeButton } from "./BlockOutcomes.tsx";
 import { DeviceNotices } from "./DevicePairedNotice.tsx";
+import type { DeviceSigninFeed } from "./DeviceSigninNotice.tsx";
 import { ItsMeButton } from "./JoinWait.tsx";
 
 const ANSWER_TIMEOUT_MS = 5000;
@@ -261,9 +262,9 @@ function AdmissionActions({ refusedItsMe, ...props }: Parameters<typeof BlockNot
 }
 
 /** Subscribe alongside the App's roster hooks so opening the pane does not miss a notice replay. */
-export function useAccountDeviceNotices({ machines, machineSessions, selectedMachineId, pageServerId, signinAccount }: NoticeFleet & {
+export function useAccountDeviceNotices({ machines, machineSessions, selectedMachineId, pageServerId, deviceSignins }: NoticeFleet & {
   readonly selectedMachineId: string;
-  readonly signinAccount?: string | undefined;
+  readonly deviceSignins?: DeviceSigninFeed | null | undefined;
 }) {
   const sockets = machines.flatMap(({ id }) => {
     const socket = machineSessions.peek(id)?.socket;
@@ -279,10 +280,20 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
   }, []);
   const feed = useDeviceNotices(sockets, selectedMachineId, onClose);
   const shown = feed.byPc.get(selectedMachineId);
-  const quietThrough = shown?.notices.reduce((seq, notice) =>
-    notice.kind === "admit" && notice.how === "list" && notice.account === signinAccount ? Math.max(seq, notice.seq) : seq, 0) ?? 0;
+  const keys = new Set(deviceSignins?.rows.map(row => row.key));
+  const covered = (notice: DeviceNotice) => notice.kind === "admit" && notice.how === "list" &&
+    notice.account === deviceSignins?.session.account && notice.key !== null && keys.has(notice.key);
+  // Both hidden and visible rows use the same cumulative cursor. Neither may skip an uncovered list admission.
+  let firstUncovered = deviceSignins === null ? 0 : Infinity;
+  for (const notice of shown?.notices ?? []) {
+    if (deviceSignins && notice.kind === "admit" && notice.how === "list" && !covered(notice)) firstUncovered = Math.min(firstUncovered, notice.seq);
+  }
+  const quietThrough = shown?.notices.reduce((seq, notice) => notice.seq < firstUncovered && covered(notice) ? Math.max(seq, notice.seq) : seq, 0) ?? 0;
   const { acknowledgeShown } = feed;
-  useEffect(() => { if (quietThrough) acknowledgeShown(quietThrough); }, [acknowledgeShown, quietThrough]);
+  const acknowledge = useCallback((seq: number) => {
+    if (seq < firstUncovered) acknowledgeShown(seq);
+  }, [acknowledgeShown, firstUncovered]);
+  useEffect(() => { if (quietThrough) acknowledge(quietThrough); }, [acknowledge, quietThrough]);
   // A block can close its notice or the socket before the account replies. Keep the result at App scope.
   const [results, setResults] = useState<ReadonlyMap<string, BlockResult>>(new Map());
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
@@ -425,7 +436,7 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
   const ownSpki = own?.key?.public_spki;
   for (const [id, notice] of notices) {
     // The account now asks about registrations. Keep local pairings and method changes on their own paths.
-    if (notice.kind === "admit" && notice.how === "list" && notice.account === signinAccount && !results.has(noticeKey(pc.id, id))) notices.delete(id);
+    if (covered(notice) && !results.has(noticeKey(pc.id, id))) notices.delete(id);
     if (hidden.has(noticeKey(pc.id, id)) || (ownSpki !== undefined && notice.key === ownSpki)) notices.delete(id);
   }
   const renderOutcomes = (id: string, result: BlockResult, dismissed = false) => {
@@ -448,7 +459,7 @@ export function useAccountDeviceNotices({ machines, machineSessions, selectedMac
     <DeviceNotices key={pc.id} pc={pc.name} notices={[...notices.values()]} cut={feed.cut}
       onDismiss={(notice) => feed.dismiss(pc.id, notice)}
       onHide={(notice) => setHidden((current) => new Set([...current, noticeKey(pc.id, notice.id)]))}
-      onShown={feed.acknowledgeShown}
+      onShown={acknowledge}
       actions={(notice) => {
         const id = noticeKey(pc.id, notice.id);
         const result = results.get(id);

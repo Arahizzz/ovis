@@ -273,9 +273,9 @@ One rule for every way in: a pairing code, comparing digits, and joining through
   after pairing are exactly those two calls.
 - **A code can name the account it is for** ([A code made for an account](#a-code-made-for-an-account)):
   its devices wait to link in the same way, and only a link into that account makes one a device.
-- Each PC journals its admissions. For a registered account device the account asks about the
-  sign-in once, rather than asking separately on each PC. Pairing notices still name the device
-  and who approved it.
+- Each PC journals its admissions. An account sign-in notice replaces the per-PC list admission
+  only for the same key. A list admission outside the feed stays visible. Pairing notices still
+  name the device and who approved it.
 
 `GET /api/relay/pairings` lists the waiting requests: with their `digits` on the PC itself, and with
 `choices` (three sets of digits, no `digits`) for an account member through the relay, which also
@@ -1803,9 +1803,11 @@ ends that sign-in and goes to connected PCs. An offline PC learns it on its next
 A service from before these notices keeps the existing per-PC prompts.
 
 `GET /v1/admissions?include=device-signins` keeps `admissions` and adds `device_signins`:
-`[{ no, key, label, os, country, city, at, provider }]`. The read is authenticated and scoped
+`[{ no, key, label, os, country, city, at, provider, revoked }]`. A revoked key no longer gets
+a sign-in card. The read is authenticated and scoped
 to this account and to registrations after this device joined. It returns at most the latest
-32 within seven days. The location is from the registration request, never an IP address. Unknown
+32 within seven days. The service derives the city from the registration request's network data;
+it never stores or returns the IP address. Unknown
 name, OS or location fields are null. A client sends `os` on `POST /v1/devices` only when its
 challenge answered `accepts_os: true`, so older services still register it.
 
