@@ -106,7 +106,7 @@ import type { MemoryStore } from "./memory/store.ts";
 import type { ServerBrowser } from "./browser-host/host.ts";
 import { handleServerBrowserRequest } from "./browser-host/routes.ts";
 import { DIRECT, LIVE_PATH, RELAY } from "./browser-host/live.ts";
-import { LiveProxy } from "./browser-host/live-proxy.ts";
+import { LiveProxy, liveTarget } from "./browser-host/live-proxy.ts";
 
 type PortalStartup = { ok: true } | { ok: false; error: unknown };
 
@@ -628,10 +628,8 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       setRequestRoute("/api/browser");
       const endpoint = machines.endpoint(liveOn);
       if (!endpoint) return jsonResponse({ error: { code: "machine_unavailable", message: "This PC is disconnected" } }, 404);
-      const target = new URL(endpoint.url.replace("http:", "ws:") + LIVE_PATH);
-      target.search = url.search;
       const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly });
-      data.browserLive = new LiveProxy(target.href, endpoint.token);
+      data.browserLive = new LiveProxy(liveTarget(endpoint.url, url.search, ctx.peer.kind === "relay"), endpoint.token);
       const upgraded = ctx.upgrade(request, { data });
       return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
     }
@@ -815,7 +813,8 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       const tab = url.searchParams.get("tab") ?? "";
       const browser = ctx.services.serverBrowser;
       if (browser === null || !browser.enabled || !/^[A-Za-z0-9_-]{1,64}$/.test(tab)) return jsonResponse({ error: { code: "no_server_browser", message: "This PC runs no browser of its own" } }, 404);
-      const viewer = browser.viewer(tab, ctx.peer.kind === "relay" ? RELAY : DIRECT);
+      // through the relay, here or at the PC that carried the watch to this one (live-proxy.ts liveTarget): the relay's limits
+      const viewer = browser.viewer(tab, ctx.peer.kind === "relay" || url.searchParams.get("limits") === "relay" ? RELAY : DIRECT);
       const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly });
       data.browserLive = viewer;
       const upgraded = ctx.upgrade(request, { data });

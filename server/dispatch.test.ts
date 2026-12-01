@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest, type ServerContext } from "./dispatch.ts";
+import type { SocketData } from "./core/index.ts";
 import * as herdr from "./herdr/client.ts";
 import { createServer } from "./index.ts";
 import { PortalService } from "./portal.ts";
@@ -411,4 +412,38 @@ it.each(["paired owner", "watching device", "open LAN visitor", "portal visitor"
     const remote = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/machines/remote/browser/tabs`, { headers }), ctx);
     expect(remote?.status === 403).toBe(principal === "open LAN visitor" || principal === "portal visitor");
   } finally { app.stop(); proof.mockRestore(); role.mockRestore(); await portal.shutdown(); rmSync(stateDir, { recursive: true, force: true }); }
+});
+
+// a watch of another PC's browser carried for a phone on the relay: that PC holds it to the relay's limits too
+it.each([["relay", true], ["socket", false]] as const)("asks the other PC for the relay's limits only for a viewer on the relay: %s", async (kind, relayed) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-live-proxy-"));
+  const asked = Promise.withResolvers<URL>();
+  const upstream = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    fetch(request, instance) { asked.resolve(new URL(request.url)); return instance.upgrade(request) ? undefined : new Response(null, { status: 426 }); },
+    websocket: { message() {} },
+  });
+  const endpoint = spyOn(MachineManager.prototype, "endpoint").mockImplementation((id) =>
+    id === "remote" ? { url: `http://127.0.0.1:${upstream.port}`, token: "remote" } : undefined);
+  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false });
+  let live: SocketData["browserLive"];
+  const device = { id: "0123456789abcdef", label: "Phone", role: "drive" as const };
+  const ctx: ServerContext = {
+    ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout: () => {},
+    ...(kind === "relay" ? { peer: { kind: "relay", device, sessionId: "s", serverId: "0123456789abcdef0123456789abcdef", key: "" } } : {}),
+    upgrade: (_request, options) => { live = options.data.browserLive; return true; },
+  };
+  try {
+    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/machines/remote/browser/live?tab=T1`, { headers: { host: `127.0.0.1:${app.port}` } }), ctx);
+    expect(response).toBeUndefined();
+    live!.open({ send: () => {}, close: () => {}, getBufferedAmount: () => 0 });
+    const url = await asked.promise;
+    expect([url.pathname, url.searchParams.get("tab"), url.searchParams.get("limits")]).toEqual(["/api/browser/live", "T1", relayed ? "relay" : null]);
+    live!.close();
+  } finally {
+    endpoint.mockRestore();
+    app.stop();
+    upstream.stop(true);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });

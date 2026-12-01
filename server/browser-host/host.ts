@@ -198,7 +198,13 @@ class TabCast implements LiveSource {
   }
 
   leave(viewer: LiveViewer): void {
-    if (!this.viewers.delete(viewer) || this.viewers.size > 0) return;
+    if (!this.viewers.delete(viewer)) return;
+    if (this.viewers.size > 0) {
+      // the viewers left may take larger pictures than the one that went
+      const { quality, maxWidth } = this.limits(true);
+      if (quality > this.quality || maxWidth > this.width) this.restart(quality, maxWidth);
+      return;
+    }
     this.running.casts.delete(this.targetId);
     void this.stop();
   }
@@ -219,9 +225,10 @@ class TabCast implements LiveSource {
     for (const viewer of [...this.viewers]) viewer.end("closed");
   }
 
-  private limits(): Pick<LiveLimits, "quality" | "maxWidth"> {
+  /** the smallest any viewer takes; a quality lowered for a picture too large is kept unless `anew` */
+  private limits(anew = false): Pick<LiveLimits, "quality" | "maxWidth"> {
     const all = [...this.viewers].map((viewer) => viewer.limits);
-    return { quality: Math.min(...all.map((each) => each.quality), this.quality || Infinity), maxWidth: Math.min(...all.map((each) => each.maxWidth)) };
+    return { quality: Math.min(...all.map((each) => each.quality), anew ? Infinity : this.quality || Infinity), maxWidth: Math.min(...all.map((each) => each.maxWidth)) };
   }
 
   private restart(quality: number, maxWidth: number): void {
@@ -243,8 +250,9 @@ class TabCast implements LiveSource {
     if (message.method !== "Page.screencastFrame") return;
     const params = message.params as { data: string; sessionId: number };
     const picture = Buffer.from(params.data, "base64");
-    for (const viewer of this.viewers) viewer.offer(picture);
+    // held before any viewer takes it: a viewer without acks tells the browser to go on as it sends
     this.held = params.sessionId;
+    for (const viewer of this.viewers) viewer.offer(picture);
     // a viewer that can take the next one: the browser draws it now; else once one has taken this
     if ([...this.viewers].some((viewer) => viewer.waiting)) this.ready();
   }

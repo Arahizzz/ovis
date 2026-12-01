@@ -4,7 +4,18 @@
  * (server/browser-host/live.ts); this one only carries the watch and ends it with either side.
  */
 import { authenticatedWebSocket } from "../remote-websocket.ts";
-import type { LiveEnd, LiveSocket } from "./live.ts";
+import { LIVE_PATH, type LiveEnd, type LiveSocket } from "./live.ts";
+
+/**
+ * The other PC's live path for a watch asked for as `search`: a viewer that came through the relay is watched with the
+ * relay's limits there too (`limits=relay`), as that PC sees only this one's bridge
+ */
+export function liveTarget(endpoint: string, search: string, relayed: boolean): string {
+  const target = new URL(endpoint.replace("http:", "ws:") + LIVE_PATH);
+  target.search = search;
+  if (relayed) target.searchParams.set("limits", "relay");
+  return target.href;
+}
 
 /** the viewer's words before the other PC answered: an ack and a resume at most */
 const EARLY = 4;

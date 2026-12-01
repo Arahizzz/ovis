@@ -86,6 +86,17 @@ describe.skipIf(program === null)("watching a tab of the server's own browser th
     }
   }, 60_000);
 
+  it("holds a viewer a PC carried for a phone on the relay to the relay's limits: no acks", async () => {
+    const listed = await (await fetch(`http://127.0.0.1:${app.port}/api/browser/tabs`, { headers: { cookie } })).json() as { tabs: { id: string }[] };
+    const { ws, got, until } = await socket(`/api/browser/live?tab=${listed.tabs[0]!.id}&limits=relay`);
+    try {
+      await until(() => got.length >= 1);
+      expect(got[0]).toBe(JSON.stringify({ type: "hello", ack: false }));
+    } finally {
+      ws.close();
+    }
+  }, 30_000);
+
   it("tells a viewer of a tab that is no agent's that there is nothing to watch", async () => {
     const { got, until } = await socket("/api/browser/live?tab=NOSUCHTAB");
     await until(() => got.length >= 2);
