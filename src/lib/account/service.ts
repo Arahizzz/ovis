@@ -802,8 +802,6 @@ export class AccountService {
     const session = await this.bound();
     const key = await this.registeredKey(session);
     if (!key) throw new SignedOutError();
-    const current = (await this.listedApprovals()).find(r => r.request === shown.request && r.server_id === shown.server_id);
-    if (!current || JSON.stringify(current) !== JSON.stringify(shown)) throw new AccountServiceError(409, "request_changed", "The request has changed");
     const devices = await this.call("GET", "/v1/devices");
     const rows: unknown[] = isRecord(devices) && Array.isArray(devices.devices) ? devices.devices : [];
     const order = (spki: string) => {
@@ -812,6 +810,8 @@ export class AccountService {
     };
     const signer = order(key.public_spki), target = order(shown.key);
     if (signer === null || target === null || signer >= target) throw new AccountServiceError(403, "older_device", "An older listed device must approve");
+    const current = (await this.listedApprovals()).find(r => r.request === shown.request && r.server_id === shown.server_id);
+    if (!current || JSON.stringify(current) !== JSON.stringify(shown)) throw new AccountServiceError(409, "request_changed", "The request has changed");
     const record = await signAllow({ kind: "allow", account: session.account, server_id: shown.server_id, key: shown.key,
       request: shown.request, signer: key.public_spki, issued_at: new Date(this.now()).toISOString() }, key.private_key);
     await this.call("POST", "/v1/approval-requests/allow", record);

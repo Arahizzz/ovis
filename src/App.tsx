@@ -1228,7 +1228,8 @@ export function App() {
           onSignInAgain={hostedSignIn?.signInAgain} />}
         {/* a PC asking to join while this phone went straight into another PC: its join card would never show */}
         {health !== null && hostedSignIn !== null && <AccountJoinRequests />}
-        {health !== null && <AccountDeviceApproval />}
+        {health !== null && <AccountDeviceApproval own={health.web_ui?.server_id && listedApproval[0] ?
+          { serverId: health.web_ui.server_id, request: listedApproval[0].id } : undefined} />}
         {/* The PC's pending-redemptions stream owns the list; a decline response can arrive after a newer event. */}
         <PendingKeys pending={ownWindow ? [] : pendingKeys} onDecline={(id) => { void declinePendingKey(id).catch((error: unknown) => console.warn("Ovis: the device was not declined", error instanceof Error ? error.name : error)); }} />
         {removedNotices.length > 0 && <DeviceRemovedNotice events={removedNotices} onDismiss={dismissRemovedNotice} />}

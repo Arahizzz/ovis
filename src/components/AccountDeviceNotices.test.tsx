@@ -311,6 +311,12 @@ it("a device is never shown the notice of its own admission: one about this sign
   expect(shown()).toHaveLength(1);
 });
 
+it("keeps the admission visible without It's me while a listed key needs Allow", async () => {
+  const { view, actions } = await setupItsMe({ admission: deviceNotice({ row: "waiting-phone", approval_required: true }) });
+  expect(view.container.querySelectorAll('[data-testid="device-notice"]')).toHaveLength(1);
+  expect(actions()).toHaveLength(0);
+});
+
 it("T53, T57: It's me uses only the admission PC's socket and retries only until that PC confirms", async () => {
   const fetched = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(null, { status: 500 }), { preconnect: fetch.preconnect }));
   const { desk, lab, view, admission, select, actions, answers } = await setupItsMe({ seed: false });

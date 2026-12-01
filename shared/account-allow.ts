@@ -28,7 +28,7 @@ export async function signAllow(input: UnsignedAllow, key: CryptoKey): Promise<A
 
 export function allowIsFresh(r: AccountAllow, now: number): boolean {
   const age = now - Date.parse(r.issued_at);
-  return age >= 0 && age < ALLOW_LIFETIME_MS;
+  return age >= -60_000 && age < ALLOW_LIFETIME_MS;
 }
 
 export async function readAllow(value: unknown): Promise<AccountAllow | null> {

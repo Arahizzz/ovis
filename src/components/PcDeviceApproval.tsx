@@ -72,9 +72,9 @@ export function useListedApprovalPrompt(enabled: boolean): readonly ListedPrompt
     title: t("Allow {device} on {pc}?", { device: r.label, pc: t("This PC") }), detail, allow: () => save({ request: r.request, key: r.key }) }];
 }
 
-export function AccountDeviceApproval() {
+export function AccountDeviceApproval({ own }: { own?: { serverId: string; request: string } | undefined }) {
   const t = useT();
-  const [shown, setShown] = useState<{ session: AccountSession; row: PcApprovalRequest } | null>(null);
+  const [shown, setShown] = useState<{ session: AccountSession; rows: PcApprovalRequest[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -85,8 +85,8 @@ export function AccountDeviceApproval() {
       const mine = ++seq;
       try {
         const session = await indexedAccountService.session();
-        const row = session && (await indexedAccountService.forSignIn(session).listedApprovals())[0];
-        if (mine === seq) setShown(session && row ? { session, row } : null);
+        const rows = session && await indexedAccountService.forSignIn(session).listedApprovals();
+        if (mine === seq) setShown(session && rows ? { session, rows } : null);
       } catch { if (mine === seq) setShown(null); }
     };
     const changed = () => { setFailed(false); void read(); };
@@ -97,7 +97,9 @@ export function AccountDeviceApproval() {
     return () => { seq++; for (const event of events) window.removeEventListener(event, changed); document.removeEventListener("visibilitychange", changed); };
   }, [revision]);
   if (!shown) return null;
-  const { row, session } = shown;
+  const { session } = shown;
+  const row = shown.rows.find(r => r.server_id !== own?.serverId || r.request !== own.request);
+  if (!row) return null;
   const locale = currentLocale();
   const allow = async () => {
     setBusy(true); setFailed(false);

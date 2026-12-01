@@ -60,7 +60,7 @@ function ItsMeAction({ notice, pc, socket, own, inFlight, refusedItsMe, changed 
   readonly changed: () => void;
 }) {
   const id = noticeKey(pc.id, notice.id);
-  const canAnswer = own !== null && notice.account === own.account && notice.kind === "admit" && notice.open && socket.accountOpensAll();
+  const canAnswer = own !== null && notice.account === own.account && notice.kind === "admit" && notice.open && !notice.approval_required && socket.accountOpensAll();
 
   const confirm = async () => {
     if (!canAnswer || inFlight.has(id)) return;

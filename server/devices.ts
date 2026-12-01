@@ -2488,14 +2488,17 @@ export class DeviceStore {
       this.joinedRows?.allowListed?.(key, request, by) === true;
   }
 
-  applyListedAllow(record: AccountAllow, snapshot: AccountSnapshot): boolean {
+  applyListedAllow(record: AccountAllow, snapshot: AccountSnapshot): "applied" | "refused" | "retry" {
     if (record.account !== this.account() || record.account !== snapshot.account || record.server_id !== snapshot.server_id ||
       snapshot.removed.some(row => row.key === record.signer || row.key === record.key) ||
-      !allowIsFresh(record, Date.now())) return false;
+      !allowIsFresh(record, Date.now())) return "refused";
     const signer = snapshot.devices.find(row => row.key === record.signer && row.eligible);
     const target = snapshot.devices.find(row => row.key === record.key && row.eligible);
-    return !!signer && !!target && signer.no < target.no && this.accountOrder?.late(signer.key) === false && this.admitsFromList(signer.key, record.account) &&
-      this.allowListed(target.key, record.request, signer.key);
+    if (!signer || !target || signer.no >= target.no || this.accountOrder?.late(signer.key) !== false ||
+      !this.admitsFromList(signer.key, record.account) || !this.admitsFromList(target.key, record.account)) return "refused";
+    const row = this.joinedRows?.rowsByKey(target.key)[0];
+    if (!row || row.approval !== record.request || this.accountRowStale(row)) return "refused";
+    return this.allowListed(target.key, record.request, signer.key) ? "applied" : "retry";
   }
 
   /** An account row as the order, evidence and freeze checks see a row: its key, this PC's account, its admission order. */
@@ -3272,12 +3275,19 @@ export class DeviceStore {
 
   /** The notice of `entry` for the row `id`, or null when that row is not told of it. */
   noticeFor(id: string, entry: JournalEntry): DeviceNotice | null {
-    return this.journal !== null && this.tells(id, entry) ? this.journal.notice(entry) : null;
+    return this.journal !== null && this.tells(id, entry) ? this.noticeApproval(this.journal.notice(entry)) : null;
+  }
+
+  private noticeApproval(notice: DeviceNotice): DeviceNotice {
+    const row = this.approvalRequired && notice.kind === "admit" && notice.open && notice.row ? this.joinedRows?.row(notice.row) : null;
+    return row?.approval && row.key === notice.key && row.origin.admit_no === notice.no ? { ...notice, approval_required: true } : notice;
   }
 
   /** What the row `id` is told at its connect, before anything else on its stream (T57); null with no journal. */
   noticeReplay(id: string): NoticeReplay | null {
-    return this.journal === null || !this.has(id) ? null : this.journal.replay(id, (entry) => this.tells(id, entry));
+    if (this.journal === null || !this.has(id)) return null;
+    const replay = this.journal.replay(id, entry => this.tells(id, entry));
+    return { ...replay, notices: replay.notices.map(notice => this.noticeApproval(notice)) };
   }
 
   /** The row `id` saw up to `seq`: it decides nothing (T57). */

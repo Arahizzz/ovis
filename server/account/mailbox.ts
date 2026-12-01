@@ -604,7 +604,7 @@ export class AccountMailbox {
           ports.commitList?.(snapshot);
           if (approvals.size === 0) return;
           for (const [value, record] of approvals) {
-            if (record && this.pending.includes(value)) this.options.devices.applyListedAllow(record, snapshot);
+            if (record && this.pending.includes(value) && this.options.devices.applyListedAllow(record, snapshot) === "retry") approvals.delete(value);
           }
           const pending = this.pending.filter(value => !approvals.has(value));
           if (this.options.pendingPath) writePrivateState(this.options.pendingPath, pending);

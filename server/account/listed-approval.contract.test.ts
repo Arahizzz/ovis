@@ -5,6 +5,51 @@ import { ACCOUNT_APPROVAL, ACCOUNT_OPENS_ALL_FEATURE, FrameType } from "../../sh
 import { relayConnection } from "../relay/test-helpers.ts";
 import { ACCOUNT, pressInto } from "./listed-pc.test-helpers.ts";
 import { pairingPc, phone } from "./pairing.test-helpers.ts";
+import { AccountService } from "../../src/lib/account/service.ts";
+import { memoryAccountStore, memoryLock, newKey } from "../../src/lib/account/store.ts";
+
+test("a waiting client's request reaches an older client and its signed reply survives a transient PC hold", async () => {
+  const p = await pairingPc({ server: { accountOpensAll: true } });
+  try {
+    const { services } = p.app.context;
+    await pressInto(p.account, services);
+    const pc = services.relay.currentIdentity()?.server_id;
+    if (!pc) throw new Error("Missing PC identity");
+    const client = async (label: string, skew = 0) => {
+      const store = memoryAccountStore(), key = await newKey();
+      const token = p.account.issueToken(ACCOUNT), no = p.account.registerSessionKey(token, key.public_spki, label);
+      await store.set("session", { service: "https://account.test", account: ACCOUNT, provider: "github", access_token: token,
+        refresh_token: "unused", expires_at: Date.now()+3_600_000, sign_in_id: label });
+      await store.set("signin_key", { key, account: ACCOUNT, no, sign_in_id: label });
+      return { key: key.public_spki, service: new AccountService({ store, fetch: p.account.fetch, lock: memoryLock(), now: () => Date.now()+skew }) };
+    };
+    const older = await client("older", 2000);
+    p.devices.setListedApproval(true);
+    const target = await client("phone"), newer = await client("newer");
+    expect(await services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
+    const request = p.devices.listedApprovals().find(r => r.key === target.key)?.request;
+    if (!request) throw new Error("Missing pending request");
+    expect(p.devices.noticeReplay(accountDeviceId(pc, older.key))?.notices.find(r => r.key === target.key)).toMatchObject({ approval_required: true });
+    await target.service.askListedApproval(pc, request, target.key, "android");
+    const [card] = await older.service.listedApprovals();
+    if (!card) throw new Error("No card for the older device");
+    expect(card).toMatchObject({ request, server_id: pc, key: target.key, label: "phone", os: "android" });
+    expect(await newer.service.listedApprovals()).toEqual([]);
+    await expect(newer.service.allowRequest(card)).rejects.toMatchObject({ code: "older_device" });
+    await older.service.allowRequest(card);
+    expect(await older.service.listedApprovals()).toEqual([]);
+    const id = accountDeviceId(pc, target.key);
+    const release = p.devices.allowListed.bind(p.devices);
+    const wait = spyOn(p.devices, "allowListed").mockImplementationOnce((key, request, signer) => {
+      services.accountRows?.store()?.waitForRead(new Set([id]));
+      return release(key, request, signer);
+    });
+    try { await services.accountMailbox.pull(); } finally { wait.mockRestore(); }
+    expect(p.devices.sessionRow(id)).toBeNull();
+    await services.accountMailbox.pull();
+    expect(p.devices.sessionRow(id)).toMatchObject({ key: target.key, role: "drive" });
+  } finally { await p.close(); }
+});
 
 test.each(["older", "newer", "unlisted", "expired", "another PC", "another key", "previous request", "bad signature", "own window"])(
   "a listed hold is released only by its own PC or a fresh scoped older-device signature: %s", async source => {

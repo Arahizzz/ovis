@@ -48,6 +48,7 @@ export type NoticeTwoStep = "verified" | "set" | "unknown" | null;
  * `how` is the admission path; `method` and `two_step` are filled by the server from the account record.
  */
 export interface DeviceNotice {
+  readonly approval_required?: true;
   readonly seq: number;
   readonly id: string;
   readonly at: string;
