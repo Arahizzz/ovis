@@ -433,6 +433,9 @@ try {
     await agentRow(paneB).waitFor();
     assert.equal(await page.locator(".machine-group .machine-header").count(), 0, "the lone Host is drawn without its header");
     assert.equal(await page.getByRole("button", { name: "New workspace", exact: true }).count(), 1, "its + offers New workspace");
+    // the terminal marks its presented screen (data-pane-content) only in the Terminal view
+    await page.locator(".view-switch").getByRole("button", { name: "Terminal", exact: true }).click();
+    await page.locator(`.pane-frame.is-current[data-layout-pane="${paneA}"] .terminal-stack[data-pane-content]`).waitFor();
     const leftA = paneFrames.length;
     await agentRow(paneB).locator(".agent-select").click();
     await agentRow(paneB).locator('.agent-select[aria-current="true"]').waitFor();
@@ -441,15 +444,16 @@ try {
     await agentRow(paneA).locator(".agent-select").click();
     await agentRow(paneA).locator('.agent-select[aria-current="true"]').waitFor();
     // A visited tab's pane may stay attached with its screen drawn (#1061), and a mirrored pane (no PTY host) sends no
-    // output for a screen that holds still (#5054): A must be the frame on show, and if it was detached on the way, it
-    // must be attached again and drawn after that attach.
+    // output for a screen that holds still (#5054): A's terminal must present its screen, and if it was detached on the
+    // way, it must be attached again and drawn after that attach.
     await until(async () => {
       const since = paneFrames.slice(leftA).filter((frame) => frame.pane_id === paneA).map((frame) => frame.type);
       const detached = since.lastIndexOf("detach");
       const attached = detached < 0 ? -1 : since.indexOf("attach", detached);
       const drawn = detached < 0 || (attached >= 0 && since.includes("pty-data", attached));
-      return drawn && await page.locator(`.pane-frame.is-current[data-layout-pane="${paneA}"]`).isVisible();
+      return drawn && await page.locator(`.pane-frame.is-current[data-layout-pane="${paneA}"] .terminal-stack[data-pane-content]`).isVisible();
     }, "returning from Agents paints the current pane");
+    await page.locator(".view-switch").getByRole("button", { name: "Chat", exact: true }).click();
     await workspaceHeader(workspaces[0]!).locator('.workspace-select[aria-current="true"]').waitFor();
 
     const cachedRoster = await (await context.request.get(`${origin}/api/machines`)).json() as { machines: Machine[] };
