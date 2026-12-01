@@ -11,7 +11,7 @@ import * as facesModule from "../lib/fontFaces.ts";
 import { composerDrafts } from "../lib/composerDraft.ts";
 import { paneLifetimes } from "../lib/paneLifetime.ts";
 import { ApiError } from "../lib/api.ts";
-import { sideQuestions } from "../lib/sideQuestions.ts";
+import { MAX_EXCHANGES, sideQuestions } from "../lib/sideQuestions.ts";
 import { paneStorageId } from "../../shared/machines.ts";
 import type { SideQuestionAnswer } from "../../shared/protocol.ts";
 
@@ -101,6 +101,11 @@ it("asks /btw beside the conversation: nothing is sent to the agent, the box emp
   expect(text()).toContain("where is the port set?");
   expect(text()).toContain("vite.config.ts");
   expect(text()).not.toContain("Asking the agent…");
+
+  await click("Add to message");
+  expect(composerDrafts.read(draftKey()).text).toBe("> /btw where is the port set?\n> In **vite.config.ts**, port 5173.");
+  // quoted lines go to an agent only: a shell would read them as redirects
+  expect(composerDrafts.isAgentOnly(draftKey())).toBe(true);
 });
 
 it("sends /btw to an OMP pane as before, where OMP answers it in its own terminal", async () => {
@@ -231,5 +236,18 @@ it("says a closed side conversation takes no more follow-ups", async () => {
   await second.fail(new ApiError("/api/pane/side-question", 410, "This side conversation was closed.", "side_question_gone"));
 
   expect(page.container.querySelector('[role="alert"]')?.textContent).toBe("This side conversation was closed. Ask again with /btw.");
+  expect(page.container.querySelector(".side-question-reply")).toBeNull();
+});
+
+it("hides the reply line once a card holds as many questions as it takes", async () => {
+  let asked = 0;
+  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
+  await act(async () => {
+    sideQuestions.ask(key(), "question 1", async () => { asked++; return { answer: "answer", via: "fork", thread: "t3" }; }, () => {});
+  });
+  for (let index = 2; index <= MAX_EXCHANGES; index++) {
+    await act(async () => { sideQuestions.follow(key(), sideQuestions.read(key())[0]!.id, `question ${index}`); });
+  }
+  expect(asked).toBe(MAX_EXCHANGES);
   expect(page.container.querySelector(".side-question-reply")).toBeNull();
 });

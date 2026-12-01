@@ -6,7 +6,7 @@ import { join, relative } from "node:path";
 import type { HerdrPane } from "../shared/protocol.ts";
 import { captureAgentCommand } from "./agent-catalog-detect.ts";
 import type { NativeTranscript } from "./conversation.ts";
-import { handleSideQuestionRequest, omoAnswer, startSideQuestions, type CommandRunner, type SideQuestionSources } from "./side-question.ts";
+import { forkCopy, handleSideQuestionRequest, omoAnswer, startSideQuestions, type CommandRunner, type SideQuestionSources } from "./side-question.ts";
 
 // the CLIs' real output for a forked side question (claude 2.1.330, codex 0.171.0, omo 5.1.90; home paths replaced)
 const FIXTURES = join(import.meta.dir, "fixtures", "side-question");
@@ -133,7 +133,7 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
     expect(asked?.cwd).toBe(project);
     const copy = asked!.args[5]!;
     expect(existsSync(join(config, "projects", "-work", `${copy}.jsonl`))).toBe(true);
-    expect(listed()).toEqual([{ kind: "claude", config, id: copy }]);
+    expect(listed()).toMatchObject([{ kind: "claude", config, id: copy, proof: { path: join(config, "projects", "-work", `${copy}.jsonl`) } }]);
 
     expect(await follow(from, first.body["thread"])).toEqual({ status: 200, body: { answer: CLAUDE_ANSWER, via: "fork", thread: first.body["thread"] } });
     expect(calls()[1]?.args.slice(0, 3)).toEqual(["-p", "--resume", copy]);
@@ -161,7 +161,7 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
     expect(calls()[0]?.args).toContain(CODEX_THREAD);
     expect(calls()[0]?.args.at(-1)).toBe("-");
     expect(calls()[0]?.stdin).toContain("Side question: is the retry test flaky?");
-    expect(listed()).toEqual([{ kind: "codex", id: CODEX_COPY, home }]);
+    expect(listed()).toMatchObject([{ kind: "codex", id: CODEX_COPY, home }]);
 
     expect(await follow(from, first.body["thread"])).toMatchObject({ status: 200, body: { answer: CODEX_ANSWER } });
     expect(calls()[1]?.args.slice(-3, -1)).toEqual(["resume", CODEX_COPY]);
@@ -210,18 +210,49 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
     expect(listed()).toEqual([]);
   });
 
-  it("throws away, at the next start, a copy a run before could not", async () => {
+  it("throws away, at the next start, a copy a run before could not, and never a session made before that run", async () => {
     const config = join(root, "leftover");
     const copy = "0b9f6a4e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
-    mkdirSync(join(config, "projects", "-work"), { recursive: true });
-    writeFileSync(join(config, "projects", "-work", `${copy}.jsonl`), "{}\n");
-    writeFileSync(join(config, "projects", "-work", `${CLAUDE_SESSION}.jsonl`), "{}\n");
-    writeFileSync(join(root, "side-questions.json"), JSON.stringify([{ kind: "claude", config, id: copy }]));
+    const folder = join(config, "projects", "-work");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, `${CLAUDE_SESSION}.jsonl`), "{}\n");
+    const since = Date.now() - 1000;
+    writeFileSync(join(folder, `${copy}.jsonl`), "{}\n");
+    const real = { kind: "claude", config, id: CLAUDE_SESSION, proof: { path: join(folder, `${CLAUDE_SESSION}.jsonl`), since: Date.now() + 60_000 } };
+    writeFileSync(join(root, "side-questions.json"), JSON.stringify([{ kind: "claude", config, id: copy, proof: { path: join(folder, `${copy}.jsonl`), since } }, real]));
 
     await startSideQuestions(join(root, "side-questions.json"));
 
-    expect(readdirSync(join(config, "projects", "-work"))).toEqual([`${CLAUDE_SESSION}.jsonl`]);
+    expect(readdirSync(folder)).toEqual([`${CLAUDE_SESSION}.jsonl`]);
     expect(listed()).toEqual([]);
+  });
+
+  it("never throws away the thread a failed Codex fork named when it is the one forked from", async () => {
+    const calls: string[][] = [];
+    const home = join(root, "codex");
+    mkdirSync(join(home, "sessions"), { recursive: true });
+    const path = join(home, "sessions", `rollout-2026-12-01T00-38-30-${CODEX_THREAD}.jsonl`);
+    writeFileSync(path, "{}\n");
+    const runner: CommandRunner = async (_executable, args) => {
+      calls.push([...args]);
+      return { stdout: `${JSON.stringify({ type: "thread.started", thread_id: CODEX_THREAD })}\n`, stderr: "", exitCode: 1, timedOut: false };
+    };
+
+    expect(await ask(sources({ source: "codex-transcript", path, codexHome: home }, runner))).toMatchObject({ status: 502 });
+    expect(calls.map((call) => call[0])).toEqual(["exec"]);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it("chooses another id for Claude's copy when a session already has the one drawn", () => {
+    const config = join(root, "claude");
+    mkdirSync(join(config, "projects", "-work"), { recursive: true });
+    const path = join(config, "projects", "-work", `${CLAUDE_SESSION}.jsonl`);
+    writeFileSync(path, "{}\n");
+    const drawn = [CLAUDE_SESSION, "0b9f6a4e-1c2d-4e5f-8a9b-0c1d2e3f4a5b"];
+    const copy = forkCopy({ source: "claude-transcript", path }, "q", { cwd: root, scratch: () => root, newId: () => drawn.shift()! });
+
+    expect(copy?.args).toContain("0b9f6a4e-1c2d-4e5f-8a9b-0c1d2e3f4a5b");
+    expect(copy?.args).toEqual(expect.arrayContaining(["--resume", CLAUDE_SESSION, "--session-id"]));
   });
 });
 
@@ -392,6 +423,33 @@ describe("POST /api/pane/side-question on agy", () => {
     expect(calls.at(-1)).toEqual(["conversations", "clean", "-y", FALLBACK]);
     expect(existsSync(join(agy, "brain", FALLBACK))).toBe(false);
     expect(existsSync(transcript.path)).toBe(true);
+  });
+
+  it("stops a follow-up still asked when its card closes, then throws the copy away", async () => {
+    const { agy, transcript } = agyStore();
+    const { runner: base, calls } = agyCli(agy);
+    let started!: () => void;
+    const asking = new Promise<void>((resolve) => { started = resolve; });
+    let stopped = false;
+    const runner: CommandRunner = async (executable, args, options) => {
+      if (!args.includes("--conversation")) return await base(executable, args, options);
+      started();
+      await new Promise<void>((resolve) => options.signal?.addEventListener("abort", () => resolve(), { once: true }));
+      stopped = true;
+      return { stdout: "", stderr: "", exitCode: null, timedOut: false };
+    };
+    const blocked = { pane: async () => ({ pane: { ...PANE, agent_status: "blocked" as const }, cwd: root }) };
+    const from = sources(transcript, runner, { ...blocked, terminal: { prompt: async () => { throw new Error("no typing"); } } });
+    const first = await ask(from, { pane_id: "w1:p1", question: "what was the codeword?" });
+
+    const pending = follow(from, first.body["thread"], "and the colour?");
+    await asking;
+    await close(from, first.body["thread"]);
+
+    expect(stopped).toBe(true);
+    expect((await pending).status).toBeGreaterThanOrEqual(400);
+    expect(calls.at(-1)).toEqual(["conversations", "clean", "-y", FALLBACK]);
+    expect(existsSync(join(agy, "brain", FALLBACK))).toBe(false);
   });
 
   it("asks with a summary when herdr refuses to type into agy", async () => {

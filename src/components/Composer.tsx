@@ -1133,8 +1133,10 @@ export function Composer({
     const current = textRef.current.trimEnd();
     const next = current ? `${current}\n\n${quoted}` : quoted;
     setTextAndCaret(next, next.length);
+    // quoted lines go to an agent only: a shell would read `> quote` as a redirect
+    composerDrafts.markAgentOnly(draftKey);
     textareaRef.current?.focus({ preventScroll: true });
-  }, [setTextAndCaret]);
+  }, [draftKey, setTextAndCaret]);
   const sendRef = useRef(send);
   sendRef.current = send;
   const connectedRef = useRef(connected);

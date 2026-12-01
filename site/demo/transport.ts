@@ -595,14 +595,16 @@ const CLAUDE_HIDDEN: SlashCommand[] = [
   { name: "heapdump", description: "Write a heap snapshot", source: "builtin", visibility: "agent-hidden", forms: [{ match: "bare", interaction: "none" }] },
 ];
 /**
- * Claude builtins the recording predates: a side question answered on the screen alone, a context
- * report the transcript keeps, and the terminal's session picker (the chat opens the folder's
+ * Claude builtins the recording predates: a side question answered on the screen alone (Chat asks it beside the
+ * conversation instead, POST /api/pane/side-question), a context report the transcript keeps, a picker its screen
+ * opens (/advisor), and the terminal's session picker (the chat opens the folder's
  * earlier sessions for it, components/SessionHistory.tsx).
  */
 const CLAUDE_LATER: SlashCommand[] = [
   { name: "btw", description: "Ask a side question without adding it to the conversation", source: "builtin", forms: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }] },
   { name: "resume", description: "Resume a conversation by ID or name", source: "builtin", forms: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }] },
   { name: "context", description: "Show how the context window is used", source: "builtin", forms: [{ match: "bare", interaction: "none" }] },
+  { name: "advisor", description: "Choose the advisor model", source: "builtin", forms: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }] },
 ];
 
 /**
@@ -1605,7 +1607,7 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
   }
   if (path === "/api/pane/artifacts") return json({ artifacts: [] });
   if (path === "/api/pane/btw") return json({ topics: [], more: false });
-  if (path === "/api/pane/side-question") return json({ answer: SIDE_QUESTION_ANSWER, via: "fork", thread: null } satisfies SideQuestionAnswer);
+  if (path === "/api/pane/side-question") return json({ answer: SIDE_QUESTION_ANSWER, via: "fork", thread: "demo" } satisfies SideQuestionAnswer);
   if (path === "/api/pane/side-question/close") return json({ ok: true });
   // the demo's agents are recordings, with no session to take a model change: each pill stays display-only, as for a pane without a data path
   if (path === "/api/pane/model") return error("no_model_control", "This pane's agent takes no model change from here", 404);

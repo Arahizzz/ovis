@@ -18,19 +18,25 @@
  *   conversation is asked with the summary and the side answer.
  * - Any other agent: 422 side_question_unsupported.
  *
+ * agy itself notes an open side card in `annotations/<conversation>.pbtxt` and drops the note when the card is dismissed,
+ * as for a /btw typed in its terminal; the conversation's transcript and database are not changed.
+ *
  * A copy is kept while its card is open, for its follow-ups (`thread` in the answer), and thrown away when the card
- * closes (POST /api/pane/side-question/close), after 30 minutes without a question, when more than eight are kept
- * (the one asked longest ago goes), and at the next start of this server for any it could not throw away before
- * (the copies are listed in the state folder, `side-questions.json`). Throwing away: the copy's session file
- * (Claude), `codex delete --force` (Codex), its folder (OmO), `agy conversations clean` and its brain folder (agy).
+ * closes (POST /api/pane/side-question/close; a follow-up still asked is stopped first), after 30 minutes without a
+ * question, when more than eight are kept (the one asked longest ago goes), and at the next start of this server for
+ * any it could not throw away before (every copy on disk is listed in the state folder, `side-questions.json`, from
+ * before its run where its place is known, and leaves the list only once it is gone). Throwing away: the copy's
+ * session file (Claude), `codex delete --force` (Codex), its folder (OmO), `agy conversations clean` and its brain
+ * folder (agy), and only a copy's own: its file or folder where that kind of copy is kept, under its id, made after
+ * its run started, never the conversation asked about; a list entry that names anything else is dropped untouched.
  *
  * Hard caps: at most four asked at once on this server, a question of at most 4,000 characters, two and a half
  * minutes per answer, 16 MiB of output read, an answer of at most 32,000 characters, eight kept copies.
  */
 import { randomUUID } from "node:crypto";
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import type { ConversationTurn, HerdrPane, SideQuestionAnswer } from "../shared/protocol.ts";
 import { parseAgyTranscript } from "./agy.ts";
 import { captureAgentCommand, type VersionRun } from "./agent-catalog-detect.ts";
@@ -76,12 +82,21 @@ const tooLate = (): SideQuestionError => new SideQuestionError("side_question_ti
 const cancelled = (): SideQuestionError => new SideQuestionError("side_question_cancelled", "The side question was cancelled.", 499);
 const busy = (): SideQuestionError => new SideQuestionError("side_question_busy", "Too many side questions are being asked right now.", 409);
 
+/**
+ * The copy's own file or folder, and a time before its run started: a file there made before it is not the copy's,
+ * and is never thrown away for it.
+ */
+export interface Proof {
+  path: string;
+  since: number;
+}
+
 /** What a kept copy leaves on disk until it is thrown away. */
 export type Leftover =
-  | { kind: "claude"; config: string; id: string }
-  | { kind: "codex"; id: string; home?: string }
-  | { kind: "omo"; dir: string }
-  | { kind: "agy"; id: string; root: string }
+  | { kind: "claude"; config: string; id: string; proof: Proof }
+  | { kind: "codex"; id: string; home?: string; proof: Proof }
+  | { kind: "omo"; dir: string; proof: Proof }
+  | { kind: "agy"; id: string; root: string; proof: Proof }
   /** agy's own side conversation, which its terminal's card keeps: nothing of Ovis's to throw away */
   | { kind: "none" };
 
@@ -94,8 +109,10 @@ export interface Copy extends Ask {
   cwd: string;
   env?: Record<string, string>;
   answer: (stdout: string) => string | null;
-  kept: (stdout: string) => Leftover | null;
-  next: (left: Leftover, question: string) => Ask | null;
+  /** what this run keeps on disk, from what it printed; `since`: a time before the run, where not the copy's own */
+  kept: (stdout: string, since?: number) => Leftover | null;
+  /** `seconds`: what is left of the answer's deadline, for a CLI that ends a run itself */
+  next: (left: Leftover, question: string, seconds?: number) => Ask | null;
 }
 
 /**
@@ -162,6 +179,45 @@ export function claudeSessionCwd(path: string): string | null {
 
 const READ_TOOLS = { claude: "Read,Grep,Glob", omo: "read,grep,find,ls" };
 
+/** how far a file's birth time may read before the clock that started its run */
+const CLOCK_SLACK_MS = 1000;
+
+const codexDefaultHome = (): string => process.env["CODEX_HOME"] || join(homedir(), ".codex");
+
+/** The session file a Claude Code config folder keeps under `id`, in any project's folder. */
+function claudeFile(config: string, id: string): string | null {
+  const projects = join(config, "projects");
+  try {
+    for (const folder of readdirSync(projects)) {
+      const path = join(projects, folder, `${id}.jsonl`);
+      if (existsSync(path)) return path;
+    }
+  } catch {
+    // no projects folder: no session
+  }
+  return null;
+}
+
+/**
+ * The rollout Codex wrote for `id`: in a date folder of today or yesterday (`sessions/YYYY/MM/DD`, local or UTC), or
+ * in `sessions` itself.
+ */
+function codexRollout(sessions: string, id: string): string | null {
+  const now = new Date();
+  const days = [now, new Date(now.getTime() - 86_400_000)].flatMap((day) => [
+    [day.getFullYear(), day.getMonth() + 1, day.getDate()], [day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate()],
+  ]).map(([year, month, date]) => join(sessions, String(year), String(month).padStart(2, "0"), String(date).padStart(2, "0")));
+  for (const folder of [...new Set(days), sessions]) {
+    try {
+      const name = readdirSync(folder).find((entry) => entry.startsWith("rollout-") && entry.endsWith(`-${id}.jsonl`));
+      if (name) return join(folder, name);
+    } catch {
+      // no such day
+    }
+  }
+  return null;
+}
+
 /** The session file OmO wrote its copy to, in the copy's own folder. */
 function omoCopyFile(dir: string): string | null {
   try { return readdirSync(dir).filter((name) => name.endsWith(".jsonl")).map((name) => join(dir, name))[0] ?? null; } catch { return null; }
@@ -180,8 +236,11 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
     const projects = dirname(dirname(transcript.path));
     if (!UUID.test(session) || basename(projects) !== "projects") return null;
     const config = dirname(projects);
-    // the copy's id is chosen here, so a run stopped before it says it still names what to throw away
-    const id = newId();
+    // the copy's id is chosen here, so a run stopped before it says it still names what to throw away; never one a
+    // session already has
+    let id = newId();
+    while (claudeFile(config, id) !== null) id = newId();
+    const since = Date.now() - CLOCK_SLACK_MS;
     const read = (to: string, ask: string): Ask => ({ args: ["-p", "--resume", to, ...(to === session ? ["--fork-session", "--session-id", id] : []), "--output-format", "json", "--tools", READ_TOOLS.claude], stdin: ask });
     return {
       binary: "claude",
@@ -190,7 +249,7 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
       // the copy saves nothing to the project's auto memory, which the next real session would read
       env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", ...(config === join(home, ".claude") ? {} : { CLAUDE_CONFIG_DIR: config }) },
       answer: claudeAnswer,
-      kept: () => ({ kind: "claude", config, id }),
+      kept: () => ({ kind: "claude", config, id, proof: { path: claudeFile(config, id) ?? join(dirname(transcript.path), `${id}.jsonl`), since } }),
       next: (left, ask) => left.kind === "claude" ? read(left.id, followPrompt(ask)) : null,
     };
   }
@@ -200,6 +259,8 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
     const own = "codexHome" in transcript ? transcript.codexHome : undefined;
     const store = own ?? codexHome;
     const exec = ["exec", "--json", "--skip-git-repo-check", "-s", "read-only"];
+    const since = Date.now() - CLOCK_SLACK_MS;
+    const sessions = join(store ?? codexDefaultHome(), "sessions");
     return {
       binary: "codex",
       args: [...exec, "fork", thread, "-"],
@@ -209,7 +270,9 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
       answer: codexAnswer,
       kept: (stdout) => {
         const id = lines(stdout).find((event) => event["type"] === "thread.started")?.["thread_id"];
-        return typeof id === "string" && UUID.test(id) ? { kind: "codex", id, ...(store ? { home: store } : {}) } : null;
+        // the thread it forked from is never the copy
+        const rollout = typeof id === "string" && UUID.test(id) && id !== thread ? codexRollout(sessions, id) : null;
+        return rollout && typeof id === "string" ? { kind: "codex", id, ...(store ? { home: store } : {}), proof: { path: rollout, since } } : null;
       },
       next: (left, ask) => left.kind === "codex" ? { args: [...exec, "resume", left.id, "-"], stdin: followPrompt(ask) } : null,
     };
@@ -219,6 +282,7 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
     const sessions = dirname(dirname(transcript.path));
     const agentDir = dirname(sessions);
     const own = basename(sessions) === "sessions" && agentDir !== join(home, ".omo", "agent");
+    const since = Date.now() - CLOCK_SLACK_MS;
     const folder = scratch();
     const tail = ["--mode", "json", "--tools", READ_TOOLS.omo];
     return {
@@ -228,7 +292,7 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
       cwd,
       ...(own ? { env: { OMO_CODING_AGENT_DIR: agentDir } } : {}),
       answer: omoAnswer,
-      kept: () => ({ kind: "omo", dir: folder }),
+      kept: () => ({ kind: "omo", dir: folder, proof: { path: folder, since } }),
       next: (left, ask) => {
         const file = left.kind === "omo" ? omoCopyFile(left.dir) : null;
         return file && left.kind === "omo" ? { args: ["-p", "--session", file, "--session-dir", left.dir, ...tail, "-"], stdin: followPrompt(ask) } : null;
@@ -275,37 +339,67 @@ function answered(binary: string, out: VersionRun | null, signal: AbortSignal, a
 
 const agyEnv = (root: string): Record<string, string> | undefined => root === join(homedir(), ".gemini", "antigravity-cli") ? undefined : { ANTIGRAVITY_APP_DATA_DIR: root };
 
-/** Throws a kept copy away, as the agent's own CLI does where it can. */
-export async function discard(left: Leftover, locate: Locate = defaultLocate, runner: CommandRunner = captureAgentCommand): Promise<void> {
+/**
+ * Whether `left`'s file or folder is the copy's own: at the place that kind of copy is kept, under its id, not a link,
+ * and made after its run started. "gone": nothing is there any more.
+ */
+export function ownership(left: Leftover): "ours" | "gone" | "not ours" {
+  if (left.kind === "none") return "gone";
+  const { path, since } = left.proof;
+  const placed = left.kind === "claude" ? UUID.test(left.id) && basename(path) === `${left.id}.jsonl` && dirname(dirname(path)) === join(left.config, "projects")
+    : left.kind === "codex" ? UUID.test(left.id) && basename(path).startsWith("rollout-") && basename(path).endsWith(`-${left.id}.jsonl`)
+      && path.startsWith(join(left.home ?? codexDefaultHome(), "sessions") + sep)
+    : left.kind === "omo" ? path === left.dir && basename(path).startsWith(SCRATCH_PREFIX)
+    : UUID.test(left.id) && path === join(left.root, "brain", left.id);
+  if (!placed || typeof since !== "number") return "not ours";
+  let born: number;
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) return "not ours";
+    born = stat.birthtimeMs;
+  } catch {
+    return "gone";
+  }
+  return born > 0 && born >= since ? "ours" : "not ours";
+}
+
+/**
+ * Throws a kept copy away, as the agent's own CLI does where it can, and only when it is the copy's own (ownership):
+ * true once nothing of it is left to throw away, false when that failed and is worth another try.
+ */
+export async function discard(left: Leftover, locate: Locate = defaultLocate, runner: CommandRunner = captureAgentCommand): Promise<boolean> {
+  const owned = ownership(left);
+  if (owned === "gone") return true;
+  if (owned === "not ours") {
+    console.error(`side question: kept ${left.kind} copy is not this server's to throw away; left as it is`);
+    return true;
+  }
   const quiet = { cwd: homedir(), timeoutMs: 30_000 };
   try {
     switch (left.kind) {
-      case "claude": {
-        if (!UUID.test(left.id)) return;
-        const projects = join(left.config, "projects");
-        for (const folder of readdirSync(projects)) {
-          rmSync(join(projects, folder, `${left.id}.jsonl`), { force: true });
-          rmSync(join(projects, folder, left.id), { recursive: true, force: true });
-        }
-        return;
+      case "claude":
+        rmSync(left.proof.path, { force: true });
+        rmSync(join(dirname(left.proof.path), left.id), { recursive: true, force: true });
+        return true;
+      case "codex": {
+        const out = await run("codex", { args: ["delete", "--force", left.id] }, { ...quiet, env: left.home ? { CODEX_HOME: left.home } : undefined }, locate, runner);
+        return out?.exitCode === 0 || ownership(left) === "gone";
       }
-      case "codex":
-        if (UUID.test(left.id)) await run("codex", { args: ["delete", "--force", left.id] }, { ...quiet, env: left.home ? { CODEX_HOME: left.home } : undefined }, locate, runner);
-        return;
       case "omo":
-        // only a folder this server made for a copy
-        if (basename(left.dir).startsWith(SCRATCH_PREFIX)) rmSync(left.dir, { recursive: true, force: true });
-        return;
+        rmSync(left.dir, { recursive: true, force: true });
+        return true;
+      case "agy": {
+        const out = await run("agy", { args: ["conversations", "clean", "-y", left.id] }, { ...quiet, env: agyEnv(left.root) }, locate, runner);
+        if (out?.exitCode !== 0) return false;
+        rmSync(left.proof.path, { recursive: true, force: true });
+        return true;
+      }
       case "none":
-        return;
-      case "agy":
-        if (!UUID.test(left.id)) return;
-        await run("agy", { args: ["conversations", "clean", "-y", left.id] }, { ...quiet, env: agyEnv(left.root) }, locate, runner);
-        rmSync(join(left.root, "brain", left.id), { recursive: true, force: true });
-        return;
+        return true;
     }
   } catch (error) {
     console.error(`side question: a ${left.kind} copy was not thrown away`, error);
+    return false;
   }
 }
 
@@ -317,15 +411,16 @@ interface Kept {
   cwd: string;
   env?: Record<string, string> | undefined;
   answer: (stdout: string) => string | null;
-  next: (question: string) => Ask | null;
+  next: (question: string, seconds: number) => Ask | null;
   via: SideQuestionAnswer["via"];
   /**
    * where a follow-up goes when `next` gives no answer (agy's own side conversation, gone with its card): a new copy,
    * which the next follow-ups continue
    */
-  fallback?: { next: (question: string) => Ask; copy: Pick<Copy, "kept" | "next">; via: SideQuestionAnswer["via"] } | undefined;
+  fallback?: { next: (question: string, seconds: number) => Ask; copy: Pick<Copy, "kept" | "next">; via: SideQuestionAnswer["via"] } | undefined;
   used: number;
-  busy: boolean;
+  /** the follow-up asked now: Close stops it before the copy goes */
+  running?: { controller: AbortController; done: Promise<unknown> } | undefined;
   timer: ReturnType<typeof setTimeout>;
   locate: Locate;
   runner: CommandRunner;
@@ -335,27 +430,46 @@ const SCRATCH_PREFIX = "ovis-side-";
 const IDLE_MS = 30 * 60_000;
 const MAX_KEPT = 8;
 const kept = new Map<string, Kept>();
+/** every copy on disk this server has not thrown away yet, kept or not: the list a later start finishes */
+const owned = new Map<string, Leftover>();
 let ledger: string | null = null;
+
+const keyOf = (left: Leftover): string => left.kind === "none" ? "none" : `${left.kind}:${left.proof.path}`;
 
 function save(): void {
   if (ledger === null) return;
   try {
     const temporary = `${ledger}.${process.pid}.tmp`;
-    writeFileSync(temporary, JSON.stringify([...kept.values()].map((entry) => entry.left)));
+    writeFileSync(temporary, JSON.stringify([...owned.values()]));
     renameSync(temporary, ledger);
   } catch (error) {
     console.error("side question: the list of kept copies was not saved", error);
   }
 }
 
-/** Throws away the kept copy `thread`, if this server keeps it. */
+/** Notes a copy on disk before it can be lost track of. */
+function own(left: Leftover): void {
+  if (left.kind === "none") return;
+  owned.set(keyOf(left), left);
+  save();
+}
+
+/** Throws `left` away; it leaves the list only once that is done. */
+async function release(left: Leftover, locate: Locate, runner: CommandRunner): Promise<void> {
+  if (await discard(left, locate, runner) && owned.delete(keyOf(left))) save();
+}
+
+/** Throws away the kept copy `thread`, if this server keeps it, once the follow-up it asks now (if any) has stopped. */
 export async function closeThread(thread: string): Promise<void> {
   const entry = kept.get(thread);
   if (!entry) return;
   kept.delete(thread);
   clearTimeout(entry.timer);
-  save();
-  await discard(entry.left, entry.locate, entry.runner);
+  if (entry.running) {
+    entry.running.controller.abort();
+    await entry.running.done.catch(() => undefined);
+  }
+  await release(entry.left, entry.locate, entry.runner);
 }
 
 const idle = (thread: string): ReturnType<typeof setTimeout> => {
@@ -364,86 +478,115 @@ const idle = (thread: string): ReturnType<typeof setTimeout> => {
   return timer;
 };
 
-function keep(entry: Omit<Kept, "used" | "busy" | "timer">): string {
+function keep(entry: Omit<Kept, "used" | "timer">): string {
   const thread = randomUUID();
-  kept.set(thread, { ...entry, used: Date.now(), busy: false, timer: idle(thread) });
+  kept.set(thread, { ...entry, used: Date.now(), timer: idle(thread) });
+  own(entry.left);
   while (kept.size > MAX_KEPT) {
-    const oldest = [...kept.entries()].filter(([, other]) => !other.busy).sort(([, a], [, b]) => a.used - b.used)[0];
+    const oldest = [...kept.entries()].filter(([, other]) => !other.running).sort(([, a], [, b]) => a.used - b.used)[0];
     if (!oldest) break;
     void closeThread(oldest[0]);
   }
-  save();
   return thread;
 }
 
 /**
- * Where this server lists its kept copies: any listed there from a run that ended before it could throw them away
- * goes now. Called once at start.
+ * Where this server lists its copies on disk: any listed there from a run that ended before it could throw them away
+ * goes now, if it is still the copy's own. Called once at start.
  */
 export async function startSideQuestions(path: string, locate: Locate = defaultLocate, runner: CommandRunner = captureAgentCommand): Promise<void> {
   ledger = path;
-  let left: Leftover[] = [];
-  try { left = JSON.parse(readFileSync(path, "utf8")) as Leftover[]; } catch { left = []; }
-  if (!Array.isArray(left) || left.length === 0) return;
+  let listed: unknown = [];
+  try { listed = JSON.parse(readFileSync(path, "utf8")); } catch { listed = []; }
+  if (!Array.isArray(listed)) return;
+  for (const entry of listed) if (typeof entry === "object" && entry !== null && "proof" in entry) owned.set(keyOf(entry as Leftover), entry as Leftover);
+  for (const left of [...owned.values()]) await release(left, locate, runner);
   save();
-  for (const entry of left) if (typeof entry === "object" && entry !== null) await discard(entry, locate, runner);
 }
 
 /** Asks the first question of `copy`, and keeps the copy for its follow-ups when it answered; a run that failed or was stopped keeps nothing. */
 async function askCopy(paneId: string, copy: Copy, signal: AbortSignal, locate: Locate, runner: CommandRunner, via: SideQuestionAnswer["via"] = "fork"): Promise<SideQuestionAnswer> {
+  // a copy whose place is known before it runs is listed first, so a server stopped meanwhile still finds it
+  const early = copy.kept("");
+  if (early) own(early);
   let out: VersionRun | null;
   try {
     out = await run(copy.binary, copy, { cwd: copy.cwd, env: copy.env, signal }, locate, runner);
   } catch (error) {
-    const left = copy.kept("");
-    if (left) await discard(left, locate, runner);
+    if (early) void release(early, locate, runner);
     throw error;
   }
-  const left = copy.kept(out?.stdout ?? "");
+  const left = copy.kept(out?.stdout ?? "") ?? early;
+  if (left && left !== early) {
+    // where the copy really is now that it ran
+    if (early && keyOf(early) !== keyOf(left)) owned.delete(keyOf(early));
+    own(left);
+  }
   let text: string;
   try {
     text = answered(copy.binary, out, signal, copy.answer);
   } catch (error) {
-    if (left) await discard(left, locate, runner);
+    // thrown away after the answer: the request is not held past its deadline for it
+    if (left) void release(left, locate, runner);
     throw error;
   }
   if (left === null) return { answer: text, via, thread: null };
-  const thread = keep({ pane: paneId, left, binary: copy.binary, cwd: copy.cwd, env: copy.env, answer: copy.answer, next: (question) => copy.next(left, question), via, locate, runner });
+  const thread = keep({ pane: paneId, left, binary: copy.binary, cwd: copy.cwd, env: copy.env, answer: copy.answer, next: (question, seconds) => copy.next(left, question, seconds), via, locate, runner });
   return { answer: text, via, thread };
 }
 
-/** A follow-up in the kept copy `thread`. */
+const gone = (): SideQuestionError => new SideQuestionError("side_question_gone", "This side conversation was closed. Ask again with /btw.", 410);
+/** what a run that opens a copy needs at least of the answer's deadline */
+const FALLBACK_MIN_MS = 15_000;
+
+/** A follow-up in the kept copy `thread`, under one deadline for everything it runs. */
 async function askThread(paneId: string, thread: string, question: string, signal: AbortSignal): Promise<SideQuestionAnswer> {
   const entry = kept.get(thread);
-  if (!entry || entry.pane !== paneId) throw new SideQuestionError("side_question_gone", "This side conversation was closed. Ask again with /btw.", 410);
-  if (entry.busy) throw busy();
-  const args = entry.next(question);
-  if (args === null) throw new SideQuestionError("side_question_gone", "This side conversation was closed. Ask again with /btw.", 410);
-  entry.busy = true;
+  if (!entry || entry.pane !== paneId) throw gone();
+  if (entry.running) throw busy();
+  const end = Date.now() + ANSWER_MS;
+  const seconds = (): number => Math.floor((end - Date.now() - 5000) / 1000);
+  const ask = entry.next(question, seconds());
+  if (ask === null) throw gone();
+  const controller = new AbortController();
+  const stop = (): void => controller.abort();
+  signal.addEventListener("abort", stop, { once: true });
   clearTimeout(entry.timer);
-  try {
-    const out = await run(entry.binary, args, { cwd: entry.cwd, env: entry.env, signal }, entry.locate, entry.runner);
+  const work = (async (): Promise<SideQuestionAnswer> => {
+    const quiet = { cwd: entry.cwd, env: entry.env, signal: controller.signal };
+    const out = await run(entry.binary, ask, { ...quiet, timeoutMs: end - Date.now() }, entry.locate, entry.runner);
     const { fallback } = entry;
-    if (fallback === undefined || signal.aborted || out?.timedOut || entry.answer(out?.stdout ?? "")?.trim()) {
-      return { answer: answered(entry.binary, out, signal, entry.answer), via: entry.via, thread };
+    if (fallback === undefined || controller.signal.aborted || out?.timedOut || entry.answer(out?.stdout ?? "")?.trim()) {
+      return { answer: answered(entry.binary, out, controller.signal, entry.answer), via: entry.via, thread };
     }
-    const opened = await run(entry.binary, fallback.next(question), { cwd: entry.cwd, env: entry.env, signal }, entry.locate, entry.runner);
-    const left = fallback.copy.kept(opened?.stdout ?? "");
+    if (end - Date.now() < FALLBACK_MIN_MS) throw tooLate();
+    const since = Date.now() - CLOCK_SLACK_MS;
+    const opened = await run(entry.binary, fallback.next(question, seconds()), { ...quiet, timeoutMs: end - Date.now() }, entry.locate, entry.runner);
+    const left = fallback.copy.kept(opened?.stdout ?? "", since);
+    if (left) own(left);
     let text: string;
     try {
-      text = answered(entry.binary, opened, signal, entry.answer);
+      text = answered(entry.binary, opened, controller.signal, entry.answer);
     } catch (error) {
-      if (left) await discard(left, entry.locate, entry.runner);
+      if (left) void release(left, entry.locate, entry.runner);
       throw error;
     }
     if (left) {
-      Object.assign(entry, { left, next: (ask: string) => fallback.copy.next(left, ask), via: fallback.via, fallback: undefined });
-      if (kept.get(thread) === entry) save();
-      else await discard(left, entry.locate, entry.runner);
+      const previous = entry.left;
+      Object.assign(entry, { left, next: (next: string, more: number) => fallback.copy.next(left, next, more), via: fallback.via, fallback: undefined });
+      void release(previous, entry.locate, entry.runner);
     }
     return { answer: text, via: fallback.via, thread };
+  })();
+  entry.running = { controller, done: work };
+  try {
+    const answer = await work;
+    // closed while it was asked: the answer is for a card that is gone
+    if (kept.get(thread) !== entry) throw gone();
+    return answer;
   } finally {
-    entry.busy = false;
+    signal.removeEventListener("abort", stop);
+    entry.running = undefined;
     entry.used = Date.now();
     if (kept.get(thread) === entry) entry.timer = idle(thread);
   }
@@ -508,8 +651,11 @@ const brainTranscript = (root: string, id: string): string => join(root, "brain"
 
 /** What the agy path needs of the pane's terminal: agy's own prompt through herdr. */
 export interface AgyTerminal {
-  /** herdr's agent.prompt: refuses while the agent waits on a person */
-  prompt: (paneId: string, text: string) => Promise<void>;
+  /**
+   * herdr's agent.prompt, which refuses while the agent waits on a person; refuses as well unless the pane still runs
+   * agy on the conversation `session` (another program, or another conversation, may have taken the pane since)
+   */
+  prompt: (paneId: string, text: string, session: string) => Promise<void>;
 }
 
 const wait = (ms: number, signal: AbortSignal): Promise<void> => new Promise((resolve) => {
@@ -550,23 +696,28 @@ export function agyAnswer(stdout: string): string | null {
  * A run of `agy -p` on the conversation `conversation`, or a new one. agy ends the run itself before this server would,
  * so it still prints the conversation's id.
  */
-const agyArgs = (prompt: string, conversation?: string): Ask =>
-  ({ args: ["--output-format", "json", "--disable-slash-commands", "--print-timeout", `${AGY_PRINT_S}s`, ...(conversation ? ["--conversation", conversation] : []), "-p", prompt] });
+const agyArgs = (prompt: string, conversation?: string, seconds = AGY_PRINT_S): Ask =>
+  ({ args: ["--output-format", "json", "--disable-slash-commands", "--print-timeout", `${Math.max(5, Math.min(AGY_PRINT_S, seconds))}s`, ...(conversation ? ["--conversation", conversation] : []), "-p", prompt] });
 
 /**
  * A new `agy -p` conversation (`conversation_id` in what it prints names it), asked `prompt` and kept for follow-ups;
  * thrown away with `agy conversations clean` and its brain folder, which that leaves (agy 1.5.21).
  */
-function agyCopy(root: string, prompt: string, cwd: string): Copy {
+function agyCopy(root: string, parent: string, prompt: string, cwd: string): Copy {
   const env = agyEnv(root);
+  const made = Date.now() - CLOCK_SLACK_MS;
   return {
     binary: "agy",
     ...agyArgs(prompt),
     cwd,
     ...(env ? { env } : {}),
     answer: agyAnswerIn(root),
-    kept: agyKept(root),
-    next: (left, question) => left.kind === "agy" ? agyArgs(followPrompt(question), left.id) : null,
+    kept: (stdout, since = made) => {
+      const id = agyConversation(stdout);
+      // the conversation asked about is never the copy
+      return id === null || id === parent ? null : { kind: "agy", id, root, proof: { path: join(root, "brain", id), since } };
+    },
+    next: (left, question, seconds) => left.kind === "agy" ? agyArgs(followPrompt(question), left.id, seconds) : null,
   };
 }
 
@@ -576,15 +727,16 @@ function agyCopy(root: string, prompt: string, cwd: string): Copy {
  */
 const agyAnswerIn = (root: string) => (stdout: string): string | null => {
   const said = agyAnswer(stdout);
-  const left = said === null ? null : agyKept(root)(stdout);
-  return said === null ? null : (left?.kind === "agy" ? agySideAnswer(brainTranscript(root, left.id)) : null) ?? said;
+  const id = said === null ? null : agyConversation(stdout);
+  return said === null ? null : (id === null ? null : agySideAnswer(brainTranscript(root, id))) ?? said;
 };
 
-const agyKept = (root: string) => (stdout: string): Leftover | null => {
+/** The conversation an `agy -p` run names. */
+function agyConversation(stdout: string): string | null {
   const [result] = lines(stdout.trim().replace(/\n/g, " "));
   const id = result?.["conversation_id"];
-  return typeof id === "string" && UUID.test(id) ? { kind: "agy", id, root } : null;
-};
+  return typeof id === "string" && UUID.test(id) ? id : null;
+}
 
 const turns = new Map<string, Promise<unknown>>();
 
@@ -614,7 +766,7 @@ export async function askAgy(paneId: string, pane: Pick<HerdrPane, "agent_status
       const before = agySideIds(readText(annotations));
       try {
         if (signal.aborted) throw cancelled();
-        await options.terminal.prompt(paneId, `/btw ${oneLine(question)}`);
+        await options.terminal.prompt(paneId, `/btw ${oneLine(question)}`, store.session);
       } catch (error) {
         if (error instanceof SideQuestionError) throw error;
         return undefined;
@@ -628,19 +780,19 @@ export async function askAgy(paneId: string, pane: Pick<HerdrPane, "agent_status
       if (answer === null) throw tooLate();
       if (!answer) throw noAnswer();
       const text = finished(answer);
-      const copy = agyCopy(store.root, "", cwd);
+      const copy = agyCopy(store.root, store.session, "", cwd);
       const asked = `${agySummary(store.path)}\n\nSide question: ${question}\nSide answer: ${text}`;
       // a follow-up continues agy's side conversation while its card is open (agy 1.5.21 leaves the conversation and the
       // card's screen as they are); the card closed takes it away, and the follow-up is asked with a summary
       const thread = keep({
         pane: paneId, left: { kind: "none" }, binary: "agy", cwd, env: copy.env, answer: copy.answer, via: "agent", locate: options.locate, runner: options.runner,
-        next: (ask) => agyArgs(followPrompt(ask), side),
-        fallback: { next: (ask) => agyArgs(summaryPrompt(asked, ask)), copy, via: "summary" },
+        next: (ask, seconds) => agyArgs(followPrompt(ask), side, seconds),
+        fallback: { next: (ask, seconds) => agyArgs(summaryPrompt(asked, ask), undefined, seconds), copy, via: "summary" },
       });
       return { answer: text, via: "agent", thread };
     }
   }
-  return await askCopy(paneId, agyCopy(store.root, summaryPrompt(agySummary(store.path), question), cwd), signal, options.locate, options.runner, "summary");
+  return await askCopy(paneId, agyCopy(store.root, store.session, summaryPrompt(agySummary(store.path), question), cwd), signal, options.locate, options.runner, "summary");
 }
 
 export interface SideQuestionSources {

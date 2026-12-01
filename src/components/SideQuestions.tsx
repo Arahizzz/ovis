@@ -8,7 +8,7 @@ import { paneStorageId } from "../../shared/machines.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { useT } from "../lib/i18n.ts";
 import { useMachineId } from "../lib/machineContext.tsx";
-import { quotedSideAnswer, sideQuestions, type SideExchange, type SideQuestion } from "../lib/sideQuestions.ts";
+import { MAX_EXCHANGES, quotedSideAnswer, sideQuestions, type SideExchange, type SideQuestion } from "../lib/sideQuestions.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 
 type T = ReturnType<typeof useT>;
@@ -113,7 +113,7 @@ function SideQuestionCard({ item, onFold, onClose, onFollow, onAdd }: { item: Si
       <div ref={answer} className={`side-question-answer${more ? " is-more" : ""}`}><Markdown>{last.answer ?? ""}</Markdown></div>
       {long && !more && <button type="button" className="side-question-more" onClick={() => setMore(true)}>{t("Show more")}</button>}
     </>}
-    {item.thread && <form className="side-question-reply" onSubmit={send}>
+    {item.thread && item.exchanges.length < MAX_EXCHANGES && <form className="side-question-reply" onSubmit={send}>
       <input className="side-question-reply-text" value={reply} onChange={(event) => setReply(event.currentTarget.value)} placeholder={t("Ask a follow-up…")}
         aria-label={t("Ask a follow-up…")} maxLength={4000} enterKeyHint="send" />
       <button type="submit" className="side-question-action is-icon" aria-label={t("Send follow-up")} title={t("Send follow-up")} disabled={last.state === "asking" || !reply.trim()}>

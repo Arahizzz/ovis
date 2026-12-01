@@ -1115,7 +1115,15 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     ),
     codexHome: options.codexHome,
     // agy's own /btw, typed on the person's send as a chat message is: their FAP child in this pane is theirs from now on
-    terminal: { prompt: (paneId, text) => { personTypedInto(paneId); return agentPrompt(paneId, text); } },
+    terminal: {
+      prompt: async (paneId, text, session) => {
+        // a /btw waiting its turn is typed only into the agy conversation it was asked about
+        const now = await paneTranscript(paneId, options.codexHome).catch(() => null);
+        if (now?.source !== "agy-transcript" || !("agy" in now) || now.agy?.session !== session) throw new Error("the pane no longer runs that agy conversation");
+        personTypedInto(paneId);
+        await agentPrompt(paneId, text);
+      },
+    },
     holdOpen: (seconds) => ctx.timeout(request, seconds),
     // as the agents list finds a CLI: this server's PATH, the login shell's, then the installer's folder
     locate: async (binary) => {

@@ -29,7 +29,7 @@ export interface SideQuestion {
 export type SideAsk = (question: string, signal: AbortSignal, thread?: string) => Promise<SideQuestionAnswer>;
 
 const MAX_KEPT = 5;
-const MAX_EXCHANGES = 20;
+export const MAX_EXCHANGES = 20;
 const NONE: readonly SideQuestion[] = Object.freeze([]);
 const lists = new Map<string, readonly SideQuestion[]>();
 const running = new Map<number, AbortController>();
