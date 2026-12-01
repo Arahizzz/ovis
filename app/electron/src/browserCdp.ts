@@ -10,7 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebContents } from "electron";
 import { tokenOwner } from "./browserBroker.ts";
@@ -324,21 +324,7 @@ export class BrowserCdpDoor {
 
   async start(): Promise<void> {
     if (this.server) return;
-    const server = createServer((request, response) => {
-      const owner = this.check(request);
-      const json = owner === null ? null : /^\/([A-Za-z0-9_-]{32,256})\/json(\/version|\/list)?\/?$/.exec(request.url ?? "");
-      if (owner === null || json === null) {
-        response.writeHead(404).end();
-        return;
-      }
-      const token = json[1]!;
-      const tabs = this.tabs();
-      const body = json[2] === "/version" ? {
-        Browser: `Chrome/${process.versions.chrome}`, "Protocol-Version": "1.3", "User-Agent": `Mozilla/5.0 Chrome/${process.versions.chrome} Ovis`, "V8-Version": process.versions.v8,
-        webSocketDebuggerUrl: `ws://127.0.0.1:${this.port}/devtools/browser/${token}`,
-      } : (tabs?.ownTabs(owner.grant) ?? []).map((tab) => ({ id: `ovis-tab-${tab.id}`, type: "page", title: tab.title, url: tab.address }));
-      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
-    });
+    const server = createServer((request, response) => void this.answerHttp(request, response));
     server.on("upgrade", (request, socket) => this.upgrade(request, socket));
     this.server = server;
     await new Promise<void>((listening, failed) => {
@@ -353,6 +339,34 @@ export class BrowserCdpDoor {
     chmodSync(this.portFile, 0o600);
   }
 
+  /** CDP's discovery: /json/version and /json/list, under the token's path or with the token as a Bearer header */
+  private async answerHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const found = this.check(request);
+    const json = /^(?:\/[A-Za-z0-9_-]{32,256})?\/json(\/version|\/list)?\/?$/.exec(request.url ?? "");
+    const tabs = this.tabs();
+    if (found === null || json === null || tabs === null) {
+      response.writeHead(404).end();
+      return;
+    }
+    const { owner, token } = found;
+    const listed = async () => {
+      const pages = [];
+      for (const tab of tabs.ownTabs(owner.grant)) {
+        const contents = tabs.agentContents(owner.grant, tab.id);
+        if (contents === null) continue;
+        if (!contents.debugger.isAttached()) contents.debugger.attach("1.3");
+        const { targetInfo } = await contents.debugger.sendCommand("Target.getTargetInfo") as { targetInfo: { targetId: string } };
+        pages.push({ id: targetInfo.targetId, type: "page", title: tab.title, url: tab.address });
+      }
+      return pages;
+    };
+    const body = json[1] === "/version" ? {
+        Browser: `Chrome/${process.versions.chrome}`, "Protocol-Version": "1.3", "User-Agent": `Mozilla/5.0 Chrome/${process.versions.chrome} Ovis`, "V8-Version": process.versions.v8,
+        webSocketDebuggerUrl: `ws://127.0.0.1:${this.port}/devtools/browser/${token}`,
+    } : await listed();
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  }
+
   stop(): void {
     this.server?.close();
     this.server = null;
@@ -361,23 +375,24 @@ export class BrowserCdpDoor {
     rmSync(this.portFile, { force: true });
   }
 
-  /** the launch a request is for: no Origin (no web page), our own Host, and a token of a launch in its path */
-  private check(request: IncomingMessage): AgentGrant | null {
+  /** the launch a request is for: no Origin (no web page), our own Host, and a launch's token in its path or as a Bearer header */
+  private check(request: IncomingMessage): { owner: AgentGrant; token: string } | null {
     if (request.headers.origin !== undefined) return null;
     if (request.headers.host !== `127.0.0.1:${this.port}` && request.headers.host !== `localhost:${this.port}`) return null;
-    const token = /^\/(?:devtools\/browser\/)?([A-Za-z0-9_-]{32,256})(?:\/|$)/.exec(request.url ?? "")?.[1];
-    return token === undefined ? null : tokenOwner(this.tokensDir, token);
+    const token = /^\/(?:devtools\/browser\/)?([A-Za-z0-9_-]{32,256})(?:\/|$)/.exec(request.url ?? "")?.[1] ?? /^Bearer ([A-Za-z0-9_-]{32,256})$/.exec(request.headers.authorization ?? "")?.[1];
+    const owner = token === undefined ? null : tokenOwner(this.tokensDir, token);
+    return owner === null ? null : { owner, token: token! };
   }
 
   private upgrade(request: IncomingMessage, socket: Duplex): void {
-    const owner = this.check(request);
-    const token = /^\/devtools\/browser\/([A-Za-z0-9_-]{32,256})$/.exec(request.url ?? "")?.[1];
+    const found = this.check(request);
     const key = request.headers["sec-websocket-key"];
     const tabs = this.tabs();
-    if (owner === null || token === undefined || typeof key !== "string" || tabs === null) {
+    if (found === null || !/^\/devtools\/browser(\/[A-Za-z0-9_-]{32,256})?$/.test(request.url ?? "") || typeof key !== "string" || tabs === null) {
       socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
+    const { owner, token } = found;
     const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const send: Send = (message) => entry.ws.send(JSON.stringify(message));
