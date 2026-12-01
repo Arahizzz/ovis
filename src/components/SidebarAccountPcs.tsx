@@ -12,7 +12,6 @@ import { fetchRelay } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
 import type { AccountPcEntry } from "../lib/api.ts";
 import { serverScopePath } from "../lib/shellMode.ts";
-import { nameTails } from "../lib/pcNames.ts";
 import { signedInAccount, useAccountPcs, type AccountPcRow as ListedAccountPc, type AccountPcs, type AccountPcsSource } from "../lib/account/useAccountPcs.ts";
 
 /**
@@ -25,7 +24,7 @@ import { signedInAccount, useAccountPcs, type AccountPcRow as ListedAccountPc, t
  * its Ovis needs an update. The approval itself is asked on the account's devices, never here. A PC once
  * added is the sidebar's own group above. A page that is not signed in asks this PC nothing for it.
  */
-export function SidebarAccountPcs({ machines, onAdded, onListed, openable, byKey, source, hidden = false }: { machines: readonly Machine[]; onAdded: (machine: Machine) => void; /** the relay IDs of the PCs being added, empty when none are (the hosted app's own list leaves those out) */ onListed?: (serverIds: readonly string[]) => void; /** the PCs this device keeps its own link to (the hosted app's list): a row of one opens it as that link would */ openable?: ReadonlySet<string>; /** the PCs the desktop app's window opens with its own key (desktopPcs.ts): never added to this PC, which would list them a second time, to watch only */ byKey?: ReadonlySet<string>; source?: AccountPcsSource; /** the sidebar filter is on: the rows step aside, a pairing under way stays */ hidden?: boolean }) {
+export function SidebarAccountPcs({ machines, onAdded, onListed, onRows, tails, openable, byKey, source, hidden = false }: { machines: readonly Machine[]; onAdded: (machine: Machine) => void; /** the rows it draws, so the sidebar tells PCs of one name apart across all its rows (lib/pcNames.ts) */ onRows?: (rows: readonly { readonly server_id: string; readonly name: string }[]) => void; /** the start of a row's relay ID by `pc:<server_id>`, where another PC the sidebar lists has its name */ tails?: ReadonlyMap<string, string>; /** the relay IDs of the PCs being added, empty when none are (the hosted app's own list leaves those out) */ onListed?: (serverIds: readonly string[]) => void; /** the PCs this device keeps its own link to (the hosted app's list): a row of one opens it as that link would */ openable?: ReadonlySet<string>; /** the PCs the desktop app's window opens with its own key (desktopPcs.ts): never added to this PC, which would list them a second time, to watch only */ byKey?: ReadonlySet<string>; source?: AccountPcsSource; /** the sidebar filter is on: the rows step aside, a pairing under way stays */ hidden?: boolean }) {
   const account = useRef<AccountPcsSource | null>(null);
   account.current ??= source ?? signedInAccount();
   const [mine, setMine] = useState<string | null>(null);
@@ -58,14 +57,14 @@ export function SidebarAccountPcs({ machines, onAdded, onListed, openable, byKey
   }, [reads]);
   if (mine === null) return null;
   // another account is another list from scratch: nothing read for the one before carries over
-  return <JoinedAccountPcs key={mine} account={mine} reads={reads} machines={machines} onAdded={onAdded} onListed={onListed} openable={openable} byKey={byKey} source={account.current} hidden={hidden} />;
+  return <JoinedAccountPcs key={mine} account={mine} reads={reads} machines={machines} onAdded={onAdded} onListed={onListed} onRows={onRows} tails={tails} openable={openable} byKey={byKey} source={account.current} hidden={hidden} />;
 }
 
 /**
  * Signed in to `account`: its PCs once this PC is in that same account with its relay online. Both are read once, and
  * again when the window comes back, never polled: a sidebar adds no request of its own while the window just sits there.
  */
-function JoinedAccountPcs({ account, reads, machines, onAdded, onListed, openable, byKey, source, hidden }: { account: string; reads: number; machines: readonly Machine[]; onAdded: (machine: Machine) => void; onListed?: (serverIds: readonly string[]) => void; openable: ReadonlySet<string> | undefined; byKey: ReadonlySet<string> | undefined; source: AccountPcsSource; hidden: boolean }) {
+function JoinedAccountPcs({ account, reads, machines, onAdded, onListed, onRows, tails, openable, byKey, source, hidden }: { account: string; reads: number; machines: readonly Machine[]; onAdded: (machine: Machine) => void; onListed?: (serverIds: readonly string[]) => void; onRows: ((rows: readonly { readonly server_id: string; readonly name: string }[]) => void) | undefined; tails: ReadonlyMap<string, string> | undefined; openable: ReadonlySet<string> | undefined; byKey: ReadonlySet<string> | undefined; source: AccountPcsSource; hidden: boolean }) {
   const [joined, setJoined] = useState(false);
   useEffect(() => {
     let live = true;
@@ -185,13 +184,14 @@ function JoinedAccountPcs({ account, reads, machines, onAdded, onListed, openabl
     setTried((current) => new Set(current).add(next.server_id));
     void accountPcs.add(next);
   }, [next?.server_id]);
+  // what it draws, told the sidebar once per change of the rows themselves
+  const shownRows = JSON.stringify(waiting.map((pc) => ({ server_id: pc.server_id, name: pc.name })));
+  useEffect(() => {
+    onRows?.(JSON.parse(shownRows) as { server_id: string; name: string }[]);
+    return () => onRows?.([]);
+  }, [shownRows, onRows]);
   if (waiting.length === 0) return null;
-  // two PCs of one name, these rows and the PCs listed above them, are told apart by the start of their relay IDs
-  const tails = nameTails([
-    ...machines.map((machine) => ({ key: machine.id, name: machine.name, serverId: machine.relay?.server_id ?? machine.server_id })),
-    ...waiting.map((pc) => ({ key: `pc:${pc.server_id}`, name: pc.name, serverId: pc.server_id })),
-  ]);
-  return <>{waiting.map((pc) => <AccountPcRow key={pc.server_id} pc={pc} tail={tails.get(`pc:${pc.server_id}`)} pcs={accountPcs} declined={declined(pc)} failedWith={failures.get(pc.server_id)} hidden={hidden} opens={openable?.has(pc.server_id) === true} />)}</>;
+  return <>{waiting.map((pc) => <AccountPcRow key={pc.server_id} pc={pc} tail={tails?.get(`pc:${pc.server_id}`)} pcs={accountPcs} declined={declined(pc)} failedWith={failures.get(pc.server_id)} hidden={hidden} opens={openable?.has(pc.server_id) === true} />)}</>;
 }
 
 /**

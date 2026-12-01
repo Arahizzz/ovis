@@ -18,6 +18,10 @@ it("takes more of the ID where four characters do not tell them apart", () => {
   expect([...tails.values()]).toEqual(["0105a", "0105b"]);
 });
 
+it("counts one PC drawn twice as one: no tail for it alone", () => {
+  expect([...nameTails([{ key: "watched", name: "cursor", serverId: "0105aaaa" }, { key: "pc:0105aaaa", name: "cursor", serverId: "0105aaaa" }])]).toEqual([]);
+});
+
 it("gives no tail to a PC without an ID, and none to a name only one PC has", () => {
   const tails = nameTails([
     { key: "a", name: "lab", serverId: null },
