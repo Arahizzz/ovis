@@ -15,6 +15,7 @@ import { stageSupported } from "./browserState.ts";
 import { isIP } from "node:net";
 import { canonicalHost, decide, machineHost, ovisAt, shownAddress, urlPort, type Allowed, type BrowserPolicy } from "../../../shared/browser-policy.ts";
 import { hostForm } from "./browserState.ts";
+import type { AgentGrant } from "../../../shared/browser-cdp-door.ts";
 
 export const BROWSER_PROFILES = ["mine", "agent"] as const;
 export type BrowserProfile = (typeof BROWSER_PROFILES)[number];
@@ -87,11 +88,6 @@ export interface BrowserBounds {
   height: number;
 }
 
-/** an agent the broker answers: its launch's key and the pane that launch runs in now */
-export interface AgentGrant {
-  grant: string;
-  pane: string;
-}
 
 interface Tab {
   id: number;
