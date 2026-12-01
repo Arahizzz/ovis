@@ -312,4 +312,7 @@ export const COMPOSER_ZH: Record<string, string> = {
   "Fold": "折叠",
   "More actions": "更多操作",
   "Asking the agent…": "正在询问代理…",
+  "Ask a follow-up…": "继续追问…",
+  "Send follow-up": "发送追问",
+  "This side conversation was closed. Ask again with /btw.": "这个旁支对话已关闭。请用 /btw 重新提问。",
 };

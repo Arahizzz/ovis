@@ -1,20 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { HerdrPane } from "../shared/protocol.ts";
 import { captureAgentCommand } from "./agent-catalog-detect.ts";
 import type { NativeTranscript } from "./conversation.ts";
-import { handleSideQuestionRequest, type CommandRunner, type SideQuestionSources } from "./side-question.ts";
+import { handleSideQuestionRequest, startSideQuestions, type CommandRunner, type SideQuestionSources } from "./side-question.ts";
 
 // the CLIs' real output for a forked side question (claude 2.1.330, codex 0.171.0, omo 5.1.90; home paths replaced)
 const FIXTURES = join(import.meta.dir, "fixtures", "side-question");
 const CLAUDE_SESSION = "5f3c1a2e-8b44-4d0e-9a51-2c8e6f0b1d77";
-const CODEX_THREAD = "01a22f09-a9bd-7360-b514-04bf1ee27dc7";
+const CODEX_THREAD = "01a22f00-0000-7000-8000-000000000001";
+// the thread codex 0.171.0 named for its copy in the recorded output
+const CODEX_COPY = "01a22f09-a9bd-7360-b514-04bf1ee27dc7";
 
 let root: string;
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), "ovis-side-question-")); mkdirSync(join(root, "project")); });
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), "ovis-side-question-"));
+  mkdirSync(join(root, "project"));
+  await startSideQuestions(join(root, "side-questions.json"));
+});
 afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
 /** Every file under `dir` with its bytes' hash: what a run must leave as it found it. */
@@ -32,9 +38,9 @@ function snapshot(dir: string): Record<string, string> {
 }
 
 /**
- * Stand-ins for the CLIs, run by this Bun: each checks it was asked for a copy that is thrown away, reads the
- * session it was pointed at as the real one does, and prints the real CLI's recorded answer. OmO writes its copy
- * into the folder it was given, as omo 5.1.90 does.
+ * Stand-ins for the CLIs, run by this Bun: each checks it was asked for a copy, keeps that copy where the real CLI
+ * does (Claude's next to the session under the id it was given, Codex's as a rollout of the thread it names, OmO's in
+ * the folder it was given), adds a follow-up to the copy, and prints the real CLI's recorded answer.
  */
 function standIns(): { runner: CommandRunner; calls: () => { binary: string; args: string[]; cwd: string }[] } {
   const bin = join(root, "bin");
@@ -44,22 +50,27 @@ function standIns(): { runner: CommandRunner; calls: () => { binary: string; arg
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ binary: path.basename(__filename, ".js"), args, cwd: process.cwd() }) + "\\n");
 const has = (...want) => want.every((word) => args.includes(word)); const after = (flag) => args[args.indexOf(flag) + 1];`;
   writeFileSync(join(bin, "claude.js"), `${head}
-if (!has("-p", "--fork-session", "--no-session-persistence") || args.at(-2) !== "--") process.exit(2);
+if (!has("-p") || args.at(-2) !== "--") process.exit(2);
 const projects = path.join(process.env.CLAUDE_CONFIG_DIR, "projects");
 const found = fs.readdirSync(projects).map((slug) => path.join(projects, slug, after("--resume") + ".jsonl")).find((file) => fs.existsSync(file));
 if (!found) process.exit(3);
-fs.readFileSync(found);
+if (has("--fork-session")) fs.writeFileSync(path.join(path.dirname(found), after("--session-id") + ".jsonl"), fs.readFileSync(found));
+else fs.appendFileSync(found, "{\\"type\\":\\"user\\"}\\n");
 process.stdout.write(fs.readFileSync(${JSON.stringify(join(FIXTURES, "claude-2.1.330-fork.json"))}));`);
   writeFileSync(join(bin, "codex.js"), `${head}
-if (!has("exec", "--ephemeral", "--json", "fork") || after("-s") !== "read-only") process.exit(2);
-const thread = after("fork");
 const sessions = path.join(process.env.CODEX_HOME, "sessions");
-if (!fs.readdirSync(sessions).some((name) => name.endsWith(thread + ".jsonl"))) process.exit(3);
+const rollout = (id) => fs.readdirSync(sessions).map((name) => path.join(sessions, name)).find((file) => file.endsWith(id + ".jsonl"));
+if (args[0] === "delete") { if (!has("--force")) process.exit(1); fs.rmSync(rollout(args.at(-1)), { force: true }); process.exit(0); }
+if (!has("exec", "--json") || after("-s") !== "read-only") process.exit(2);
+if (has("fork")) { if (!rollout(after("fork"))) process.exit(3); fs.writeFileSync(path.join(sessions, "rollout-2026-12-01T00-40-35-${CODEX_COPY}.jsonl"), "{}\\n"); }
+else if (has("resume")) { const file = rollout(after("resume")); if (!file) process.exit(3); fs.appendFileSync(file, "{}\\n"); }
+else process.exit(2);
 process.stdout.write(fs.readFileSync(${JSON.stringify(join(FIXTURES, "codex-0.171.0-exec-fork.jsonl"))}));`);
   writeFileSync(join(bin, "omo.js"), `${head}
 if (!has("-p", "--mode", "json")) process.exit(2);
-const parent = fs.readFileSync(after("--fork"));
-fs.writeFileSync(path.join(after("--session-dir"), "2026-12-01T00-40-35-755Z_01a22f0b-daab-7bb2-a015-0a3ddaac7e2e.jsonl"), parent);
+if (has("--fork")) fs.writeFileSync(path.join(after("--session-dir"), "2026-12-01T00-40-35-755Z_01a22f0b-daab-7bb2-a015-0a3ddaac7e2e.jsonl"), fs.readFileSync(after("--fork")));
+else if (has("--session")) fs.appendFileSync(after("--session"), "{}\\n");
+else process.exit(2);
 process.stdout.write(fs.readFileSync(${JSON.stringify(join(FIXTURES, "omo-5.1.90-fork.jsonl"))}));`);
   writeFileSync(join(bin, "silent.js"), `${head}`);
   const runner: CommandRunner = (executable, args, options) => captureAgentCommand(process.execPath, [join(bin, `${executable}.js`), ...args], options);
@@ -81,15 +92,24 @@ function sources(transcript: NativeTranscript | null, runner: CommandRunner, ove
   };
 }
 
-async function ask(from: SideQuestionSources, body: unknown = { pane_id: "w1:p1", question: "is the retry test flaky?" }): Promise<{ status: number; body: Record<string, unknown> }> {
-  const request = new Request("http://localhost/api/pane/side-question", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const response = await handleSideQuestionRequest(request, "/api/pane/side-question", from);
+type Answer = { status: number; body: Record<string, unknown> };
+async function post(from: SideQuestionSources, path: string, body: unknown): Promise<Answer> {
+  const request = new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const response = await handleSideQuestionRequest(request, path, from);
   if (!response) throw new Error("not answered");
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
+const ask = (from: SideQuestionSources, body: unknown = { pane_id: "w1:p1", question: "is the retry test flaky?" }): Promise<Answer> => post(from, "/api/pane/side-question", body);
+const follow = (from: SideQuestionSources, thread: unknown, question = "and which line?"): Promise<Answer> => ask(from, { pane_id: "w1:p1", question, thread });
+const close = (from: SideQuestionSources, thread: unknown): Promise<Answer> => post(from, "/api/pane/side-question/close", { thread });
+const listed = (): unknown[] => existsSync(join(root, "side-questions.json")) ? JSON.parse(readFileSync(join(root, "side-questions.json"), "utf8")) as unknown[] : [];
+
+const CLAUDE_ANSWER = "Yes, it's flaky—it throws an error 6% of the time due to the `Math.random()` check.";
+const CODEX_ANSWER = "Yes—`retry.test.ts` fails whenever `Math.random()` exceeds `0.94`, so it has a 6% chance of failing on each run.";
+const OMO_ANSWER = "Yes, it's flaky: `Math.random()` makes the test throw an error ~6% of the time, so it fails nondeterministically.";
 
 describe("POST /api/pane/side-question on a copy of the conversation", () => {
-  it("asks Claude Code in a copy it does not save, in the session's own folder, and leaves the store byte for byte", async () => {
+  it("asks Claude Code in a copy under a new id in the session's folder, follows up in it, and throws it away on close, the session byte for byte as it was", async () => {
     const { runner, calls } = standIns();
     const config = join(root, "claude");
     const project = join(root, "work");
@@ -98,48 +118,75 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
     const path = join(config, "projects", "-work", `${CLAUDE_SESSION}.jsonl`);
     writeFileSync(path, `${JSON.stringify({ type: "user", cwd: project, sessionId: CLAUDE_SESSION, message: { role: "user", content: "fix the retry test" } })}\n`);
     const before = snapshot(config);
+    const original = readFileSync(path);
+    const from = sources({ source: "claude-transcript", path }, runner);
 
-    const answer = await ask(sources({ source: "claude-transcript", path }, runner));
+    const first = await ask(from);
+    expect(first).toMatchObject({ status: 200, body: { answer: CLAUDE_ANSWER, via: "fork" } });
+    const [asked] = calls();
+    expect(asked?.args.slice(0, 5)).toEqual(["-p", "--resume", CLAUDE_SESSION, "--fork-session", "--session-id"]);
+    expect(asked?.args.at(-1)).toContain("Side question: is the retry test flaky?");
+    expect(asked?.cwd).toBe(project);
+    const copy = asked!.args[5]!;
+    expect(existsSync(join(config, "projects", "-work", `${copy}.jsonl`))).toBe(true);
+    expect(listed()).toEqual([{ kind: "claude", config, id: copy }]);
 
-    expect(answer).toEqual({ status: 200, body: { answer: "Yes, it's flaky—it throws an error 6% of the time due to the `Math.random()` check.", via: "fork" } });
+    expect(await follow(from, first.body["thread"])).toEqual({ status: 200, body: { answer: CLAUDE_ANSWER, via: "fork", thread: first.body["thread"] } });
+    expect(calls()[1]?.args.slice(0, 3)).toEqual(["-p", "--resume", copy]);
+    expect(calls()[1]?.args).not.toContain("--fork-session");
+    expect(calls()[1]?.args.at(-1)).toContain("and which line?");
+    expect(readFileSync(path)).toEqual(original);
+
+    expect(await close(from, first.body["thread"])).toEqual({ status: 200, body: { ok: true } });
     expect(snapshot(config)).toEqual(before);
-    const [call] = calls();
-    expect(call?.args.slice(0, 4)).toEqual(["-p", "--resume", CLAUDE_SESSION, "--fork-session"]);
-    expect(call?.args.at(-1)).toContain("Side question: is the retry test flaky?");
-    expect(call?.cwd).toBe(project);
+    expect(listed()).toEqual([]);
+    expect((await follow(from, first.body["thread"])).body).toMatchObject({ error: { code: "side_question_gone" } });
   });
 
-  it("asks Codex in an ephemeral read-only fork of the thread and leaves its sessions as they were", async () => {
+  it("asks Codex in a read-only fork of the thread, follows up with resume, and deletes the fork on close, its sessions as they were", async () => {
     const { runner, calls } = standIns();
     const home = join(root, "codex");
     mkdirSync(join(home, "sessions"), { recursive: true });
     const path = join(home, "sessions", `rollout-2026-12-01T00-38-30-${CODEX_THREAD}.jsonl`);
     writeFileSync(path, `${JSON.stringify({ type: "session_meta", payload: { id: CODEX_THREAD } })}\n`);
     const before = snapshot(home);
+    const from = sources({ source: "codex-transcript", path, codexHome: home }, runner);
 
-    const answer = await ask(sources({ source: "codex-transcript", path, codexHome: home }, runner));
-
-    expect(answer).toEqual({ status: 200, body: { answer: "Yes—`retry.test.ts` fails whenever `Math.random()` exceeds `0.94`, so it has a 6% chance of failing on each run.", via: "fork" } });
-    expect(snapshot(home)).toEqual(before);
+    const first = await ask(from);
+    expect(first).toMatchObject({ status: 200, body: { answer: CODEX_ANSWER, via: "fork" } });
     expect(calls()[0]?.args).toContain(CODEX_THREAD);
+    expect(listed()).toEqual([{ kind: "codex", id: CODEX_COPY, home }]);
+
+    expect(await follow(from, first.body["thread"])).toMatchObject({ status: 200, body: { answer: CODEX_ANSWER } });
+    expect(calls()[1]?.args.slice(-3, -1)).toEqual(["resume", CODEX_COPY]);
+    expect(snapshot(home)[relative(home, path)]).toBe(before[relative(home, path)]!);
+
+    await close(from, first.body["thread"]);
+    expect(calls().at(-1)?.args).toEqual(["delete", "--force", CODEX_COPY]);
+    expect(snapshot(home)).toEqual(before);
   });
 
-  it("asks OmO in a fork written to a folder of its own, deletes that folder, and leaves the session folder as it was", async () => {
-    const { runner } = standIns();
+  it("asks OmO in a fork written to a folder of its own, follows up in that session, and deletes the folder on close", async () => {
+    const { runner, calls } = standIns();
     const sessions = join(root, "omo", "sessions", "--work--");
     mkdirSync(sessions, { recursive: true });
     const path = join(sessions, "2026-12-01T00-38-30-357Z_01a22f09-f0d5-7ce5-9c15-ac4e2ce617a1.jsonl");
     writeFileSync(path, `${JSON.stringify({ type: "session", version: 3, id: "01a22f09-f0d5-7ce5-9c15-ac4e2ce617a1", cwd: "/work" })}\n`);
     const before = snapshot(join(root, "omo"));
+    const from = sources({ source: "omo-transcript", path }, runner);
 
-    const answer = await ask(sources({ source: "omo-transcript", path }, runner));
-
-    expect(answer).toEqual({ status: 200, body: { answer: "Yes, it's flaky: `Math.random()` makes the test throw an error ~6% of the time, so it fails nondeterministically.", via: "fork" } });
+    const first = await ask(from);
+    expect(first).toMatchObject({ status: 200, body: { answer: OMO_ANSWER, via: "fork" } });
+    const [folder] = readdirSync(join(root, "scratch"));
+    expect(await follow(from, first.body["thread"])).toMatchObject({ status: 200, body: { answer: OMO_ANSWER } });
+    expect(calls()[1]?.args.slice(0, 3)).toEqual(["-p", "--session", join(root, "scratch", folder!, "2026-12-01T00-40-35-755Z_01a22f0b-daab-7bb2-a015-0a3ddaac7e2e.jsonl")]);
     expect(snapshot(join(root, "omo"))).toEqual(before);
+
+    await close(from, first.body["thread"]);
     expect(readdirSync(join(root, "scratch"))).toEqual([]);
   });
 
-  it("says the agent gave no answer when its CLI prints none, and still deletes the run's folder", async () => {
+  it("says the agent gave no answer when its CLI prints none, and keeps nothing", async () => {
     const { runner } = standIns();
     const path = join(root, "session_01a22f09-f0d5-7ce5-9c15-ac4e2ce617a1.jsonl");
     writeFileSync(path, "{}\n");
@@ -147,6 +194,21 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
 
     expect(await ask(sources({ source: "omo-transcript", path }, silent))).toMatchObject({ status: 502, body: { error: { code: "side_question_failed" } } });
     expect(readdirSync(join(root, "scratch"))).toEqual([]);
+    expect(listed()).toEqual([]);
+  });
+
+  it("throws away, at the next start, a copy a run before could not", async () => {
+    const config = join(root, "leftover");
+    const copy = "0b9f6a4e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+    mkdirSync(join(config, "projects", "-work"), { recursive: true });
+    writeFileSync(join(config, "projects", "-work", `${copy}.jsonl`), "{}\n");
+    writeFileSync(join(config, "projects", "-work", `${CLAUDE_SESSION}.jsonl`), "{}\n");
+    writeFileSync(join(root, "side-questions.json"), JSON.stringify([{ kind: "claude", config, id: copy }]));
+
+    await startSideQuestions(join(root, "side-questions.json"));
+
+    expect(readdirSync(join(config, "projects", "-work"))).toEqual([`${CLAUDE_SESSION}.jsonl`]);
+    expect(listed()).toEqual([]);
   });
 });
 
@@ -164,6 +226,10 @@ describe("POST /api/pane/side-question refusals", () => {
   it("answers unsupported when the agent's CLI is not installed", async () => {
     const path = join(root, "codex", `rollout-2026-12-01T00-38-30-${CODEX_THREAD}.jsonl`);
     expect(await ask(sources({ source: "codex-transcript", path }, never, { which: () => null }))).toMatchObject({ status: 422, body: { error: { code: "side_question_unsupported" } } });
+  });
+
+  it("answers gone for a side conversation this server does not keep", async () => {
+    expect(await follow(sources(null, never), "not-a-thread")).toMatchObject({ status: 410, body: { error: { code: "side_question_gone" } } });
   });
 
   it("refuses a request without a question, with an empty one or one over 4,000 characters", async () => {
@@ -190,55 +256,95 @@ describe("POST /api/pane/side-question on agy", () => {
     return { agy, transcript: { source: "agy-transcript", path, agy: { root: agy, session: PARENT, path, pid: 1, started: "" } } };
   }
 
-  /** agy -p as 1.5.21 answers it, and the clean that removes the conversation it opened */
-  function agyCli(agy: string): { runner: CommandRunner; calls: string[][] } {
+  /**
+   * agy -p as 1.5.21 answers: a new conversation (the recorded answer), one it continues, one it no longer has
+   * (`gone`: a side conversation whose card closed), and the clean that removes a conversation.
+   */
+  function agyCli(agy: string, gone: Set<string> = new Set()): { runner: CommandRunner; calls: string[][] } {
     const calls: string[][] = [];
     const runner: CommandRunner = async (_executable, args) => {
       calls.push([...args]);
-      if (args.includes("-p")) {
-        mkdirSync(join(transcriptOf(agy, FALLBACK), ".."), { recursive: true });
-        writeFileSync(transcriptOf(agy, FALLBACK), "{}\n");
-        return { stdout: fixture("agy-1.5.21-print.json"), stderr: "", exitCode: 0, timedOut: false };
+      const done = (stdout: string, exitCode = 0) => ({ stdout, stderr: "", exitCode, timedOut: false });
+      if (args[0] === "conversations") return done("Deleted 1 conversation(s), reclaimed 512.0 KB.\n");
+      const conversation = args.includes("--conversation") ? args[args.indexOf("--conversation") + 1]! : null;
+      if (conversation && gone.has(conversation)) return done(JSON.stringify({ conversation_id: conversation, status: "ERROR", num_turns: 0, error: `conversation "${conversation}" not found` }), 1);
+      if (conversation) {
+        // a continued conversation's response repeats its earlier answers; its transcript ends with this run's
+        if (existsSync(transcriptOf(agy, conversation))) appendFileSync(transcriptOf(agy, conversation), `${JSON.stringify({ step_index: 9, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-01T15:56:00Z", content: "The colour is **TEAL**." })}\n`);
+        return done(JSON.stringify({ conversation_id: conversation, status: "SUCCESS", response: "OK\nThe codeword was `ZEBRA-42`.\nThe colour is **TEAL**.\n" }));
       }
-      return { stdout: "Deleted 1 conversation(s), reclaimed 512.0 KB.\n", stderr: "", exitCode: 0, timedOut: false };
+      mkdirSync(join(transcriptOf(agy, FALLBACK), ".."), { recursive: true });
+      writeFileSync(transcriptOf(agy, FALLBACK), fixture("agy-1.5.21-print-transcript_full.jsonl"));
+      return done(fixture("agy-1.5.21-print.json"));
     };
     return { runner, calls };
   }
 
-  it("types agy's own /btw and reads the answer from the side conversation it opened, leaving the conversation as it was", async () => {
+  const opensCard = (agy: string, typed: string[]) => async (_pane: string, text: string): Promise<void> => {
+    typed.push(text);
+    mkdirSync(join(agy, "annotations"), { recursive: true });
+    writeFileSync(join(agy, "annotations", `${PARENT}.pbtxt`), fixture("agy-1.5.21-annotation.pbtxt"));
+    mkdirSync(join(transcriptOf(agy, SIDE), ".."), { recursive: true });
+    writeFileSync(transcriptOf(agy, SIDE), fixture("agy-1.5.21-side-transcript_full.jsonl"));
+  };
+
+  it("types agy's own /btw, reads the answer from the side conversation it opened, and follows up in that side conversation", async () => {
     const { agy, transcript } = agyStore();
     const before = snapshot(join(agy, "brain", PARENT));
     const typed: string[] = [];
-    const prompt = async (_pane: string, text: string): Promise<void> => {
-      typed.push(text);
-      mkdirSync(join(agy, "annotations"), { recursive: true });
-      writeFileSync(join(agy, "annotations", `${PARENT}.pbtxt`), fixture("agy-1.5.21-annotation.pbtxt"));
-      mkdirSync(join(transcriptOf(agy, SIDE), ".."), { recursive: true });
-      writeFileSync(transcriptOf(agy, SIDE), fixture("agy-1.5.21-side-transcript_full.jsonl"));
-    };
     const { runner, calls } = agyCli(agy);
+    const from = sources(transcript, runner, { terminal: { prompt: opensCard(agy, typed) }, agyPollMs: 5 });
 
-    const answer = await ask(sources(transcript, runner, { terminal: { prompt }, agyPollMs: 5 }), { pane_id: "w1:p1", question: "what was\nthe codeword?" });
-
-    expect(answer).toEqual({ status: 200, body: { answer: "The codeword was `ZEBRA-42`.", via: "agent" } });
+    const first = await ask(from, { pane_id: "w1:p1", question: "what was\nthe codeword?" });
+    expect(first).toMatchObject({ status: 200, body: { answer: "The codeword was `ZEBRA-42`.", via: "agent" } });
     expect(typed).toEqual(["/btw what was the codeword?"]);
     expect(calls).toEqual([]);
+
+    expect(await follow(from, first.body["thread"], "and the colour?")).toMatchObject({ status: 200, body: { answer: "The colour is **TEAL**.", via: "agent" } });
+    expect(calls[0]?.slice(-4, -2)).toEqual(["--conversation", SIDE]);
     expect(snapshot(join(agy, "brain", PARENT))).toEqual(before);
+
+    await close(from, first.body["thread"]);
+    expect(calls).toHaveLength(1);
+    expect(existsSync(transcriptOf(agy, SIDE))).toBe(true);
   });
 
-  it("asks a new agy conversation with a summary when agy waits on a person, then removes that conversation", async () => {
+  it("asks a follow-up with a summary once agy's side card has closed, keeps that conversation, and removes it on close", async () => {
+    const { agy, transcript } = agyStore();
+    const { runner, calls } = agyCli(agy, new Set([SIDE]));
+    const from = sources(transcript, runner, { terminal: { prompt: opensCard(agy, []) }, agyPollMs: 5 });
+    const first = await ask(from, { pane_id: "w1:p1", question: "what was the codeword?" });
+
+    expect(await follow(from, first.body["thread"], "and the colour?")).toMatchObject({ status: 200, body: { answer: "The codeword was **ZEBRA-42**.", via: "summary" } });
+    expect(calls[1]?.at(-1)).toContain("Side answer: The codeword was `ZEBRA-42`.");
+    expect(calls[1]).not.toContain("--conversation");
+    expect(await follow(from, first.body["thread"], "and again?")).toMatchObject({ status: 200, body: { via: "summary" } });
+    expect(calls[2]?.slice(-4, -2)).toEqual(["--conversation", FALLBACK]);
+
+    await close(from, first.body["thread"]);
+    expect(calls.at(-1)).toEqual(["conversations", "clean", "-y", FALLBACK]);
+    expect(existsSync(join(agy, "brain", FALLBACK))).toBe(false);
+  });
+
+  it("asks a new agy conversation with a summary when agy waits on a person, continues it, then removes it on close", async () => {
     const { agy, transcript } = agyStore();
     const { runner, calls } = agyCli(agy);
     const prompt = async (): Promise<void> => { throw new Error("nothing is typed into an agy that waits on a person"); };
+    const from = sources(transcript, runner, { pane: async () => ({ pane: { ...PANE, agent_status: "blocked" }, cwd: root }), terminal: { prompt } });
 
-    const answer = await ask(sources(transcript, runner, { pane: async () => ({ pane: { ...PANE, agent_status: "blocked" }, cwd: root }), terminal: { prompt } }), { pane_id: "w1:p1", question: "what was the codeword?" });
-
-    expect(answer).toEqual({ status: 200, body: { answer: "The codeword was **ZEBRA-42**.", via: "summary" } });
+    const first = await ask(from, { pane_id: "w1:p1", question: "what was the codeword?" });
+    expect(first).toMatchObject({ status: 200, body: { answer: "The codeword was **ZEBRA-42**.", via: "summary" } });
     const asked = calls[0]!;
     expect(asked.slice(0, 3)).toEqual(["--output-format", "json", "--disable-slash-commands"]);
     expect(asked.at(-1)).toContain("Remember this codeword: ZEBRA-42.");
     expect(asked.at(-1)).toContain("Side question: what was the codeword?");
-    expect(calls[1]).toEqual(["conversations", "clean", "-y", FALLBACK]);
+    expect(existsSync(join(agy, "brain", FALLBACK))).toBe(true);
+
+    expect(await follow(from, first.body["thread"], "and the colour?")).toMatchObject({ status: 200, body: { answer: "The colour is **TEAL**.", via: "summary" } });
+    expect(calls[1]?.slice(-4, -2)).toEqual(["--conversation", FALLBACK]);
+
+    await close(from, first.body["thread"]);
+    expect(calls.at(-1)).toEqual(["conversations", "clean", "-y", FALLBACK]);
     expect(existsSync(join(agy, "brain", FALLBACK))).toBe(false);
     expect(existsSync(transcript.path)).toBe(true);
   });
@@ -248,7 +354,9 @@ describe("POST /api/pane/side-question on agy", () => {
     const { runner, calls } = agyCli(agy);
     const terminal = { prompt: async () => { throw new Error("agent_blocked"); } };
 
-    expect(await ask(sources(transcript, runner, { terminal }))).toMatchObject({ status: 200, body: { via: "summary" } });
-    expect(calls).toHaveLength(2);
+    const first = await ask(sources(transcript, runner, { terminal }));
+    expect(first).toMatchObject({ status: 200, body: { via: "summary" } });
+    expect(calls).toHaveLength(1);
+    await close(sources(transcript, runner, { terminal }), first.body["thread"]);
   });
 });

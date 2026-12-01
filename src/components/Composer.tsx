@@ -201,7 +201,7 @@ export function Composer({
   const activeRef = useRef(active);
   activeRef.current = active;
   const machineId = useMachineId();
-  const { fetchPaneFiles, askSideQuestion } = useMachineApi();
+  const { fetchPaneFiles, askSideQuestion, closeSideQuestion } = useMachineApi();
   const { settings, resolvedLanguage } = useSettings();
   const mobile = useMediaQuery("(max-width: 640px), (pointer: coarse)");
   const viewOnly = role === "observe";
@@ -1044,7 +1044,8 @@ export function Composer({
     if (side !== null) {
       if (carried.length > 0 || attachments.length > 0) { setNote(t("A side question can't carry files or comments.")); return false; }
       if (!side) { setNote(t("Write your question after /btw.")); return false; }
-      sideQuestions.ask(paneStorageId(machineId, paneId), side, (signal) => askSideQuestion(paneId, side, signal));
+      sideQuestions.ask(paneStorageId(machineId, paneId), side, (question, signal, thread) => askSideQuestion(paneId, question, signal, thread),
+        (thread) => { closeSideQuestion(thread).catch((error: unknown) => console.error("side question close", error)); });
       replaceText("");
       setCaret(0);
       caretRef.current = 0;
@@ -1126,7 +1127,7 @@ export function Composer({
     return underSendLock(draftKey, () => {
       try { return claim(); } finally { release(); }
     });
-  }, [agent, askSideQuestion, attachments, carried, commentsKey, connected, dictation.forget, draftKey, forgetErased, kind, machineId, movePlaces, onClaim, onOpenHistory, onSend, paneId, releasePreview, replaceText, roomless, sending, syncPlaces, t, terminalTyped, text, uploading, viewOnly]);
+  }, [agent, askSideQuestion, attachments, closeSideQuestion, carried, commentsKey, connected, dictation.forget, draftKey, forgetErased, kind, machineId, movePlaces, onClaim, onOpenHistory, onSend, paneId, releasePreview, replaceText, roomless, sending, syncPlaces, t, terminalTyped, text, uploading, viewOnly]);
   /** a side question's answer put in the box, quoted, after what is there: the person sends it, or not */
   const addToMessage = useCallback((quoted: string) => {
     const current = textRef.current.trimEnd();

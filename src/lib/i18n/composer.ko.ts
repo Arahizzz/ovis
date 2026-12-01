@@ -312,4 +312,7 @@ export const COMPOSER_KO: Record<string, string> = {
   "Fold": "접기",
   "More actions": "다른 동작",
   "Asking the agent…": "에이전트에게 묻는 중…",
+  "Ask a follow-up…": "이어서 묻기…",
+  "Send follow-up": "이어서 묻기 보내기",
+  "This side conversation was closed. Ask again with /btw.": "이 곁가지 대화는 닫혔습니다. /btw로 다시 물으세요.",
 };

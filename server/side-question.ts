@@ -1,23 +1,33 @@
 /**
  * POST /api/pane/side-question: the chat's `/btw`. A question about the pane's conversation that never
- * enters it, asked while its agent may still be working.
+ * enters it, asked while its agent may still be working, and its follow-ups while the card is open.
  *
- * - Claude Code, Codex and OmO: the conversation's saved session is copied by the agent's own CLI, asked once
- *   headless and thrown away (`claude -p --resume --fork-session --no-session-persistence`,
- *   `codex exec --ephemeral fork`, `omo -p --fork` into a folder of its own that is deleted after). The
- *   session file itself is only read. Tools are narrowed to reading where the CLI can (Claude's `--tools`,
+ * - Claude Code, Codex and OmO: the agent's own CLI copies the conversation's saved session and asks it headless
+ *   (`claude -p --resume <session> --fork-session --session-id <new>`, `codex exec fork`, `omo -p --fork` into a
+ *   folder of its own). The session file itself is only read. A follow-up goes to that copy (`claude --resume <new>`,
+ *   `codex exec resume`, `omo --session`). Tools are narrowed to reading where the CLI can (Claude's `--tools`,
  *   Codex's read-only sandbox, OmO's `--tools`), and the model is told it is a side question.
  * - agy has no copy it can make from outside. Its own `/btw` is typed into its terminal, on the person's send,
- *   through herdr's agent.prompt, as a chat message to agy is; its answer is read from
- *   agy's files (`annotations/<conversation>.pbtxt` names the side conversation, whose transcript holds the
- *   answer), never the screen. Where the terminal cannot take it now (it waits on a person, herdr refuses), a new `agy -p` conversation is asked with a short
- *   summary of this one instead, and removed after.
+ *   through herdr's agent.prompt, as a chat message to agy is; its answer is read from agy's files
+ *   (`annotations/<conversation>.pbtxt` names the side conversation, whose transcript holds the answer), never
+ *   the screen. Where the terminal cannot take it now (it waits on a person, herdr refuses), a new `agy -p`
+ *   conversation is asked with a short summary of this one instead, and a follow-up continues that conversation.
+ *   A follow-up on agy's own side question continues it (`agy -p --conversation <side>`) while its card is open in
+ *   the terminal, which leaves the conversation and the card's screen as they are; with the card closed, a new
+ *   conversation is asked with the summary and the side answer.
  * - Any other agent: 422 side_question_unsupported.
  *
+ * A copy is kept while its card is open, for its follow-ups (`thread` in the answer), and thrown away when the card
+ * closes (POST /api/pane/side-question/close), after 30 minutes without a question, when more than eight are kept
+ * (the one asked longest ago goes), and at the next start of this server for any it could not throw away before
+ * (the copies are listed in the state folder, `side-questions.json`). Throwing away: the copy's session file
+ * (Claude), `codex delete --force` (Codex), its folder (OmO), `agy conversations clean` and its brain folder (agy).
+ *
  * Hard caps: at most four asked at once on this server, a question of at most 4,000 characters, two and a half
- * minutes per answer, 16 MiB of output read, an answer of at most 32,000 characters.
+ * minutes per answer, 16 MiB of output read, an answer of at most 32,000 characters, eight kept copies.
  */
-import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ConversationTurn, HerdrPane, SideQuestionAnswer } from "../shared/protocol.ts";
@@ -28,6 +38,7 @@ import type { NativeTranscript } from "./conversation.ts";
 import { badRequest, errorResponse, jsonResponse, readJsonObject, setRequestRoute } from "./http.ts";
 
 export const SIDE_QUESTION_PATH = "/api/pane/side-question";
+export const SIDE_QUESTION_CLOSE_PATH = "/api/pane/side-question/close";
 export const MAX_QUESTION_CHARS = 4000;
 const MAX_ASKING = 4;
 /** under the 165 s another PC's request is waited for (machine-api.ts slowMachinePath) */
@@ -52,6 +63,7 @@ const RULES = "Answer the question briefly and directly from what the conversati
 export const sidePrompt = (question: string): string => `${ASKED} ${IN_COPY} ${RULES}\n\nSide question: ${question}`;
 export const summaryPrompt = (summary: string, question: string): string =>
   `${ASKED} ${IN_NEW} ${RULES}\n\n<main-conversation>\n${summary}\n</main-conversation>\n\nSide question: ${question}`;
+export const followPrompt = (question: string): string => `Follow-up side question (same side conversation, same rules): ${question}`;
 
 export class SideQuestionError extends Error {
   constructor(readonly code: string, message: string, readonly status: number) { super(message); }
@@ -61,16 +73,29 @@ const unsupported = (): SideQuestionError => new SideQuestionError("side_questio
 const noAnswer = (): SideQuestionError => new SideQuestionError("side_question_failed", "The agent gave no answer.", 502);
 const tooLate = (): SideQuestionError => new SideQuestionError("side_question_timeout", "The agent did not answer in time.", 504);
 const cancelled = (): SideQuestionError => new SideQuestionError("side_question_cancelled", "The side question was cancelled.", 499);
+const busy = (): SideQuestionError => new SideQuestionError("side_question_busy", "Too many side questions are being asked right now.", 409);
 
-/** One headless run of the agent's CLI on a copy of the conversation, and how its answer is read from what it prints. */
-export interface ForkRun {
+/** What a kept copy leaves on disk until it is thrown away. */
+export type Leftover =
+  | { kind: "claude"; config: string; id: string }
+  | { kind: "codex"; id: string; home?: string }
+  | { kind: "omo"; dir: string }
+  | { kind: "agy"; id: string; root: string }
+  /** agy's own side conversation, which its terminal's card keeps: nothing of Ovis's to throw away */
+  | { kind: "none" };
+
+/**
+ * A copy of the conversation the agent's CLI asks headless: its first run, how the answer and the copy it kept are
+ * read from what it prints, and the run that asks the copy a follow-up.
+ */
+export interface Copy {
   binary: string;
   args: string[];
   cwd: string;
   env?: Record<string, string>;
-  /** a folder of this run's own, deleted after it, whatever happened */
-  scratch?: string;
   answer: (stdout: string) => string | null;
+  kept: (stdout: string) => Leftover | null;
+  next: (left: Leftover, question: string) => string[] | null;
 }
 
 const lines = (stdout: string): Record<string, unknown>[] => stdout.split("\n").flatMap((line) => {
@@ -124,25 +149,37 @@ export function claudeSessionCwd(path: string): string | null {
   }
 }
 
+const READ_TOOLS = { claude: "Read,Grep,Glob", omo: "read,grep,find,ls" };
+
+/** The session file OmO wrote its copy to, in the copy's own folder. */
+function omoCopyFile(dir: string): string | null {
+  try { return readdirSync(dir).filter((name) => name.endsWith(".jsonl")).map((name) => join(dir, name))[0] ?? null; } catch { return null; }
+}
+
 /**
- * The run that asks `question` of a copy of the conversation `transcript` names, or null for an agent that has no such
- * copy. `cwd` is the pane's folder; `scratch` makes the run's own folder where one is needed.
+ * The copy that asks `question` of the conversation `transcript` names, or null for an agent that has no such copy.
+ * `cwd` is the pane's folder; `scratch` makes the copy's own folder where one is needed.
  */
-export function forkRun(transcript: NativeTranscript, question: string, { cwd, codexHome, home = homedir(), scratch }: {
-  cwd: string; codexHome?: string | undefined; home?: string; scratch: () => string;
-}): ForkRun | null {
+export function forkCopy(transcript: NativeTranscript, question: string, { cwd, codexHome, home = homedir(), scratch, newId = randomUUID }: {
+  cwd: string; codexHome?: string | undefined; home?: string; scratch: () => string; newId?: () => string;
+}): Copy | null {
   const prompt = sidePrompt(question);
   if (transcript.source === "claude-transcript") {
     const session = basename(transcript.path, ".jsonl");
     const projects = dirname(dirname(transcript.path));
     if (!UUID.test(session) || basename(projects) !== "projects") return null;
     const config = dirname(projects);
+    // the copy's id is chosen here, so a run stopped before it says it still names what to throw away
+    const id = newId();
+    const read = (to: string, ask: string): string[] => ["-p", "--resume", to, ...(to === session ? ["--fork-session", "--session-id", id] : []), "--output-format", "json", "--tools", READ_TOOLS.claude, "--", ask];
     return {
       binary: "claude",
-      args: ["-p", "--resume", session, "--fork-session", "--no-session-persistence", "--output-format", "json", "--tools", "Read,Grep,Glob", "--", prompt],
+      args: read(session, prompt),
       cwd: claudeSessionCwd(transcript.path) ?? cwd,
       ...(config === join(home, ".claude") ? {} : { env: { CLAUDE_CONFIG_DIR: config } }),
       answer: claudeAnswer,
+      kept: () => ({ kind: "claude", config, id }),
+      next: (left, ask) => left.kind === "claude" ? read(left.id, followPrompt(ask)) : null,
     };
   }
   if (transcript.source === "codex-transcript") {
@@ -150,12 +187,18 @@ export function forkRun(transcript: NativeTranscript, question: string, { cwd, c
     if (!thread) return null;
     const own = "codexHome" in transcript ? transcript.codexHome : undefined;
     const store = own ?? codexHome;
+    const exec = ["exec", "--json", "--skip-git-repo-check", "-s", "read-only"];
     return {
       binary: "codex",
-      args: ["exec", "--ephemeral", "--json", "--skip-git-repo-check", "-s", "read-only", "fork", thread, prompt],
+      args: [...exec, "fork", thread, prompt],
       cwd,
       ...(store ? { env: { CODEX_HOME: store } } : {}),
       answer: codexAnswer,
+      kept: (stdout) => {
+        const id = lines(stdout).find((event) => event["type"] === "thread.started")?.["thread_id"];
+        return typeof id === "string" && UUID.test(id) ? { kind: "codex", id, ...(store ? { home: store } : {}) } : null;
+      },
+      next: (left, ask) => left.kind === "codex" ? [...exec, "resume", left.id, followPrompt(ask)] : null,
     };
   }
   if (transcript.source === "omo-transcript") {
@@ -164,13 +207,18 @@ export function forkRun(transcript: NativeTranscript, question: string, { cwd, c
     const agentDir = dirname(sessions);
     const own = basename(sessions) === "sessions" && agentDir !== join(home, ".omo", "agent");
     const folder = scratch();
+    const tail = ["--mode", "json", "--tools", READ_TOOLS.omo];
     return {
       binary: "omo",
-      args: ["-p", "--fork", transcript.path, "--session-dir", folder, "--mode", "json", "--tools", "read,grep,find,ls", prompt],
+      args: ["-p", "--fork", transcript.path, "--session-dir", folder, ...tail, prompt],
       cwd,
       ...(own ? { env: { OMO_CODING_AGENT_DIR: agentDir } } : {}),
-      scratch: folder,
       answer: omoAnswer,
+      kept: () => ({ kind: "omo", dir: folder }),
+      next: (left, ask) => {
+        const file = left.kind === "omo" ? omoCopyFile(left.dir) : null;
+        return file && left.kind === "omo" ? ["-p", "--session", file, "--session-dir", left.dir, ...tail, followPrompt(ask)] : null;
+      },
     };
   }
   return null;
@@ -180,25 +228,202 @@ export type CommandRunner = (executable: string, args: readonly string[], option
 
 const finished = (answer: string): string => answer.length > MAX_ANSWER_CHARS ? `${answer.slice(0, MAX_ANSWER_CHARS)}\n…` : answer;
 
-async function runFork(run: ForkRun, which: (binary: string) => string | null, signal: AbortSignal, runner: CommandRunner): Promise<string> {
+const defaultWhich = (binary: string): string | null => Bun.which(binary, { PATH: process.env["PATH"] ?? "" });
+
+/** One run of `binary`; null when it could not start (a pane whose folder was removed since). */
+async function run(binary: string, args: readonly string[], options: { cwd: string; env?: Record<string, string> | undefined; signal?: AbortSignal; timeoutMs?: number }, which: (binary: string) => string | null, runner: CommandRunner): Promise<VersionRun | null> {
+  const executable = which(binary);
+  if (!executable) throw unsupported();
+  return await runner(executable, args, { timeoutMs: options.timeoutMs ?? ANSWER_MS, stdoutBytes: OUTPUT_BYTES, cwd: options.cwd, ...(options.signal ? { signal: options.signal } : {}), ...(options.env ? { env: options.env } : {}) })
+    .catch((error: unknown) => { console.error(`side question: ${binary} did not start`, error); return null; });
+}
+
+/** The answer `out` holds, or the error that says why there is none. */
+function answered(binary: string, out: VersionRun | null, signal: AbortSignal, answer: (stdout: string) => string | null): string {
+  if (signal.aborted) throw cancelled();
+  if (out === null) throw noAnswer();
+  if (out.timedOut) throw tooLate();
+  const text = answer(out.stdout)?.trim();
+  if (!text) {
+    console.error(`side question: ${binary} answered nothing (exit ${out.exitCode})`);
+    throw noAnswer();
+  }
+  return finished(text);
+}
+
+const agyEnv = (root: string): Record<string, string> | undefined => root === join(homedir(), ".gemini", "antigravity-cli") ? undefined : { ANTIGRAVITY_APP_DATA_DIR: root };
+
+/** Throws a kept copy away, as the agent's own CLI does where it can. */
+export async function discard(left: Leftover, which: (binary: string) => string | null = defaultWhich, runner: CommandRunner = captureAgentCommand): Promise<void> {
+  const quiet = { cwd: homedir(), timeoutMs: 30_000 };
   try {
-    const executable = which(run.binary);
-    if (!executable) throw unsupported();
-    // a pane whose folder was removed since cannot start it there
-    const out = await runner(executable, run.args, { timeoutMs: ANSWER_MS, signal, stdoutBytes: OUTPUT_BYTES, cwd: run.cwd, ...(run.env ? { env: run.env } : {}) }).catch((error: unknown) => {
-      console.error(`side question: ${run.binary} did not start`, error);
-      throw noAnswer();
-    });
-    if (signal.aborted) throw cancelled();
-    if (out.timedOut) throw tooLate();
-    const answer = run.answer(out.stdout)?.trim();
-    if (!answer) {
-      console.error(`side question: ${run.binary} answered nothing (exit ${out.exitCode})`);
-      throw noAnswer();
+    switch (left.kind) {
+      case "claude": {
+        if (!UUID.test(left.id)) return;
+        const projects = join(left.config, "projects");
+        for (const folder of readdirSync(projects)) {
+          rmSync(join(projects, folder, `${left.id}.jsonl`), { force: true });
+          rmSync(join(projects, folder, left.id), { recursive: true, force: true });
+        }
+        return;
+      }
+      case "codex":
+        if (UUID.test(left.id)) await run("codex", ["delete", "--force", left.id], { ...quiet, env: left.home ? { CODEX_HOME: left.home } : undefined }, which, runner);
+        return;
+      case "omo":
+        // only a folder this server made for a copy
+        if (basename(left.dir).startsWith(SCRATCH_PREFIX)) rmSync(left.dir, { recursive: true, force: true });
+        return;
+      case "none":
+        return;
+      case "agy":
+        if (!UUID.test(left.id)) return;
+        await run("agy", ["conversations", "clean", "-y", left.id], { ...quiet, env: agyEnv(left.root) }, which, runner);
+        rmSync(join(left.root, "brain", left.id), { recursive: true, force: true });
+        return;
     }
-    return finished(answer);
+  } catch (error) {
+    console.error(`side question: a ${left.kind} copy was not thrown away`, error);
+  }
+}
+
+/** A copy kept for its card's follow-ups. */
+interface Kept {
+  pane: string;
+  left: Leftover;
+  binary: string;
+  cwd: string;
+  env?: Record<string, string> | undefined;
+  answer: (stdout: string) => string | null;
+  next: (question: string) => string[] | null;
+  via: SideQuestionAnswer["via"];
+  /**
+   * where a follow-up goes when `next` gives no answer (agy's own side conversation, gone with its card): a new copy,
+   * which the next follow-ups continue
+   */
+  fallback?: { next: (question: string) => string[]; copy: Pick<Copy, "kept" | "next">; via: SideQuestionAnswer["via"] } | undefined;
+  used: number;
+  busy: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  which: (binary: string) => string | null;
+  runner: CommandRunner;
+}
+
+const SCRATCH_PREFIX = "ovis-side-";
+const IDLE_MS = 30 * 60_000;
+const MAX_KEPT = 8;
+const kept = new Map<string, Kept>();
+let ledger: string | null = null;
+
+function save(): void {
+  if (ledger === null) return;
+  try {
+    const temporary = `${ledger}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify([...kept.values()].map((entry) => entry.left)));
+    renameSync(temporary, ledger);
+  } catch (error) {
+    console.error("side question: the list of kept copies was not saved", error);
+  }
+}
+
+/** Throws away the kept copy `thread`, if this server keeps it. */
+export async function closeThread(thread: string): Promise<void> {
+  const entry = kept.get(thread);
+  if (!entry) return;
+  kept.delete(thread);
+  clearTimeout(entry.timer);
+  save();
+  await discard(entry.left, entry.which, entry.runner);
+}
+
+const idle = (thread: string): ReturnType<typeof setTimeout> => {
+  const timer = setTimeout(() => { void closeThread(thread); }, IDLE_MS);
+  timer.unref?.();
+  return timer;
+};
+
+function keep(entry: Omit<Kept, "used" | "busy" | "timer">): string {
+  const thread = randomUUID();
+  kept.set(thread, { ...entry, used: Date.now(), busy: false, timer: idle(thread) });
+  while (kept.size > MAX_KEPT) {
+    const oldest = [...kept.entries()].filter(([, other]) => !other.busy).sort(([, a], [, b]) => a.used - b.used)[0];
+    if (!oldest) break;
+    void closeThread(oldest[0]);
+  }
+  save();
+  return thread;
+}
+
+/**
+ * Where this server lists its kept copies: any listed there from a run that ended before it could throw them away
+ * goes now. Called once at start.
+ */
+export async function startSideQuestions(path: string, which: (binary: string) => string | null = defaultWhich, runner: CommandRunner = captureAgentCommand): Promise<void> {
+  ledger = path;
+  let left: Leftover[] = [];
+  try { left = JSON.parse(readFileSync(path, "utf8")) as Leftover[]; } catch { left = []; }
+  if (!Array.isArray(left) || left.length === 0) return;
+  save();
+  for (const entry of left) if (typeof entry === "object" && entry !== null) await discard(entry, which, runner);
+}
+
+/** Asks the first question of `copy`, and keeps the copy for its follow-ups when it answered; a run that failed or was stopped keeps nothing. */
+async function askCopy(paneId: string, copy: Copy, signal: AbortSignal, which: (binary: string) => string | null, runner: CommandRunner, via: SideQuestionAnswer["via"] = "fork"): Promise<SideQuestionAnswer> {
+  let out: VersionRun | null;
+  try {
+    out = await run(copy.binary, copy.args, { cwd: copy.cwd, env: copy.env, signal }, which, runner);
+  } catch (error) {
+    const left = copy.kept("");
+    if (left) await discard(left, which, runner);
+    throw error;
+  }
+  const left = copy.kept(out?.stdout ?? "");
+  let text: string;
+  try {
+    text = answered(copy.binary, out, signal, copy.answer);
+  } catch (error) {
+    if (left) await discard(left, which, runner);
+    throw error;
+  }
+  if (left === null) return { answer: text, via, thread: null };
+  const thread = keep({ pane: paneId, left, binary: copy.binary, cwd: copy.cwd, env: copy.env, answer: copy.answer, next: (question) => copy.next(left, question), via, which, runner });
+  return { answer: text, via, thread };
+}
+
+/** A follow-up in the kept copy `thread`. */
+async function askThread(paneId: string, thread: string, question: string, signal: AbortSignal): Promise<SideQuestionAnswer> {
+  const entry = kept.get(thread);
+  if (!entry || entry.pane !== paneId) throw new SideQuestionError("side_question_gone", "This side conversation was closed. Ask again with /btw.", 410);
+  if (entry.busy) throw busy();
+  const args = entry.next(question);
+  if (args === null) throw new SideQuestionError("side_question_gone", "This side conversation was closed. Ask again with /btw.", 410);
+  entry.busy = true;
+  clearTimeout(entry.timer);
+  try {
+    const out = await run(entry.binary, args, { cwd: entry.cwd, env: entry.env, signal }, entry.which, entry.runner);
+    const { fallback } = entry;
+    if (fallback === undefined || signal.aborted || out?.timedOut || entry.answer(out?.stdout ?? "")?.trim()) {
+      return { answer: answered(entry.binary, out, signal, entry.answer), via: entry.via, thread };
+    }
+    const opened = await run(entry.binary, fallback.next(question), { cwd: entry.cwd, env: entry.env, signal }, entry.which, entry.runner);
+    const left = fallback.copy.kept(opened?.stdout ?? "");
+    let text: string;
+    try {
+      text = answered(entry.binary, opened, signal, entry.answer);
+    } catch (error) {
+      if (left) await discard(left, entry.which, entry.runner);
+      throw error;
+    }
+    if (left) {
+      Object.assign(entry, { left, next: (ask: string) => fallback.copy.next(left, ask), via: fallback.via, fallback: undefined });
+      if (kept.get(thread) === entry) save();
+      else await discard(left, entry.which, entry.runner);
+    }
+    return { answer: text, via: fallback.via, thread };
   } finally {
-    if (run.scratch) rmSync(run.scratch, { recursive: true, force: true });
+    entry.busy = false;
+    entry.used = Date.now();
+    if (kept.get(thread) === entry) entry.timer = idle(thread);
   }
 }
 
@@ -235,8 +460,12 @@ const finalText = (turn: ConversationTurn | undefined): string | null => {
 
 /** The answer agy's side conversation finished with, or null while it has none. */
 export function agySideAnswer(transcript: string): string | null {
-  const turns = parseAgyTranscript(readTail(transcript, AGY_TRANSCRIPT_TAIL));
-  return finalText(turns.at(-1));
+  try {
+    return finalText(parseAgyTranscript(readTail(transcript, AGY_TRANSCRIPT_TAIL)).at(-1));
+  } catch {
+    // a line agy is still writing does not read yet: the answer is asked for again on the next poll
+    return null;
+  }
 }
 
 /** The end of an agy conversation in a few lines, the newest kept, for a new conversation asked about it. */
@@ -289,7 +518,57 @@ export interface AgyOptions {
   openMs?: number;
 }
 
-/** agy's own /btw where its terminal takes it now, else a new conversation asked with a summary. */
+/** `agy -p --output-format json`: its `response`, when it says it succeeded. */
+export function agyAnswer(stdout: string): string | null {
+  const [result] = lines(stdout.trim().replace(/\n/g, " "));
+  return result?.["status"] === "SUCCESS" && typeof result["response"] === "string" ? result["response"] : null;
+}
+
+/**
+ * A run of `agy -p` on the conversation `conversation`, or a new one. agy ends the run itself before this server would,
+ * so it still prints the conversation's id.
+ */
+const agyArgs = (prompt: string, conversation?: string): string[] =>
+  ["--output-format", "json", "--disable-slash-commands", "--print-timeout", `${AGY_PRINT_S}s`, ...(conversation ? ["--conversation", conversation] : []), "-p", prompt];
+
+/**
+ * A new `agy -p` conversation (`conversation_id` in what it prints names it), asked `prompt` and kept for follow-ups;
+ * thrown away with `agy conversations clean` and its brain folder, which that leaves (agy 1.5.21).
+ */
+function agyCopy(root: string, prompt: string, cwd: string): Copy {
+  const env = agyEnv(root);
+  return {
+    binary: "agy",
+    args: agyArgs(prompt),
+    cwd,
+    ...(env ? { env } : {}),
+    answer: agyAnswerIn(root),
+    kept: agyKept(root),
+    next: (left, question) => left.kind === "agy" ? agyArgs(followPrompt(question), left.id) : null,
+  };
+}
+
+/**
+ * The answer an `agy -p` run gave, read from its conversation's transcript where it can be: a run that continues a
+ * conversation says in `response` every answer of that conversation (agy 1.5.21), the last one being this run's.
+ */
+const agyAnswerIn = (root: string) => (stdout: string): string | null => {
+  const said = agyAnswer(stdout);
+  const left = said === null ? null : agyKept(root)(stdout);
+  return said === null ? null : (left?.kind === "agy" ? agySideAnswer(brainTranscript(root, left.id)) : null) ?? said;
+};
+
+const agyKept = (root: string) => (stdout: string): Leftover | null => {
+  const [result] = lines(stdout.trim().replace(/\n/g, " "));
+  const id = result?.["conversation_id"];
+  return typeof id === "string" && UUID.test(id) ? { kind: "agy", id, root } : null;
+};
+
+/**
+ * agy's own /btw where its terminal takes it now, else a new conversation asked with a summary. A follow-up on agy's
+ * own side question continues its side conversation while the card is open, else a new conversation with the summary
+ * and that side question's answer, which the next follow-ups continue.
+ */
 export async function askAgy(paneId: string, pane: Pick<HerdrPane, "agent_status">, store: Pick<AgyStore, "root" | "session" | "path">, question: string, cwd: string, signal: AbortSignal, options: AgyOptions): Promise<SideQuestionAnswer> {
   const poll = options.pollMs ?? AGY_POLL_MS;
   const annotations = join(store.root, "annotations", `${store.session}.pbtxt`);
@@ -311,39 +590,20 @@ export async function askAgy(paneId: string, pane: Pick<HerdrPane, "agent_status
       const answer = await until(() => agySideAnswer(brainTranscript(store.root, side)) ?? (agySideIds(readText(annotations)).includes(side) ? null : ""), ANSWER_MS, signal, poll);
       if (answer === null) throw tooLate();
       if (!answer) throw noAnswer();
-      return { answer: finished(answer), via: "agent" };
+      const text = finished(answer);
+      const copy = agyCopy(store.root, "", cwd);
+      const asked = `${agySummary(store.path)}\n\nSide question: ${question}\nSide answer: ${text}`;
+      // a follow-up continues agy's side conversation while its card is open (agy 1.5.21 leaves the conversation and the
+      // card's screen as they are); the card closed takes it away, and the follow-up is asked with a summary
+      const thread = keep({
+        pane: paneId, left: { kind: "none" }, binary: "agy", cwd, env: copy.env, answer: copy.answer, via: "agent", which: options.which, runner: options.runner,
+        next: (ask) => agyArgs(followPrompt(ask), side),
+        fallback: { next: (ask) => agyArgs(summaryPrompt(asked, ask)), copy, via: "summary" },
+      });
+      return { answer: text, via: "agent", thread };
     }
   }
-  return { answer: await askAgySummary(store, question, cwd, signal, options), via: "summary" };
-}
-
-/**
- * A new `agy -p` conversation given the end of this one and the question, removed after: `conversation_id` in what it
- * prints names it, `agy conversations clean` drops its database and list row, and its brain folder, which that leaves
- * (agy 1.5.21), is deleted here. agy ends the run itself before this server would, so it still prints that id.
- */
-async function askAgySummary(store: Pick<AgyStore, "root" | "path">, question: string, cwd: string, signal: AbortSignal, options: AgyOptions): Promise<string> {
-  const executable = options.which("agy");
-  if (!executable) throw unsupported();
-  const prompt = summaryPrompt(agySummary(store.path), question);
-  const env = store.root === join(homedir(), ".gemini", "antigravity-cli") ? undefined : { ANTIGRAVITY_APP_DATA_DIR: store.root };
-  const out = await options.runner(executable, ["--output-format", "json", "--disable-slash-commands", "--print-timeout", `${AGY_PRINT_S}s`, "-p", prompt],
-    { timeoutMs: ANSWER_MS, signal, stdoutBytes: OUTPUT_BYTES, cwd, ...(env ? { env } : {}) });
-  const [result] = lines(out.stdout.trim().replace(/\n/g, " "));
-  const id = typeof result?.["conversation_id"] === "string" && UUID.test(result["conversation_id"]) ? result["conversation_id"] : null;
-  if (id !== null) {
-    await options.runner(executable, ["conversations", "clean", "-y", id], { timeoutMs: 30_000, stdoutBytes: 64 * 1024, cwd, ...(env ? { env } : {}) })
-      .catch((error: unknown) => console.error("side question: agy conversations clean", error));
-    rmSync(join(store.root, "brain", id), { recursive: true, force: true });
-  }
-  if (signal.aborted) throw cancelled();
-  if (out.timedOut) throw tooLate();
-  const answer = result?.["status"] === "SUCCESS" && typeof result["response"] === "string" ? result["response"].trim() : "";
-  if (!answer) {
-    console.error(`side question: agy -p answered nothing (exit ${out.exitCode})`);
-    throw noAnswer();
-  }
-  return finished(answer);
+  return await askCopy(paneId, agyCopy(store.root, summaryPrompt(agySummary(store.path), question), cwd), signal, options.which, options.runner, "summary");
 }
 
 export interface SideQuestionSources {
@@ -363,22 +623,36 @@ export interface SideQuestionSources {
 
 let asking = 0;
 
+const failure = (error: unknown): Response => error instanceof SideQuestionError
+  ? jsonResponse({ error: { code: error.code, message: error.message } }, error.status) : errorResponse(error);
+
 export async function handleSideQuestionRequest(request: Request, pathname: string, sources: SideQuestionSources): Promise<Response | null> {
+  if (pathname === SIDE_QUESTION_CLOSE_PATH) {
+    setRequestRoute(pathname);
+    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+    const payload = await readJsonObject<{ thread?: unknown }>(request);
+    if (payload instanceof Response) return payload;
+    if (typeof payload.thread !== "string" || !payload.thread) return badRequest("missing_thread", "thread is required");
+    await closeThread(payload.thread);
+    return jsonResponse({ ok: true });
+  }
   if (pathname !== SIDE_QUESTION_PATH) return null;
   setRequestRoute(pathname);
   if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-  const payload = await readJsonObject<{ pane_id?: unknown; question?: unknown }>(request);
+  const payload = await readJsonObject<{ pane_id?: unknown; question?: unknown; thread?: unknown }>(request);
   if (payload instanceof Response) return payload;
   if (typeof payload.pane_id !== "string" || !payload.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required");
   if (typeof payload.question !== "string" || !payload.question.trim()) return badRequest("missing_question", "question is required");
   if (payload.question.length > MAX_QUESTION_CHARS) return badRequest("question_too_long", `a side question is at most ${MAX_QUESTION_CHARS} characters`);
-  if (asking >= MAX_ASKING) return jsonResponse({ error: { code: "side_question_busy", message: "Too many side questions are being asked right now." } }, 409);
+  if (payload.thread !== undefined && (typeof payload.thread !== "string" || !payload.thread)) return badRequest("invalid_thread", "thread must be the one an answer named");
+  if (asking >= MAX_ASKING) return failure(busy());
   const paneId = payload.pane_id;
   const question = payload.question.trim();
   asking++;
   try {
     sources.holdOpen?.(ANSWER_MS / 1000 + 30);
-    const which = sources.which ?? ((binary: string) => Bun.which(binary, { PATH: process.env["PATH"] ?? "" }));
+    if (typeof payload.thread === "string") return jsonResponse(await askThread(paneId, payload.thread, question, request.signal) satisfies SideQuestionAnswer);
+    const which = sources.which ?? defaultWhich;
     const runner: CommandRunner = sources.runner ?? captureAgentCommand;
     const [{ pane, cwd }, transcript] = await Promise.all([sources.pane(paneId), sources.transcript(paneId)]);
     if (transcript === null) return jsonResponse({ error: { code: "side_question_no_conversation", message: "This pane has no saved conversation to ask about yet." } }, 409);
@@ -386,12 +660,11 @@ export async function handleSideQuestionRequest(request: Request, pathname: stri
       return jsonResponse(await askAgy(paneId, pane, transcript.agy, question, cwd, request.signal, { terminal: sources.terminal, which, runner, ...(sources.agyPollMs ? { pollMs: sources.agyPollMs } : {}) }) satisfies SideQuestionAnswer);
     }
     const scratchRoot = sources.scratchRoot ?? tmpdir();
-    const run = forkRun(transcript, question, { cwd, codexHome: sources.codexHome, scratch: () => { mkdirSync(scratchRoot, { recursive: true }); return mkdtempSync(join(scratchRoot, "ovis-side-")); } });
-    if (run === null) throw unsupported();
-    return jsonResponse({ answer: await runFork(run, which, request.signal, runner), via: "fork" } satisfies SideQuestionAnswer);
+    const copy = forkCopy(transcript, question, { cwd, codexHome: sources.codexHome, scratch: () => { mkdirSync(scratchRoot, { recursive: true }); return mkdtempSync(join(scratchRoot, SCRATCH_PREFIX)); } });
+    if (copy === null) throw unsupported();
+    return jsonResponse(await askCopy(paneId, copy, request.signal, which, runner) satisfies SideQuestionAnswer);
   } catch (error) {
-    if (error instanceof SideQuestionError) return jsonResponse({ error: { code: error.code, message: error.message } }, error.status);
-    return errorResponse(error);
+    return failure(error);
   } finally {
     asking--;
   }

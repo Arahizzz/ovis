@@ -1605,7 +1605,8 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
   }
   if (path === "/api/pane/artifacts") return json({ artifacts: [] });
   if (path === "/api/pane/btw") return json({ topics: [], more: false });
-  if (path === "/api/pane/side-question") return json({ answer: SIDE_QUESTION_ANSWER, via: "fork" } satisfies SideQuestionAnswer);
+  if (path === "/api/pane/side-question") return json({ answer: SIDE_QUESTION_ANSWER, via: "fork", thread: null } satisfies SideQuestionAnswer);
+  if (path === "/api/pane/side-question/close") return json({ ok: true });
   // the demo's agents are recordings, with no session to take a model change: each pill stays display-only, as for a pane without a data path
   if (path === "/api/pane/model") return error("no_model_control", "This pane's agent takes no model change from here", 404);
   if (path === "/api/pane/omo-tasks") return json({ tasks: keyOfPane.get(paneId) === "flaky" ? BACKGROUND_TASKS : [], runs: [], server_time: new Date().toISOString() } satisfies OmoActivity);
