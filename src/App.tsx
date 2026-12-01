@@ -109,6 +109,7 @@ import { FileViewer } from "./components/FileViewer.tsx";
 import { WebPanel } from "./components/WebPanel.tsx";
 import { BrowserSidePanel } from "./components/BrowserSidePanel.tsx";
 import { useBrowserLinkTabs, useDesktopBrowser, useShownBrowserTab } from "./lib/desktopBrowser.ts";
+import { useServerBrowserTabs } from "./lib/serverBrowser.ts";
 import { BrowserPanel } from "./components/BrowserPanel.tsx";
 import { BrowserTabsGroup } from "./components/BrowserTabsGroup.tsx";
 import { WebPanelContext } from "./lib/webPanel.ts";
@@ -510,6 +511,8 @@ export function App() {
   const tabPanelLabel = paneTabPanelLabel(snapshot, selectedPane, t);
   const selectedAgent = selectedPane?.agent ?? null;
   const desktopBrowser = useDesktopBrowser();
+  // the browser the selected PC's server runs for its agents (server/browser-host/host.ts), where it runs one
+  const serverBrowserTabs = useServerBrowserTabs(machineSessions.peek(selectedMachineId)?.socket.hostsBrowser() === true ? selectedMachineId : null);
   // a herdr not heard from yet (or a server that predates the flag) counts as attach-capable; a failed
   // health read keeps this PC's last answer (lib/healthPresentation.ts)
   const terminalAttach = targetHerdr?.terminal_attach !== false || targetHerdr?.terminal_mirror === true;
@@ -1408,8 +1411,8 @@ export function App() {
         {webPage !== null && !(viewing !== null && fileDocked) &&
           <WebPanel key={webPage} url={webPage} docked={filePanelAvailable} covered={webDialogCover} onClose={closeWebPage} panelStart={filePanelAvailable ? <FilePanelResizer width={filePanelWidth} onResize={setFilePanelWidth} /> : undefined} />}
         {/* a tab open beside the pane takes the right panel's place: both would squeeze the conversation */}
-        {desktopBrowser !== null && filePanelAvailable && !inMode && !browserShown && <MachineContext.Provider value={selectedMachineId}>
-          <BrowserSidePanel browser={desktopBrowser} pane={selectedPane ? { id: selectedPane.pane_id, agent: selectedAgent, status: selectedPane.agent_status } : null}
+        {(desktopBrowser !== null || serverBrowserTabs !== null) && filePanelAvailable && !inMode && !browserShown && <MachineContext.Provider value={selectedMachineId}>
+          <BrowserSidePanel browser={desktopBrowser} server={serverBrowserTabs === null ? null : { machineId: selectedMachineId, name: selectedMachineId === "local" ? null : selectedMachine?.name ?? null, tabs: serverBrowserTabs }} pane={selectedPane ? { id: selectedPane.pane_id, agent: selectedAgent, status: selectedPane.agent_status } : null}
             agentOf={(paneId) => machines.find((machine) => machine.id === "local")?.snapshot?.panes.find((pane) => pane.pane_id === paneId)?.agent ?? null}
             onOpen={openBrowserTab} />
         </MachineContext.Provider>}

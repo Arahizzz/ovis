@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, jest, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 
@@ -180,4 +180,29 @@ test("names the agents told to browse here while none has a tab", async () => {
   install(stub(async () => ({ tabs: [], results: [] })));
   await render();
   expect(emptyTabsLine()).toBe("Claude Code browses here from its next start. Ask it to open a page.");
+});
+
+test("shows another PC's server browser tabs under its name, each with a picture from that PC and no control", async () => {
+  jest.useRealTimers();
+  const asked: string[] = [];
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
+    asked.push(new URL(String(input), "http://localhost").pathname);
+    return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { headers: { "content-type": "image/jpeg" } });
+  }, { preconnect: globalThis.fetch.preconnect }));
+  const tabs = [{ id: "T1", title: "Ovis test shop", address: "http://shop.localhost:47812/", owner: "w1:p1", agent: "claude" }];
+  await page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server: { machineId: "p620", name: "P620", tabs }, pane: null, agentOf: () => null, onOpen: () => {} }) }));
+  // the picture is read from the answer (a FileReader) after it came: its <img> appears once that is done
+  const shown = () => page.container.querySelector('article[aria-label="Ovis test shop"] img');
+  await act(() => shown() !== null ? Promise.resolve() : new Promise<void>((done, failed) => {
+    const timer = setTimeout(() => { watch.disconnect(); failed(new Error("no picture")); }, 5000);
+    const watch = new page.window.MutationObserver(() => { if (shown() !== null) { clearTimeout(timer); watch.disconnect(); done(); } });
+    watch.observe(page.container as unknown as Parameters<typeof watch.observe>[0], { childList: true, subtree: true });
+  }));
+  expect(page.one("#browser-side-tabs").textContent).toContain("P620");
+  const card = page.one('article[aria-label="Ovis test shop"]');
+  expect(card.textContent).toContain("Claude Code");
+  expect(card.querySelector(".browser-side-card-close")).toBeNull();
+  expect(card.querySelector("button")).toBeNull();
+  expect(asked).toEqual(["/api/machines/p620/browser/tabs/T1/picture"]);
+  expect(card.querySelector("img")?.getAttribute("src")).toStartWith("data:image/jpeg;base64,");
 });

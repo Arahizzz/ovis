@@ -7,21 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
-
-/** the demo's server telling this page it runs a browser of its own (server/core/socket.ts), where the page asked for it */
-function serverBrowserFeature(): void {
-  if (localStorage.getItem("ovis:test-server-browser") !== "1") return;
-  const Demo = window.WebSocket;
-  const Told = function (url: string | URL, protocols?: string | string[]) {
-    const socket = new Demo(url, protocols) as WebSocket & { push(frame: Record<string, unknown>): void };
-    const push = socket.push.bind(socket);
-    socket.push = (frame) => push((frame.type === "features" || frame.type === "snapshot") && Array.isArray(frame.features) ? { ...frame, features: [...(frame.features as string[]), "server-browser"] } : frame);
-    return socket;
-  };
-  for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"] as const) Object.defineProperty(Told, name, { value: Demo[name] });
-  window.WebSocket = Told as unknown as typeof WebSocket;
-}
+import { serverBrowserFeature, withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 
 async function row({ newContext, baseUrl: origin, evidence }: DemoBrowserSession, settings: Record<string, unknown>, bridge: boolean, shot: string | null, agentTools = true, server = false): Promise<string[]> {
   const context = await newContext({ viewport: { width: 1280, height: 820 }, locale: "ko-KR", colorScheme: "light" });

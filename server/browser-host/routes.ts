@@ -1,0 +1,23 @@
+/**
+ * The right panel's cards of the browser this PC runs for its agents (server/browser-host/host.ts): the agents' tabs,
+ * and a still picture of each, which the page asks for again every few seconds while the card shows. Read-only:
+ * a device that only watches sees them too.
+ */
+import { jsonResponse } from "../http.ts";
+import type { ServerBrowser } from "./host.ts";
+
+export const SERVER_BROWSER_TABS = "/api/browser/tabs";
+
+const json = (body: unknown, status = 200) => jsonResponse(body, status, { "cache-control": "no-store" });
+
+export async function handleServerBrowserRequest(request: Request, pathname: string, browser: ServerBrowser | null): Promise<Response> {
+  if (request.method !== "GET") return json({ error: { code: "method_not_allowed", message: "Use GET" } }, 405);
+  if (browser === null || !browser.enabled) return json({ error: { code: "no_server_browser", message: "This PC runs no browser of its own" } }, 404);
+  if (pathname === SERVER_BROWSER_TABS) return json({ tabs: await browser.tabs() });
+  const id = /^\/api\/browser\/tabs\/([A-Za-z0-9_-]{1,64})\/picture$/.exec(pathname)?.[1];
+  if (id === undefined) return json({ error: { code: "not_found", message: "Unknown browser endpoint" } }, 404);
+  const picture = await browser.picture(id);
+  return picture === null
+    ? json({ error: { code: "no_picture", message: "No picture of that tab" } }, 404)
+    : new Response(picture, { headers: { "content-type": "image/jpeg", "cache-control": "no-store" } });
+}

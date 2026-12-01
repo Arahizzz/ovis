@@ -6,12 +6,13 @@ import "./BrowserSidePanel.css";
 import { usePaneArtifacts } from "./Artifacts.tsx";
 import { formatBytes } from "../lib/bridgeProgress.ts";
 import { formatChatTimestamp } from "../lib/chatTimestamp.ts";
-import { browserTabThumbnail, closeBrowserTab, revealBrowserResult, type DesktopBrowser, type DesktopBrowserResult, type DesktopBrowserTab } from "../lib/desktopBrowser.ts";
+import { browserTabThumbnail, closeBrowserTab, revealBrowserResult, type DesktopBrowser, type DesktopBrowserResult } from "../lib/desktopBrowser.ts";
 import { useLocale, useT } from "../lib/i18n.ts";
 import { agentName } from "../lib/runtimeMove.ts";
 import { useSettings } from "../lib/settings.ts";
 import { BROWSER_TOOL_AGENTS, BUILT_IN_BROWSER_TOOL } from "../../shared/browser-tools.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
+import { serverBrowserPicture, type ServerBrowserTab } from "../lib/serverBrowser.ts";
 import type { AgentStatus } from "../../shared/protocol.ts";
 
 /** how often a card's picture is taken again while the panel shows it */
@@ -25,21 +26,48 @@ export interface BrowserSidePanelPane {
   status: AgentStatus | undefined;
 }
 
+/** the agents' tabs of another source than this app: the browser a PC's server runs for them (src/lib/serverBrowser.ts) */
+export interface ServerBrowserTabs {
+  machineId: string;
+  /** the PC's name, shown beside the heading when it is not this one */
+  name: string | null;
+  tabs: ServerBrowserTab[];
+}
+
+/** a card's tab, wherever it runs */
+interface CardTab {
+  key: string;
+  title: string;
+  address: string;
+  loading: boolean;
+  held: boolean;
+  agent: string | null;
+  picture: () => Promise<string | null>;
+  close?: () => void;
+  open?: () => void;
+}
+
 /**
- * The right panel of the desktop app's built-in browser (shown only while it is on): what came
- * out of the work (the files the browser kept, an agent's screenshots, the pages the selected
- * Claude Code pane published) and the tabs the agents drive, as small cards. Like the Claude and
- * Codex apps' artifact rail, it lists outputs beside the conversation rather than inside it.
+ * The right panel of the built-in browser (shown only while it is on): what came out of the work (the files the
+ * browser kept, an agent's screenshots, the pages the selected Claude Code pane published) and the tabs the agents
+ * drive, as small cards: the desktop app's own, or those of the browser the selected PC's server runs. Like the Claude
+ * and Codex apps' artifact rail, it lists outputs beside the conversation rather than inside it.
  */
-export function BrowserSidePanel({ browser, pane, agentOf, onOpen }: { browser: DesktopBrowser; pane: BrowserSidePanelPane | null; agentOf: (paneId: string) => string | null; onOpen: (tab: number) => void }) {
+export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen }: { browser: DesktopBrowser | null; server?: ServerBrowserTabs | null; pane: BrowserSidePanelPane | null; agentOf: (paneId: string) => string | null; onOpen: (tab: number) => void }) {
   const t = useT();
   const locale = useLocale();
   const artifacts = usePaneArtifacts(pane?.agent === "claude" ? pane.id : null, pane?.status, false);
-  const agentTabs = browser.tabs.filter((tab) => tab.profile === "agent");
+  const cards: CardTab[] = server !== null
+    ? server.tabs.map((tab) => ({ key: tab.id, title: tab.title, address: tab.address, loading: false, held: false, agent: tab.agent, picture: () => serverBrowserPicture(server.machineId, tab.id) }))
+    : (browser?.tabs ?? []).filter((tab) => tab.profile === "agent").map((tab) => ({
+      key: String(tab.id), title: tab.title, address: tab.address, loading: tab.loading, held: tab.held, agent: tab.owner === null ? null : agentOf(tab.owner),
+      picture: () => browserTabThumbnail(tab.id), close: () => closeBrowserTab(tab.id), open: () => onOpen(tab.id),
+    }));
   // the agents told to browse here (Settings → Agents → Browser tool), so it is plain which one opens its pages in this panel
   const { settings } = useSettings();
   const users = BROWSER_TOOL_AGENTS.filter((agent) => settings.agentBrowserTools[agent] === BUILT_IN_BROWSER_TOOL).map(agentName);
-  const results = artifacts.length + browser.results.length;
+  const kept = browser?.results ?? [];
+  const results = artifacts.length + kept.length;
   const now = Date.now();
   const when = (at: string | null) => formatChatTimestamp(at, now, locale, t);
   return (
@@ -49,7 +77,7 @@ export function BrowserSidePanel({ browser, pane, agentOf, onOpen }: { browser: 
         {results === 0
           ? <p className="browser-side-empty">{t("Files the browser downloads, screenshots and published pages show here.")}</p>
           : <ul className="browser-side-results">
-            {browser.results.map((result) => <ResultRow key={result.id} result={result} time={when(new Date(result.at).toISOString())} />)}
+            {kept.map((result) => <ResultRow key={result.id} result={result} time={when(new Date(result.at).toISOString())} />)}
             {artifacts.map((artifact) => {
               const time = when(artifact.at);
               return <li key={artifact.url}>
@@ -62,12 +90,16 @@ export function BrowserSidePanel({ browser, pane, agentOf, onOpen }: { browser: 
           </ul>}
       </section>
       <section className="browser-side-section" aria-labelledby="browser-side-tabs">
-        <h2 className="browser-side-heading" id="browser-side-tabs"><span>{t("Tabs the agents use")}</span><span className="browser-side-count">{agentTabs.length}</span></h2>
-        {agentTabs.length === 0
-          ? <p className="browser-side-empty">{users.length === 0
+        <h2 className="browser-side-heading" id="browser-side-tabs">
+          <span>{t("Tabs the agents use")}</span>
+          {server?.name && <span className="browser-side-pc">{server.name}</span>}
+          <span className="browser-side-count">{cards.length}</span>
+        </h2>
+        {cards.length === 0
+          ? <p className="browser-side-empty">{users.length === 0 || server !== null
             ? t("No agent uses this browser yet: choose Ovis built-in browser as its browser tool in Settings → Agents.")
             : t("{agents} browses here from its next start. Ask it to open a page.", { agents: users.join(", ") })}</p>
-          : agentTabs.map((tab) => <TabCard key={tab.id} tab={tab} agent={tab.owner === null ? null : agentOf(tab.owner)} onOpen={() => onOpen(tab.id)} />)}
+          : cards.map((tab) => <TabCard key={tab.key} tab={tab} />)}
       </section>
     </aside>
   );
@@ -89,7 +121,7 @@ function ResultRow({ result, time }: { result: DesktopBrowserResult; time: Retur
   </li>;
 }
 
-function TabCard({ tab, agent, onOpen }: { tab: DesktopBrowserTab; agent: string | null; onOpen: () => void }) {
+function TabCard({ tab }: { tab: CardTab }) {
   const t = useT();
   const [picture, setPicture] = useState<string | null>(null);
   // a live picture: taken when the page settles and every few seconds after; main takes it on request and keeps none
@@ -105,7 +137,7 @@ function TabCard({ tab, agent, onOpen }: { tab: DesktopBrowserTab; agent: string
     const take = () => {
       if (document.visibilityState === "hidden") return;
       taking = true;
-      void browserTabThumbnail(tab.id).then((next) => {
+      void tab.picture().then((next) => {
         if (!alive) return;
         missed = next === null ? missed + 1 : 0;
         if (next !== null) setPicture(next);
@@ -117,20 +149,25 @@ function TabCard({ tab, agent, onOpen }: { tab: DesktopBrowserTab; agent: string
     const shown = () => { if (!taking) take(); };
     document.addEventListener("visibilitychange", shown);
     return () => { alive = false; clearInterval(timer); document.removeEventListener("visibilitychange", shown); };
-  }, [tab.id, tab.loading, tab.address]);
+  }, [tab.key, tab.loading, tab.address]);
   const name = tab.title || tab.address;
-  const who = tab.held ? t("You have control") : agent ? t("{agent} is using it", { agent: agentName(agent) }) : t("An agent is using it");
+  const who = tab.held ? t("You have control") : tab.agent ? t("{agent} is using it", { agent: agentName(tab.agent) }) : t("An agent is using it");
   return (
     <article className="browser-side-card" aria-label={name}>
       <header className="browser-side-card-head">
         <Globe aria-hidden="true" />
         <span className="browser-side-card-title" title={tab.address}>{name}</span>
-        <button type="button" className="icon-button browser-side-card-close" aria-label={t("Close tab")} title={t("Close tab")} onClick={() => closeBrowserTab(tab.id)}><X aria-hidden="true" /></button>
+        {tab.close && <button type="button" className="icon-button browser-side-card-close" aria-label={t("Close tab")} title={t("Close tab")} onClick={tab.close}><X aria-hidden="true" /></button>}
       </header>
-      <button type="button" className="browser-side-card-open" aria-label={t("Open {name}", { name })} onClick={onOpen}>
-        <span className="browser-side-card-shot">{picture !== null && <img src={picture} alt="" />}</span>
-        <span className={`browser-side-card-who${tab.held ? " is-held" : ""}`}>{who}</span>
-      </button>
+      {tab.open
+        ? <button type="button" className="browser-side-card-open" aria-label={t("Open {name}", { name })} onClick={tab.open}>
+          <span className="browser-side-card-shot">{picture !== null && <img src={picture} alt="" />}</span>
+          <span className={`browser-side-card-who${tab.held ? " is-held" : ""}`}>{who}</span>
+        </button>
+        : <div className="browser-side-card-open">
+          <span className="browser-side-card-shot">{picture !== null && <img src={picture} alt="" />}</span>
+          <span className="browser-side-card-who">{who}</span>
+        </div>}
     </article>
   );
 }

@@ -4,7 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
 import { chromeProgram } from "./chrome.ts";
-import { IDLE_MS, MAX_AGENT_TABS, ServerBrowser } from "./host.ts";
+import { IDLE_MS, MAX_AGENT_TABS, PICTURE_WIDTH, ServerBrowser } from "./host.ts";
+
+/** a JPEG's width, from its frame header */
+function jpegWidth(bytes: Uint8Array): number {
+  for (let at = 2; at + 9 < bytes.length;) {
+    const marker = bytes[at + 1]!, length = (bytes[at + 2]! << 8) | bytes[at + 3]!;
+    if (marker >= 0xc0 && marker <= 0xc2) return (bytes[at + 7]! << 8) | bytes[at + 8]!;
+    at += 2 + length;
+  }
+  return 0;
+}
 
 /**
  * A server's own browser in a real headless Chrome of this PC, driven by Playwright as an agent's browser tool would be
@@ -109,6 +119,24 @@ describe.skipIf(program === null)("a server's own browser behind the agents' end
       } finally {
         await b.close();
       }
+    } finally {
+      await a.close();
+    }
+  }, 60_000);
+
+  it("lists the agents' tabs for the right panel without their query, and pictures each small", async () => {
+    expect(await host.picture("nothing")).toBeNull();
+    const a = await connect(tokens.a);
+    try {
+      const page = await a.contexts()[0]!.newPage();
+      await page.goto(`http://a.localhost:${site.port}/cards?token=secret#part`);
+      // the browser's pipe is read in order: the tab's new address was taken in before the load Playwright waited for
+      const listed = (await host.tabs()).find((tab) => tab.address === `http://a.localhost:${site.port}/cards`);
+      expect(listed).toMatchObject({ owner: "pa", agent: "claude" });
+      expect(listed!.title === "" || listed!.title === "Form").toBe(true);
+      const picture = await host.picture(listed!.id);
+      expect(picture?.type).toBe("image/jpeg");
+      expect(jpegWidth(new Uint8Array(await picture!.arrayBuffer()))).toBeLessThanOrEqual(PICTURE_WIDTH);
     } finally {
       await a.close();
     }

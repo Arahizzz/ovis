@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type CdpPage, type CdpSend, type CdpSession } from "../../shared/browser-cdp-door.ts";
-import { decide, type BrowserPolicy } from "../../shared/browser-policy.ts";
+import { decide, shownAddress, type BrowserPolicy } from "../../shared/browser-policy.ts";
 import { CdpError, ChromePipe, type CdpMessage } from "./chrome.ts";
 import { PolicyProxy, type ProxyRules } from "./proxy.ts";
 
@@ -33,6 +33,19 @@ interface TargetInfo {
   url: string;
   openerId?: string;
   [key: string]: unknown;
+}
+
+/** the widest picture of a tab the right panel is sent (shared/browser-tabs.ts) */
+export const PICTURE_WIDTH = 480;
+
+/** an agent's tab as the right panel lists it: no query or fragment of its address, which may carry a token */
+export interface ServerBrowserTab {
+  id: string;
+  title: string;
+  address: string;
+  /** the pane whose agent opened it now, and the agent its token was issued for */
+  owner: string | null;
+  agent: string | null;
 }
 
 export interface ServerBrowserOptions {
@@ -82,6 +95,8 @@ class Running {
   readonly clients = new Set<Client>();
   /** every session a client made or its pages' own (frames, workers): id -> client */
   readonly sessions = new Map<string, Client>();
+  /** the server's own session on each tab it takes pictures of, kept while the tab lives */
+  readonly pictures = new Map<string, Promise<string>>();
   idleSince: number;
 
   constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, now: number) {
@@ -134,6 +149,7 @@ class Running {
         const targetId = params["targetId"] as string;
         const owner = this.owners.get(targetId);
         this.targets.delete(targetId);
+        this.pictures.delete(targetId);
         this.owners.delete(targetId);
         if (owner !== undefined) for (const client of this.clients) if (client.grant.grant === owner) client.destroyed(targetId);
         return;
@@ -287,6 +303,11 @@ export class ServerBrowser {
   }
 
   /** the endpoint's port file, which the server's agent launches read (server/agent-launch.ts) */
+  /** whether its setting is on: the right panel shows its cards only then */
+  get enabled(): boolean {
+    return this.options.enabled();
+  }
+
   get portFile(): string {
     return join(this.options.dir, "cdp.json");
   }
@@ -317,6 +338,48 @@ export class ServerBrowser {
       each.pipe.close();
       each.proxy.stop();
     }, () => {});
+  }
+
+  /** the agents' tabs while the browser runs; none when it does not, which this never starts */
+  async tabs(): Promise<ServerBrowserTab[]> {
+    const running = await this.running?.catch(() => null);
+    if (!running) return [];
+    return [...running.owners].flatMap(([targetId, grant]) => {
+      const info = running.targets.get(targetId);
+      if (info === undefined) return [];
+      const decision = decide(info.url, running.policy());
+      let owner: string | null = null;
+      try {
+        owner = readFileSync(join(this.options.tokensDir, `${grant}.pane`), "utf8").trim() || null;
+      } catch {}
+      // before a page names itself the browser titles it by its whole address, query included, which may carry a token
+      const title = info.title === info.url || info.title === info.url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "") ? "" : info.title;
+      return [{ id: targetId, title, address: decision.allowed ? shownAddress(decision) : "", owner, agent: /^([a-z0-9-]+)-[0-9a-f]{32}$/.exec(grant)?.[1] ?? null }];
+    });
+  }
+
+  /** a small JPEG of an agent's tab as it is now, at most PICTURE_WIDTH wide; null for no such tab or no picture */
+  async picture(targetId: string): Promise<Blob | null> {
+    const running = await this.running?.catch(() => null);
+    if (!running || !running.owners.has(targetId)) return null;
+    let session = running.pictures.get(targetId);
+    if (session === undefined) {
+      session = running.pipe.send("Target.attachToTarget", { targetId, flatten: true }).then((answer) => answer["sessionId"] as string);
+      running.pictures.set(targetId, session);
+      session.catch(() => running.pictures.delete(targetId));
+    }
+    try {
+      const sessionId = await session;
+      const { cssVisualViewport: view } = await running.pipe.send("Page.getLayoutMetrics", {}, sessionId) as { cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number } };
+      const scale = Math.min(1, PICTURE_WIDTH / Math.max(1, view.clientWidth));
+      const { data } = await running.pipe.send("Page.captureScreenshot", {
+        format: "jpeg", quality: 50, optimizeForSpeed: true,
+        clip: { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale },
+      }, sessionId) as { data: string };
+      return new Blob([Buffer.from(data, "base64")], { type: "image/jpeg" });
+    } catch {
+      return null;
+    }
   }
 
   private back(): CdpBack {
