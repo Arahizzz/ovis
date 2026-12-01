@@ -12,7 +12,7 @@ import { isWssOrigin } from "../../../shared/relay-offer.ts";
 import { toBase64Url } from "../../../shared/relay-pair-sas.ts";
 import { GLOBAL_APP } from "../../../shared/relay-regions.ts";
 import { identityAnswer, type AccountIdentityList } from "./identityAnswers.ts";
-import { registeredDevices, type RegisteredDevice } from "./registeredDevices.ts";
+import { registeredDevices } from "./registeredDevices.ts";
 import type { PcProofFields } from "./pcProof.ts";
 import type { AccountKey, AccountLock, AccountProvider, AccountSession, AccountStore, Doorbell, LinkSignIn } from "./store.ts";
 import { ACCOUNT_PROVIDERS, accountLock, indexedAccountStore } from "./store.ts";
@@ -1010,7 +1010,7 @@ export class AccountService {
     return isRecord(row) && typeof row.no === "number" && Number.isSafeInteger(row.no) && row.no > 0 ? row.no : null;
   }
 
-  async registeredDevices(): Promise<RegisteredDevice[] | null> {
+  async registeredDevices(): Promise<ReturnType<typeof registeredDevices>> {
     try { return registeredDevices(await this.call("GET", "/v1/devices", undefined, AbortSignal.timeout(8_000))); }
     catch (error) {
       if (error instanceof AccountServiceError && error.status === 404) return null;

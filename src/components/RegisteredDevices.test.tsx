@@ -18,6 +18,7 @@ const phone = { key: own.public_spki, no: 7, label: "Phone", current: true, remo
 const tablet = { key: lost.public_spki, no: 2, label: "Tablet", current: false, removed: false };
 let rows = [phone, tablet];
 let listReads = 0;
+let olderRemoval: boolean | undefined;
 let api: ((path: string, init?: RequestInit) => Promise<Response>) | undefined;
 const registrationCalls: string[] = [];
 let page: Page;
@@ -45,6 +46,7 @@ beforeEach(async () => {
   posted = Promise.withResolvers(); answer = Promise.withResolvers();
   signedOut.mockClear(); pulls.length = 0; rows = [phone, tablet];
   listReads = 0; api = undefined; registrationCalls.length = 0;
+  olderRemoval = true;
   const send = async (input: Request | string | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input, SERVICE);
     if (url.pathname === "/v1/devices/challenge" || (url.pathname === "/v1/devices" && init?.method === "POST")) {
@@ -53,7 +55,7 @@ beforeEach(async () => {
     }
     if (url.pathname === "/v1/devices") {
       listReads++;
-      return Response.json({ device_removal: true, devices: [null, ...rows, { ...phone, no: "bad" }] });
+      return Response.json({ device_removal: true, older_device_removal: olderRemoval, devices: [null, ...rows, { ...phone, no: "bad" }] });
     }
     if (url.pathname === "/v1/devices/remove") {
       posted.resolve(JSON.parse(String(init?.body)).record);
@@ -175,10 +177,10 @@ it("skips malformed siblings and never registers a missing key to remove a devic
   expect(document.querySelector('[role="alertdialog"]')).toBeNull();
 });
 
-it("removes the matching PC pairing only after the registered removal receipt; a same-name pairing keeps its own Disconnect", async () => {
+it.each([true, false])("after the receipt, disconnects only matching keys and warns when only a separate pairing exists (matching: %s)", async (matching) => {
   const member = await indexedAccountStore.key();
   const independent = await newKey();
-  const paired = new Set([lost.public_spki, independent.public_spki]);
+  const paired = new Set([independent.public_spki, ...(matching ? [lost.public_spki] : [])]);
   const applied = Promise.withResolvers<void>();
   spyOn(indexedDeviceStore, "list").mockResolvedValue([]);
   api = async (path, init) => {
@@ -197,9 +199,30 @@ it("removes the matching PC pairing only after the registered removal receipt; a
   };
   await page.render(<SettingsProvider><AccountManageLists account={session.account} watching={false} /></SettingsProvider>);
   const record = await submit("Tablet");
-  expect(paired.size).toBe(2);
+  expect(paired.size).toBe(matching ? 2 : 1);
   rows = [phone];
-  await act(async () => { answer.resolve(Response.json({ id: record.id })); await applied.promise; });
+  await act(async () => { answer.resolve(Response.json({ id: record.id })); if (matching) await applied.promise; });
   expect([...paired]).toEqual([independent.public_spki]);
   expect(page.container.querySelector('[data-testid="account-pairings"]')?.textContent).toContain("TabletDisconnect");
+  if (!matching) expect(page.container.textContent).toContain("Check this device's pairings on your PCs.");
+});
+
+it("limits focus reads to every 30 seconds and offers older removal only on an explicit capability", async () => {
+  const now = Date.now() + 30_000;
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  const focus = () => act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
+  rows.push({ ...tablet, key: (await newKey()).public_spki, no: 8, label: "New" });
+  const buttons = () => [...page.container.querySelectorAll("li")].filter(row => row.querySelector("button")).map(row => row.textContent?.split("Last use")[0]);
+  olderRemoval = undefined;
+  await focus();
+  expect(buttons()).toEqual(["Phone · This device", "New"]);
+  const reads = listReads;
+  olderRemoval = true;
+  clock.mockReturnValue(now + 29_999);
+  await focus();
+  expect(listReads).toBe(reads);
+  clock.mockReturnValue(now + 30_000);
+  await focus();
+  expect(listReads).toBe(reads + 1);
+  expect(buttons()).toEqual(["Phone · This device", "Tablet", "New"]);
 });

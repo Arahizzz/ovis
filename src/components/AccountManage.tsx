@@ -92,37 +92,39 @@ function AccountDevices({ account, pcHere, settling, onLeave, onSignedOut }: { r
   };
 
   const revokePairings = async (target: string, session: AccountSession): Promise<void> => {
+    const check = t("Sign-in removed. Check this device's pairings on your PCs.");
     try {
       const own = await indexedAccountStore.get("key");
-      if (!own || own.public_spki === target) return;
+      if (!own || own.public_spki === target) { setNote(check); return; }
       const devices = pcHere ? await fetchDevices().catch(() => null) : [];
       const here = devices?.some(row => row.account_key === target && offersAccountRemove(devices, row, account, own.public_spki)) === true;
       if (!here && !(await indexedDeviceStore.list()).some(row => row.account === account && row.public_spki === own.public_spki)) {
-        if (devices === null) setNote(t("Sign-in removed. Check this device's pairings on your PCs."));
+        setNote(check);
         return;
       }
       await disconnect(target, new AccountService({ store: indexedAccountStore }).forSignIn(session), here);
+      if (!here) setNote(delivery => delivery ? `${delivery} ${check}` : check);
     } catch {
       // The service already confirmed removal. A PC pairing can still be disconnected on its own row.
-      setNote(t("Sign-in removed. Check this device's pairings on your PCs."));
+      setNote(check);
     }
   };
+  const leaveButton = onLeave && <button type="button" className="btn account-head-btn" data-action="leave-account" onClick={() => setAsked("self")}>{t("Disconnect")}</button>;
+  const leaveRow = leaveButton && <li className="account-manage-row">
+    <StatusDot state="ready" />
+    <span className="account-manage-name">{t("This device")}</span>
+    {leaveButton}
+  </li>;
   const pairings = (managed: readonly string[] | null) => {
     const visible = Array.isArray(others) && managed ? others.filter(row => !managed.includes(row.account_key ?? "")) : others;
-    if (managed && (!Array.isArray(visible) || visible.length === 0)) return null;
+    if (managed && Array.isArray(visible) && visible.length === 0) return null;
     return (
     <section className="account-manage-part" aria-label={t("Devices")}>
       <h3 className="account-manage-h">{t("Devices")}</h3>
       <ul className="account-manage-list" data-testid={managed ? "account-pairings" : "account-devices"}>
-        {!managed && onLeave && (
-          <li className="account-manage-row">
-            <StatusDot state="ready" />
-            <span className="account-manage-name">{t("This device")}</span>
-            <button type="button" className="btn account-head-btn" data-action="leave-account" onClick={() => setAsked("self")}>{t("Disconnect")}</button>
-          </li>
-        )}
+        {!managed && leaveRow}
         {visible === null ? <li className="account-manage-row account-manage-dim" role="status">{t("Loading…")}</li>
-          : visible === "failed" ? <li className="account-manage-row account-manage-dim" role="alert">{t("Devices could not be loaded.")}</li>
+          : visible === "failed" ? <li className="account-manage-row account-manage-dim" role="alert">{t("Devices could not be loaded.")} <button type="button" className="btn" onClick={() => { setDevices(null); void read(); }}>{t("Try again")}</button></li>
           : visible.map((device) => (
             <li key={device.id} className="account-manage-row" data-device-id={device.id}>
               <StatusDot state={device.connection ? "ready" : "offline"} />
@@ -132,10 +134,6 @@ function AccountDevices({ account, pcHere, settling, onLeave, onSignedOut }: { r
             </li>
           ))}
       </ul>
-      {asked === "self" && onLeave && (
-        <ConfirmDialog title={t("Remove this device?")} body={t("Every PC of the account removes this device. QR pairings outside the account stay.")}
-          confirmLabel={t("Disconnect")} onClose={() => setAsked(null)} onConfirm={async () => { await onLeave({ account }); setAsked(null); }} />
-      )}
       {asked !== null && asked !== "self" && (
         <ConfirmDialog title={t("Disconnect {name}?", { name: asked.label })} body={t("{name} loses access to every PC of your account. Pairings it made outside the account stay.", { name: asked.label })}
           confirmLabel={t("Disconnect")} onClose={() => setAsked(null)}
@@ -150,8 +148,10 @@ function AccountDevices({ account, pcHere, settling, onLeave, onSignedOut }: { r
     </section>
     );
   };
-  return <><RegisteredDevices account={account} pcHere={pcHere} settling={settling} onLeave={onLeave} onSignedOut={onSignedOut}
+  return <><RegisteredDevices account={account} pcHere={pcHere} settling={settling} leaveButton={leaveButton} onSignedOut={onSignedOut}
     legacy={pairings(null)} otherPairings={pairings} revokePairings={revokePairings} />
+    {asked === "self" && onLeave && <ConfirmDialog title={t("Remove this device?")} body={t("Every PC of the account removes this device. QR pairings outside the account stay.")}
+      confirmLabel={t("Disconnect")} onClose={() => setAsked(null)} onConfirm={async () => { await onLeave({ account }); setAsked(null); }} />}
     {note !== null && <p className="settings-condition" role="alert">{note}</p>}</>;
 }
 

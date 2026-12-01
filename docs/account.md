@@ -54,7 +54,9 @@ are ([Ovis Mux v1](relay.md#ovis-mux-v1)).
    removes that key from the account's snapshot. After confirmation the app also sends the PC
    pairing removal for that same key where it has account membership. Pairings under independent
    keys keep their own **Disconnect** action on the PC; a matching name never proves a matching key.
-   A device may remove one registered before it only with a recent two-step sign-in (below).
+   A device may remove one registered before it only if `GET /v1/devices` advertises
+   `older_device_removal: true` and the recent two-step sign-in checks below pass. Otherwise
+   there is no Remove action on that registration (`403 older_device_removal_disabled`).
    This targeted removal does not freeze the devices registered after the lost one.
 6. **A signer adds only keys it checked itself**, by comparing digits or from a QR code, never a key
    the account service handed it.
@@ -1754,7 +1756,7 @@ Clients:
 | `POST /v1/records` | `{ "server_ids": [...], "record" }` | `{ "queued": n }`: puts a signed record of the caller's account in that account's mailbox for each listed PC; the service checks only its shape and signature. 429 `mailbox_full` past 1000 records waiting for one PC |
 | `GET /v1/admissions` | | `{ "admissions": [{ "key", "label", "server_id", "at", "os", "country", "city" }] }`: this account's admissions of the last 10 minutes, with who is asking (below). Before it signs an `add` for a device a PC showed it, the approving client checks that PC and key are listed here |
 | `POST /v1/admissions` | `{ "server_id", "label", "key", "os"? }` | `{ "id" }`: the signed-in device says it waits at that PC with its account key (`key`); rings the account's other clients (push), and reaches that PC's mailbox for 10 minutes |
-| `GET /v1/devices` | | `{ "devices": […], "device_removal": true, "methods_version" }`: registered keys in registration order (`no`, `key`, optional `label`, `registered_at`, `signed_in`, `removed`). `current` identifies this sign-in; `last_used_day` is the last UTC day a PC reported using that key. `os` comes from the registration notice described under Push below and may be null, including once the notice expires. A device explicitly removed from this list carries its signed `removal` record. |
+| `GET /v1/devices` | | `{ "devices": […], "device_removal": true, "methods_version" }`: registered keys in registration order (`no`, `key`, optional `label`, `registered_at`, `signed_in`, `removed`). Only `older_device_removal: true` enables removing earlier registrations. `current` identifies this sign-in; `last_used_day` is the last UTC day a PC reported using that key. `os` comes from the registration notice described under Push below and may be null, including once the notice expires. A device explicitly removed from this list carries its signed `removal` record. |
 | `POST /v1/devices/remove` | `{ "record": <signed block or self-remove> }` | `200 { "id" }`: the signer's live registration must belong to this sign-in. A newer target is blocked as usual. An older target requires an own sign-in no more than ten minutes old and positive evidence of two factors on **that login**, not just an account setting (`403 reauth_required` or `two_step_required`). A refresh does not restart the clock. A signed self-remove ends only its own sign-in. |
 | `POST /v1/signout` | | `204`: ends this sign-in's tokens and marks its registered key removed. Other sign-ins and separately paired credentials are unchanged. |
 | `POST /v1/signout/all` | `{}` | `204`: ends every sign-in of the account, this one and device codes' included, and the codes not yet redeemed; rings the account's other clients. The caller's key is retired; PCs and other keys' registration rows stay. 403 `reauth_required` unless this sign-in was made in the last 10 minutes; 403 `web_sign_in_required` for a device code's sign-in. Manage account offers it as **Sign out every device**: on `reauth_required` the phone app signs in again in place and goes on, and a browser signs in again by redirect, whose return goes on for the same account only |
@@ -1767,7 +1769,7 @@ only. Both the Ovis sign-in and Google's signed `auth_time` must be within the w
 method must have belonged to the account for at least 24 hours, even when linked on purpose
 (`403 method_settling`). Linking a method does not itself supply a qualifying sign-in.
 Only a Google sign-in again for an older device removal asks for fresh authentication (`max_age=0`); a freshly issued token is
-not proof of fresh authentication. Currently Google can attest two factors on the particular sign-in; an absent claim,
+not proof of fresh authentication. Enabling this capability requires checking real Google delivery of both `amr` (including `mfa`) and `auth_time` on staging. An absent claim,
 GitHub's account-level two-step setting and Apple's enrollment requirement do not attest that.
 On a freshness refusal, **Sign in again** uses the app's usual in-place or browser redirect flow;
 the device to remove is chosen again after the return.
