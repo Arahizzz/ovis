@@ -24,8 +24,8 @@ import { DeviceStore, folderTombstones, markBeforeMove, mergeAccountTombstones, 
 import { syncDirectory } from "./private-state.ts";
 import { PreferenceStore } from "./preferences.ts";
 import { readOmpHeldFilesSetting } from "./omp.ts";
-import { readAgentAliases, readBrowserToolSetting, useApprovalHub } from "./agent-launch.ts";
-import { BROWSER_TOKENS_DIR } from "../shared/browser-broker.ts";
+import { builtInBrowserFor, dropBuiltInBrowserLaunch, readAgentAliases, readBrowserToolSetting, useApprovalHub } from "./agent-launch.ts";
+import { BROWSER_TOKENS_DIR } from "../shared/browser-tools.ts";
 import { entryCommand } from "./entries.ts";
 import { ApprovalHub } from "./approvals/hub.ts";
 import { AgentToolHub } from "./agent-tools/hub.ts";
@@ -547,14 +547,14 @@ export function createServer(
   if (options.profile === "machine" && restamp.problem === undefined) devices.closeGate();
   const preferences = new PreferenceStore(stateDir);
   readOmpHeldFilesSetting(() => preferences.get().settings.ompHeldFiles === true);
-  // the desktop app names its built-in browser's socket (app/electron/src/children.ts serverEnv); the agent runs this
-  // same program's browser-mcp entry (server/browser-mcp.ts)
-  const browserSocket = process.env["OVIS_DESKTOP_APP"] === "1" ? process.env["OVIS_BROWSER_SOCKET"] || null : null;
+  // the desktop app names the file its built-in browser's endpoint is in (app/electron/src/children.ts serverEnv); the
+  // agent's browser tool starts through this same program's browser-cdp entry (server/browser-cdp.ts)
+  const browserDoor = process.env["OVIS_DESKTOP_APP"] === "1" ? process.env["OVIS_BROWSER_CDP"] || null : null;
   readBrowserToolSetting(() => preferences.get().settings.agentBrowserTools, join(stateDir, "browser tools"), {
-    socket: browserSocket,
+    door: browserDoor,
     enabled: () => preferences.get().settings.builtInBrowser === true,
     tokensDir: join(stateDir, BROWSER_TOKENS_DIR),
-    command: entryCommand("browser-mcp"),
+    command: entryCommand("browser-cdp"),
   });
   // a turn a hook tells of goes to the status of its pane, and a command it ran to the chat's send of it: no hook runs
   // before the core below starts an agent
@@ -1001,7 +1001,8 @@ export function createServer(
   // No deferred listener from a failed HTTP/LAN bind may replace a running server's hub.
   if (acp && process.platform !== "win32" && hcMachine() === null) {
     try {
-      agentTools = new AgentToolHub({ dir: join(stateDir, "agent-tools"), acp, detector: agentDetector, machines: () => machines?.list() ?? [], hasHook: kind => approvals.answers(kind), setting: () => harnessToolSetting(preferences.get().settings.agentHarnessTool), paneRunEpoch: () => preferences.paneRunEpoch });
+      agentTools = new AgentToolHub({ dir: join(stateDir, "agent-tools"), acp, detector: agentDetector, machines: () => machines?.list() ?? [], hasHook: kind => approvals.answers(kind), setting: () => harnessToolSetting(preferences.get().settings.agentHarnessTool), paneRunEpoch: () => preferences.paneRunEpoch,
+        browser: { issue: kind => builtInBrowserFor(kind, null), drop: dropBuiltInBrowserLaunch } });
       const hub = agentTools;
       void acpReady?.then(async restored => {
         if (!restored) throw new Error("ACP restore incomplete.");

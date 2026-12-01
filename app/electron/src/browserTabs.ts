@@ -98,7 +98,7 @@ interface Tab {
   profile: BrowserProfile;
   /** the pane whose agent opened it, as shown in the app; it follows the pane when herdr moves it */
   owner: string | null;
-  /** the launch whose agent opened it (its token's key, browserBroker.ts): its tools see no other tab */
+  /** the launch whose agent opened it (its token's key, browserCdp.ts): its endpoint shows it no other tab */
   grant: string | null;
   view: WebContentsView;
   allowed: Allowed | null;
@@ -133,13 +133,15 @@ export class BrowserTabs {
   private noStage = false;
   /** the picture being taken, which the next one waits for, and each tab's picture asked for and not yet taken */
   private pictures: Promise<void> = Promise.resolve();
-  private waitingPictures = new Map<string, Promise<string | null>>();
+  private waitingPictures = new Map<number, Promise<string | null>>();
   /** the sessions this BrowserTabs has guarded: webRequest and permission handlers replace the previous ones */
   private guarded = new Set<Session>();
   /** told of every change of the tabs beside `changed` (browserCdp.ts's connections) */
   private listeners = new Set<() => void>();
   /** each agent tab's Input.* commands of its agent's CDP session in flight: their events are the agent's, not a person's */
   private agentInput = new Map<number, number>();
+  /** agent tabs CDP clients work on (browserCdp.ts), with how many: kept drawing in the window, out of its sight (drive) */
+  private driven = new Map<number, number>();
 
   constructor(
     private window: () => BrowserWindow | null,
@@ -214,6 +216,9 @@ export class BrowserTabs {
     if (!tab) return;
     this.tabs.delete(id);
     if (this.shown === id) this.hide();
+    this.driven.delete(id);
+    const window = this.window();
+    if (window && !window.isDestroyed()) window.contentView.removeChildView(tab.view);
     if (this.stage && !this.stage.isDestroyed()) this.stage.contentView.removeChildView(tab.view);
     if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
     this.tell();
@@ -239,8 +244,8 @@ export class BrowserTabs {
     const x = Math.max(0, Math.round(bounds.x * zoom)), y = Math.max(0, Math.round(bounds.y * zoom));
     tab.view.setBounds({ x, y, width: Math.max(0, Math.min(Math.round(bounds.width * zoom), width - x)), height: Math.max(0, Math.min(Math.round(bounds.height * zoom), height - y)) });
     if (this.stage && !this.stage.isDestroyed()) this.stage.contentView.removeChildView(tab.view);
-    // a window made anew (the old one closed) holds no view yet
-    if (!window.contentView.children.includes(tab.view)) window.contentView.addChildView(tab.view);
+    // a window made anew (the old one closed) holds no view yet; one driven out of sight is raised over the others
+    if (!window.contentView.children.includes(tab.view) || this.driven.has(id)) window.contentView.addChildView(tab.view);
     this.shown = id;
   }
 
@@ -266,7 +271,37 @@ export class BrowserTabs {
     const tab = this.shown === null ? undefined : this.tabs.get(this.shown);
     this.shown = null;
     const window = this.window();
-    if (tab && window && !window.isDestroyed()) window.contentView.removeChildView(tab.view);
+    if (!tab || !window || window.isDestroyed()) return;
+    if (this.driven.has(tab.id)) this.outOfSight(tab, window);
+    else window.contentView.removeChildView(tab.view);
+  }
+
+  /**
+   * Keeps an agent tab a CDP client works on drawing while nobody looks at it: a page off screen runs no animation
+   * frames, which a client such as Playwright waits for before a click. It goes in the window beside the place it
+   * would be seen, out of its sight, until the last client lets go (the returned call).
+   */
+  drive(id: number): () => void {
+    const tab = this.tabs.get(id);
+    const window = this.window();
+    if (!tab || tab.profile !== "agent" || !window || window.isDestroyed()) return () => {};
+    this.driven.set(id, (this.driven.get(id) ?? 0) + 1);
+    if (this.shown !== id) this.outOfSight(tab, window);
+    return () => {
+      const left = (this.driven.get(id) ?? 1) - 1;
+      if (left > 0) return void this.driven.set(id, left);
+      if (!this.driven.delete(id) || this.shown === id) return;
+      const now = this.window();
+      if (now && !now.isDestroyed()) now.contentView.removeChildView(tab.view);
+    };
+  }
+
+  private outOfSight(tab: Tab, window: BrowserWindow): void {
+    if (this.stage && !this.stage.isDestroyed()) this.stage.contentView.removeChildView(tab.view);
+    const placed = tab.view.getBounds();
+    const size = placed.width < MIN_PICTURED || placed.height < MIN_PICTURED ? DESKTOP_SIZE : { width: placed.width, height: placed.height };
+    tab.view.setBounds({ x: -size.width - 64, y: 0, ...size });
+    window.contentView.addChildView(tab.view, 0);
   }
 
   /**
@@ -276,31 +311,21 @@ export class BrowserTabs {
    * so with many agent tabs the right panel's cards refresh more slowly than every 4 s: correct pictures over cadence.
    */
   thumbnail(id: number): Promise<string | null> {
-    return this.picture(id, CARD_WIDTH);
-  }
-
-  /** The tab at its own size, as PNG data, for an agent's screenshot tool: shown or not, taken the same way as a card's. */
-  screenshot(id: number): Promise<string | null> {
-    return this.picture(id, null);
-  }
-
-  private picture(id: number, width: number | null): Promise<string | null> {
     // one picture of a tab asked for while another is waiting is that one
-    const key = `${id}:${width ?? "full"}`;
-    const waiting = this.waitingPictures.get(key);
+    const waiting = this.waitingPictures.get(id);
     if (waiting) return waiting;
     // one picture at a time: two tabs on the stage at once would cover each other
-    const taken = this.pictures.then(() => this.takePicture(id, width));
-    this.waitingPictures.set(key, taken);
+    const taken = this.pictures.then(() => this.takePicture(id, CARD_WIDTH));
+    this.waitingPictures.set(id, taken);
     this.pictures = taken.then(() => undefined, () => undefined);
-    void taken.finally(() => this.waitingPictures.delete(key));
+    void taken.finally(() => this.waitingPictures.delete(id));
     return taken;
   }
 
-  private async takePicture(id: number, width: number | null): Promise<string | null> {
+  private async takePicture(id: number, width: number): Promise<string | null> {
     const tab = this.tabs.get(id);
     if (!tab || tab.allowed === null) return null;
-    if (this.shown === id) return capture(tab.view.webContents, width);
+    if (this.shown === id || this.driven.has(id)) return capture(tab.view.webContents, width);
     // only an agent's tab is pictured while nobody looks at it (the right panel's cards); a person's own tab only shown
     if (tab.profile !== "agent") return null;
     const stage = this.stageWindow();

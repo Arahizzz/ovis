@@ -5,8 +5,6 @@ import { browserBlockedSites, canonicalHost, type BrowserPolicy, type OvisEndpoi
 export interface BrowserState {
   enabled: boolean;
   policy: BrowserPolicy;
-  /** SPIKE: the agent tabs behind a CDP endpoint of this PC (browserCdp.ts), only while the person turns it on */
-  cdp: boolean;
 }
 
 const DEFAULT_PORT: Record<string, number> = { "http:": 80, "https:": 443 };
@@ -42,8 +40,7 @@ export function readBrowserState(stateDir: string, serverPort: number | null, de
       ovis.push({ host: url.hostname, port: url.port === "" ? DEFAULT_PORT[url.protocol] ?? 443 : Number(url.port) });
     } catch {}
   }
-  const enabled = !debugging && shared["builtInBrowser"] === true;
-  return { enabled, policy: { blocked, ovis }, cdp: enabled && shared["builtInBrowserCdp"] === true };
+  return { enabled: !debugging && shared["builtInBrowser"] === true, policy: { blocked, ovis } };
 }
 
 /** Chromium's switches that open the app's pages to a debugger from outside */

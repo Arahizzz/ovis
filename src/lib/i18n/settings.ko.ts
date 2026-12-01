@@ -298,8 +298,6 @@ export const SETTINGS_KO: Record<string, string> = {
 
   "Could not read this PC's alert destination ({error}). Close Settings and open it again.": "이 PC의 외부 알림 설정을 읽지 못했습니다({error}). 설정을 닫았다가 다시 여세요.",
   "Built-in browser": "내장 브라우저",
-  "Let agents' own browser tools in": "에이전트 자체 브라우저 도구 연결",
-  "Agents attach Playwright, Chrome DevTools or another tool they already have to this browser's agent tabs, through a door on this computer only (127.0.0.1) that answers each agent's own tabs with its own key.": "에이전트가 이미 가진 Playwright, Chrome DevTools 같은 도구를 이 브라우저의 에이전트 탭에 붙입니다. 이 컴퓨터 안(127.0.0.1)에서만 열리고, 에이전트마다 자기 키로 자기 탭만 다룹니다.",
   "Blocked sites": "차단한 사이트",
   "Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.": "웹페이지를 이 앱 안의 탭으로 엽니다. 탭은 사이드바의 '브라우저' 아래에 나오고 패널 옆에 열립니다. 이 탭들은 다른 곳의 로그인을 쓰지 않고, 에이전트 탭은 쿠키를 따로 씁니다.",
   "The built-in browser never loads these sites or their subdomains, in your tabs or an agent's. One site per line.": "내장 브라우저는 이 사이트와 하위 도메인을 내 탭에서도 에이전트 탭에서도 열지 않습니다. 한 줄에 사이트 하나씩 적습니다.",

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { BUILT_IN_BROWSER_TOOL, browserToolChoices, browserToolCommand, isBrowserToolAgent, mcpLaunchArgs, mcpLaunchConfig, withBrowserToolArgs, type BuiltInBrowserLaunch } from "../../shared/browser-tools.ts";
+import { BROWSER_TOOL_SERVER, BUILT_IN_BROWSER_TOOL, browserToolChoices, browserToolCommand, isBrowserToolAgent, mcpLaunchArgs, mcpLaunchConfig, takesMcpArgs, withBrowserToolArgs, type BuiltInBrowserLaunch } from "../../shared/browser-tools.ts";
 import { coreConnection, hcMachine } from "../herdr-core/runtime.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import type { AgentToolHub } from "./hub.ts";
@@ -18,12 +18,12 @@ const EXTENSION_AGENTS: Record<string, object> = {
   omo: { lifecycle: "eager", requestTimeoutMs: 100_000 },
   pi: { timeout: 100 },
 };
-const extensionSource = (server: { name: string; command: string; args: readonly string[] }, fields: object) => [
-  "// Ovis's agent tool for one launch of this agent (server/agent-tools/launch.ts). Written by Ovis; pi reads it again on /new and /reload, so it stays until the run ends.",
-  `const SERVER = ${JSON.stringify({ type: "stdio", command: server.command, args: server.args, exposure: "direct", ...fields })};`,
+const extensionSource = (servers: readonly { name: string; command: string; args: readonly string[] }[], fields: object) => [
+  "// Ovis's agent tools for one launch of this agent (server/agent-tools/launch.ts). Written by Ovis; pi reads it again on /new and /reload, so it stays until the run ends.",
+  `const SERVERS = ${JSON.stringify(Object.fromEntries(servers.map(({ name, command, args }) => [name, { type: "stdio", command, args, exposure: "direct", ...fields }])))};`,
   "export default function ovisAgentTool(pi) {",
   "  if (typeof pi.registerMcpServer !== \"function\") return;",
-  `  pi.registerMcpServer(${JSON.stringify(server.name)}, SERVER);`,
+  "  for (const [name, server] of Object.entries(SERVERS)) pi.registerMcpServer(name, server);",
   "}",
   "",
 ].join("\n");
@@ -38,23 +38,23 @@ export async function markLocalAgentLaunch(pane: string, platform: string): Prom
   await coreConnection().call("terminal.label", { terminal: pane, labels: { [OVIS_AGENT_LAUNCH_LABEL]: "1" } });
   hub?.runs.forgetPaneRun(pane);
 }
-/** `builtIn` issues the desktop app's built-in browser launch (server/agent-launch.ts), asked only when it is the agent's choice; null leaves the tool out. */
-export function launchHarnessTool(pane: string, kind: string, options: { args?: string[]; platform: string; browsers: unknown; builtIn?: () => BuiltInBrowserLaunch | null }) {
+/** `builtIn` is the desktop app's built-in browser launch issued for this one (server/agent-launch.ts) when it is the agent's choice; null leaves it out. */
+export function launchHarnessTool(pane: string, kind: string, options: { args?: string[]; platform: string; browsers: unknown; builtIn?: BuiltInBrowserLaunch | null }) {
   if (!hub || hcMachine() !== null || !capabilities().acpChildren || options.platform === "win32") return null;
   const extension = Object.hasOwn(EXTENSION_AGENTS, kind) ? EXTENSION_AGENTS[kind] : null;
-  if (!(extension || isBrowserToolAgent(kind)) || hub.setting.level === "off") return null;
+  if (!(extension || takesMcpArgs(kind)) || hub.setting.level === "off") return null;
   const r = hub.runs.reserve();
   try {
     const relay = hub.command(r.tokenFile);
     const tools = [{ name: relay.name, command: relay.command, args: relay.args }];
+    const browser = isBrowserToolAgent(kind) ? browserToolChoices(options.browsers)[kind] : undefined;
+    const builtIn = browser === BUILT_IN_BROWSER_TOOL ? options.builtIn ?? null : undefined;
+    if (browser && builtIn !== null) {
+      const [command, ...rest] = browserToolCommand(browser, options.platform, builtIn);
+      tools.push({ name: BROWSER_TOOL_SERVER, command, args: rest });
+    }
     let args: string[];
-    if (isBrowserToolAgent(kind)) {
-      const browser = browserToolChoices(options.browsers)[kind];
-      const builtIn = browser === BUILT_IN_BROWSER_TOOL ? options.builtIn?.() ?? null : undefined;
-      if (browser && builtIn !== null) {
-        const [command, ...rest] = browserToolCommand(browser, options.platform, builtIn);
-        tools.push({ name: "ovis-browser", command, args: rest });
-      }
+    if (takesMcpArgs(kind)) {
       let file = "";
       if (kind !== "codex") {
         file = privateFile(hub, `${r.id}.json`);
@@ -63,7 +63,7 @@ export function launchHarnessTool(pane: string, kind: string, options: { args?: 
       args = withBrowserToolArgs(options.args ?? [], mcpLaunchArgs(kind, tools, file));
     } else {
       const file = privateFile(hub, `${r.id}.js`);
-      writePrivate(file, extensionSource(tools[0]!, extension!));
+      writePrivate(file, extensionSource(tools, extension!));
       args = ["-e", file, ...options.args ?? []];
     }
     r.bind({ self: pane, depth: 0, started_by: null, root: r.id, harness: kind });

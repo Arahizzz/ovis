@@ -20,10 +20,9 @@ import { BrowserTabs, type BrowserBounds } from "./browserTabs.ts";
 import { debuggingSwitch, ownAddresses, readBrowserState, serverFrame } from "./browserState.ts";
 import { homedir, networkInterfaces } from "node:os";
 import { commandState, installCommand, READ_TERMINAL_PATH, SHELL_PATH_SCRIPT, shellPath, writeLauncher, type CommandHost } from "./terminalCommand.ts";
-import { BrowserBroker, brokerPath } from "./browserBroker.ts";
-import { BrowserCdpDoor } from "./browserCdp.ts";
+import { BrowserCdpDoor, doorPath, grantedPanes } from "./browserCdp.ts";
 import { readStagingProfile } from "./stagingProfile.ts";
-import { BROWSER_TOKENS_DIR } from "../../../shared/browser-broker.ts";
+import { BROWSER_TOKENS_DIR } from "../../../shared/browser-tools.ts";
 import { BUILT_IN_LINK_BROWSER } from "../../../shared/browser-policy.ts";
 import { isForwardLoopbackHost } from "../../../shared/machines.ts";
 
@@ -102,11 +101,12 @@ let browserPort: number | null = null;
 /** whether the server's page can show a built-in browser tab now (a wide window, not in a mode): it says so on each change */
 let tabsShowable = false;
 let stateWatched = false;
-/** the agents' way into it (browserBroker.ts), open only while it is on; none where there is no local-only socket (Windows) */
-const brokerSocket = brokerPath(app.getPath("userData"), process.platform);
-const broker = brokerSocket === null ? null : new BrowserBroker(() => browser, join(stateDir, BROWSER_TOKENS_DIR), brokerSocket);
-/** SPIKE: the agent tabs behind a CDP endpoint (browserCdp.ts); its port is written beside the broker's socket */
-const cdpDoor = brokerSocket === null ? null : new BrowserCdpDoor(() => browser, join(stateDir, BROWSER_TOKENS_DIR), join(brokerSocket, "..", "cdp.json"));
+/** the agents' way into it (browserCdp.ts), open only while it is on; none on Windows yet */
+const cdpFile = doorPath(app.getPath("userData"), process.platform);
+const cdpDoor = cdpFile === null ? null : new BrowserCdpDoor(() => browser, join(stateDir, BROWSER_TOKENS_DIR), cdpFile);
+const openDoor = (): void => {
+  cdpDoor?.start().catch((error: unknown) => console.error(`The built-in browser's agent endpoint did not open: ${message(error)}`));
+};
 
 const accountService = accountServiceOf(process.env);
 /** the `ovis` command (terminalCommand.ts): written on each start, linked onto the PATH from Settings → About */
@@ -187,20 +187,18 @@ function updateBrowser(): void {
   const state = readBrowserState(stateDir, browserPort, debuggingSwitch((name) => app.commandLine.hasSwitch(name)));
   const was = browser !== null;
   if (!state.enabled) {
-    if (browser) broker?.stop();
+    if (browser) cdpDoor?.stop();
     browser?.closeAll();
     browser = null;
   } else if (browser) {
     browser.setPolicy(state.policy);
-    // a quit that did not happen (a refused update) stopped the socket: it listens again once that quit is over (start
+    // a quit that did not happen (a refused update) closed the endpoint: it listens again once that quit is over (start
     // is a no-op while it listens); never while the app is on its way out
-    if (!quitting) broker?.start().catch((error: unknown) => console.error(`The built-in browser's agent socket did not open: ${message(error)}`));
+    if (!quitting) openDoor();
   } else {
     browser = new BrowserTabs(() => window, state.policy, join(app.getPath("userData"), "browser-downloads"), tellBrowser, () => ownAddresses(networkInterfaces()));
-    broker?.start().catch((error: unknown) => console.error(`The built-in browser's agent socket did not open: ${message(error)}`));
+    openDoor();
   }
-  if (state.cdp && browser && !quitting) void broker?.start().then(() => cdpDoor?.start()).then(() => console.log(`The built-in browser's CDP door listens on 127.0.0.1:${cdpDoor?.address}`)).catch((error: unknown) => console.error(`The built-in browser's CDP door did not open: ${message(error)}`));
-  else cdpDoor?.stop();
   if (was !== (browser !== null)) tellBrowser();
 }
 
@@ -300,7 +298,7 @@ async function launch(): Promise<void> {
     if (quitting) return;
     try {
       // recorded as soon as it runs, so a crash of the app before it listens still leaves its pid behind
-      const running = await startServer(programs, { ...serverEnv(process.env, { hc, stateDir, port, ...(brokerSocket === null ? {} : { browserSocket: brokerSocket }) }), OVIS_DESKTOP_COMMAND_RECORD: savedPath }, log, 60_000, (child) => {
+      const running = await startServer(programs, { ...serverEnv(process.env, { hc, stateDir, port, ...(cdpFile === null ? {} : { browserDoor: cdpFile }) }), OVIS_DESKTOP_COMMAND_RECORD: savedPath }, log, 60_000, (child) => {
         spawning = child;
         if (child.pid === undefined) return;
         writeSaved(savedPath, { port, server: { pid: child.pid, bun: programs.serverBinary, started: processStartSync(child.pid), ready: false } });
@@ -351,7 +349,7 @@ async function waitUntilEnded(pid: number, timeoutMs: number): Promise<void> {
 
 async function stopForQuit(): Promise<void> {
   quitting = true;
-  broker?.stop(true);
+  cdpDoor?.stop(true);
   spawning?.kill("SIGTERM");
   await busy;
   const running = server;
@@ -915,6 +913,7 @@ if (!app.requestSingleInstanceLock()) {
   const tabId = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) ? value : null;
   const steered = (tabs: BrowserTabs, id: number | null) => id !== null && tabs.list().some((tab) => tab.id === id && (tab.profile === "mine" || tab.held));
   ipcMain.handle("ovis:tabs", (event) => browserFor(event) ? browserView() : null);
+  ipcMain.handle("ovis:tabs-agents", (event) => browserFor(event) ? grantedPanes(join(stateDir, BROWSER_TOKENS_DIR)) : []);
   ipcMain.handle("ovis:tabs-open", (event, url: unknown) => typeof url === "string" ? browserFor(event)?.open(url, "mine") ?? null : null);
   ipcMain.on("ovis:tabs-show", (event, id: unknown, bounds: unknown) => {
     const box = bounds as Partial<BrowserBounds> | null;

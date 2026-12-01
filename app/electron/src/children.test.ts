@@ -70,10 +70,10 @@ describe("environments", () => {
     for (const name of ["HERDR_PLUGIN_ROOT", "OVIS_MANAGED", "HERDR_SOCKET", "OVIS_TOKEN"]) expect(env).not.toHaveProperty(name);
   });
 
-  it("passes the built-in browser's socket only when the app names one, never one it was started with", () => {
-    const inherited = { OVIS_BROWSER_SOCKET: "/elsewhere/broker.sock" };
-    expect(serverEnv(inherited, { hc: "/hc", stateDir: "/s", port: 1 })).not.toHaveProperty("OVIS_BROWSER_SOCKET");
-    expect(serverEnv(inherited, { hc: "/hc", stateDir: "/s", port: 1, browserSocket: "/app/broker.sock" })).toHaveProperty("OVIS_BROWSER_SOCKET", "/app/broker.sock");
+  it("passes the built-in browser's endpoint file only when the app names one, never one it was started with", () => {
+    const inherited = { OVIS_BROWSER_CDP: "/elsewhere/cdp.json" };
+    expect(serverEnv(inherited, { hc: "/hc", stateDir: "/s", port: 1 })).not.toHaveProperty("OVIS_BROWSER_CDP");
+    expect(serverEnv(inherited, { hc: "/hc", stateDir: "/s", port: 1, browserDoor: "/app/cdp.json" })).toHaveProperty("OVIS_BROWSER_CDP", "/app/cdp.json");
   });
 
   it("drops a token set under its name from before the rename, which the server would take back", () => {

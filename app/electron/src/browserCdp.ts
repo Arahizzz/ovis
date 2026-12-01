@@ -1,20 +1,82 @@
 /**
- * SPIKE (lane browser-spike-attach): the built-in browser's agent tabs behind a Chrome DevTools Protocol endpoint of
- * this PC, for browser tools an agent already has (Playwright, Puppeteer-based servers, omowright). It is not
- * Chromium's own `--remote-debugging-port`, which would hand every page of the app, the Ovis window's included, to
- * whoever reaches it: it is a browser-level CDP facade the app answers itself, and each page command goes to the
- * tab's own in-process debugger (webContents.debugger). A connection names a launch's token (browserBroker.ts
- * tokenOwner, read again on every message, so a token taken back stops it at once) and sees only that launch's agent
- * tabs; a tab it creates is an agent tab of that launch, so it shows in the right panel. Bound to 127.0.0.1 on a
- * random port, refusing any request that carries an Origin (a web page) or another Host (DNS rebinding).
+ * The built-in browser's agent tabs behind a Chrome DevTools Protocol endpoint of this PC, for the browser tool an agent
+ * already has (Playwright MCP, which Ovis gives it, or its own: Puppeteer-based servers, omowright). It is not Chromium's
+ * own `--remote-debugging-port`, which would hand every page of the app, the Ovis window's included, to whoever reaches
+ * it: it is a browser-level CDP facade the app answers itself, and each page command goes to the tab's own in-process
+ * debugger (webContents.debugger). A connection names a launch's token (tokenOwner, read again on every message, so a
+ * token taken back stops it at once) and sees only that launch's agent tabs; a tab it creates is an agent tab of that
+ * launch, so it shows in the right panel. Bound to 127.0.0.1, refusing any request that carries an Origin (a web page)
+ * or another Host (DNS rebinding). Its port is kept across starts, so an agent started before the app restarts keeps
+ * the endpoint it was given (shared/browser-tools.ts BROWSER_CDP_ENV).
  */
-import { createHash } from "node:crypto";
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import type { WebContents } from "electron";
-import { tokenOwner } from "./browserBroker.ts";
+import { BROWSER_OWNER_FILE, BROWSER_TOKEN_FILE } from "../../../shared/browser-tools.ts";
 import type { AgentGrant, BrowserTab, BrowserTabs } from "./browserTabs.ts";
+
+/** Where the endpoint's port is written while it is open; none on Windows, where agents have no way in yet. */
+export function doorPath(userData: string, platform: string): string | null {
+  return platform === "win32" ? null : join(userData, "browser", "cdp.json");
+}
+
+/** the launch whose token file holds `token` and the pane beside it, read now */
+export function tokenOwner(tokensDir: string, token: string): AgentGrant | null {
+  if (!/^[A-Za-z0-9_-]{32,256}$/.test(token)) return null;
+  const given = Buffer.from(token);
+  let names: string[];
+  try {
+    names = readdirSync(tokensDir);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const key = BROWSER_TOKEN_FILE.exec(name)?.[1];
+    if (key === undefined) continue;
+    let held: Buffer;
+    try {
+      held = Buffer.from(readFileSync(join(tokensDir, name), "utf8").trim());
+    } catch {
+      continue;
+    }
+    if (held.length !== given.length || !timingSafeEqual(held, given)) continue;
+    // its pane is beside it; a token without one is no launch's
+    try {
+      const pane = readFileSync(join(tokensDir, `${key}.pane`), "utf8").trim();
+      return /^[A-Za-z0-9_-]{1,120}$/.test(pane) ? { grant: key, pane } : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The panes whose agents hold a token now, with the agent the token was issued for (its key's `<kind>-` prefix,
+ * server/agent-launch.ts): Settings tells by them whether a running agent got this browser.
+ */
+export function grantedPanes(tokensDir: string): { pane: string; kind: string }[] {
+  let names: string[];
+  try {
+    names = readdirSync(tokensDir);
+  } catch {
+    return [];
+  }
+  const granted = new Map<string, { pane: string; kind: string }>();
+  for (const name of names) {
+    const key = BROWSER_OWNER_FILE.exec(name)?.[1];
+    const kind = key === undefined ? undefined : /^([a-z0-9-]+)-[0-9a-f]{32}$/.exec(key)?.[1];
+    if (kind === undefined || !names.includes(`${key}.token`)) continue;
+    try {
+      const pane = readFileSync(join(tokensDir, name), "utf8").trim();
+      if (/^[A-Za-z0-9_-]{1,120}$/.test(pane)) granted.set(pane, { pane, kind });
+    } catch {}
+  }
+  return [...granted.values()];
+}
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_MESSAGE = 16 * 1024 * 1024;
@@ -115,7 +177,7 @@ class CdpClient {
   private known = new Set<number>();
   private discover = false;
   private autoAttach = false;
-  private listeners = new Map<number, { contents: WebContents; message: (event: unknown, method: string, params: Record<string, unknown>, child?: string) => void; detach: () => void }>();
+  private listeners = new Map<number, { contents: WebContents; message: (event: unknown, method: string, params: Record<string, unknown>, child?: string) => void; detach: () => void; release: () => void }>();
   private unlisten: () => void;
   /** each tab's own target id in Chromium, which clients take for its main frame's id (Playwright does) */
   private ids = new Map<number, string>();
@@ -128,9 +190,10 @@ class CdpClient {
 
   dispose(): void {
     this.unlisten();
-    for (const { contents, message, detach } of this.listeners.values()) {
+    for (const { contents, message, detach, release } of this.listeners.values()) {
       contents.debugger.off("message", message as never);
       contents.debugger.off("detach", detach);
+      release();
     }
     this.listeners.clear();
   }
@@ -214,7 +277,7 @@ class CdpClient {
       const detach = () => this.detachTab(id);
       contents.debugger.on("message", message as never);
       contents.debugger.on("detach", detach);
-      this.listeners.set(id, { contents, message, detach });
+      this.listeners.set(id, { contents, message, detach, release: this.tabs.drive(id) });
     }
     const { sessionId } = await contents.debugger.sendCommand("Target.attachToTarget", { targetId, flatten: true }) as { sessionId: string };
     this.pages.set(sessionId, id);
@@ -235,6 +298,7 @@ class CdpClient {
     if (listener) {
       listener.contents.debugger.off("message", listener.message as never);
       listener.contents.debugger.off("detach", listener.detach);
+      listener.release();
       this.listeners.delete(id);
     }
   }
@@ -327,18 +391,27 @@ export class BrowserCdpDoor {
     return this.server ? this.port : null;
   }
 
+  /** opens on the port it had before (kept in its file), or on any free one when that is taken */
   async start(): Promise<void> {
     if (this.server) return;
-    const server = createServer((request, response) => void this.answerHttp(request, response));
-    server.on("upgrade", (request, socket) => this.upgrade(request, socket));
-    this.server = server;
-    await new Promise<void>((listening, failed) => {
+    mkdirSync(dirname(this.portFile), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(this.portFile), 0o700);
+    let before = 0;
+    try {
+      const port = (JSON.parse(readFileSync(this.portFile, "utf8")) as { port?: unknown }).port;
+      if (typeof port === "number" && Number.isInteger(port) && port > 0 && port < 65_536) before = port;
+    } catch {}
+    const listen = (port: number) => new Promise<Server>((listening, failed) => {
+      const server = createServer((request, response) => void this.answerHttp(request, response));
+      server.on("upgrade", (request, socket) => this.upgrade(request, socket));
       server.once("error", failed);
-      server.listen(0, "127.0.0.1", () => {
+      server.listen(port, "127.0.0.1", () => {
         server.off("error", failed);
-        listening();
+        listening(server);
       });
     });
+    const server = before === 0 ? await listen(0) : await listen(before).catch(() => listen(0));
+    this.server = server;
     this.port = (server.address() as { port: number }).port;
     writeFileSync(this.portFile, `${JSON.stringify({ port: this.port })}\n`, { mode: 0o600 });
     chmodSync(this.portFile, 0o600);
@@ -372,12 +445,20 @@ export class BrowserCdpDoor {
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
   }
 
-  stop(): void {
+  /**
+   * Closes the endpoint and every connection, and, unless `keep`, its port file and every launch's token: the app
+   * quitting leaves its agents running in the core, and their tokens and endpoint serve again once it is back.
+   */
+  stop(keep = false): void {
     this.server?.close();
     this.server = null;
     for (const { ws } of this.clients) ws.close();
     this.clients.clear();
+    if (keep) return;
     rmSync(this.portFile, { force: true });
+    try {
+      for (const name of readdirSync(this.tokensDir)) if (BROWSER_TOKEN_FILE.test(name) || BROWSER_OWNER_FILE.test(name)) rmSync(join(this.tokensDir, name), { force: true });
+    } catch {}
   }
 
   /** the launch a request is for: no Origin (no web page), our own Host, and a launch's token in its path or as a Bearer header */
@@ -386,7 +467,10 @@ export class BrowserCdpDoor {
     if (request.headers.host !== `127.0.0.1:${this.port}` && request.headers.host !== `localhost:${this.port}`) return null;
     const token = /^\/(?:devtools\/browser\/)?([A-Za-z0-9_-]{32,256})(?:\/|$)/.exec(request.url ?? "")?.[1] ?? /^Bearer ([A-Za-z0-9_-]{32,256})$/.exec(request.headers.authorization ?? "")?.[1];
     const owner = token === undefined ? null : tokenOwner(this.tokensDir, token);
-    return owner === null ? null : { owner, token: token! };
+    if (owner === null) return null;
+    // a pane moved since: its tabs follow its token
+    this.tabs()?.reown(owner);
+    return { owner, token: token! };
   }
 
   private upgrade(request: IncomingMessage, socket: Duplex): void {

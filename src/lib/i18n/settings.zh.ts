@@ -298,8 +298,6 @@ export const SETTINGS_ZH: Record<string, string> = {
 
   "Could not read this PC's alert destination ({error}). Close Settings and open it again.": "无法读取此 PC 的外部提醒设置（{error}）。请关闭设置后重新打开。",
   "Built-in browser": "内置浏览器",
-  "Let agents' own browser tools in": "接入代理自己的浏览器工具",
-  "Agents attach Playwright, Chrome DevTools or another tool they already have to this browser's agent tabs, through a door on this computer only (127.0.0.1) that answers each agent's own tabs with its own key.": "让代理已有的 Playwright、Chrome DevTools 等工具连接到此浏览器的代理标签页。仅在本机 (127.0.0.1) 开放，每个代理用自己的密钥只操作自己的标签页。",
   "Blocked sites": "屏蔽的网站",
   "Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.": "在此应用内的标签页中打开网页：标签页列在侧边栏的“浏览器”下，并在窗格旁打开。这些标签页不使用你在别处的登录，Agent 的标签页使用各自的 Cookie。",
   "The built-in browser never loads these sites or their subdomains, in your tabs or an agent's. One site per line.": "内置浏览器不会在你的标签页或 Agent 的标签页中加载这些网站及其子域名。每行一个网站。",

@@ -16,6 +16,7 @@ import { ChildTurns, childRef, childState, delegatedMode } from "./turns.ts";
 import { HarnessView, type ViewOptions } from "./view.ts";
 import { provePane, socketPeer, stillIn, type PaneReader } from "./pane-proof.ts";
 import { OVIS_AGENT_LAUNCH_LABEL } from "./launch.ts";
+import { BROWSER_CDP_ENV, BROWSER_TOOL_SERVER, BUILT_IN_BROWSER_TOOL, browserToolCommand, type BuiltInBrowserLaunch } from "../../shared/browser-tools.ts";
 
 interface Options extends ViewOptions {
   readonly acp: AcpChildren;
@@ -26,6 +27,11 @@ interface Options extends ViewOptions {
   readonly resolve?: (kind: string) => HarnessCommand | null;
   /** this PC's herdr-core panes; tests give their own */
   readonly panes?: PaneReader;
+  /**
+   * the desktop app's built-in browser for a child whose harness has it as its browser (server/agent-launch.ts
+   * builtInBrowserFor), its token bound to the child's pane once that is made, and taken back when the start fails
+   */
+  readonly browser?: { issue: (kind: string) => (BuiltInBrowserLaunch & { key: string; bind: (pane: string) => void }) | null; drop: (key: string) => void };
 }
 const PANE_CALL_FIELDS = new Set(["contract", "id", "principal", "pane_hint", "verb", "args"]);
 const hcPanes: PaneReader = {
@@ -256,7 +262,11 @@ export class AgentToolHub {
     const cwd = typeof args.cwd === "string" ? args.cwd : (await coreConnection().call("terminal.get", { terminal: run.self })).cwd;
     if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return refuse("bad_request", "The folder does not exist.");
     const key = this.runs.reserve(run.depth + 1);
-    const launch = { ...command, cwd, env: { ...command.env, OVIS_AGENT_SOCKET: this.address, OVIS_AGENT_TOKEN_FILE: key.tokenFile } };
+    const browser = this.options.browser?.issue(kind) ?? null;
+    let browserBound = false;
+    const browserEnv: Record<string, string> = browser ? { [BROWSER_CDP_ENV.url]: browser.url, [BROWSER_CDP_ENV.tokenFile]: browser.tokenFile } : {};
+    const launch = { ...command, cwd, env: { ...command.env, OVIS_AGENT_SOCKET: this.address, OVIS_AGENT_TOKEN_FILE: key.tokenFile, ...browserEnv } };
+    const browserServer = browser ? (([command, ...args]) => [{ name: BROWSER_TOOL_SERVER, command, args, env: [] }])(browserToolCommand(BUILT_IN_BROWSER_TOOL, process.platform, browser)) : [];
     try {
       const executable = harnessVersionExecutable(kind, command);
       const output = executable === undefined ? null : await this.options.acp.versionOutput(executable, launch);
@@ -266,7 +276,7 @@ export class AgentToolHub {
       const intent = { run: key.id, parent: run.self, starter: run.id, harness: kind, version, created: this.now() };
       if (typeof args.key === "string") this.runs.rememberStart(run.id, args.key, key.id);
       this.ledger.begin(intent);
-      const child = await this.options.acp.start({ ...launch, harness: kind, parentPane: run.self, runId: key.id, mcpServers: [this.command(key.tokenFile)], askEveryTime: true });
+      const child = await this.options.acp.start({ ...launch, harness: kind, parentPane: run.self, runId: key.id, mcpServers: [this.command(key.tokenFile), ...browserServer], askEveryTime: true });
       this.view.signInNeeded.delete(kind);
       const modeSet = command.setMode === undefined || await child.client.request("session/set_mode", { sessionId: child.client.session, modeId: command.setMode }, AbortSignal.timeout(5000))
         .then(() => true, (error: unknown) => {
@@ -291,6 +301,7 @@ export class AgentToolHub {
       this.ledger.finish(key.id);
       if (!allowed() || !this.setting.harnesses.includes(kind) || run.depth >= this.setting.depth) { key.cancel(); return refuse("not_granted", "The grant changed while starting."); }
       key.bind({ self: child.terminal, depth: run.depth + 1, root: run.root, harness: kind, started_by: run.id });
+      if (browser) { browser.bind(child.terminal); browserBound = true; }
       const accepted = args.task ? await this.turns.send(child, row, args) : null;
       if (accepted?.kind === "refusal") return answer("session", { session: childRef(row, child), state: childState(child, row), sent: null, send_error: accepted.error });
       const sent = accepted ? { accepted: true, turn_id: accepted.turn_id, key: accepted.key, duplicate: accepted.duplicate } : null;
@@ -303,6 +314,8 @@ export class AgentToolHub {
         if (error instanceof AcpStartFailed || error instanceof AcpUnavailable) this.runs.forgetFailedStart(run.id, key.id);
       }
       key.cancel(); return refuse("start_failed", "The harness did not open an ACP session.");
+    } finally {
+      if (browser && !browserBound) this.options.browser!.drop(browser.key);
     }
   }
 }

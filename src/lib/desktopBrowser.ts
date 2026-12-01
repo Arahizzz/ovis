@@ -61,6 +61,7 @@ interface Bridge {
   go?(id: number, step: "back" | "forward" | "reload" | "stop"): void;
   hold?(id: number, held: boolean): void;
   agentTools?: boolean;
+  agents?(): Promise<unknown>;
   onOpened?(listener: (id: unknown) => void): () => void;
   showable?(showable: boolean): void;
 }
@@ -78,6 +79,16 @@ export function inDesktopApp(): boolean {
 /** whether this desktop app can give an agent its built-in browser as a tool (no way in on Windows yet) */
 export function builtInBrowserForAgents(): boolean {
   return bridge()?.agentTools === true;
+}
+
+/** the running agents given the built-in browser and holding it now (their pane, and the agent it was issued for) */
+export async function browserHolders(): Promise<{ pane: string; kind: string }[]> {
+  const listed = await bridge()?.agents?.().catch(() => null);
+  if (!Array.isArray(listed)) return [];
+  return listed.flatMap((row) => {
+    const held = record(row);
+    return typeof held?.["pane"] === "string" && typeof held["kind"] === "string" ? [{ pane: held["pane"], kind: held["kind"] }] : [];
+  });
 }
 
 const record = (value: unknown): Record<string, unknown> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
