@@ -229,3 +229,6 @@ export const PROMPT: InteractivePrompt = {
   multi_select: false,
   custom_option_index: null,
 };
+
+/** What the demo answers every side question (/btw) with: it has no agent to ask a copy of. */
+export const SIDE_QUESTION_ANSWER = "This demo answers every side question the same way. On your PC, Ovis asks a copy of the agent's conversation and throws the copy away, so the conversation itself never changes and the agent keeps working.";

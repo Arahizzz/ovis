@@ -1,0 +1,192 @@
+import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
+import { act } from "react";
+import { openPage, type Page } from "../lib/page.fixture.ts";
+import { Composer, type ComposerProps } from "./Composer.tsx";
+import { SideQuestions } from "./SideQuestions.tsx";
+import * as settingsModule from "../lib/settings.ts";
+import * as commandsModule from "../lib/usePaneCommands.ts";
+import * as usageModule from "../lib/usage.ts";
+import * as voiceModule from "./VoiceInput.tsx";
+import * as facesModule from "../lib/fontFaces.ts";
+import { composerDrafts } from "../lib/composerDraft.ts";
+import { paneLifetimes } from "../lib/paneLifetime.ts";
+import { ApiError } from "../lib/api.ts";
+import { sideQuestions } from "../lib/sideQuestions.ts";
+import { paneStorageId } from "../../shared/machines.ts";
+import type { SideQuestionAnswer } from "../../shared/protocol.ts";
+
+const globals = ["requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver"];
+const saved = new Map<string, PropertyDescriptor | undefined>();
+let page: Page;
+let written: string[];
+let panes = 0;
+let pane: string;
+
+beforeEach(() => {
+  pane = `side-pane-${++panes}`;
+  page = openPage("https://ovis.test/");
+  written = [];
+  Object.defineProperty(page.window.navigator, "clipboard", { configurable: true, get: () => ({ writeText: async (text: string) => { written.push(text); } }) });
+  for (const key of globals) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  Object.defineProperty(globalThis, "requestAnimationFrame", { configurable: true, value: () => 1 });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", { configurable: true, value: () => {} });
+  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: page.window.ResizeObserver });
+  const data = new Map<string, string>();
+  spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((key) => data.get(key) ?? null);
+  spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
+  spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
+  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...settingsModule.DEFAULT_SETTINGS, showUsage: false }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
+  spyOn(commandsModule, "usePaneCommands").mockReturnValue([]);
+  spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
+  spyOn(facesModule, "useFacesArrived").mockReturnValue(0);
+  spyOn(voiceModule, "useDictation").mockReturnValue({ shown: false, voice: { state: "idle" }, forget() {} } as unknown as ReturnType<typeof voiceModule.useDictation>);
+});
+
+afterEach(async () => {
+  await act(async () => { for (const item of sideQuestions.read(key())) sideQuestions.close(key(), item.id); });
+  await page.close();
+  composerDrafts.set(draftKey(), "", "replace");
+  mock.restore();
+  for (const [name, descriptor] of saved) {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
+  }
+  saved.clear();
+});
+
+const key = (): string => paneStorageId("local", pane);
+const draftKey = (): string => `ovis:composer-draft:${pane}`;
+const text = (): string => page.container.textContent ?? "";
+const button = (name: string): HTMLButtonElement | undefined => [...page.container.querySelectorAll<HTMLButtonElement>("button")].find((found) => found.textContent === name || found.getAttribute("aria-label") === name);
+const click = async (name: string): Promise<void> => { const found = button(name); if (!found) throw new Error(`no button ${name}: ${text()}`); await act(async () => { found.click(); }); };
+
+/** One answer the test hands out when it wants, and the signal it was asked with. */
+function deferred(): { ask: (signal: AbortSignal) => Promise<SideQuestionAnswer>; answer: (value: SideQuestionAnswer) => Promise<void>; fail: (error: unknown) => Promise<void>; signal: () => AbortSignal | undefined } {
+  let resolve!: (value: SideQuestionAnswer) => void;
+  let reject!: (error: unknown) => void;
+  let seen: AbortSignal | undefined;
+  const promise = new Promise<SideQuestionAnswer>((yes, no) => { resolve = yes; reject = no; });
+  return {
+    ask: (signal) => { seen = signal; return promise; },
+    answer: async (value) => { await act(async () => { resolve(value); await promise; }); },
+    fail: async (error) => { await act(async () => { reject(error); await promise.catch(() => {}); }); },
+    signal: () => seen,
+  };
+}
+
+function composer(agent: string, sent: unknown[][]): ComposerProps {
+  return { paneId: pane, agent, agentStatus: "working", connected: true, autoFocus: false, onSend: (...args) => { sent.push(args); return true; }, onAbort() {}, onUploadImage: async () => "" };
+}
+
+it("asks /btw beside the conversation: nothing is sent to the agent, the box empties, and the answer shows above it", async () => {
+  let release!: (response: Response) => void;
+  const fetched = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: RequestInfo | URL) =>
+    String(input).includes("/api/pane/side-question") ? await new Promise<Response>((resolve) => { release = resolve; }) : Response.json({ error: { code: "not_found", message: "not in this test" } }, { status: 404 }), globalThis.fetch));
+  const sent: unknown[][] = [];
+  composerDrafts.set(draftKey(), "/btw where is the port set?", "replace");
+  await page.render(<Composer {...composer("claude", sent)} agentStatus="idle" />);
+
+  await click("Send message");
+
+  expect(sent).toEqual([]);
+  expect(composerDrafts.read(draftKey()).text).toBe("");
+  const asked = fetched.mock.calls.filter(([url]) => String(url).includes("/api/pane/side-question"));
+  expect(asked).toHaveLength(1);
+  const [, init] = asked[0]!;
+  expect(JSON.parse(String(init?.body))).toEqual({ pane_id: pane, question: "where is the port set?" });
+  expect(text()).toContain("Asking the agent…");
+
+  await act(async () => { release(Response.json({ answer: "In **vite.config.ts**, port 5173.", via: "fork" })); });
+  await act(async () => {});
+  expect(text()).toContain("where is the port set?");
+  expect(text()).toContain("vite.config.ts");
+  expect(text()).not.toContain("Asking the agent…");
+});
+
+it("sends /btw to an OMP pane as before, where OMP answers it in its own terminal", async () => {
+  const fetched = spyOn(globalThis, "fetch");
+  const sent: unknown[][] = [];
+  composerDrafts.set(draftKey(), "/btw which port?", "replace");
+  await page.render(<Composer {...composer("omp", sent)} agentStatus="idle" />);
+
+  await click("Send message");
+
+  expect(sent.map((call) => call[0])).toEqual(["/btw which port?"]);
+  expect(fetched.mock.calls.some(([url]) => String(url).includes("side-question"))).toBe(false);
+});
+
+it("keeps a bare /btw in the box and says to write the question", async () => {
+  const sent: unknown[][] = [];
+  composerDrafts.set(draftKey(), "/btw", "replace");
+  await page.render(<Composer {...composer("codex", sent)} agentStatus="idle" />);
+
+  await click("Send message");
+
+  expect(sent).toEqual([]);
+  expect(composerDrafts.read(draftKey()).text).toBe("/btw");
+  expect(text()).toContain("Write your question after /btw.");
+});
+
+it("shows one progress line and Cancel while asking; Cancel stops the question and takes the card away", async () => {
+  const asked = deferred();
+  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
+  await act(async () => { sideQuestions.ask(key(), "is the retry test flaky?", asked.ask); });
+
+  expect(text()).toContain("is the retry test flaky?");
+  expect(page.container.querySelectorAll('[role="status"]')).toHaveLength(1);
+  expect(button("Copy")).toBeUndefined();
+
+  await click("Cancel");
+
+  expect(asked.signal()?.aborted).toBe(true);
+  expect(page.container.querySelector(".side-question")).toBeNull();
+});
+
+it("answers with Copy, Add to message, Fold and Close; Add puts the answer in the box quoted; Fold leaves a chip that opens it again", async () => {
+  const asked = deferred();
+  const added: string[] = [];
+  await page.render(<SideQuestions paneId={pane} onAddToMessage={(quoted) => added.push(quoted)} />);
+  await act(async () => { sideQuestions.ask(key(), "is it flaky?", asked.ask); });
+  await asked.answer({ answer: "Yes, about 6% of runs.\nIt uses Math.random.", via: "fork" });
+
+  for (const name of ["Copy", "Add to message", "Fold", "Close"]) expect(button(name)).toBeDefined();
+  await click("Copy");
+  expect(written).toEqual(["Yes, about 6% of runs.\nIt uses Math.random."]);
+  expect(text()).toContain("Copied");
+
+  await click("Add to message");
+  expect(added).toEqual(["> /btw is it flaky?\n> Yes, about 6% of runs.\n> It uses Math.random."]);
+
+  await click("Fold");
+  expect(page.container.querySelector(".side-question")).toBeNull();
+  await click("Open side question: is it flaky?");
+  expect(text()).toContain("Yes, about 6% of runs.");
+
+  await click("Close");
+  expect(page.container.querySelector(".side-questions")).toBeNull();
+});
+
+it("folds the earlier question into a chip when a second one is asked", async () => {
+  const first = deferred(), second = deferred();
+  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
+  await act(async () => { sideQuestions.ask(key(), "first question", first.ask); });
+  await first.answer({ answer: "first answer", via: "fork" });
+  await act(async () => { sideQuestions.ask(key(), "second question", second.ask); });
+
+  expect(page.container.querySelectorAll(".side-question")).toHaveLength(1);
+  expect(page.container.querySelector(".side-question")?.textContent).toContain("second question");
+  expect(page.container.querySelector(".side-question-chip")?.textContent).toContain("first question");
+  expect(text()).not.toContain("first answer");
+});
+
+it("says the agent cannot take side questions, and marks an answer agy gave from a summary", async () => {
+  const refused = deferred(), summary = deferred();
+  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
+  await act(async () => { sideQuestions.ask(key(), "which port?", refused.ask); });
+  await refused.fail(new ApiError("/api/pane/side-question", 422, "This agent cannot take a side question.", "side_question_unsupported"));
+  expect(page.container.querySelector('[role="alert"]')?.textContent).toBe("This agent can't take side questions.");
+
+  await act(async () => { sideQuestions.ask(key(), "what was the codeword?", summary.ask); });
+  await summary.answer({ answer: "ZEBRA-42", via: "summary" });
+  expect(text()).toContain("Asked with a summary");
+});
