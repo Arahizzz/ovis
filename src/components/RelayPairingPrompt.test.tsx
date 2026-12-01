@@ -130,12 +130,16 @@ describe("the PC's prompt for a device waiting for approval", () => {
   const approved = () => decided.map(([, body]) => (body as { id: string }).id);
 
   it("a listed card survives a failed poll and updates when the PC answers again", async () => {
-    let status = 200, label = "First phone";
+    let status = 503, label = "First phone";
     Object.defineProperty(globalThis, "fetch", { configurable: true, value: async () => Response.json({
       required: true, requests: [{ request: label, key: "key", label, at: new Date(AT).toISOString() }],
     }, { status }) });
     function Listed() { return <RelayPairingPrompt pairings={useListedApprovalPrompt(true)} />; }
     await draw(<SettingsProvider><Listed /></SettingsProvider>);
+    expect(prompts(page.container)).toHaveLength(0);
+    status = 200;
+    await act(async () => jest.advanceTimersByTime(5000));
+    expect(text(one(page.container, '[data-own-window="listed"]'))).toContain("First phone");
     status = 503;
     await act(async () => jest.advanceTimersByTime(5000));
     expect(text(one(page.container, '[data-own-window="listed"]'))).toContain("First phone");

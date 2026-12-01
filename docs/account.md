@@ -1461,8 +1461,9 @@ confirms both keys eligible and the signer strictly older. The signer must alrea
 a live, non-waiting listed row here or a usable drive pairing made on this PC. A device
 waiting for its own approval cannot approve another. Only the PC knows this local state:
 the account service shows candidate requests by account order, and queuing an `allow`
-does not mean that the PC accepted it. If the PC refuses a fresh signed reply from an older eligible account key to a still-waiting
-request, it saves a new request ID. On its next connection attempt, the waiting app learns
+does not mean that the PC accepted it. If a signed reply from an older eligible account key
+to a still-waiting request expires in transit or fails the PC's local access checks, the PC
+keeps the device out and saves a new request ID. On its next connection attempt, the waiting app learns
 that ID and posts it, so eligible devices can answer a fresh card. An old reply cannot
 answer the new request. If no existing device qualifies, use the PC's own screen.
 An approval never overrides a local
@@ -1781,7 +1782,7 @@ Clients:
 | `GET /v1/pcs` | | `{ "pcs": [{ "server_id", "label", "public_key", "relay", "added_at", "last_seen_at" }] }`; also `approval_waiting: true` when the caller has an older registered key and a candidate request on a current listing, otherwise absent. This is not proof of access to the PC. |
 | `POST /v1/approval-requests` | `{ "server_id", "key", "request", "os"? }` | `{ "ok": true }`: the waiting sign-in announces its own registered key and the PC-issued request ID; retries within ten minutes do not ring again |
 | `GET /v1/approval-requests` | | `{ "requests": [{ "request", "server_id", "key", "pc", "label", "os", "city", "country", "at" }] }`: unanswered requests for the current listing seen by an older registered key; `at` is ISO UTC. Only the target PC checks that the signer was already let in there. |
-| `POST /v1/approval-requests/allow` | signed `allow`: `{ "kind", "account", "server_id", "key", "request", "signer", "issued_at", "signature" }` | `{ "queued": 1 }`: queue the reply for this PC and mark this ID answered. Only the PC releases the hold. A current reply from an older eligible account device refused by the PC's local checks renews the request; invalid replies do not change the card. |
+| `POST /v1/approval-requests/allow` | signed `allow`: `{ "kind", "account", "server_id", "key", "request", "signer", "issued_at", "signature" }` | `{ "queued": 1 }`: queue the reply for this PC and mark this ID answered. Only the PC releases the hold. A signed reply for the current request from an older eligible account key renews the request if it expires in transit or fails local access checks. A bad signature does not change the card. |
 | `PUT /v1/pcs/{server_id}` | `{ "label", "public_key", "relay", "challenge_id"?, "proof"? }` | `{ "pc": … }`: adds or renames a PC in the directory. 400 `server_key_mismatch` unless `public_key` (X25519, 64 hex) gives `server_id` (`deriveServerId`), 400 `invalid_relay` unless `relay` is a `wss:` origin. For 30 days after the PC left the account (`POST /v1/pcs/{server_id}/leave`, sent by `ovis logout` with the PC's proof), 409 `pc_left` with `left_at` unless the body carries the PC's own fresh proof (`/api/account/pc-proof`; 401 `proof_invalid` when it fails), which lists it again and ends the mark. The app then says **Sign in on this PC to add it again** |
 | `DELETE /v1/pcs/{server_id}` | | `204` |
 | `POST /v1/records` | `{ "server_ids": [...], "record" }` | `{ "queued": n }`: puts a signed record of the caller's account in that account's mailbox for each listed PC; the service checks only its shape and signature. 429 `mailbox_full` past 1000 records waiting for one PC |

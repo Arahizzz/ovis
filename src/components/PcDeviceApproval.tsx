@@ -25,23 +25,27 @@ async function localState(body?: { required: boolean } | { key: string; request:
 
 function useLocalApproval(enabled: boolean, poll: boolean) {
   const [state, setState] = useState<LocalState | null>(null);
-  const polling = poll && !!(state?.required || state?.requests.length);
   useEffect(() => {
     if (!enabled) { setState(null); return; }
     let seq = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const read = () => {
+      clearTimeout(timer);
       if (document.hidden) return;
       const mine = ++seq;
-      void localState().then(next => { if (mine === seq) setState(next); }, () => {
-        // Keep the last successful read and its polling timer through a temporary outage.
+      void localState().then(next => {
+        if (mine !== seq) return;
+        setState(next);
+        if (poll && (next?.required || next?.requests.length)) timer = setTimeout(read, 5000);
+      }, () => {
+        if (mine === seq) timer = setTimeout(read, 5000);
       });
     };
     read();
-    const timer = polling ? setInterval(read, 5000) : undefined;
     window.addEventListener(CHANGED, read);
     document.addEventListener("visibilitychange", read);
-    return () => { seq++; clearInterval(timer); window.removeEventListener(CHANGED, read); document.removeEventListener("visibilitychange", read); };
-  }, [enabled, polling]);
+    return () => { seq++; clearTimeout(timer); window.removeEventListener(CHANGED, read); document.removeEventListener("visibilitychange", read); };
+  }, [enabled, poll]);
   const save = async (body: Parameters<typeof localState>[0]) => {
     setState(await localState(body)); window.dispatchEvent(new Event(CHANGED));
   };
@@ -96,7 +100,7 @@ export function AccountDeviceApproval({ own }: { own?: { serverId: string; reque
       } catch { if (mine === seq) setShown(null); }
     };
     const visible = () => { if (deferred && !document.hidden) void read(); };
-    const reset = () => { seq++; deferred = false; setFailed(false); setShown(null); };
+    const reset = () => { seq++; setFailed(false); setShown(null); void read(); };
     const events = [ACCOUNT_RING_EVENT, "ovis-account-approval-waiting"];
     for (const event of events) window.addEventListener(event, read);
     window.addEventListener(ACCOUNT_SESSION_EVENT, reset);

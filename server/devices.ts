@@ -18,7 +18,7 @@ import { type AccountBinding, type AccountClear, type ClearReason, PcAccountStat
 import { isAccountId } from "../shared/pc-invite.ts";
 import { allowIsFresh, type AccountAllow } from "../shared/account-allow.ts";
 import type { AccountSnapshot } from "../shared/account-snapshot.ts";
-import { unusedUntil } from "./account/row-expiry.ts";
+import { expiresAt, unusedUntil } from "./account/row-expiry.ts";
 import type { BlockAsOf, LiftCause, SafetyGot, SafetyLog, SafetyState } from "./account/safety-log.ts";
 import type { RemovalEvidence } from "./account/removal-evidence.ts";
 import { rowDrop } from "./account/row-drop-evidence.ts";
@@ -1456,7 +1456,7 @@ export class DeviceStore {
       && !this.catchingUp(id, false) && this.memberAdmitted(member, Date.now(), ownLeave);
     const row = this.joinedRows?.row(id);
     const access = row ? this.listedAccess(row) : null;
-    return access !== null && ("ok" in access || (ownLeave && access.refused === "join_hold"));
+    return access !== null && ("ok" in access || (ownLeave && (access.refused === "join_hold" || access.refused === "approval")));
   }
 
   private memberAdmitted(row: StoredDevice, now: number, ownLeave = false): boolean {
@@ -2491,7 +2491,7 @@ export class DeviceStore {
   declineListed(key: string, request: string): boolean {
     const row = this.joinedRows?.rowsByKey(key)[0];
     return this.accountPolicyActive() && !this.accountRowsMoving() && !!row && row.state === "hold" &&
-      row.hold_until !== null && row.approval === request && this.revoke(row.id);
+      row.hold_until !== null && row.approval === request && Date.now() < expiresAt(row) && this.revoke(row.id);
   }
 
   private mayApproveListedKey(key: string): boolean {
@@ -2508,8 +2508,14 @@ export class DeviceStore {
     if (!row || row.approval !== record.request) return "refused";
     const signer = snapshot.devices.find(row => row.key === record.signer && row.eligible);
     const target = snapshot.devices.find(row => row.key === record.key && row.eligible);
-    if (!allowIsFresh(record, Date.now()) || snapshot.removed.some(r => r.key === record.signer || r.key === record.key) ||
+    if (snapshot.removed.some(r => r.key === record.signer || r.key === record.key) ||
       !signer || !target || signer.no >= target.no) return "refused";
+    const now = Date.now();
+    if (!allowIsFresh(record, now)) {
+      // The service already closed this ID while its signed reply was in transit.
+      if (Date.parse(record.issued_at) <= now) this.joinedRows?.renewListedApproval?.(record.key, record.request);
+      return "refused";
+    }
     if (this.accountRowStale(row) || this.accountOrder?.late(signer.key) !== false ||
       !this.admitsFromList(signer.key, record.account) || !this.admitsFromList(target.key, record.account) || !this.mayApproveListedKey(signer.key)) {
       this.joinedRows?.renewListedApproval?.(record.key, record.request);

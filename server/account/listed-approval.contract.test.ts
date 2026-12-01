@@ -122,6 +122,12 @@ test.each(["older", "older waiting", "paired here", "watch pairing", "newer", "u
       expect(p.devices.sessionRow(id)).toBeNull();
       if (source === "decline") {
         expect((await admin({ required: false })).body).toMatchObject({ required: false, requests: expect.arrayContaining([expect.objectContaining({ request })]) });
+        const expired = spyOn(Date, "now").mockReturnValue(Date.now() + 61 * 86_400_000);
+        try {
+          expect((await admin({ request, key: target.spki })).status).toBe(409);
+          expect((await admin({ decline: request, key: target.spki })).status).toBe(409);
+          expect(p.devices.isTombstoned(target.spki)).toBe(false);
+        } finally { expired.mockRestore(); }
         expect((await admin({ decline: "stale", key: target.spki })).status).toBe(409);
         expect((await admin({ decline: request, key: target.spki }, { "x-forwarded-for": "10.0.0.9" })).status).toBe(401);
         expect(p.devices.isTombstoned(target.spki)).toBe(false);
@@ -160,7 +166,11 @@ test.each(["older", "older waiting", "paired here", "watch pairing", "newer", "u
           } finally { clock.mockRestore(); }
         } else {
           await services.accountMailbox.pullForRefusedSignIn();
-          if (["newer", "unlisted", "expired", "bad signature", "another PC", "another key", "previous request"].includes(source)) {
+          if (source === "expired") {
+            const renewed = p.devices.listedApprovals().find(r => r.key === target.spki);
+            expect(renewed?.request).toMatch(/^[a-f0-9]{32}$/);
+            expect(renewed?.request).not.toBe(request);
+          } else if (["newer", "unlisted", "bad signature", "another PC", "another key", "previous request"].includes(source)) {
             expect(p.devices.listedApprovals().find(r => r.key === target.spki)?.request).toBe(request);
           }
         }
