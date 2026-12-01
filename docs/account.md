@@ -1439,12 +1439,17 @@ is what authenticates the PC.
 
 **Settings → PCs & devices → Require approval for new devices** is a separate, per-PC
 switch, off by default. Off keeps the existing ten-second join hold and first-device
-exception. On, each new listed key waits for explicit approval, including the first key.
+exception for new arrivals. On, each new listed key waits for explicit approval, including the first key.
+Turning the switch off does not release a device already waiting for approval.
 An unpublished notice still has no timer; the outstanding approval has its own random
 request ID and survives a restart. Already admitted devices keep their access. A retry
 uses the same rate-limited mailbox pull as other pending sign-ins.
 
-On this PC, press **Allow** on the request. Alternatively, on an older device of the
+On this PC, press **Allow** or **Decline**. Decline revokes the key on this PC only;
+reading the account list again does not let it back in. The own-window route
+`POST /api/account/approval` accepts `{ "key", "request" }` to allow or
+`{ "key", "decline" }` to revoke, with the current request ID in either case.
+A stale decision answers `409 request_changed` and changes nothing. Alternatively, on an older device of the
 account, check the device, system, location, time and PC, then press **Allow**. The
 requesting app posts its request to `POST /v1/approval-requests`; other devices read
 `GET /v1/approval-requests`. `POST /v1/approval-requests/allow` queues the signed reply
@@ -1456,7 +1461,7 @@ confirms both keys eligible and the signer strictly older. The signer must alrea
 a live, non-waiting listed row here or a usable drive pairing made on this PC. A device
 waiting for its own approval cannot approve another. Only the PC knows this local state:
 the account service shows candidate requests by account order, and queuing an `allow`
-does not mean that the PC accepted it. If the PC refuses a signed reply to a still-waiting
+does not mean that the PC accepted it. If the PC refuses a fresh signed reply from an older eligible account key to a still-waiting
 request, it saves a new request ID. On its next connection attempt, the waiting app learns
 that ID and posts it, so eligible devices can answer a fresh card. An old reply cannot
 answer the new request. If no existing device qualifies, use the PC's own screen.
@@ -1776,7 +1781,7 @@ Clients:
 | `GET /v1/pcs` | | `{ "pcs": [{ "server_id", "label", "public_key", "relay", "added_at", "last_seen_at" }] }`; also `approval_waiting: true` when the caller has an older registered key and a candidate request on a current listing, otherwise absent. This is not proof of access to the PC. |
 | `POST /v1/approval-requests` | `{ "server_id", "key", "request", "os"? }` | `{ "ok": true }`: the waiting sign-in announces its own registered key and the PC-issued request ID; retries within ten minutes do not ring again |
 | `GET /v1/approval-requests` | | `{ "requests": [{ "request", "server_id", "key", "pc", "label", "os", "city", "country", "at" }] }`: unanswered requests for the current listing seen by an older registered key; `at` is ISO UTC. Only the target PC checks that the signer was already let in there. |
-| `POST /v1/approval-requests/allow` | signed `allow`: `{ "kind", "account", "server_id", "key", "request", "signer", "issued_at", "signature" }` | `{ "queued": 1 }`: queue the reply for this PC and mark this ID answered. Only the PC releases the hold; if it refuses, the waiting app asks again with the PC's new request ID. |
+| `POST /v1/approval-requests/allow` | signed `allow`: `{ "kind", "account", "server_id", "key", "request", "signer", "issued_at", "signature" }` | `{ "queued": 1 }`: queue the reply for this PC and mark this ID answered. Only the PC releases the hold. A current reply from an older eligible account device refused by the PC's local checks renews the request; invalid replies do not change the card. |
 | `PUT /v1/pcs/{server_id}` | `{ "label", "public_key", "relay", "challenge_id"?, "proof"? }` | `{ "pc": … }`: adds or renames a PC in the directory. 400 `server_key_mismatch` unless `public_key` (X25519, 64 hex) gives `server_id` (`deriveServerId`), 400 `invalid_relay` unless `relay` is a `wss:` origin. For 30 days after the PC left the account (`POST /v1/pcs/{server_id}/leave`, sent by `ovis logout` with the PC's proof), 409 `pc_left` with `left_at` unless the body carries the PC's own fresh proof (`/api/account/pc-proof`; 401 `proof_invalid` when it fails), which lists it again and ends the mark. The app then says **Sign in on this PC to add it again** |
 | `DELETE /v1/pcs/{server_id}` | | `204` |
 | `POST /v1/records` | `{ "server_ids": [...], "record" }` | `{ "queued": n }`: puts a signed record of the caller's account in that account's mailbox for each listed PC; the service checks only its shape and signature. 429 `mailbox_full` past 1000 records waiting for one PC |
@@ -1849,7 +1854,7 @@ The PC, by server proof:
 | request | body | answer |
 |---|---|---|
 | `POST /v1/pc/challenge` | `{ "server_id", "public_key" }` | `{ "challenge_id", "frame" }` |
-| `POST /v1/pc/mailbox` (optional request context) | same proof and mailbox fields as below, plus `"with_approval_requests": true` | also `approval_requests: [{ "request", "created_at", "os", "country", "city" }]` for unanswered requests on the matching listing, with a live target sign-in. `created_at` is Unix milliseconds. Absent without the flag; display only, not permission to connect. On HTTP 400 the PC retries the same page once with fresh proof and without the flag. |
+| `POST /v1/pc/mailbox` (optional request context) | same proof and mailbox fields as below, plus `"with_approval_requests": true` | also `approval_requests: [{ "request", "created_at", "os", "country", "city" }]` for unanswered requests on the matching listing, with a live target sign-in. `created_at` is Unix milliseconds. Absent without the flag; display only, not permission to connect. On HTTP 400 the PC retries the same page with fresh proof and omits the flag until restart. |
 | `POST /v1/pc/mailbox` | `{ "server_id", "challenge_id", "proof", "account", "ack" }` | `{ "records": [{ "seq", "record" }], "more", "admissions": [{ "key", "label", "at" }] }`: `admissions` lists that account's admissions for this PC made in the last 10 minutes, on every pull until they age out. Asked `with_listing_id: true`, it also answers `listing_id` (the listing it holds this PC under, null for none it confirms) and `listing_admitted` (whether that listing stands on a one-press admission this PC took; a service from before the field omits it) |
 
 `public_key` is the PC's relay key (64 hex); the service refuses it unless it gives `server_id`

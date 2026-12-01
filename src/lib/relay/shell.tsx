@@ -24,7 +24,7 @@ import { setTransport } from "../transport.ts";
 import { takeEntryUrl, watchNavigation } from "./boot.ts";
 import { nativeDirectSocket, nativeDirectTailnet } from "./directSocket.ts";
 import { enrollmentOf, indexedDeviceStore, indexedPendingPush, ServerIdentityChangedError, type RelayDevice } from "./device.ts";
-import { holdWaitMs } from "./joinHold.ts";
+import { approvalAskDue, holdWaitMs } from "./joinHold.ts";
 import { signInEntry, failureOf, forgedOffer, forgetsDevice, iosBrowserTab, keyMismatch, offerOf, pairsAgainWithoutKey, shellEntry, sheetContext, keepSheetContext, typedJoin, keepTypedJoin, oldDashboardHash, keepConfirmedPc, takeConfirmedPc, keepDeviceOnlyPc, deviceOnlyPc, keepConfirmedSignIn, confirmedSignIn, markRemovedPc, keepPairingReturn, takePairingReturn, offerDigest, keepTypedCode, typedCode } from "./shellState.ts";
 import { setPcNewness, type PcNewness } from "./newPcHere.ts";
 import type { AccountView, Attempt, RelayShellMount, RelayShellState, SheetJoin } from "./shellState.ts";
@@ -779,7 +779,7 @@ export async function mountRelayShell(mount: RelayShellMount): Promise<void> {
         case "wait": {
           show({ kind: "connecting", name: attempt.offer.name ?? null, hold: step.hold });
           if (step.hold.reason === "frozen") return;
-          if (step.hold.reason === "approval" && attempt.accountOpen && (lastApproval?.request !== step.hold.request || Date.now() - lastApproval.asked >= 60_000)) {
+          if (step.hold.reason === "approval" && attempt.accountOpen && approvalAskDue(lastApproval, step.hold.request, Date.now())) {
             lastApproval = { request: step.hold.request, asked: Date.now() };
             void account.askListedApproval(attempt.offer.server_id, step.hold.request, attempt.accountOpen)
               .catch((reason: unknown) => console.warn("Ovis: could not notify the other devices", reason instanceof Error ? reason.name : reason));

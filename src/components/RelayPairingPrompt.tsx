@@ -17,7 +17,7 @@ import { failureText } from "./RelayPanel.tsx";
  * first join (an account join on a PC with no member) that this PC's own window alone decides beside its digits.
  */
 export type ListedPrompt = RelayPairingRequest & {
-  readonly own_window: "listed"; readonly title: string; readonly detail: string; readonly allow: () => Promise<void>;
+  readonly own_window: "listed"; readonly title: string; readonly detail: string; readonly decide: (decision: "allow" | "decline") => Promise<void>;
 };
 export type DecidedPrompt = (RelayPairingRequest & { readonly own_window?: "join" }) | TailnetPrompt | ListedPrompt;
 /**
@@ -57,7 +57,7 @@ function answer(pairing: DecidedPrompt, decision: "approve" | "decline"): Promis
   switch (own) {
     case undefined: return decideRelayPairing(pairing.id, decision);
     case "join": return decideOwnJoin(pairing.id, decision);
-    case "listed": return decision === "approve" ? pairing.allow() : Promise.resolve();
+    case "listed": return pairing.decide(decision === "approve" ? "allow" : "decline");
     case "tailnet": return answerTailnetNode(pairing.id, decision === "approve" ? "allow" : "decline");
     default: {
       const exhaustive: never = own;
@@ -315,7 +315,7 @@ export function RelayPairingPrompt({ pairings, onDecided }: { pairings: readonly
                   onKeyDown={(event) => { if ((event.key === "Enter" || event.key === " ") && !event.repeat) pressed.current = { id: pairing.id, key: true, at: event.timeStamp }; }}
                   onPointerDown={(event) => { pressed.current = { id: pairing.id, key: false, at: event.timeStamp }; }}
                   onClick={(event) => approve(pairing, event)}>{pairing.own_window === undefined ? t("Approve") : t("Allow")}</button>
-                {pairing.own_window !== "listed" && <button type="button" className="btn" disabled={deciding !== null} aria-busy={deciding === "decline" ? true : undefined} onClick={() => void decide(pairing, "decline")}>{t("Decline")}</button>}
+                <button type="button" className="btn" disabled={deciding !== null} aria-busy={deciding === "decline" ? true : undefined} onClick={() => void decide(pairing, "decline")}>{t("Decline")}</button>
               </div>
             )}
           </div>

@@ -351,6 +351,7 @@ export class AccountMailbox {
   /** The account the last snapshot read was told no longer exists (`account_gone`), until a read of it commits. */
   private goneAccount: string | null = null;
   private approvalDetails = new Map<string, AccountAsker & { at: string }>();
+  private approvalDetailsUnsupported = false;
 
   /** Display only: this map has no say in whether a request is waiting or can be answered. */
   listedApprovals() {
@@ -1207,10 +1208,11 @@ export class AccountMailbox {
   }
 
   private async page(identity: RelayIdentity, account: string, ack: number | null): Promise<{ entries: { seq: number; record: unknown }[]; waiting: { key: string; at: string }[]; listing: string | null | undefined; admitted: boolean | undefined }> {
-    const details = this.options.devices.requiresListedApproval();
+    const details = !this.approvalDetailsUnsupported && (this.options.devices.requiresListedApproval() || this.options.devices.listedApprovals().length > 0);
     const path = "/v1/pc/mailbox", body = { account, ack, with_listing_id: true };
     const mailbox = (await this.proved(identity, path, details ? { ...body, with_approval_requests: true } : body).catch(error => {
       if (!details || !(error instanceof AccountServiceRefusal) || error.path !== path || error.status !== 400) throw error;
+      this.approvalDetailsUnsupported = true;
       return this.proved(identity, path, body);
     }))!;
     if (details && Array.isArray(mailbox.approval_requests)) {

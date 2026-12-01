@@ -46,7 +46,9 @@ Messages say only what the person needs now, not everything the app knows:
 - One situation, one message, one place.
 - A PC's optional new-device approval belongs in **PCs & devices** as one switch.
   The approval card names the waiting device and the target PC; the older device shows
-  the system, location and time beside its single Allow action. Use the existing Ovis
+  the system, location and time beside its single Allow action. The PC's own card
+  also offers Decline to revoke the key here. Turning the switch off does not decide
+  cards already waiting. Use the existing Ovis
   pairing card rather than a terminal permission dialog: this decision is about a PC
   connection, not an agent tool call.
 - The resting screen is calm: a destructive control looks neutral until it asks to confirm;

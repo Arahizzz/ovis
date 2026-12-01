@@ -1809,7 +1809,7 @@ export class DeviceStore {
     const holds: { readonly held: string; readonly until: string | null }[] = [];
     if (this.joinedRows?.account?.() === from) for (const row of this.joinedRows.rows()) {
       // A pending approval is for the old account's admission, not a pairing to carry.
-      if (row.approval && this.approvalRequired) { ids.push(row.id); continue; }
+      if (row.approval) { ids.push(row.id); continue; }
       const held = next.find(device => device.id === row.id || device.relay_public_key === row.key);
       if (held) {
         if (held.relay_public_key === row.key) ids.push(row.id);
@@ -2477,7 +2477,7 @@ export class DeviceStore {
   }
 
   listedApprovals() {
-    return (this.joinedRows?.rows() ?? []).flatMap(row => row.approval && this.approvalRequired &&
+    return (this.joinedRows?.rows() ?? []).flatMap(row => row.approval &&
       !this.accountRowStale(row) && row.hold_until !== null
       ? [{ request: row.approval, key: row.key, label: row.label, at: row.origin.at }] : []);
   }
@@ -2486,6 +2486,12 @@ export class DeviceStore {
     const row = this.joinedRows?.rowsByKey(key)[0];
     return this.accountPolicyActive() && !this.accountRowsMoving() && !!row && !this.accountRowStale(row) &&
       this.joinedRows?.allowListed?.(key, request, by) === true;
+  }
+
+  declineListed(key: string, request: string): boolean {
+    const row = this.joinedRows?.rowsByKey(key)[0];
+    return this.accountPolicyActive() && !this.accountRowsMoving() && !!row && row.state === "hold" &&
+      row.hold_until !== null && row.approval === request && this.revoke(row.id);
   }
 
   private mayApproveListedKey(key: string): boolean {
@@ -2502,10 +2508,10 @@ export class DeviceStore {
     if (!row || row.approval !== record.request) return "refused";
     const signer = snapshot.devices.find(row => row.key === record.signer && row.eligible);
     const target = snapshot.devices.find(row => row.key === record.key && row.eligible);
-    if (this.accountRowStale(row) || !allowIsFresh(record, Date.now()) || snapshot.removed.some(r => r.key === record.signer || r.key === record.key) ||
-      !signer || !target || signer.no >= target.no || this.accountOrder?.late(signer.key) !== false ||
-      !this.admitsFromList(signer.key, record.account) || !this.admitsFromList(target.key, record.account) ||
-      !this.mayApproveListedKey(signer.key)) {
+    if (!allowIsFresh(record, Date.now()) || snapshot.removed.some(r => r.key === record.signer || r.key === record.key) ||
+      !signer || !target || signer.no >= target.no) return "refused";
+    if (this.accountRowStale(row) || this.accountOrder?.late(signer.key) !== false ||
+      !this.admitsFromList(signer.key, record.account) || !this.admitsFromList(target.key, record.account) || !this.mayApproveListedKey(signer.key)) {
       this.joinedRows?.renewListedApproval?.(record.key, record.request);
       return "refused";
     }
@@ -2873,7 +2879,7 @@ export class DeviceStore {
     const rows = initial.relay_public_key ? this.joinedRows?.rowsByKey(initial.relay_public_key) ?? [] : [];
     // The list ID is derived from the key and unique on this PC; a pairing may choose a different member ID.
     const joined = rows[0];
-    if (joined?.approval && this.approvalRequired && !path.confirm && initial.origin?.from !== "pc") throw new AdmissionRefusedError();
+    if (joined?.approval && !path.confirm && initial.origin?.from !== "pc") throw new AdmissionRefusedError();
     const at = this.evidence === null ? initial.created_at : this.nextStamp(Date.parse(initial.created_at));
     const admitted = { ...initial, created_at: at, ...(joined && initial.origin ? { origin: { ...initial.origin, at } } : {}) };
     const notice = joined && this.listNotice(joined);
@@ -3290,7 +3296,7 @@ export class DeviceStore {
   }
 
   private noticeApproval(notice: DeviceNotice): DeviceNotice {
-    const row = this.approvalRequired && notice.kind === "admit" && notice.open && notice.row ? this.joinedRows?.row(notice.row) : null;
+    const row = notice.kind === "admit" && notice.open && notice.row ? this.joinedRows?.row(notice.row) : null;
     return row?.approval && row.key === notice.key && row.origin.admit_no === notice.no ? { ...notice, approval_required: true } : notice;
   }
 

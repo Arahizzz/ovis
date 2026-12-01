@@ -88,7 +88,9 @@ export async function handleAccountRequest(request: Request, pathname: string, c
     case "/api/account/approval": {
       if (peer.kind === "relay" || devices.accountLocked() || !devices.accountPolicyActive()) return fail("owner_only", "Use this PC's own window.", 403);
       if (Object.keys(body).length === 1 && typeof body.required === "boolean") devices.setListedApproval(body.required);
-      else if (typeof body.request === "string" && isAccountKeyEncoding(body.key)) {
+      else if (Object.keys(body).length === 2 && typeof body.decline === "string" && isAccountKeyEncoding(body.key)) {
+        if (!devices.declineListed(body.key, body.decline)) return fail("request_changed", "This request is no longer waiting.", 409);
+      } else if (Object.keys(body).length === 2 && typeof body.request === "string" && isAccountKeyEncoding(body.key)) {
         if (!devices.allowListed(body.key, body.request, null)) return fail("request_changed", "This request is no longer waiting.", 409);
       } else return fail("invalid_request", "Name the setting or waiting device.", 400);
       return reply({ required: devices.requiresListedApproval(), requests: context.services.accountMailbox.listedApprovals() });

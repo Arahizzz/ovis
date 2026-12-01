@@ -1206,7 +1206,7 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
   if (path === "/api/account/approval") {
     if (!ACCOUNT_MEMBER || demoAuth.role === "watch") return error("not_found", "Unavailable on this PC", 404);
     if (method === "POST") {
-      const body = JSON.parse(String(init?.body ?? "{}"));
+      const body = await bodyOf(init, input);
       if (typeof body?.required !== "boolean") return error("request_changed", "No device is waiting", 409);
       demoApprovalRequired = body.required;
     }

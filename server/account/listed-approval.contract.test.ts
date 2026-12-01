@@ -81,7 +81,7 @@ test("after a refused reply the waiting client gets a fresh request that an admi
   } finally { await p.close(); }
 });
 
-test.each(["older", "older waiting", "paired here", "watch pairing", "newer", "unlisted", "expired", "another PC", "another key", "previous request", "bad signature", "own window"])(
+test.each(["older", "older waiting", "paired here", "watch pairing", "newer", "unlisted", "expired", "another PC", "another key", "previous request", "bad signature", "own window", "decline"])(
   "a listed hold is released only by its own PC or a fresh scoped older-device signature: %s", async source => {
     let mail: unknown = null;
     const p = await pairingPc({ server: { accountOpensAll: true }, accountFetch: async (req, service) => {
@@ -120,7 +120,19 @@ test.each(["older", "older waiting", "paired here", "watch pairing", "newer", "u
       if (!request) throw new Error("missing target approval");
       const id = accountDeviceId(server_id, target.spki);
       expect(p.devices.sessionRow(id)).toBeNull();
-      if (source === "own window") {
+      if (source === "decline") {
+        expect((await admin({ required: false })).body).toMatchObject({ required: false, requests: expect.arrayContaining([expect.objectContaining({ request })]) });
+        expect((await admin({ decline: "stale", key: target.spki })).status).toBe(409);
+        expect((await admin({ decline: request, key: target.spki }, { "x-forwarded-for": "10.0.0.9" })).status).toBe(401);
+        expect(p.devices.isTombstoned(target.spki)).toBe(false);
+        expect((await admin({ decline: request, key: target.spki })).status).toBe(200);
+        expect(p.devices.isTombstoned(target.spki)).toBe(true);
+        expect((await admin({ request, key: target.spki })).status).toBe(409);
+        expect(await services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
+        expect(p.devices.listedApprovals().map(r => r.key)).not.toContain(target.spki);
+        expect(p.devices.isTombstoned(newer.spki)).toBe(false);
+      } else if (source === "own window") {
+        await admin({ required: false });
         expect((await admin({ request, key: target.spki }, { "x-forwarded-for": "10.0.0.9" })).status).toBe(401);
         expect(p.devices.sessionRow(id)).toBeNull();
         expect((await admin({ request, key: target.spki })).status).toBe(200);
@@ -146,7 +158,12 @@ test.each(["older", "older waiting", "paired here", "watch pairing", "newer", "u
             expect(await retry.auth(credentials, features)).toMatchObject({ device_id: id });
             retry.stop();
           } finally { clock.mockRestore(); }
-        } else await services.accountMailbox.pullForRefusedSignIn();
+        } else {
+          await services.accountMailbox.pullForRefusedSignIn();
+          if (["newer", "unlisted", "expired", "bad signature", "another PC", "another key", "previous request"].includes(source)) {
+            expect(p.devices.listedApprovals().find(r => r.key === target.spki)?.request).toBe(request);
+          }
+        }
       }
       if (source === "older" || source === "paired here" || source === "own window") expect(p.devices.sessionRow(id)).toMatchObject({ key: target.spki, role: "drive" });
       else expect(p.devices.sessionRow(id)).toBeNull();

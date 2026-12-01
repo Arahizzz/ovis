@@ -138,7 +138,7 @@ export class AccountDeviceStore implements AccountRowSource {
     if (row.state === "expired") return { refused: "expired" };
     if (this.ports.serviceStep2Off?.() || (this.waiting.has(id) && this.release(row) === null)) return { refused: "catching_up" };
     if (row.state === "live") return { ok: true };
-    if (row.approval && this.ports.requiresApproval?.() && row.hold_until !== null) return { refused: "approval", request: row.approval };
+    if (row.approval && row.hold_until !== null) return { refused: "approval", request: row.approval };
     const seconds = holdSecondsLeft(row.hold_until === null ? null : Date.parse(row.hold_until), this.ports.now());
     if (seconds === null || seconds > 0) return { refused: "join_hold", seconds };
     if (!this.admits(row.key)) {
@@ -153,7 +153,7 @@ export class AccountDeviceStore implements AccountRowSource {
   /** T53/T57: the timer can make the row live, but cannot decide its notice. */
   itsMe(id: string, sayer: Sayer): boolean {
     const row = this.row(id);
-    if (row?.approval && this.ports.requiresApproval?.()) return false;
+    if (row?.approval) return false;
     if (!row || (row.state === "hold" && row.hold_until === null) || !mayEndHold(sayer, { key: row.key, no: row.no, admitNo: row.origin.admit_no }, this.ports.now())) return false;
     if (!this.admits(row.key)) return false;
     this.ports.journal({ kind: "its_me", key: row.key, row: row.id, account: this.file.account, no: row.origin.admit_no, by: sayer.key });
@@ -164,7 +164,7 @@ export class AccountDeviceStore implements AccountRowSource {
   /** The service has closed this request. A retrying phone learns its replacement from access(). */
   renewListedApproval(key: string, request: string): void {
     const row = this.rowsByKey(key)[0];
-    if (row?.state !== "hold" || row.approval !== request || !this.ports.requiresApproval?.()) return;
+    if (row?.state !== "hold" || row.approval !== request) return;
     this.write({ ...this.file, devices: this.file.devices.map(r => r === row ? { ...r, approval: newRecordId() } : r) });
   }
 

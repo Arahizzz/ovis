@@ -19,8 +19,9 @@ test("the local card replaces only the account card for the same PC and request"
     page.render(<SettingsProvider><AccountDeviceApproval own={{ serverId, request }} /></SettingsProvider>);
   try {
     await render("another-pc", card.request);
+    expect(listed).toHaveBeenCalledTimes(1);
     await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
-    expect(listed).not.toHaveBeenCalled();
+    expect(listed).toHaveBeenCalledTimes(1);
     await act(async () => { page.window.dispatchEvent(new page.window.Event("ovis-account-approval-waiting")); });
     expect(page.container.querySelector("button")?.textContent).toBe("Allow");
     await render(card.server_id, card.request);

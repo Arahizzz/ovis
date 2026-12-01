@@ -15,7 +15,7 @@ type LocalRequest = Pick<PcApprovalRequest, "key" | "request" | "label" | "at"> 
 interface LocalState { readonly required: boolean; readonly requests: readonly LocalRequest[] }
 
 /** A PC from before the switch, or one no longer in the account, offers no setting. */
-async function localState(body?: { required: boolean } | { key: string; request: string }): Promise<LocalState | null> {
+async function localState(body?: { required: boolean } | { key: string; request: string } | { key: string; decline: string }): Promise<LocalState | null> {
   const response = await apiFetch(LOCAL, { signal: AbortSignal.timeout(5000), ...(body ? { method: "POST", headers: { "x-herdr-machine": "1", "content-type": "application/json" }, body: JSON.stringify(body) } : {}) });
   if (!body && [403, 404, 405].includes(response.status)) return null;
   if (!response.ok) throw new Error(`Approval request answered ${response.status}`);
@@ -25,20 +25,23 @@ async function localState(body?: { required: boolean } | { key: string; request:
 
 function useLocalApproval(enabled: boolean, poll: boolean) {
   const [state, setState] = useState<LocalState | null>(null);
+  const polling = poll && !!(state?.required || state?.requests.length);
   useEffect(() => {
     if (!enabled) { setState(null); return; }
     let seq = 0;
     const read = () => {
       if (document.hidden) return;
       const mine = ++seq;
-      void localState().then(next => { if (mine === seq) setState(next); }, () => { if (mine === seq) setState(null); });
+      void localState().then(next => { if (mine === seq) setState(next); }, () => {
+        // Keep the last successful read and its polling timer through a temporary outage.
+      });
     };
     read();
-    const timer = poll && state?.required ? setInterval(read, 5000) : undefined;
+    const timer = polling ? setInterval(read, 5000) : undefined;
     window.addEventListener(CHANGED, read);
     document.addEventListener("visibilitychange", read);
     return () => { seq++; clearInterval(timer); window.removeEventListener(CHANGED, read); document.removeEventListener("visibilitychange", read); };
-  }, [enabled, poll, state?.required]);
+  }, [enabled, polling]);
   const save = async (body: Parameters<typeof localState>[0]) => {
     setState(await localState(body)); window.dispatchEvent(new Event(CHANGED));
   };
@@ -69,7 +72,8 @@ export function useListedApprovalPrompt(enabled: boolean): readonly ListedPrompt
   if (!r) return [];
   const detail = [r.os && ACCOUNT_OS_NAMES[r.os], placeName(currentLocale(), { country: r.country ?? null, city: r.city ?? null }) ?? t("Network location unknown"), new Date(r.at).toLocaleString(currentLocale())].filter(Boolean).join(" · ");
   return [{ id: r.request, own_window: "listed", digits: "", expires_at: "", label: r.label,
-    title: t("Allow {device} on {pc}?", { device: r.label, pc: t("This PC") }), detail, allow: () => save({ request: r.request, key: r.key }) }];
+    title: t("Allow {device} on {pc}?", { device: r.label, pc: t("This PC") }), detail,
+    decide: decision => save(decision === "allow" ? { key: r.key, request: r.request } : { key: r.key, decline: r.request }) }];
 }
 
 export function AccountDeviceApproval({ own }: { own?: { serverId: string; request: string } | undefined }) {
@@ -97,6 +101,7 @@ export function AccountDeviceApproval({ own }: { own?: { serverId: string; reque
     for (const event of events) window.addEventListener(event, read);
     window.addEventListener(ACCOUNT_SESSION_EVENT, reset);
     document.addEventListener("visibilitychange", visible);
+    void read();
     return () => {
       seq++;
       for (const event of events) window.removeEventListener(event, read);

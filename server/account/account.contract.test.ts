@@ -685,7 +685,10 @@ test.each([false, true])("the PC proves and collects its mailbox removals, inclu
     return service.fetch(req);
   } });
   expect(await mailbox.pull()).toBe(1);
-  expect(pages).toEqual(legacy ? [true, false, true, false] : [true, true]);
+  expect(pages).toEqual(legacy ? [true, false, false] : [true, true]);
+  await mailbox.pull();
+  expect(pages.at(-1)).toBe(!legacy);
+  if (legacy) expect(pages.filter(Boolean)).toHaveLength(1);
   expect(mailbox.error).toBeNull();
   expect(f.app.context.services.devices.hasKey(lost.spki)).toBe(false);
   expect(f.app.context.services.devices.hasKey(key.spki)).toBe(true);
