@@ -9,7 +9,7 @@ import { describeProgress } from "../lib/bridgeProgress.ts";
 import { keepDismissed, noticeKey, readDismissed, waitingMachines, writeDismissed } from "../lib/machineNotice.ts";
 import type { AppActions } from "../lib/actions.ts";
 import { Sidebar } from "./Sidebar.tsx";
-import { MachineHeader, useMachineFold } from "./MachineHeader.tsx";
+import { logoutWarningText, MachineHeader, useMachineFold } from "./MachineHeader.tsx";
 import { AgentSidebar } from "./AgentSidebar.tsx";
 import { SidebarSplit } from "./SidebarSplit.tsx";
 import { storedSidebarSplit, storeSidebarSplit, type SplitFold, type SplitOrder } from "../lib/sidebarSplit.ts";
@@ -510,7 +510,7 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
     </p>}
     {menu && <RowMenu anchor={menu.anchor} point={menu.point} restoreFocusTo={titleButton.current} title={machine.name} items={menuItems()} onClose={closeMenu} header={<span className="machine-menu-head">
       <span className="machine-menu-name">{machine.name}</span>
-      <span className="machine-menu-state">{stateLine}</span>
+      <span className="machine-menu-state">{[stateLine, logoutWarningText(machine, t)].filter(Boolean).join(" · ")}</span>
       {machine.runtime && <span className="machine-menu-note">{t("Runtime: {runtime}", { runtime: machine.runtime })}</span>}
       {manageNote !== null && <span className="machine-menu-note">{manageNote}</span>}
     </span>} />}

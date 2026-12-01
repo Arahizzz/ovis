@@ -24,21 +24,22 @@ export class MachineScopedConnection extends HcConnection {
   }
 
   override async call<M extends HcMethod>(method: M, params: HcMethods[M]["params"], timeoutMs?: number, cancel?: AbortSignal): Promise<HcMethods[M]["result"]> {
-    if (method !== "machine.list") await this.stillThis(timeoutMs);
+    const timed = method !== "machine.list" && await this.stillThis(timeoutMs);
     const result = await super.call(method, this.scoped(method, params), timeoutMs, cancel);
-    return this.mine(method, result);
+    return this.mine(method, result, timed);
   }
 
   override async open<M extends HcStreamMethod>(method: M, params: HcMethods[M]["params"], handlers: ChannelHandlers, timeoutMs?: number) {
-    await this.stillThis(timeoutMs);
-    const heard = method === "events.subscribe" ? { ...handlers, onData: this.eventLines(handlers.onData) } : handlers;
+    const timed = await this.stillThis(timeoutMs);
+    const heard = method === "events.subscribe" ? { ...handlers, onData: this.eventLines(handlers.onData, timed) } : handlers;
     const opened = await super.open(method, this.scoped(method, params), heard, timeoutMs);
-    return { ...opened, result: this.mine(method, opened.result) };
+    return { ...opened, result: this.mine(method, opened.result, timed) };
   }
 
-  private async stillThis(timeoutMs?: number): Promise<void> {
+  private async stillThis(timeoutMs?: number): Promise<boolean> {
     const { machines } = await super.call("machine.list", {}, timeoutMs);
-    if (machines.some((machine) => machine.name === this.machine && machine.id === this.id)) return;
+    const machine = machines.find((machine) => machine.name === this.machine && machine.id === this.id);
+    if (machine) return Bun.semver.satisfies(machine.version, ">=0.1.23");
     throw new HcError("closed", `herdr-core no longer calls this machine ${this.machine}: it was renamed or removed`);
   }
 
@@ -60,28 +61,33 @@ export class MachineScopedConnection extends HcConnection {
     return out as P;
   }
 
-  private record(value: unknown): unknown {
-    if (!isRecord(value) || typeof value["address"] !== "string") return value;
+  private record(value: unknown, timed: boolean): unknown {
+    if (!isRecord(value)) return value;
+    if (typeof value["address"] !== "string") {
+      if (timed || !("status_ms" in value)) return value;
+      const { status_ms: _time, ...rest } = value;
+      return rest;
+    }
     const address = this.local(value["address"]);
     if (address === null) return null;
-    const { parent, ...rest } = value;
+    const { parent, status_ms, ...rest } = value;
     const local = typeof parent === "string" ? this.local(parent) : null;
-    return { ...rest, address, ...(local === null ? { parent: null } : { parent: local }) };
+    return { ...rest, address, ...(timed && status_ms !== undefined ? { status_ms } : {}), ...(local === null ? { parent: null } : { parent: local }) };
   }
 
-  private mine<R>(method: string, result: R): R {
+  private mine<R>(method: string, result: R, timed: boolean): R {
     if (!isRecord(result)) return result;
     if (Array.isArray(result["terminals"])) {
       // the core's own machine list is the server's business, not this machine's
       const { machines: _machines, ...rest } = result;
-      return { ...rest, terminals: result["terminals"].map((terminal) => this.record(terminal)).filter((terminal) => terminal !== null) } as R;
+      return { ...rest, terminals: result["terminals"].map((terminal) => this.record(terminal, timed)).filter((terminal) => terminal !== null) } as R;
     }
-    if (method === "terminal.get" || method === "terminal.run") return this.record(result) as R;
+    if (method === "terminal.get" || method === "terminal.run") return this.record(result, timed) as R;
     return result;
   }
 
   /** hc's event stream (one JSON line each) with only this machine's events, as this machine tells them. */
-  private eventLines(onData: (payload: Uint8Array) => void): (payload: Uint8Array) => void {
+  private eventLines(onData: (payload: Uint8Array) => void, timed: boolean): (payload: Uint8Array) => void {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     let pending = "";
@@ -91,14 +97,14 @@ export class MachineScopedConnection extends HcConnection {
       const lines = pending.split("\n");
       pending = lines.pop()!;
       const kept = lines.flatMap((line) => {
-        const event = this.event(line);
+        const event = this.event(line, timed);
         return event === null ? [] : [event];
       });
       if (kept.length > 0) onData(encoder.encode(`${kept.join("\n")}\n`));
     };
   }
 
-  private event(line: string): string | null {
+  private event(line: string, timed: boolean): string | null {
     let message: unknown;
     try { message = JSON.parse(line); } catch { return line; }
     // anything but an event (`missed`) is about the stream itself
@@ -117,7 +123,7 @@ export class MachineScopedConnection extends HcConnection {
       return null;
     }
     if (data !== undefined) {
-      const record = this.record(data);
+      const record = this.record(data, timed);
       // a record of another machine's terminal under this one's event is none of this machine's
       if (record === null) return null;
       own["data"] = record;

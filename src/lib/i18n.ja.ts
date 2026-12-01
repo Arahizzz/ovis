@@ -330,6 +330,7 @@ const BASE: Record<string, string> = {
   "Direct connection": "直接接続",
   "Same Wi-Fi": "同じ Wi-Fi",
   "Right-click or press and hold for its menu": "右クリックまたは長押しでメニューを開きます",
+  "Programs stop at logout. On this PC, run {command}": "ログアウトするとプログラムが終了します。この PC で実行: {command}",
   "Off|pc state": "オフ",
   "Checking…": "確認しています…",
   "{count} waiting for you": "応答待ち {count} 件",

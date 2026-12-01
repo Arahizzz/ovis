@@ -1,8 +1,8 @@
 import { useState, type HTMLAttributes, type ReactNode, type Ref } from "react";
-import { Monitor } from "lucide-react";
+import { Monitor, TriangleAlert } from "lucide-react";
 
 import type { Machine } from "../../shared/machines.ts";
-import { useT } from "../lib/i18n.ts";
+import { useT, type Translate } from "../lib/i18n.ts";
 import { pcWay, usePcWayWord } from "../lib/pcWay.ts";
 import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
 
@@ -45,24 +45,35 @@ export interface MachineHeaderProps {
   menu?: { handlers: HTMLAttributes<HTMLElement>; open: boolean; sheet: boolean; onOpen: (anchor: HTMLElement) => void };
 }
 
+export function logoutWarningText(machine: Machine, t: Translate): string | null {
+  const warning = machine.kind === "hc" ? machine.logout_warning : machine.snapshot?.logout_warning;
+  if (!warning) return null;
+  const user = warning.linger_user;
+  const account = user === null ? "<user>" : /^[\w.-]+$/.test(user) ? user : `'${user.replaceAll("'", "'\\''")}'`;
+  return t("Programs stop at logout. On this PC, run {command}", { command: `sudo loginctl enable-linger -- ${account}` });
+}
+
 export function MachineHeader({ machine, folded, onToggle, compact, agents, dot, current = false, name, titleRef, actions, menu }: MachineHeaderProps) {
   const t = useT();
   const wayWord = usePcWayWord();
   const way = pcWay(machine);
   const foldLabel = folded ? t("Expand {name}", { name: machine.name }) : t("Collapse {name}", { name: machine.name });
+  const warning = logoutWarningText(machine, t);
   const body = <>
     <span className="sidebar-mark" aria-hidden="true"><Monitor /></span>
     {name ?? <span className="machine-name" title={machine.name}>{machine.name}</span>}
+    {name === undefined && warning !== null && <span className="machine-logout-warning" title={warning} aria-hidden="true"><TriangleAlert /></span>}
     {machine.kind === "local" && <span className="machine-kind" title={t("The computer this app runs on")}>{t("Host")}</span>}
     {way !== null && <span className="machine-kind" data-way={way}>{wayWord(way)}</span>}
     {machine.view_only === true && <span className="machine-kind">{t("View only")}</span>}
     {dot !== null && <span className={`machine-dot is-${dot.state}`} title={dot.title} aria-hidden="true" />}
   </>;
   const menuWords = menu ? t("Right-click or press and hold for its menu") : null;
+  const description = [warning, menuWords].filter(Boolean).join(" · ");
   return <header className={`machine-header${compact ? " is-compact" : ""}${menu?.open ? " is-menu-open" : ""}`} {...menu?.handlers}>
     {name !== undefined
       ? <div className="machine-title">{body}</div>
-      : <button ref={titleRef} type="button" className={`machine-title${current ? " is-current" : ""}`} aria-expanded={!folded} aria-label={foldLabel} aria-description={menuWords ?? undefined}
+      : <button ref={titleRef} type="button" className={`machine-title${current ? " is-current" : ""}`} aria-expanded={!folded} aria-label={foldLabel} aria-description={description || undefined}
         aria-keyshortcuts={menu ? "Shift+F10" : undefined}
         title={menuWords === null ? machine.name : `${machine.name} \u2014 ${menuWords}`} aria-current={current ? "true" : undefined} onClick={onToggle}>{body}</button>}
     {menu && <button type="button" className="visually-hidden machine-menu-reader" tabIndex={-1} aria-haspopup={menu.sheet ? "dialog" : "menu"} aria-expanded={menu.open}
