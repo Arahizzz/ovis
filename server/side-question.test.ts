@@ -6,7 +6,7 @@ import { join, relative } from "node:path";
 import type { HerdrPane } from "../shared/protocol.ts";
 import { captureAgentCommand } from "./agent-catalog-detect.ts";
 import type { NativeTranscript } from "./conversation.ts";
-import { handleSideQuestionRequest, startSideQuestions, type CommandRunner, type SideQuestionSources } from "./side-question.ts";
+import { handleSideQuestionRequest, omoAnswer, startSideQuestions, type CommandRunner, type SideQuestionSources } from "./side-question.ts";
 
 // the CLIs' real output for a forked side question (claude 2.1.330, codex 0.171.0, omo 5.1.90; home paths replaced)
 const FIXTURES = join(import.meta.dir, "fixtures", "side-question");
@@ -42,15 +42,17 @@ function snapshot(dir: string): Record<string, string> {
  * does (Claude's next to the session under the id it was given, Codex's as a rollout of the thread it names, OmO's in
  * the folder it was given), adds a follow-up to the copy, and prints the real CLI's recorded answer.
  */
-function standIns(): { runner: CommandRunner; calls: () => { binary: string; args: string[]; cwd: string }[] } {
+type Call = { binary: string; args: string[]; cwd: string; stdin: string };
+function standIns(): { runner: CommandRunner; calls: () => Call[] } {
   const bin = join(root, "bin");
   mkdirSync(bin);
   const log = join(root, "calls.jsonl");
   const head = `const fs = require("node:fs"), path = require("node:path"); const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ binary: path.basename(__filename, ".js"), args, cwd: process.cwd() }) + "\\n");
+const stdin = (() => { try { return fs.readFileSync(0, "utf8"); } catch { return ""; } })();
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ binary: path.basename(__filename, ".js"), args, cwd: process.cwd(), stdin }) + "\\n");
 const has = (...want) => want.every((word) => args.includes(word)); const after = (flag) => args[args.indexOf(flag) + 1];`;
   writeFileSync(join(bin, "claude.js"), `${head}
-if (!has("-p") || args.at(-2) !== "--") process.exit(2);
+if (!has("-p") || !stdin || process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY !== "1") process.exit(2);
 const projects = path.join(process.env.CLAUDE_CONFIG_DIR, "projects");
 const found = fs.readdirSync(projects).map((slug) => path.join(projects, slug, after("--resume") + ".jsonl")).find((file) => fs.existsSync(file));
 if (!found) process.exit(3);
@@ -74,7 +76,7 @@ else process.exit(2);
 process.stdout.write(fs.readFileSync(${JSON.stringify(join(FIXTURES, "omo-5.1.90-fork.jsonl"))}));`);
   writeFileSync(join(bin, "silent.js"), `${head}`);
   const runner: CommandRunner = (executable, args, options) => captureAgentCommand(process.execPath, [join(bin, `${executable}.js`), ...args], options);
-  const calls = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { binary: string; args: string[]; cwd: string }) : [];
+  const calls = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Call) : [];
   return { runner, calls };
 }
 
@@ -85,7 +87,7 @@ function sources(transcript: NativeTranscript | null, runner: CommandRunner, ove
     pane: async () => ({ pane: PANE, cwd: join(root, "project") }),
     transcript: async () => transcript,
     terminal: { prompt: async () => { throw new Error("a fork types nothing into the terminal"); } },
-    which: (binary) => binary,
+    locate: async (binary) => ({ executable: binary }),
     runner,
     scratchRoot: join(root, "scratch"),
     ...over,
@@ -125,7 +127,9 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
     expect(first).toMatchObject({ status: 200, body: { answer: CLAUDE_ANSWER, via: "fork" } });
     const [asked] = calls();
     expect(asked?.args.slice(0, 5)).toEqual(["-p", "--resume", CLAUDE_SESSION, "--fork-session", "--session-id"]);
-    expect(asked?.args.at(-1)).toContain("Side question: is the retry test flaky?");
+    expect(asked?.stdin).toContain("Side question: is the retry test flaky?");
+    // the prompt goes on standard input: a Windows .cmd shim takes no line break in its arguments
+    expect(asked?.args.some((arg) => arg.includes("\n") || arg.includes("retry test"))).toBe(false);
     expect(asked?.cwd).toBe(project);
     const copy = asked!.args[5]!;
     expect(existsSync(join(config, "projects", "-work", `${copy}.jsonl`))).toBe(true);
@@ -134,7 +138,7 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
     expect(await follow(from, first.body["thread"])).toEqual({ status: 200, body: { answer: CLAUDE_ANSWER, via: "fork", thread: first.body["thread"] } });
     expect(calls()[1]?.args.slice(0, 3)).toEqual(["-p", "--resume", copy]);
     expect(calls()[1]?.args).not.toContain("--fork-session");
-    expect(calls()[1]?.args.at(-1)).toContain("and which line?");
+    expect(calls()[1]?.stdin).toContain("and which line?");
     expect(readFileSync(path)).toEqual(original);
 
     expect(await close(from, first.body["thread"])).toEqual({ status: 200, body: { ok: true } });
@@ -155,6 +159,8 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
     const first = await ask(from);
     expect(first).toMatchObject({ status: 200, body: { answer: CODEX_ANSWER, via: "fork" } });
     expect(calls()[0]?.args).toContain(CODEX_THREAD);
+    expect(calls()[0]?.args.at(-1)).toBe("-");
+    expect(calls()[0]?.stdin).toContain("Side question: is the retry test flaky?");
     expect(listed()).toEqual([{ kind: "codex", id: CODEX_COPY, home }]);
 
     expect(await follow(from, first.body["thread"])).toMatchObject({ status: 200, body: { answer: CODEX_ANSWER } });
@@ -184,6 +190,13 @@ describe("POST /api/pane/side-question on a copy of the conversation", () => {
 
     await close(from, first.body["thread"]);
     expect(readdirSync(join(root, "scratch"))).toEqual([]);
+  });
+
+  it("takes OmO's last finished message as its answer, never a message that calls a tool", () => {
+    const recorded = readFileSync(join(FIXTURES, "omo-5.1.90-fork.jsonl"), "utf8").trim().split("\n");
+    const toolCall = recorded.findIndex((line) => line.includes("\"toolCall\""));
+    expect(omoAnswer(recorded.join("\n"))).toBe(OMO_ANSWER);
+    expect(omoAnswer(recorded.slice(0, toolCall + 1).join("\n"))).toBeNull();
   });
 
   it("says the agent gave no answer when its CLI prints none, and keeps nothing", async () => {
@@ -225,7 +238,7 @@ describe("POST /api/pane/side-question refusals", () => {
 
   it("answers unsupported when the agent's CLI is not installed", async () => {
     const path = join(root, "codex", `rollout-2026-12-01T00-38-30-${CODEX_THREAD}.jsonl`);
-    expect(await ask(sources({ source: "codex-transcript", path }, never, { which: () => null }))).toMatchObject({ status: 422, body: { error: { code: "side_question_unsupported" } } });
+    expect(await ask(sources({ source: "codex-transcript", path }, never, { locate: async () => null }))).toMatchObject({ status: 422, body: { error: { code: "side_question_unsupported" } } });
   });
 
   it("answers gone for a side conversation this server does not keep", async () => {
@@ -307,6 +320,38 @@ describe("POST /api/pane/side-question on agy", () => {
     await close(from, first.body["thread"]);
     expect(calls).toHaveLength(1);
     expect(existsSync(transcriptOf(agy, SIDE))).toBe(true);
+  });
+
+  it("types a second /btw on the same pane only after agy named the first one's card, so each question gets its own answer", async () => {
+    const { agy, transcript } = agyStore();
+    const SECOND = "d2e3f4a5-b6c7-4d8e-9f01-a2b3c4d5e6f7";
+    const typed: string[] = [];
+    let firstTyped!: () => void;
+    const typedOnce = new Promise<void>((resolve) => { firstTyped = resolve; });
+    const card = (id: string, answer: string): void => {
+      mkdirSync(join(transcriptOf(agy, id), ".."), { recursive: true });
+      writeFileSync(transcriptOf(agy, id), fixture("agy-1.5.21-side-transcript_full.jsonl").replace("The codeword was `ZEBRA-42`.", answer));
+      mkdirSync(join(agy, "annotations"), { recursive: true });
+      const ids = [SIDE, SECOND].filter((side) => existsSync(transcriptOf(agy, side)));
+      writeFileSync(join(agy, "annotations", `${PARENT}.pbtxt`), ids.map((side) => `side_question_cascade_ids:"${side}"`).join("\n"));
+    };
+    const prompt = async (_pane: string, text: string): Promise<void> => {
+      typed.push(text);
+      if (typed.length === 1) firstTyped();
+      else card(SECOND, "Second answer.");
+    };
+    const { runner } = agyCli(agy);
+    const from = sources(transcript, runner, { terminal: { prompt }, agyPollMs: 5 });
+
+    const first = ask(from, { pane_id: "w1:p1", question: "first?" });
+    const second = ask(from, { pane_id: "w1:p1", question: "second?" });
+    await typedOnce;
+    expect(typed).toEqual(["/btw first?"]);
+    card(SIDE, "First answer.");
+
+    expect((await first).body["answer"]).toBe("First answer.");
+    expect((await second).body["answer"]).toBe("Second answer.");
+    expect(typed).toEqual(["/btw first?", "/btw second?"]);
   });
 
   it("asks a follow-up with a summary once agy's side card has closed, keeps that conversation, and removes it on close", async () => {

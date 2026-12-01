@@ -27,6 +27,7 @@ import { handlePlanRequest } from "./plan-routes.ts";
 import { handleArtifactsRequest } from "./claude-artifacts.ts";
 import { handleBtwRequest } from "./omp-btw.ts";
 import { handleSideQuestionRequest } from "./side-question.ts";
+import { delimiter, isAbsolute } from "node:path";
 import { personTypedInto } from "./agent-tools/launch.ts";
 import { AGENT_MODELS_PATH } from "../shared/agent-models.ts";
 import { AGENT_MODEL_PROBE_MS } from "./agent-model-probe.ts";
@@ -1116,6 +1117,13 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     // agy's own /btw, typed on the person's send as a chat message is: their FAP child in this pane is theirs from now on
     terminal: { prompt: (paneId, text) => { personTypedInto(paneId); return agentPrompt(paneId, text); } },
     holdOpen: (seconds) => ctx.timeout(request, seconds),
+    // as the agents list finds a CLI: this server's PATH, the login shell's, then the installer's folder
+    locate: async (binary) => {
+      const platform = catalogPlatform(process.platform);
+      const dirs = platform === null ? [] : AGENT_CATALOG.find((entry) => entry.detect.binaries.includes(binary))?.detect.install_dirs?.[platform] ?? [];
+      const executable = await agentDetector.executable(binary, dirs, platform);
+      return executable === null ? null : { executable, path: agentDetector.commandPath(executable).split(delimiter).filter(isAbsolute).join(delimiter) };
+    },
   });
   if (sideQuestionResponse) return sideQuestionResponse;
 

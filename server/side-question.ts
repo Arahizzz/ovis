@@ -6,7 +6,8 @@
  *   (`claude -p --resume <session> --fork-session --session-id <new>`, `codex exec fork`, `omo -p --fork` into a
  *   folder of its own). The session file itself is only read. A follow-up goes to that copy (`claude --resume <new>`,
  *   `codex exec resume`, `omo --session`). Tools are narrowed to reading where the CLI can (Claude's `--tools`,
- *   Codex's read-only sandbox, OmO's `--tools`), and the model is told it is a side question.
+ *   Codex's read-only sandbox, OmO's `--tools`), Claude's copy saves nothing to the project's auto memory, and the
+ *   model is told it is a side question. The prompt goes on standard input.
  * - agy has no copy it can make from outside. Its own `/btw` is typed into its terminal, on the person's send,
  *   through herdr's agent.prompt, as a chat message to agy is; its answer is read from agy's files
  *   (`annotations/<conversation>.pbtxt` names the side conversation, whose transcript holds the answer), never
@@ -88,14 +89,22 @@ export type Leftover =
  * A copy of the conversation the agent's CLI asks headless: its first run, how the answer and the copy it kept are
  * read from what it prints, and the run that asks the copy a follow-up.
  */
-export interface Copy {
+export interface Copy extends Ask {
   binary: string;
-  args: string[];
   cwd: string;
   env?: Record<string, string>;
   answer: (stdout: string) => string | null;
   kept: (stdout: string) => Leftover | null;
-  next: (left: Leftover, question: string) => string[] | null;
+  next: (left: Leftover, question: string) => Ask | null;
+}
+
+/**
+ * One run's arguments, and the prompt it reads on its standard input: a prompt in the arguments would not reach an
+ * agent that a Windows `.cmd` shim starts (cmd.exe takes no line break, `"` or `%` there).
+ */
+export interface Ask {
+  args: string[];
+  stdin?: string;
 }
 
 const lines = (stdout: string): Record<string, unknown>[] => stdout.split("\n").flatMap((line) => {
@@ -127,6 +136,8 @@ export function omoAnswer(stdout: string): string | null {
   for (const event of lines(stdout)) {
     const message = row(event["message"]);
     if (event["type"] !== "message_end" || message["role"] !== "assistant" || !Array.isArray(message["content"])) continue;
+    // a message that calls a tool, or that stopped on an error, is not the answer
+    if (message["content"].some((part) => row(part)["type"] === "toolCall") || ["toolUse", "error", "aborted"].includes(String(message["stopReason"]))) continue;
     const text = message["content"].map(row).filter((part) => part["type"] === "text" && typeof part["text"] === "string").map((part) => part["text"] as string).join("").trim();
     if (text) answer = text;
   }
@@ -171,12 +182,13 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
     const config = dirname(projects);
     // the copy's id is chosen here, so a run stopped before it says it still names what to throw away
     const id = newId();
-    const read = (to: string, ask: string): string[] => ["-p", "--resume", to, ...(to === session ? ["--fork-session", "--session-id", id] : []), "--output-format", "json", "--tools", READ_TOOLS.claude, "--", ask];
+    const read = (to: string, ask: string): Ask => ({ args: ["-p", "--resume", to, ...(to === session ? ["--fork-session", "--session-id", id] : []), "--output-format", "json", "--tools", READ_TOOLS.claude], stdin: ask });
     return {
       binary: "claude",
-      args: read(session, prompt),
+      ...read(session, prompt),
       cwd: claudeSessionCwd(transcript.path) ?? cwd,
-      ...(config === join(home, ".claude") ? {} : { env: { CLAUDE_CONFIG_DIR: config } }),
+      // the copy saves nothing to the project's auto memory, which the next real session would read
+      env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", ...(config === join(home, ".claude") ? {} : { CLAUDE_CONFIG_DIR: config }) },
       answer: claudeAnswer,
       kept: () => ({ kind: "claude", config, id }),
       next: (left, ask) => left.kind === "claude" ? read(left.id, followPrompt(ask)) : null,
@@ -190,7 +202,8 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
     const exec = ["exec", "--json", "--skip-git-repo-check", "-s", "read-only"];
     return {
       binary: "codex",
-      args: [...exec, "fork", thread, prompt],
+      args: [...exec, "fork", thread, "-"],
+      stdin: prompt,
       cwd,
       ...(store ? { env: { CODEX_HOME: store } } : {}),
       answer: codexAnswer,
@@ -198,7 +211,7 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
         const id = lines(stdout).find((event) => event["type"] === "thread.started")?.["thread_id"];
         return typeof id === "string" && UUID.test(id) ? { kind: "codex", id, ...(store ? { home: store } : {}) } : null;
       },
-      next: (left, ask) => left.kind === "codex" ? [...exec, "resume", left.id, followPrompt(ask)] : null,
+      next: (left, ask) => left.kind === "codex" ? { args: [...exec, "resume", left.id, "-"], stdin: followPrompt(ask) } : null,
     };
   }
   if (transcript.source === "omo-transcript") {
@@ -210,32 +223,41 @@ export function forkCopy(transcript: NativeTranscript, question: string, { cwd, 
     const tail = ["--mode", "json", "--tools", READ_TOOLS.omo];
     return {
       binary: "omo",
-      args: ["-p", "--fork", transcript.path, "--session-dir", folder, ...tail, prompt],
+      args: ["-p", "--fork", transcript.path, "--session-dir", folder, ...tail, "-"],
+      stdin: prompt,
       cwd,
       ...(own ? { env: { OMO_CODING_AGENT_DIR: agentDir } } : {}),
       answer: omoAnswer,
       kept: () => ({ kind: "omo", dir: folder }),
       next: (left, ask) => {
         const file = left.kind === "omo" ? omoCopyFile(left.dir) : null;
-        return file && left.kind === "omo" ? ["-p", "--session", file, "--session-dir", left.dir, ...tail, followPrompt(ask)] : null;
+        return file && left.kind === "omo" ? { args: ["-p", "--session", file, "--session-dir", left.dir, ...tail, "-"], stdin: followPrompt(ask) } : null;
       },
     };
   }
   return null;
 }
 
-export type CommandRunner = (executable: string, args: readonly string[], options: { timeoutMs: number; signal?: AbortSignal; stdoutBytes: number; env?: Record<string, string>; cwd?: string }) => Promise<VersionRun>;
+export type CommandRunner = (executable: string, args: readonly string[], options: { timeoutMs: number; signal?: AbortSignal; stdoutBytes: number; env?: Record<string, string>; cwd?: string; path?: string; stdin?: string }) => Promise<VersionRun>;
+
+/** Where an agent's CLI is, and the PATH it runs with (its own folder first), as the agents list finds it; null where it is not installed. */
+export type Locate = (binary: string) => Promise<{ executable: string; path?: string } | null>;
 
 const finished = (answer: string): string => answer.length > MAX_ANSWER_CHARS ? `${answer.slice(0, MAX_ANSWER_CHARS)}\n…` : answer;
 
-const defaultWhich = (binary: string): string | null => Bun.which(binary, { PATH: process.env["PATH"] ?? "" });
+const defaultLocate: Locate = async (binary) => {
+  const executable = Bun.which(binary, { PATH: process.env["PATH"] ?? "" });
+  return executable === null ? null : { executable };
+};
 
 /** One run of `binary`; null when it could not start (a pane whose folder was removed since). */
-async function run(binary: string, args: readonly string[], options: { cwd: string; env?: Record<string, string> | undefined; signal?: AbortSignal; timeoutMs?: number }, which: (binary: string) => string | null, runner: CommandRunner): Promise<VersionRun | null> {
-  const executable = which(binary);
-  if (!executable) throw unsupported();
-  return await runner(executable, args, { timeoutMs: options.timeoutMs ?? ANSWER_MS, stdoutBytes: OUTPUT_BYTES, cwd: options.cwd, ...(options.signal ? { signal: options.signal } : {}), ...(options.env ? { env: options.env } : {}) })
-    .catch((error: unknown) => { console.error(`side question: ${binary} did not start`, error); return null; });
+async function run(binary: string, ask: Ask, options: { cwd: string; env?: Record<string, string> | undefined; signal?: AbortSignal; timeoutMs?: number }, locate: Locate, runner: CommandRunner): Promise<VersionRun | null> {
+  const found = await locate(binary);
+  if (found === null) throw unsupported();
+  return await runner(found.executable, ask.args, {
+    timeoutMs: options.timeoutMs ?? ANSWER_MS, stdoutBytes: OUTPUT_BYTES, cwd: options.cwd,
+    ...(options.signal ? { signal: options.signal } : {}), ...(options.env ? { env: options.env } : {}), ...(found.path ? { path: found.path } : {}), ...(ask.stdin === undefined ? {} : { stdin: ask.stdin }),
+  }).catch((error: unknown) => { console.error(`side question: ${binary} did not start`, error); return null; });
 }
 
 /** The answer `out` holds, or the error that says why there is none. */
@@ -243,7 +265,7 @@ function answered(binary: string, out: VersionRun | null, signal: AbortSignal, a
   if (signal.aborted) throw cancelled();
   if (out === null) throw noAnswer();
   if (out.timedOut) throw tooLate();
-  const text = answer(out.stdout)?.trim();
+  const text = out.exitCode === 0 ? answer(out.stdout)?.trim() : null;
   if (!text) {
     console.error(`side question: ${binary} answered nothing (exit ${out.exitCode})`);
     throw noAnswer();
@@ -254,7 +276,7 @@ function answered(binary: string, out: VersionRun | null, signal: AbortSignal, a
 const agyEnv = (root: string): Record<string, string> | undefined => root === join(homedir(), ".gemini", "antigravity-cli") ? undefined : { ANTIGRAVITY_APP_DATA_DIR: root };
 
 /** Throws a kept copy away, as the agent's own CLI does where it can. */
-export async function discard(left: Leftover, which: (binary: string) => string | null = defaultWhich, runner: CommandRunner = captureAgentCommand): Promise<void> {
+export async function discard(left: Leftover, locate: Locate = defaultLocate, runner: CommandRunner = captureAgentCommand): Promise<void> {
   const quiet = { cwd: homedir(), timeoutMs: 30_000 };
   try {
     switch (left.kind) {
@@ -268,7 +290,7 @@ export async function discard(left: Leftover, which: (binary: string) => string 
         return;
       }
       case "codex":
-        if (UUID.test(left.id)) await run("codex", ["delete", "--force", left.id], { ...quiet, env: left.home ? { CODEX_HOME: left.home } : undefined }, which, runner);
+        if (UUID.test(left.id)) await run("codex", { args: ["delete", "--force", left.id] }, { ...quiet, env: left.home ? { CODEX_HOME: left.home } : undefined }, locate, runner);
         return;
       case "omo":
         // only a folder this server made for a copy
@@ -278,7 +300,7 @@ export async function discard(left: Leftover, which: (binary: string) => string 
         return;
       case "agy":
         if (!UUID.test(left.id)) return;
-        await run("agy", ["conversations", "clean", "-y", left.id], { ...quiet, env: agyEnv(left.root) }, which, runner);
+        await run("agy", { args: ["conversations", "clean", "-y", left.id] }, { ...quiet, env: agyEnv(left.root) }, locate, runner);
         rmSync(join(left.root, "brain", left.id), { recursive: true, force: true });
         return;
     }
@@ -295,17 +317,17 @@ interface Kept {
   cwd: string;
   env?: Record<string, string> | undefined;
   answer: (stdout: string) => string | null;
-  next: (question: string) => string[] | null;
+  next: (question: string) => Ask | null;
   via: SideQuestionAnswer["via"];
   /**
    * where a follow-up goes when `next` gives no answer (agy's own side conversation, gone with its card): a new copy,
    * which the next follow-ups continue
    */
-  fallback?: { next: (question: string) => string[]; copy: Pick<Copy, "kept" | "next">; via: SideQuestionAnswer["via"] } | undefined;
+  fallback?: { next: (question: string) => Ask; copy: Pick<Copy, "kept" | "next">; via: SideQuestionAnswer["via"] } | undefined;
   used: number;
   busy: boolean;
   timer: ReturnType<typeof setTimeout>;
-  which: (binary: string) => string | null;
+  locate: Locate;
   runner: CommandRunner;
 }
 
@@ -333,7 +355,7 @@ export async function closeThread(thread: string): Promise<void> {
   kept.delete(thread);
   clearTimeout(entry.timer);
   save();
-  await discard(entry.left, entry.which, entry.runner);
+  await discard(entry.left, entry.locate, entry.runner);
 }
 
 const idle = (thread: string): ReturnType<typeof setTimeout> => {
@@ -358,23 +380,23 @@ function keep(entry: Omit<Kept, "used" | "busy" | "timer">): string {
  * Where this server lists its kept copies: any listed there from a run that ended before it could throw them away
  * goes now. Called once at start.
  */
-export async function startSideQuestions(path: string, which: (binary: string) => string | null = defaultWhich, runner: CommandRunner = captureAgentCommand): Promise<void> {
+export async function startSideQuestions(path: string, locate: Locate = defaultLocate, runner: CommandRunner = captureAgentCommand): Promise<void> {
   ledger = path;
   let left: Leftover[] = [];
   try { left = JSON.parse(readFileSync(path, "utf8")) as Leftover[]; } catch { left = []; }
   if (!Array.isArray(left) || left.length === 0) return;
   save();
-  for (const entry of left) if (typeof entry === "object" && entry !== null) await discard(entry, which, runner);
+  for (const entry of left) if (typeof entry === "object" && entry !== null) await discard(entry, locate, runner);
 }
 
 /** Asks the first question of `copy`, and keeps the copy for its follow-ups when it answered; a run that failed or was stopped keeps nothing. */
-async function askCopy(paneId: string, copy: Copy, signal: AbortSignal, which: (binary: string) => string | null, runner: CommandRunner, via: SideQuestionAnswer["via"] = "fork"): Promise<SideQuestionAnswer> {
+async function askCopy(paneId: string, copy: Copy, signal: AbortSignal, locate: Locate, runner: CommandRunner, via: SideQuestionAnswer["via"] = "fork"): Promise<SideQuestionAnswer> {
   let out: VersionRun | null;
   try {
-    out = await run(copy.binary, copy.args, { cwd: copy.cwd, env: copy.env, signal }, which, runner);
+    out = await run(copy.binary, copy, { cwd: copy.cwd, env: copy.env, signal }, locate, runner);
   } catch (error) {
     const left = copy.kept("");
-    if (left) await discard(left, which, runner);
+    if (left) await discard(left, locate, runner);
     throw error;
   }
   const left = copy.kept(out?.stdout ?? "");
@@ -382,11 +404,11 @@ async function askCopy(paneId: string, copy: Copy, signal: AbortSignal, which: (
   try {
     text = answered(copy.binary, out, signal, copy.answer);
   } catch (error) {
-    if (left) await discard(left, which, runner);
+    if (left) await discard(left, locate, runner);
     throw error;
   }
   if (left === null) return { answer: text, via, thread: null };
-  const thread = keep({ pane: paneId, left, binary: copy.binary, cwd: copy.cwd, env: copy.env, answer: copy.answer, next: (question) => copy.next(left, question), via, which, runner });
+  const thread = keep({ pane: paneId, left, binary: copy.binary, cwd: copy.cwd, env: copy.env, answer: copy.answer, next: (question) => copy.next(left, question), via, locate, runner });
   return { answer: text, via, thread };
 }
 
@@ -400,24 +422,24 @@ async function askThread(paneId: string, thread: string, question: string, signa
   entry.busy = true;
   clearTimeout(entry.timer);
   try {
-    const out = await run(entry.binary, args, { cwd: entry.cwd, env: entry.env, signal }, entry.which, entry.runner);
+    const out = await run(entry.binary, args, { cwd: entry.cwd, env: entry.env, signal }, entry.locate, entry.runner);
     const { fallback } = entry;
     if (fallback === undefined || signal.aborted || out?.timedOut || entry.answer(out?.stdout ?? "")?.trim()) {
       return { answer: answered(entry.binary, out, signal, entry.answer), via: entry.via, thread };
     }
-    const opened = await run(entry.binary, fallback.next(question), { cwd: entry.cwd, env: entry.env, signal }, entry.which, entry.runner);
+    const opened = await run(entry.binary, fallback.next(question), { cwd: entry.cwd, env: entry.env, signal }, entry.locate, entry.runner);
     const left = fallback.copy.kept(opened?.stdout ?? "");
     let text: string;
     try {
       text = answered(entry.binary, opened, signal, entry.answer);
     } catch (error) {
-      if (left) await discard(left, entry.which, entry.runner);
+      if (left) await discard(left, entry.locate, entry.runner);
       throw error;
     }
     if (left) {
       Object.assign(entry, { left, next: (ask: string) => fallback.copy.next(left, ask), via: fallback.via, fallback: undefined });
       if (kept.get(thread) === entry) save();
-      else await discard(left, entry.which, entry.runner);
+      else await discard(left, entry.locate, entry.runner);
     }
     return { answer: text, via: fallback.via, thread };
   } finally {
@@ -511,7 +533,7 @@ const oneLine = (question: string): string => question.replace(/\s+/g, " ").trim
 
 export interface AgyOptions {
   terminal: AgyTerminal;
-  which: (binary: string) => string | null;
+  locate: Locate;
   runner: CommandRunner;
   /** ms between two reads of agy's files */
   pollMs?: number;
@@ -528,8 +550,8 @@ export function agyAnswer(stdout: string): string | null {
  * A run of `agy -p` on the conversation `conversation`, or a new one. agy ends the run itself before this server would,
  * so it still prints the conversation's id.
  */
-const agyArgs = (prompt: string, conversation?: string): string[] =>
-  ["--output-format", "json", "--disable-slash-commands", "--print-timeout", `${AGY_PRINT_S}s`, ...(conversation ? ["--conversation", conversation] : []), "-p", prompt];
+const agyArgs = (prompt: string, conversation?: string): Ask =>
+  ({ args: ["--output-format", "json", "--disable-slash-commands", "--print-timeout", `${AGY_PRINT_S}s`, ...(conversation ? ["--conversation", conversation] : []), "-p", prompt] });
 
 /**
  * A new `agy -p` conversation (`conversation_id` in what it prints names it), asked `prompt` and kept for follow-ups;
@@ -539,7 +561,7 @@ function agyCopy(root: string, prompt: string, cwd: string): Copy {
   const env = agyEnv(root);
   return {
     binary: "agy",
-    args: agyArgs(prompt),
+    ...agyArgs(prompt),
     cwd,
     ...(env ? { env } : {}),
     answer: agyAnswerIn(root),
@@ -564,6 +586,17 @@ const agyKept = (root: string) => (stdout: string): Leftover | null => {
   return typeof id === "string" && UUID.test(id) ? { kind: "agy", id, root } : null;
 };
 
+const turns = new Map<string, Promise<unknown>>();
+
+/** Runs `work` after the work queued for `pane` before it. */
+function inTurn<T>(pane: string, work: () => Promise<T>): Promise<T> {
+  const mine = (turns.get(pane) ?? Promise.resolve()).catch(() => undefined).then(work);
+  const tail = mine.catch(() => undefined);
+  turns.set(pane, tail);
+  void tail.then(() => { if (turns.get(pane) === tail) turns.delete(pane); });
+  return mine;
+}
+
 /**
  * agy's own /btw where its terminal takes it now, else a new conversation asked with a summary. A follow-up on agy's
  * own side question continues its side conversation while the card is open, else a new conversation with the summary
@@ -571,23 +604,27 @@ const agyKept = (root: string) => (stdout: string): Leftover | null => {
  */
 export async function askAgy(paneId: string, pane: Pick<HerdrPane, "agent_status">, store: Pick<AgyStore, "root" | "session" | "path">, question: string, cwd: string, signal: AbortSignal, options: AgyOptions): Promise<SideQuestionAnswer> {
   const poll = options.pollMs ?? AGY_POLL_MS;
+  // one deadline for the whole answer, the card's opening included
+  const end = Date.now() + ANSWER_MS;
   const annotations = join(store.root, "annotations", `${store.session}.pbtxt`);
-  const before = agySideIds(readText(annotations));
   // agy 1.5.21 takes a typed line under an open side card as the next prompt, and /btw as one more card
   if (pane.agent_status !== "blocked") {
-    let typed = false;
-    try {
-      if (signal.aborted) throw cancelled();
-      await options.terminal.prompt(paneId, `/btw ${oneLine(question)}`);
-      typed = true;
-    } catch (error) {
-      if (error instanceof SideQuestionError) throw error;
-    }
-    if (typed) {
-      const side = await until(() => agySideIds(readText(annotations)).find((id) => !before.includes(id)) ?? null, options.openMs ?? AGY_OPEN_MS, signal, poll);
-      if (side === null) throw noAnswer();
+    // one /btw at a time per pane, until agy named its card: the next one's look before typing sees this card
+    const side = await inTurn(paneId, async () => {
+      const before = agySideIds(readText(annotations));
+      try {
+        if (signal.aborted) throw cancelled();
+        await options.terminal.prompt(paneId, `/btw ${oneLine(question)}`);
+      } catch (error) {
+        if (error instanceof SideQuestionError) throw error;
+        return undefined;
+      }
+      return await until(() => agySideIds(readText(annotations)).find((id) => !before.includes(id)) ?? null, Math.min(options.openMs ?? AGY_OPEN_MS, end - Date.now()), signal, poll);
+    });
+    if (side === null) throw noAnswer();
+    if (side !== undefined) {
       // a card closed before its answer takes its files with it
-      const answer = await until(() => agySideAnswer(brainTranscript(store.root, side)) ?? (agySideIds(readText(annotations)).includes(side) ? null : ""), ANSWER_MS, signal, poll);
+      const answer = await until(() => agySideAnswer(brainTranscript(store.root, side)) ?? (agySideIds(readText(annotations)).includes(side) ? null : ""), end - Date.now(), signal, poll);
       if (answer === null) throw tooLate();
       if (!answer) throw noAnswer();
       const text = finished(answer);
@@ -596,14 +633,14 @@ export async function askAgy(paneId: string, pane: Pick<HerdrPane, "agent_status
       // a follow-up continues agy's side conversation while its card is open (agy 1.5.21 leaves the conversation and the
       // card's screen as they are); the card closed takes it away, and the follow-up is asked with a summary
       const thread = keep({
-        pane: paneId, left: { kind: "none" }, binary: "agy", cwd, env: copy.env, answer: copy.answer, via: "agent", which: options.which, runner: options.runner,
+        pane: paneId, left: { kind: "none" }, binary: "agy", cwd, env: copy.env, answer: copy.answer, via: "agent", locate: options.locate, runner: options.runner,
         next: (ask) => agyArgs(followPrompt(ask), side),
         fallback: { next: (ask) => agyArgs(summaryPrompt(asked, ask)), copy, via: "summary" },
       });
       return { answer: text, via: "agent", thread };
     }
   }
-  return await askCopy(paneId, agyCopy(store.root, summaryPrompt(agySummary(store.path), question), cwd), signal, options.which, options.runner, "summary");
+  return await askCopy(paneId, agyCopy(store.root, summaryPrompt(agySummary(store.path), question), cwd), signal, options.locate, options.runner, "summary");
 }
 
 export interface SideQuestionSources {
@@ -612,7 +649,7 @@ export interface SideQuestionSources {
   transcript: (paneId: string) => Promise<NativeTranscript | null>;
   codexHome?: string | undefined;
   terminal: AgyTerminal;
-  which?: (binary: string) => string | null;
+  locate?: Locate;
   runner?: CommandRunner;
   /** keeps the request open past the server's idle timeout for this many seconds */
   holdOpen?: (seconds: number) => void;
@@ -652,17 +689,17 @@ export async function handleSideQuestionRequest(request: Request, pathname: stri
   try {
     sources.holdOpen?.(ANSWER_MS / 1000 + 30);
     if (typeof payload.thread === "string") return jsonResponse(await askThread(paneId, payload.thread, question, request.signal) satisfies SideQuestionAnswer);
-    const which = sources.which ?? defaultWhich;
+    const locate = sources.locate ?? defaultLocate;
     const runner: CommandRunner = sources.runner ?? captureAgentCommand;
     const [{ pane, cwd }, transcript] = await Promise.all([sources.pane(paneId), sources.transcript(paneId)]);
     if (transcript === null) return jsonResponse({ error: { code: "side_question_no_conversation", message: "This pane has no saved conversation to ask about yet." } }, 409);
     if (transcript.source === "agy-transcript" && "agy" in transcript && transcript.agy) {
-      return jsonResponse(await askAgy(paneId, pane, transcript.agy, question, cwd, request.signal, { terminal: sources.terminal, which, runner, ...(sources.agyPollMs ? { pollMs: sources.agyPollMs } : {}) }) satisfies SideQuestionAnswer);
+      return jsonResponse(await askAgy(paneId, pane, transcript.agy, question, cwd, request.signal, { terminal: sources.terminal, locate, runner, ...(sources.agyPollMs ? { pollMs: sources.agyPollMs } : {}) }) satisfies SideQuestionAnswer);
     }
     const scratchRoot = sources.scratchRoot ?? tmpdir();
     const copy = forkCopy(transcript, question, { cwd, codexHome: sources.codexHome, scratch: () => { mkdirSync(scratchRoot, { recursive: true }); return mkdtempSync(join(scratchRoot, SCRATCH_PREFIX)); } });
     if (copy === null) throw unsupported();
-    return jsonResponse(await askCopy(paneId, copy, request.signal, which, runner) satisfies SideQuestionAnswer);
+    return jsonResponse(await askCopy(paneId, copy, request.signal, locate, runner) satisfies SideQuestionAnswer);
   } catch (error) {
     return failure(error);
   } finally {
