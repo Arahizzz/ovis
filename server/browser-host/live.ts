@@ -58,6 +58,8 @@ export interface LiveSource {
   ready(): void;
   /** a picture was too large for a viewer: ask for smaller ones; false when they are as small as they go */
   smaller(): boolean;
+  /** the tab's last picture, for a viewer that came after it (a page that does not change draws no other) */
+  latest(): Uint8Array | null;
   leave(viewer: LiveViewer): void;
 }
 
@@ -82,6 +84,8 @@ export class LiveViewer implements LiveEnd {
   private endTimer: unknown = null;
   private ended = false;
   private tooLarge = 0;
+  /** since when the socket, without acks, still held a picture */
+  private blockedSince: number | null = null;
 
   /** `join`: the tab's pictures for this viewer, or why there are none */
   constructor(readonly tab: string, readonly limits: LiveLimits, private join: (viewer: LiveViewer) => LiveSource | "none" | "busy", private clock: LiveClock = realClock) {}
@@ -98,6 +102,8 @@ export class LiveViewer implements LiveEnd {
     if (typeof joined === "string") return this.end(joined);
     this.source = joined;
     this.idle();
+    const latest = joined.latest();
+    if (latest !== null) this.offer(latest);
     if (this.limits.maxMs !== null) this.endTimer = this.clock.setTimeout(() => this.end("time"), this.limits.maxMs);
   }
 
@@ -173,14 +179,22 @@ export class LiveViewer implements LiveEnd {
   }
 
   private pump(): void {
-    if (this.ended || this.paused !== null || this.awaiting || this.pending === null || this.socket === null || this.pumpTimer !== null) return;
-    const wait = this.lastSent + 1000 / this.limits.fps - this.clock.now();
-    // without acks, a picture still on its way holds the next one back until the next turn of the pace
-    const blocked = !this.limits.ack && this.socket.getBufferedAmount() > 0;
-    if (wait > 0 || blocked) {
-      this.pumpTimer = this.clock.setTimeout(() => { this.pumpTimer = null; this.pump(); }, wait > 0 ? wait : 1000 / this.limits.fps);
-      return;
+    if (this.ended || this.socket === null || this.pumpTimer !== null) return;
+    if (!this.limits.ack) {
+      // without acks the socket says whether the one before has gone: held longer than ACK_WAIT_MS, the watch pauses as slow,
+      // and goes on once it has
+      if (this.socket.getBufferedAmount() > 0) {
+        this.blockedSince ??= this.clock.now();
+        if (this.clock.now() - this.blockedSince >= ACK_WAIT_MS) this.pause("slow");
+        if (this.pending !== null || this.paused === "slow") this.later(1000 / this.limits.fps);
+        return;
+      }
+      this.blockedSince = null;
+      if (this.paused === "slow") this.paused = null;
     }
+    if (this.paused !== null || this.awaiting || this.pending === null) return;
+    const wait = this.lastSent + 1000 / this.limits.fps - this.clock.now();
+    if (wait > 0) return this.later(wait);
     const picture = this.pending;
     this.pending = null;
     this.lastSent = this.clock.now();
@@ -191,5 +205,9 @@ export class LiveViewer implements LiveEnd {
     } else {
       this.source?.ready();
     }
+  }
+
+  private later(ms: number): void {
+    this.pumpTimer = this.clock.setTimeout(() => { this.pumpTimer = null; this.pump(); }, ms);
   }
 }

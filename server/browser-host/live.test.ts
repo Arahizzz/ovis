@@ -25,11 +25,11 @@ function handClock() {
   return { clock, advance };
 }
 
-function watch(limits: LiveLimits, joined: "none" | "busy" | null = null, shrinks = true) {
+function watch(limits: LiveLimits, joined: "none" | "busy" | null = null, shrinks = true, latest: Uint8Array | null = null) {
   const { clock, advance } = handClock();
   const sent: (string | number)[] = [];
   const told = { ready: 0, smaller: 0, left: 0, closed: null as string | null };
-  const source: LiveSource = { ready: () => { told.ready += 1; }, smaller: () => { told.smaller += 1; return shrinks; }, leave: () => { told.left += 1; } };
+  const source: LiveSource = { ready: () => { told.ready += 1; }, smaller: () => { told.smaller += 1; return shrinks; }, latest: () => latest, leave: () => { told.left += 1; } };
   const socket = { buffered: 0 };
   const viewer = new LiveViewer("T1", limits, () => joined ?? source, clock);
   viewer.open({ send: (message) => { sent.push(typeof message === "string" ? message : message.length); }, close: (_code, reason) => { told.closed = reason ?? ""; }, getBufferedAmount: () => socket.buffered });
@@ -100,6 +100,22 @@ describe("a live viewer of a server browser's tab", () => {
     socket.buffered = 0;
     advance(1000 / RELAY.fps);
     expect([sent, told.ready]).toEqual([[1, 2], 2]);
+  });
+
+  it("through the relay pauses as slow while the socket holds a picture past the wait, and goes on once it has gone", () => {
+    const { viewer, sent, advance, socket } = watch(RELAY);
+    viewer.offer(picture(1));
+    socket.buffered = 1;
+    viewer.offer(picture(2));
+    advance(ACK_WAIT_MS);
+    expect(sent).toEqual([1, JSON.stringify({ type: "paused", reason: "slow" })]);
+    socket.buffered = 0;
+    advance(1000 / RELAY.fps);
+    expect(sent.at(-1)).toBe(2);
+  });
+
+  it("gives a viewer that came late the tab's last picture at once", () => {
+    expect(watch(DIRECT, null, true, picture(7)).sent).toEqual([7]);
   });
 
   it("through the relay pauses after a while without a word from the viewer, and ends after the longest watch", () => {

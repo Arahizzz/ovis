@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
 import { chromeProgram } from "./chrome.ts";
 import { IDLE_MS, MAX_AGENT_TABS, PICTURE_WIDTH, ServerBrowser } from "./host.ts";
-import { DIRECT } from "./live.ts";
+import { DIRECT, RELAY } from "./live.ts";
 
 /** a JPEG's width, from its frame header */
 function jpegWidth(bytes: Uint8Array): number {
@@ -190,6 +190,52 @@ describe.skipIf(program === null)("a server's own browser behind the agents' end
       await a.close();
     }
   }, 60_000);
+
+  it("gives a viewer of a page that does not change its last picture, and ends a relay watch of one too large at the smallest", async () => {
+    const a = await connect(tokens.a);
+    const watcher = (limits: typeof DIRECT) => {
+      const got: (string | Uint8Array)[] = [];
+      let heard = () => {};
+      const viewer = host.viewer(listedId, limits);
+      const until = (told: () => boolean) => told() ? Promise.resolve() : new Promise<void>((done, failed) => {
+        const timer = setTimeout(() => failed(new Error(`not told: ${JSON.stringify(got.map((each) => typeof each === "string" ? each : each.length))}`)), 20_000);
+        heard = () => { if (told()) { clearTimeout(timer); done(); } };
+      });
+      viewer.open({ send: (message) => { got.push(message); heard(); }, close: () => {}, getBufferedAmount: () => 0 });
+      return { viewer, got, until };
+    };
+    let listedId = "";
+    try {
+      const page = await a.contexts()[0]!.newPage();
+      await page.goto(`http://a.localhost:${site.port}/still`);
+      listedId = (await host.tabs()).find((tab) => tab.address === `http://a.localhost:${site.port}/still`)!.id;
+      const first = watcher(DIRECT);
+      await first.until(() => first.got.some((each) => typeof each !== "string"));
+      const second = watcher(DIRECT);
+      await second.until(() => second.got.some((each) => typeof each !== "string"));
+      first.viewer.close();
+      second.viewer.close();
+      // noise no JPEG makes small, against a size this test makes smaller than the relay's: past it even at the smallest
+      await page.evaluate(() => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 1280; canvas.height = 800;
+        document.body.replaceChildren(canvas);
+        const draw = () => {
+          const context = canvas.getContext("2d")!, image = context.createImageData(1280, 800);
+          for (let at = 0; at < image.data.length; at++) image.data[at] = Math.random() * 256;
+          context.putImageData(image, 0, 0);
+          requestAnimationFrame(draw);
+        };
+        draw();
+      });
+      const relayed = watcher({ ...RELAY, maxFrameBytes: 4096 });
+      // the still page's last picture may come first; the noise never does, and the watch ends saying why
+      await relayed.until(() => relayed.got.includes(JSON.stringify({ type: "ended", reason: "large" })));
+      expect(relayed.got.filter((each) => typeof each !== "string" && each.length > 4096)).toEqual([]);
+    } finally {
+      await a.close();
+    }
+  }, 90_000);
 
   it("refuses what reaches past a launch's tabs: closing the browser, a new profile, more tabs than its share", async () => {
     const a = await connect(tokens.a);

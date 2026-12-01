@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { LiveProxy } from "./live-proxy.ts";
+import { LiveProxy, liveTarget } from "./live-proxy.ts";
 
 describe("a live watch carried to another PC", () => {
   it("passes the other PC's pictures and words to the viewer, the viewer's words back, and ends with either side", async () => {
@@ -79,6 +79,34 @@ describe("a live watch carried to another PC", () => {
       buffered = 0;
       await delivered.promise;
       expect(sent).toEqual(["paused", 3]);
+      proxy.close();
+    } finally {
+      other.stop(true);
+    }
+  });
+
+  it("acks each picture for a viewer on the relay as it reaches its socket, and tells that viewer not to", async () => {
+    const heard: string[] = [];
+    const opened = Promise.withResolvers<void>();
+    let speak: ((message: Uint8Array | string) => void) | null = null;
+    let ackHeard = Promise.withResolvers<void>();
+    const other = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch(request, server) { return server.upgrade(request) ? undefined : new Response(null, { status: 400 }); },
+      websocket: { open(ws) { speak = (message) => ws.send(message); opened.resolve(); }, message(_ws, message) { heard.push(String(message)); ackHeard.resolve(); } },
+    });
+    try {
+      const told: (string | number)[] = [];
+      const delivered = Promise.withResolvers<void>();
+      const proxy = new LiveProxy(liveTarget(`http://127.0.0.1:${other.port}`, "?tab=T1", true), "bridge-token", true);
+      proxy.open({ send: (message) => { told.push(typeof message === "string" ? message : message[0]!); if (typeof message !== "string") delivered.resolve(); }, close: () => {}, getBufferedAmount: () => 0 });
+      await opened.promise;
+      speak!(JSON.stringify({ type: "hello", ack: true }));
+      speak!(new Uint8Array([9]));
+      await delivered.promise;
+      await ackHeard.promise;
+      expect(told).toEqual([JSON.stringify({ type: "hello", ack: false }), 9]);
+      expect(heard).toEqual([JSON.stringify({ type: "ack" })]);
       proxy.close();
     } finally {
       other.stop(true);

@@ -66,6 +66,8 @@ test("says nothing per picture through the relay, goes on after a pause with Kee
   await act(async () => { page.one(".browser-panel-live").dispatchEvent(new page.window.Event("load") as unknown as Event); });
   expect(socket!.sent).toEqual([]);
   await socket!.tell(JSON.stringify({ type: "paused", reason: "idle" }));
+  // a picture still on its way when the PC paused leaves Keep watching where it is
+  await socket!.tell(jpeg());
   await act(async () => { page.one<HTMLButtonElement>(".browser-panel-holder button").click(); });
   expect(socket!.sent).toEqual([JSON.stringify({ type: "resume" })]);
   expect(page.container.querySelector(".browser-panel-holder button")).toBeNull();
@@ -85,6 +87,22 @@ test("closes the watch while the page is hidden, and opens a new one when it sho
     expect(sockets.map((socket) => socket.readyState)).toEqual([3]);
     await setShown("visible");
     expect(sockets.map((socket) => socket.readyState)).toEqual([3, 1]);
+  } finally {
+    if (visibility) Object.defineProperty(page.window.document, "visibilityState", visibility);
+  }
+});
+
+test("hears nothing more from a watch it left: a late word of the closed one changes nothing", async () => {
+  await render();
+  const visibility = Object.getOwnPropertyDescriptor(page.window.document, "visibilityState");
+  try {
+    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "hidden" });
+    await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")); });
+    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "visible" });
+    await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")); });
+    const [left] = sockets;
+    await left!.tell(JSON.stringify({ type: "ended", reason: "busy" }));
+    expect(page.container.querySelector('[role="status"]')).toBeNull();
   } finally {
     if (visibility) Object.defineProperty(page.window.document, "visibilityState", visibility);
   }

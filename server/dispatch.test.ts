@@ -438,7 +438,7 @@ it.each([["relay", true], ["socket", false]] as const)("asks the other PC for th
     expect(response).toBeUndefined();
     live!.open({ send: () => {}, close: () => {}, getBufferedAmount: () => 0 });
     const url = await asked.promise;
-    expect([url.pathname, url.searchParams.get("tab"), url.searchParams.get("limits")]).toEqual(["/api/browser/live", "T1", relayed ? "relay" : null]);
+    expect([url.pathname, url.searchParams.get("tab"), url.searchParams.get("limits"), url.searchParams.get("acks")]).toEqual(["/api/browser/live", "T1", relayed ? "relay" : null, relayed ? "carrier" : null]);
     live!.close();
   } finally {
     endpoint.mockRestore();

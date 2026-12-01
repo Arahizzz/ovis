@@ -537,6 +537,8 @@ export function App() {
   // a web link main opened in the built-in browser (Settings → Browser for links) is shown there once main lists it
   useBrowserLinkTabs(browserTabs !== null && filePanelAvailable && !inMode && locked === false, (id) => { openBrowserTab("new"); setOpeningTab(id); });
   const browserShown = browserTabs !== null && filePanelAvailable && !inMode && (browserTab === "new" || shownBrowserTab !== null) && webPage === null && !(viewing !== null && fileDocked);
+  // another PC's agent tab watched in the same place, which a web page or a docked file takes back when opened after it
+  const liveShown = liveTab !== null && filePanelAvailable && !inMode && !browserShown && webPage === null && !(viewing !== null && fileDocked);
   const panePresence = useCallback((): PanePresence => !(locked === false && linkLanded && pendingFile.current === null && pendingCreate.current === null
     && !drawerOpen && !settingsOpen && !newSessionOpen
     && !(filesOpen && !filesDocked) && !machineDialog && !paletteOpen && !diffViewing && !(viewing && !fileDocked)
@@ -1413,12 +1415,17 @@ export function App() {
         {webPage !== null && !(viewing !== null && fileDocked) &&
           <WebPanel key={webPage} url={webPage} docked={filePanelAvailable} covered={webDialogCover} onClose={closeWebPage} panelStart={filePanelAvailable ? <FilePanelResizer width={filePanelWidth} onResize={setFilePanelWidth} /> : undefined} />}
         {/* a tab open beside the pane takes the right panel's place: both would squeeze the conversation */}
-        {(desktopBrowser !== null || serverBrowserTabs !== null) && filePanelAvailable && !inMode && !browserShown && liveTab === null && <MachineContext.Provider value={selectedMachineId}>
+        {(desktopBrowser !== null || serverBrowserTabs !== null) && filePanelAvailable && !inMode && !browserShown && !liveShown && <MachineContext.Provider value={selectedMachineId}>
           <BrowserSidePanel browser={desktopBrowser} server={serverBrowserTabs === null ? null : { machineId: selectedMachineId, name: selectedMachineId === "local" ? null : selectedMachine?.name ?? null, tabs: serverBrowserTabs }} pane={selectedPane ? { id: selectedPane.pane_id, agent: selectedAgent, status: selectedPane.agent_status } : null}
             agentOf={(paneId) => machines.find((machine) => machine.id === "local")?.snapshot?.panes.find((pane) => pane.pane_id === paneId)?.agent ?? null}
-            onOpen={openBrowserTab} onOpenServer={openServerTab} />
+            onOpen={openBrowserTab} onOpenServer={(id) => {
+              // as a tab of the app's own: a web page or a docked file there gives way to it
+              if (webPage !== null) closeWebPage(true);
+              if (viewing !== null && fileDocked) closeFile();
+              openServerTab(id);
+            }} />
         </MachineContext.Provider>}
-        {liveTab !== null && filePanelAvailable && !inMode && !browserShown && <ServerBrowserLive key={`${selectedMachineId}:${liveTab.id}`} machineId={selectedMachineId} pcName={selectedMachineId === "local" ? null : selectedMachine?.name ?? null}
+        {liveShown && liveTab !== null && <ServerBrowserLive key={`${selectedMachineId}:${liveTab.id}`} machineId={selectedMachineId} pcName={selectedMachineId === "local" ? null : selectedMachine?.name ?? null}
           tab={liveTab} onClose={closeServerTab} panelStart={<FilePanelResizer width={filePanelWidth} onResize={setFilePanelWidth} />} />}
         {browserShown && <BrowserPanel tab={shownBrowserTab} covered={dialogCover || webDialogCover} onOpened={setOpeningTab} onClose={() => setBrowserTab(null)}
           panelStart={<FilePanelResizer width={filePanelWidth} onResize={setFilePanelWidth} />} />}

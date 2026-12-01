@@ -65,8 +65,8 @@ export function useServerBrowserTabs(candidate: string | null, sessions?: Machin
  * The right panel's view of the selected PC's own browser: its tabs (`useServerBrowserTabs`, while `machineId` is
  * given), and the one of them shown large, while that PC still lists it.
  */
-export function useServerBrowserPanel(machineId: string | null) {
-  const tabs = useServerBrowserTabs(machineId);
+export function useServerBrowserPanel(machineId: string | null, sessions?: MachineSessionRegistry) {
+  const tabs = useServerBrowserTabs(machineId, sessions);
   const [shown, setShown] = useState<{ machineId: string; id: string } | null>(null);
   const live = machineId !== null && shown?.machineId === machineId ? tabs?.find((tab) => tab.id === shown.id) ?? null : null;
   const open = useCallback((id: string) => { if (machineId !== null) setShown({ machineId, id }); }, [machineId]);
@@ -122,11 +122,14 @@ export function useServerBrowserLive(machineId: string, tab: string): LiveView &
     let picture: string | null = null;
     let ended = false;
     opened.onmessage = (event) => {
+      // a socket this view already left (hidden, another tab) tells it nothing more
+      if (socket.current !== opened) return;
       if (typeof event.data !== "string") {
         const next = URL.createObjectURL(new Blob([event.data as ArrayBuffer], { type: "image/jpeg" }));
         if (picture !== null) URL.revokeObjectURL(picture);
         picture = next;
-        setView((before) => ({ ...before, picture: next, paused: null }));
+        // a picture ends a slow pause, never one for a viewer that said nothing for a while: that waits for Keep watching
+        setView((before) => ({ ...before, picture: next, paused: before.paused === "idle" ? "idle" : null }));
         return;
       }
       let told: { type?: unknown; ack?: unknown; reason?: unknown };
@@ -143,7 +146,7 @@ export function useServerBrowserLive(machineId: string, tab: string): LiveView &
         setView((before) => ({ ...before, ended: reason === "closed" || reason === "time" || reason === "busy" || reason === "none" || reason === "large" ? reason : "lost" }));
       }
     };
-    opened.onclose = () => { if (!ended) setView((before) => ({ ...before, ended: "lost" })); };
+    opened.onclose = () => { if (socket.current === opened && !ended) setView((before) => ({ ...before, ended: "lost" })); };
     return () => {
       ended = true;
       socket.current = null;

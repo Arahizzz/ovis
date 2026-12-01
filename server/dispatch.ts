@@ -629,8 +629,9 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       if (!sameOrigin(request)) return jsonResponse({ error: { code: "invalid_origin", message: "Use the browser from this app" } }, 403);
       const endpoint = machines.endpoint(liveOn);
       if (!endpoint) return jsonResponse({ error: { code: "machine_unavailable", message: "This PC is disconnected" } }, 404);
-      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly });
-      data.browserLive = new LiveProxy(liveTarget(endpoint.url, url.search, ctx.peer.kind === "relay"), endpoint.token);
+      // ended as /ws is when a lock or a blocked tailnet node refuses what let it in
+      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly, ...(untilRefused ? { untilLock: untilRefused } : {}) });
+      data.browserLive = new LiveProxy(liveTarget(endpoint.url, url.search, ctx.peer.kind === "relay"), endpoint.token, ctx.peer.kind === "relay");
       const upgraded = ctx.upgrade(request, { data });
       return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
     }
@@ -817,8 +818,11 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       const browser = ctx.services.serverBrowser;
       if (browser === null || !browser.enabled || !/^[A-Za-z0-9_-]{1,64}$/.test(tab)) return jsonResponse({ error: { code: "no_server_browser", message: "This PC runs no browser of its own" } }, 404);
       // through the relay, here or at the PC that carried the watch to this one (live-proxy.ts liveTarget): the relay's limits
-      const viewer = browser.viewer(tab, ctx.peer.kind === "relay" || url.searchParams.get("limits") === "relay" ? RELAY : DIRECT);
-      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly });
+      const relayed = ctx.peer.kind === "relay" || url.searchParams.get("limits") === "relay";
+      // a PC carrying the watch acks each picture as it delivers it (live-proxy.ts), within the relay's limits
+      const viewer = browser.viewer(tab, relayed ? { ...RELAY, ack: url.searchParams.get("acks") === "carrier" } : DIRECT);
+      // ended as /ws is when a lock or a blocked tailnet node refuses what let it in
+      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly, ...(untilRefused ? { untilLock: untilRefused } : {}) });
       data.browserLive = viewer;
       const upgraded = ctx.upgrade(request, { data });
       return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });

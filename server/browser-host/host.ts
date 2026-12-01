@@ -190,6 +190,7 @@ class TabCast implements LiveSource {
   private starts: Promise<void> = Promise.resolve();
   private started: { quality: number; width: number } | null = null;
   private held: number | null = null;
+  private last: Uint8Array | null = null;
   private quality = 0;
   private width = 0;
 
@@ -213,6 +214,10 @@ class TabCast implements LiveSource {
     }
     this.running.casts.delete(this.targetId);
     void this.stop();
+  }
+
+  latest(): Uint8Array | null {
+    return this.last;
   }
 
   ready(): void {
@@ -268,10 +273,13 @@ class TabCast implements LiveSource {
     const picture = Buffer.from(params.data, "base64");
     // held before any viewer takes it: a viewer without acks tells the browser to go on as it sends
     this.held = params.sessionId;
+    this.last = picture;
     const taken = [...this.viewers].map((viewer) => viewer.offer(picture)).some(Boolean);
     // a viewer that can take the next one: the browser draws it now; else once one has taken this. One no viewer took
-    // (too large) is not acked: the browser starts anew at a smaller size
-    if (taken && [...this.viewers].some((viewer) => viewer.waiting)) this.ready();
+    // (too large) is not acked while the browser starts anew at a smaller size; at the smallest it is, so the viewers
+    // see the pictures that are still too large and end the watch
+    const smallest = this.quality <= 20 && this.width <= SMALLEST_WIDTH;
+    if (taken ? [...this.viewers].some((viewer) => viewer.waiting) : smallest) this.ready();
   }
 
   private async stop(): Promise<void> {

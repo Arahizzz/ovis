@@ -13,7 +13,8 @@ import { LIVE_PATH, type LiveEnd, type LiveSocket } from "./live.ts";
 export function liveTarget(endpoint: string, search: string, relayed: boolean): string {
   const target = new URL(endpoint.replace("http:", "ws:") + LIVE_PATH);
   target.search = search;
-  if (relayed) target.searchParams.set("limits", "relay");
+  // acked by this PC as each reaches the viewer's socket: that PC draws no picture this one would drop
+  if (relayed) for (const [name, value] of [["limits", "relay"], ["acks", "carrier"]] as const) target.searchParams.set(name, value);
   return target.href;
 }
 
@@ -31,7 +32,8 @@ export class LiveProxy implements LiveEnd {
   private picture: Uint8Array | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(private url: string, private token: string) {}
+  /** `acks`: the viewer came through the relay and says nothing per picture, so this one acks each as it delivers it */
+  constructor(private url: string, private token: string, private acks = false) {}
 
   open(socket: LiveSocket): void {
     const upstream = authenticatedWebSocket(this.url, this.token);
@@ -42,7 +44,7 @@ export class LiveProxy implements LiveEnd {
       this.early = [];
     };
     upstream.onmessage = (event) => {
-      if (typeof event.data === "string") socket.send(event.data);
+      if (typeof event.data === "string") socket.send(this.acks && event.data.startsWith('{"type":"hello"') ? JSON.stringify({ type: "hello", ack: false }) : event.data);
       else {
         this.picture = new Uint8Array(event.data as ArrayBuffer);
         this.flush(socket);
@@ -80,5 +82,6 @@ export class LiveProxy implements LiveEnd {
     }
     socket.send(this.picture);
     this.picture = null;
+    if (this.acks && this.upstream?.readyState === WebSocket.OPEN) this.upstream.send(JSON.stringify({ type: "ack" }));
   }
 }
