@@ -3,15 +3,16 @@
  * directory of the account's PCs, and the tokens a sign-in gives. Answers are parsed here, at the
  * edge; a token is never logged or put in an error's text.
  */
-import { accountLabel, accountOsOf, type AccountAsker, type AccountOs } from "../../../shared/account-asker.ts";
+import { accountLabel, accountOsOf, deviceOs, type AccountAsker, type AccountOs } from "../../../shared/account-asker.ts";
 import type { AccountLimits } from "../../../shared/protocol.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { isIsoTime, newRecordId, pcAddSigningBytes, registerSigningBytes, type AccountRecord, type DeviceSafetyRecord, type PcAddPurpose } from "../../../shared/account-records.ts";
+import { isIsoTime, newRecordId, pcAddSigningBytes, registerSigningBytes, type AccountRecord, type BlockRecord, type RemoveRecord, type DeviceSafetyRecord, type PcAddPurpose } from "../../../shared/account-records.ts";
 import { isWssOrigin } from "../../../shared/relay-offer.ts";
 import { toBase64Url } from "../../../shared/relay-pair-sas.ts";
 import { GLOBAL_APP } from "../../../shared/relay-regions.ts";
 import { identityAnswer, type AccountIdentityList } from "./identityAnswers.ts";
+import { registeredDevices, type RegisteredDevice } from "./registeredDevices.ts";
 import type { PcProofFields } from "./pcProof.ts";
 import type { AccountKey, AccountLock, AccountProvider, AccountSession, AccountStore, Doorbell, LinkSignIn } from "./store.ts";
 import { ACCOUNT_PROVIDERS, accountLock, indexedAccountStore } from "./store.ts";
@@ -822,7 +823,8 @@ export class AccountService {
     const bytes = registerSigningBytes(started.session.account, key.public_spki, issued.challenge_id, issued.challenge);
     const signature = toBase64Url(new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key.private_key, bytes)));
     const name = accountLabel(label ?? "");
-    const body = await account.call("POST", "/v1/devices", { challenge_id: issued.challenge_id, key: key.public_spki, signature, ...(name === "" ? {} : { label: name }) });
+    const os = issued.accepts_os === true && typeof navigator !== "undefined" ? deviceOs(navigator.userAgent, navigator.maxTouchPoints) : null;
+    const body = await account.call("POST", "/v1/devices", { challenge_id: issued.challenge_id, key: key.public_spki, signature, ...(name === "" ? {} : { label: name }), ...(os === null ? {} : { os }) });
     if (!isRecord(body) || !Number.isSafeInteger(body.no) || body.key !== key.public_spki) throw new AccountServiceError(502, "invalid_answer", "The account service answered for another key");
     return { no: body.no as number, key: key.public_spki };
   }
@@ -957,10 +959,14 @@ export class AccountService {
     }
     // only the documented 204 ended them: any other success leaves this sign-in as it was
     await this.forSnapshot(started).call("POST", "/v1/signout/all", {}, undefined, undefined, 204);
+    await this.forgetEnded(started);
+  }
+
+  private async forgetEnded(started: SignInSnapshot): Promise<void> {
     let cleared = false;
-    await this.options.store.updateMany(["session", "generation"], (current) => {
+    await this.options.store.updateMany(["session", "generation", "doorbell"], (current) => {
       cleared = current.generation === started.generation && current.session !== undefined && sameSignIn(current.session, started.session);
-      return cleared ? { generation: crypto.randomUUID() } : current;
+      return cleared ? { generation: crypto.randomUUID(), doorbell: undefined } : current;
     });
     if (cleared && this.options.store === indexedAccountStore) globalThis.window?.dispatchEvent(new Event(ACCOUNT_SIGN_OUT_EVENT));
   }
@@ -990,6 +996,21 @@ export class AccountService {
     if (!isRecord(body) || !Array.isArray(body.devices)) throw new AccountServiceError(502, "invalid_answer", "The account service sent no devices");
     const row = (body.devices as readonly unknown[]).find((device) => isRecord(device) && device.key === key);
     return isRecord(row) && typeof row.no === "number" && Number.isSafeInteger(row.no) && row.no > 0 ? row.no : null;
+  }
+
+  async registeredDevices(): Promise<RegisteredDevice[] | null> {
+    try { return registeredDevices(await this.call("GET", "/v1/devices", undefined, AbortSignal.timeout(8_000))); }
+    catch (error) {
+      if (error instanceof AccountServiceError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async removeRegisteredDevice(record: BlockRecord | RemoveRecord): Promise<void> {
+    const started = await this.snapshot();
+    const receipt = await this.forSnapshot(started).call("POST", "/v1/devices/remove", { record }, AbortSignal.timeout(8_000), undefined, 200);
+    if (!isRecord(receipt) || receipt.id !== record.id) throw new AccountServiceError(502, "invalid_answer", "Device removal was not confirmed");
+    if (record.kind === "remove") await this.forgetEnded(started);
   }
 
   /**

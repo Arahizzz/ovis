@@ -1679,7 +1679,7 @@ export function AccountSection({ onAccount, recheck = 0, opensAll, withdrawn, si
             <ManageAccountSheet account={view.account} onClose={() => { setManagedAccount(null); deleteAsks.current++; setDeleteAsked(null); }}>
               {methodsPart}
               {plan !== null && <div className="settings-row account-plan-row"><span className="settings-label">{t("Plan|account plan")}</span><span className="account-plan">{plan}</span></div>}
-              <AccountManageLists key={view.account} account={view.account} watching={watching} settling={settling !== null} />
+              <AccountManageLists key={view.account} account={view.account} watching={watching} settling={settling !== null} onSignedOut={() => void load()} />
               {deleteParts}
               {/* a change made in the sheet says why it failed in the sheet */}
               {view.error !== null && errorLine}

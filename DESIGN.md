@@ -5432,9 +5432,10 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   Device 3", the device left out where the service numbers none), drawn only when there are any, as
   Google Account's Security page keeps recent security activity beside how you sign in. Left out on
   purpose: a box or a rule around the entries, a full history, and a way to join two accounts. Then
-  the plan, when known; **Devices**, a status dot, the name and **Disconnect** on
-  each other device of the account (on the hosted app first **This device**, whose Disconnect leaves
-  the account); **PCs**, a dot and the name on each PC in the directory, with **Remove** only on one
+  the plan, when known; **My devices**, each registered sign-in's name, system when reported,
+  last use and one confirmed **Remove**. The current sign-in is marked inline; no live status is
+  inferred from a past use. An older service keeps its PC-based **Devices** and **Disconnect**.
+  **PCs**, a dot and the name on each PC in the directory, with **Remove** only on one
   not heard from for 15 minutes; **Delete account** last. Each action asks once in a
   `ConfirmDialog` ("Disconnect {name}?", "Remove {name} from your account?"); Delete account on the
   hosted app asks twice. Where Add a connection's relay tab signs in (a page

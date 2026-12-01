@@ -15,6 +15,7 @@ import { getTransport } from "../lib/transport.ts";
 import { DEVICES_CHANGED_EVENT, inRelayShell } from "../lib/useRelay.ts";
 import { signInOfAccount } from "./AccountPcs.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
+import { RegisteredDevices } from "./RegisteredDevices.tsx";
 import type { Shown } from "../lib/account/hostedSignIn.ts";
 import { StatusDot } from "./StatusDot.tsx";
 import { pcRemovalFailure, usePcRemoval } from "./usePcRemoval.tsx";
@@ -44,10 +45,11 @@ export function offlinePc(pc: { readonly last_seen_at: string | null; readonly a
  * so no other device is read or offered, only this one's own row.
  */
 /** `settling`: this sign-in's own way in was just added by its email, and the service removes none of the account's PCs for it yet. */
-export function AccountManageLists({ account, watching, pcHere = true, settling = false, onLeave }: { readonly account: string; readonly watching: boolean; readonly pcHere?: boolean; readonly settling?: boolean; readonly onLeave?: (shown: Shown) => Promise<void> }) {
+export function AccountManageLists({ account, watching, pcHere = true, settling = false, onLeave, onSignedOut }: { readonly account: string; readonly watching: boolean; readonly pcHere?: boolean; readonly settling?: boolean; readonly onLeave?: (shown: Shown) => Promise<void>; readonly onSignedOut?: () => void }) {
   return (
     <>
-      <AccountDevices account={account} pcHere={pcHere} {...(onLeave ? { onLeave } : {})} />
+      <RegisteredDevices account={account} pcHere={pcHere} settling={settling} onSignedOut={onSignedOut}
+        legacy={<AccountDevices account={account} pcHere={pcHere} {...(onLeave ? { onLeave } : {})} />} />
       <AccountPcs account={account} watching={watching} settling={settling} />
     </>
   );

@@ -1,0 +1,130 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ACCOUNT_OS_NAMES } from "../../shared/account-asker.ts";
+import { newRecordId, signAccountRecord, signSafetyRecord } from "../../shared/account-records.ts";
+import { LOCAL_MACHINE, machinePath } from "../../shared/machines.ts";
+import { desktopAccount } from "../lib/account/desktop.ts";
+import { shellAccountActions } from "../lib/account/hostedSignIn.ts";
+import type { RegisteredDevice } from "../lib/account/registeredDevices.ts";
+import { AccountServiceError, indexedAccountService, sameSignIn } from "../lib/account/service.ts";
+import { signInKey } from "../lib/account/signInKey.ts";
+import { indexedAccountStore, type AccountSession } from "../lib/account/store.ts";
+import { fetchMachines } from "../lib/api.ts";
+import { apiFetch } from "../lib/api-request-id.ts";
+import { ExternalLink } from "../lib/externalLink.ts";
+import { useT } from "../lib/i18n.ts";
+import { thisDeviceLabel } from "../lib/phone.ts";
+import { signInOfAccount } from "./AccountPcs.tsx";
+import { useSignInAgainHere } from "./AccountSection.tsx";
+import { ConfirmDialog } from "./ConfirmDialog.tsx";
+
+type List = "loading" | "failed" | "legacy" | { session: AccountSession; rows: readonly RegisteredDevice[] };
+
+/** Each connected PC pulls its own account state. In particular a reverse-order block is never handed
+ * to a PC as a local freeze line. No account key, token or list is sent across those connections. */
+async function refreshConnectedPcs(): Promise<void> {
+  const signal = AbortSignal.timeout(8_000);
+  const pull = (id: string) => apiFetch(machinePath(id, "account/status?fresh=1"), { signal, cache: "no-store" });
+  await Promise.allSettled([pull(LOCAL_MACHINE), fetchMachines(signal).then((machines) =>
+    Promise.allSettled(machines.filter((pc) => pc.id !== LOCAL_MACHINE && pc.state === "connected" && !pc.view_only).map((pc) => pull(pc.id))))]);
+}
+
+export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedOut }: {
+  account: string; pcHere: boolean; settling: boolean; legacy: ReactNode; onSignedOut?: (() => void) | undefined;
+}) {
+  const t = useT();
+  const [list, setList] = useState<List>("loading");
+  const [asked, setAsked] = useState<{ row: RegisteredDevice; session: AccountSession } | null>(null);
+  const [again, setAgain] = useState<AccountSession | null>(null);
+  const [signing, setSigning] = useState(false);
+  const [link, setLink] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const reads = useRef(0);
+  const signInHere = useSignInAgainHere();
+  const shell = shellAccountActions();
+  const read = useCallback(async () => {
+    const mine = ++reads.current;
+    try {
+      const session = await signInOfAccount(indexedAccountService, account);
+      const rows = await indexedAccountService.forSignIn(session).registeredDevices();
+      if (reads.current === mine) setList(rows === null ? "legacy" : { session, rows });
+    } catch { if (reads.current === mine) setList("failed"); }
+  }, [account]);
+  useEffect(() => {
+    void read();
+    const focus = () => { void read(); };
+    window.addEventListener("focus", focus);
+    return () => { reads.current++; window.removeEventListener("focus", focus); };
+  }, [read]);
+  const attempt = useRef<AbortController | null>(null);
+  useEffect(() => () => attempt.current?.abort(), []);
+  if (list === "legacy") return <>{legacy}</>;
+  const name = (row: RegisteredDevice) => row.label || t("Device {number}", { number: row.no });
+  const remove = async (row: RegisteredDevice, session: AccountSession) => {
+    const stored = await signInOfAccount(indexedAccountService, account);
+    if (!sameSignIn(stored, session)) { setAsked(null); await read(); return; }
+    const service = indexedAccountService.forSignIn(session);
+    try {
+      const key = await signInKey(indexedAccountStore, service, session, thisDeviceLabel());
+      if (!key || row.current !== (key.key.public_spki === row.key)) throw new Error("Registration changed");
+      if (row.current) {
+        const record = await signAccountRecord({ v: 1, kind: "remove", account, key: row.key, signer: row.key,
+          id: newRecordId(), issued_at: new Date().toISOString() }, key.key.private_key);
+        await service.removeRegisteredDevice(record);
+        onSignedOut?.();
+      } else {
+        const record = await signSafetyRecord({ v: 1, kind: "block", account, target: row.key, target_no: row.no,
+          signer: key.key.public_spki, signer_no: key.no, signed_at: new Date().toISOString(), nonce: newRecordId() }, key.key.private_key);
+        await service.removeRegisteredDevice(record);
+      }
+      if (pcHere) void refreshConnectedPcs();
+      setAgain(null);
+      setAsked(null);
+      if (!row.current) await read();
+    } catch (error) {
+      if (error instanceof AccountServiceError) {
+        if (error.code === "reauth_required" || error.code === "session_not_fresh") { setAgain(session); setAsked(null); return; }
+        if (error.code === "two_step_required") throw new Error(t("Use a Google sign-in that confirms two-step verification to remove an older device."));
+        if (error.code === "target_removed") { setAsked(null); await read(); return; }
+      }
+      throw new Error(t("{name} could not be disconnected. Try again.", { name: name(row) }));
+    }
+  };
+  const signIn = async (session: AccountSession) => {
+    if (!shell?.freshSignIn && !signInHere) { shell?.signInAgain?.(session.provider); return; }
+    const controller = new AbortController();
+    attempt.current = controller;
+    setSigning(true);
+    setFailed(false);
+    try {
+      const fresh = shell?.freshSignIn ? await shell.freshSignIn(session, setLink) :
+        await signInHere?.(session, { signal: controller.signal, wanted: () => !controller.signal.aborted, blocked: setLink });
+      if (!fresh || fresh.account !== account) { setFailed(true); return; }
+      setAgain(null);
+      await read();
+    } catch { setFailed(true); }
+    finally { setSigning(false); setLink(null); }
+  };
+  const canManage = !!shell || desktopAccount() !== null;
+  return <section className="account-manage-part" aria-label={t("My devices")}>
+    <h3 className="account-manage-h">{t("My devices")}</h3>
+    <ul className="account-manage-list" data-testid="account-devices">
+      {list === "loading" ? <li role="status">{t("Loading…")}</li> : list === "failed"
+        ? <li role="alert">{t("Devices could not be loaded.")} <button type="button" className="btn" onClick={() => void read()}>{t("Try again")}</button></li>
+        : list.rows.length === 0 ? <li className="account-manage-dim">{t("No registered devices.")}</li>
+        : list.rows.map((row) => <li key={row.key} className="account-manage-row">
+          <span className="account-manage-name">{name(row)}{row.current && <> · {t("This device")}</>}
+            <small className="account-device-meta">{[row.os && ACCOUNT_OS_NAMES[row.os], row.lastUse ? t("Last used {date}", { date: row.lastUse }) : t("Last use unknown")].filter(Boolean).join(" · ")}</small>
+          </span>
+          {(row.current || (canManage && !settling)) && <button type="button" className="btn account-head-btn" onClick={() => { setAgain(null); setAsked({ row, session: list.session }); }}>{t("Remove")}</button>}
+        </li>)}
+    </ul>
+    {asked && <ConfirmDialog title={t("Remove {name} from your account?", { name: name(asked.row) })}
+      body={t("This signs the device out. Pairings outside the account stay.")} confirmLabel={t("Remove")}
+      onClose={() => setAsked(null)} onConfirm={() => remove(asked.row, asked.session)} />}
+    {again && <div className="pc-removal-sign-in" role="status">
+      {failed ? t("The sign-in did not finish. Try again.") : signing ? t("Finish signing in in your browser.") : t("To remove an older device, sign in again with two-step verification.")}
+      {!signing && <button className="btn" type="button" onClick={() => void signIn(again)}>{t("Sign in again")}</button>}
+      {link && <ExternalLink kind="sign-in" href={link}>{t("Open the sign-in page")}</ExternalLink>}
+    </div>}
+  </section>;
+}

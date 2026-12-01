@@ -37,13 +37,14 @@ class FakeService {
   async ownSignIn() { return own; }
   async listUnconfirmedPcs() { return waiting; }
   async session() { return { account: "acct" }; }
-  forSignIn(signIn: { sign_in_id?: string }) { return { deletePc: async (id: string, listing?: string) => {
+  forSignIn(signIn: { sign_in_id?: string }) { return { registeredDevices: async () => registered, deletePc: async (id: string, listing?: string) => {
     if (deleteFails) throw new Error("502 from the service");
     if (refuseStale && signIn.sign_in_id !== "fresh") throw new Service.AccountServiceError(403, "reauth_required", "Sign in again first");
     calls.push(`remove ${id}${listing === undefined ? "" : ` listing ${listing}`}`);
   } }; }
 }
-await mock.module("../lib/account/service.ts", () => ({ ...Service, AccountService: FakeService }));
+let registered: readonly import("../lib/account/registeredDevices.ts").RegisteredDevice[] | null = null;
+await mock.module("../lib/account/service.ts", () => ({ ...Service, AccountService: FakeService, indexedAccountService: new FakeService() }));
 let inShell = false;
 await mock.module("../lib/useRelay.ts", () => ({ ...UseRelay, inRelayShell: () => inShell }));
 await mock.module("../lib/relay.ts", () => ({ ...Relay, loadRelayShell: async () => ({ forgetSavedPc: async (id: string) => { calls.push(`forget pairing ${id}`); } }) }));
@@ -66,6 +67,7 @@ describe("Manage account's devices and PCs", () => {
     deleteFails = false;
     refuseStale = false;
     readsFail = false;
+    registered = null;
     deviceReads = 0;
     waiting = [];
     own = true;
@@ -129,6 +131,21 @@ describe("Manage account's devices and PCs", () => {
     await act(async () => { press(root, "Disconnect"); });
     expect(calls).toEqual(["disconnect phone-key"]);
     expect([...root.querySelectorAll('[role="alertdialog"]')]).toHaveLength(0);
+  });
+
+  it("shows registered devices from the account even when no PC is open, marking this sign-in rather than a same-named device", async () => {
+    registered = [
+      { key: "old", no: 1, label: "Tablet", os: "android", lastUse: null, current: false },
+      { key: "new", no: 2, label: "Tablet", os: "android", lastUse: "2026-11-30", current: true },
+    ];
+    await page.render(createElement(SettingsProvider, { children: createElement(AccountManageLists, { account: "acct", pcHere: false, watching: false }) }));
+    const shown = rows(body(), "account-devices");
+    expect(shown).toHaveLength(2);
+    expect(shown[0]).toContain("Last use unknown");
+    expect(shown[0]).not.toContain("This device");
+    expect(shown[1]).toContain("This device");
+    expect(shown[1]).toContain("Last used 2026-11-30");
+    expect(deviceReads).toBe(0);
   });
 
   it("lists a PC a sign-in code listed and no one added, whose card may be closed, and removes that listing after one confirm, forgetting no pairing", async () => {

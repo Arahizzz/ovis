@@ -58,6 +58,7 @@ export async function beginSignIn(provider: AccountProvider, options: { store: A
   url.searchParams.set("state", state);
   url.searchParams.set("code_challenge", challenge);
   url.searchParams.set("code_challenge_method", "S256");
+  if (provider === "google" && signedIn && options.linkToken === undefined) url.searchParams.set("reauth", "1");
   if (options.linkToken !== undefined) url.searchParams.set("link_token", options.linkToken);
   if (linkByEmail) url.searchParams.set("link", "auto");
   return url.href;
