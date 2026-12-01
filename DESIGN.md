@@ -3585,6 +3585,9 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   (`GET /api/browser/tabs`), each card with the 96px picture that PC takes on request, and the PC's
   name beside the heading when it is another PC. These cards have no **x**: closing an agent's tab is
   the agent's.
+- Results lists what those tabs downloaded, kept on that PC (at most 50, 200 MB each, from this run of
+  its browser), as the desktop app's own rows: pressing a finished one saves it to this device (a device
+  that only watches sees the row, not the file).
 - Pressing such a card opens the tab large in the file panel's place, as the desktop app's own agent
   tab opens: read-only address, `<agent> is using it · <PC>`, and the page drawn from the pictures that
   PC sends while the view shows (`/api/browser/live`, up to 15 a second direct, 2 through the relay).

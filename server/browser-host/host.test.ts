@@ -25,6 +25,8 @@ function jpegWidth(bytes: Uint8Array): number {
 const program = chromeProgram(process.platform, process.env["PATH"] ?? "");
 const keyA = `claude-${"a".repeat(32)}`, keyB = `codex-${"b".repeat(32)}`;
 const tokens = { a: "A".repeat(43), b: "B".repeat(43) };
+/** the largest download the test's browser keeps */
+const LARGEST = 64 * 1024;
 const PAGE = `<!doctype html><title>Form</title><input aria-label="Search"><button onclick="document.title = 'clicked'">Press me</button>`;
 let root: string;
 let site: ReturnType<typeof Bun.serve>;
@@ -58,11 +60,17 @@ beforeAll(async () => {
   mkdirSync(join(root, "tokens"), { mode: 0o700 });
   writeToken(keyA, tokens.a, "pa");
   writeToken(keyB, tokens.b, "pb");
-  site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(PAGE, { headers: { "content-type": "text/html" } }) });
+  site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/report.txt") return new Response("the agent's report\n", { headers: { "content-type": "text/plain", "content-disposition": "attachment; filename=report.txt" } });
+    // a file past the largest download the test's browser keeps
+    if (path === "/huge.bin") return new Response(new Uint8Array(LARGEST * 2), { headers: { "content-type": "application/octet-stream", "content-disposition": "attachment; filename=huge.bin" } });
+    return new Response(PAGE, { headers: { "content-type": "text/html" } });
+  } });
   // this PC's "own address" in the test, serving the same page
   own = Bun.serve({ port: 0, hostname: "127.0.0.2", fetch: () => new Response(PAGE, { headers: { "content-type": "text/html" } }) });
   host = new ServerBrowser({
-    dir: join(root, "browser"), tokensDir: join(root, "tokens"), program, enabled: () => enabled, now: () => clock,
+    dir: join(root, "browser"), tokensDir: join(root, "tokens"), program, enabled: () => enabled, now: () => clock, maxDownloadBytes: LARGEST,
     rules: { policy: () => ({ blocked: ["b.localhost"], ovis: [] }), ownAddresses: () => ["127.0.0.2"] },
   });
   await host.start();
@@ -236,6 +244,30 @@ describe.skipIf(program === null)("a server's own browser behind the agents' end
       await a.close();
     }
   }, 90_000);
+
+  it("keeps what an agent's tab downloads on this PC for the right panel, and cancels one past the largest", async () => {
+    const a = await connect(tokens.a);
+    try {
+      const page = await a.contexts()[0]!.newPage();
+      await page.goto(`http://a.localhost:${site.port}/form`);
+      const click = (href: string) => page.evaluate((target) => { const link = document.createElement("a"); link.href = target; document.body.append(link); link.click(); }, href);
+      // the agent's own tool hears the download too, as Playwright waits for it; this PC took it in before telling it
+      const report = page.waitForEvent("download");
+      await click(`http://a.localhost:${site.port}/report.txt`);
+      expect(await (await report).failure()).toBeNull();
+      const [result] = await host.results();
+      expect(result).toMatchObject({ name: "report.txt", done: true, bytes: 19, owner: "pa", agent: "claude" });
+      const file = await host.resultFile(result!.id);
+      expect(await Bun.file(file!.path).text()).toBe("the agent's report\n");
+      // past the largest: cancelled, and gone from the list
+      const huge = page.waitForEvent("download");
+      await click(`http://a.localhost:${site.port}/huge.bin`);
+      expect(await (await huge).failure()).toBeString();
+      expect((await host.results()).map((each) => each.name)).toEqual(["report.txt"]);
+    } finally {
+      await a.close();
+    }
+  }, 60_000);
 
   it("refuses what reaches past a launch's tabs: closing the browser, a new profile, more tabs than its share", async () => {
     const a = await connect(tokens.a);

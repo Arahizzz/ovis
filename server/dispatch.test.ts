@@ -460,3 +460,23 @@ it.each(["/api/browser/live?tab=T1", "/api/machines/remote/browser/live?tab=T1"]
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+// a download's bytes are a file of the PC: a device that only watches sees the list, never the file, here or through this PC
+it.each(["/api/browser/results/G1", "/api/machines/remote/browser/results/G1"])("refuses a download's file to a device that only watches: %s", async (path) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-results-watch-"));
+  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
+  const store = app.context.services.devices;
+  const watcher = store.pair(store.startPairing().code, "Watcher", "watch");
+  if (!watcher) throw new Error("Fixture pairing failed");
+  const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "192.168.1.10" }), timeout: () => {}, upgrade: () => { throw new Error("Unexpected WebSocket upgrade"); } };
+  const ask = (target: string) => handleRequest(new Request(`http://127.0.0.1:${app.port}${target}`, { headers: { host: `127.0.0.1:${app.port}`, cookie: `ovis_device=${watcher.token}` } }), ctx);
+  try {
+    const refused = await ask(path);
+    expect([refused?.status, (await refused!.json() as { error: { code: string } }).error.code]).toEqual([403, "read_only"]);
+    // the list is no file: it is read past the access check (a PC without its browser on answers that it runs none)
+    expect((await ask("/api/browser/results"))?.status).toBe(404);
+  } finally {
+    app.stop();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

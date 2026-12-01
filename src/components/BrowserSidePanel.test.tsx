@@ -217,3 +217,20 @@ test("opens another PC's tab large from its card", async () => {
   expect(asked).toEqual(["T1"]);
   expect(page.container.querySelector('article[aria-label="Ovis test shop"] .browser-side-card-close')).toBeNull();
 });
+
+test("lists another PC's downloads under Results, a finished one saved to this device when pressed", async () => {
+  jest.useRealTimers();
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(null, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
+  const saved: string[] = [];
+  const click = spyOn(page.window.HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { saved.push(`${new URL(this.href).pathname} ${this.download}`); });
+  const results = [
+    { id: "G1", name: "report.txt", at: 1_700_000_000_000, bytes: 19, done: true, agent: "claude" },
+    { id: "G2", name: "big.zip", at: 1_700_000_000_000, bytes: null, done: false, agent: "claude" },
+  ];
+  await page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server: { machineId: "p620", name: "P620", tabs: [], results }, pane: null, agentOf: () => null, onOpen: () => {} }) }));
+  const rows = [...page.container.querySelectorAll<HTMLButtonElement>(".browser-side-result")];
+  expect(rows.map((row) => [row.textContent, row.disabled])).toEqual([["report.txt", false], ["big.zip", true]]);
+  await act(async () => { rows[0]!.click(); });
+  expect(saved).toEqual(["/api/machines/p620/browser/results/G1 report.txt"]);
+  click.mockRestore();
+});

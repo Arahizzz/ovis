@@ -7,7 +7,7 @@ import { machinePath } from "../../shared/machines.ts";
 import { apiFetch } from "./api-request-id.ts";
 import { useHostsBrowser } from "./desktopBrowser.ts";
 import type { MachineSessionRegistry } from "./machineSession.ts";
-import { getTransport } from "./transport.ts";
+import { getTransport, serverResourceUrl } from "./transport.ts";
 import type { WebSocketLike } from "./transport.ts";
 
 /** how often the tabs and each card's picture are read again while they show */
@@ -36,29 +36,75 @@ export function serverBrowserTabs(value: unknown): ServerBrowserTab[] | null {
   });
 }
 
-/** the agents' tabs of `candidate`'s own browser while it runs one with its setting on; null otherwise or while not asked */
-export function useServerBrowserTabs(candidate: string | null, sessions?: MachineSessionRegistry): ServerBrowserTab[] | null {
+/** a file an agent's tab downloaded, kept on that PC (server/browser-host/host.ts ServerBrowserResult) */
+export interface ServerBrowserResult {
+  id: string;
+  name: string;
+  /** ms since the epoch */
+  at: number;
+  bytes: number | null;
+  done: boolean;
+  agent: string | null;
+}
+
+/** the server's answer as this page reads it; null when it is no list of results */
+export function serverBrowserResults(value: unknown): ServerBrowserResult[] | null {
+  const results = typeof value === "object" && value !== null ? (value as { results?: unknown }).results : undefined;
+  if (!Array.isArray(results)) return null;
+  return results.flatMap((row) => {
+    const result = typeof row === "object" && row !== null ? row as Record<string, unknown> : {};
+    const id = text(result["id"]), at = result["at"], bytes = result["bytes"];
+    if (id === null || !/^[A-Za-z0-9_-]{1,64}$/.test(id) || typeof at !== "number") return [];
+    return [{ id, name: text(result["name"]) ?? "download", at, bytes: typeof bytes === "number" && bytes >= 0 ? bytes : null, done: result["done"] === true, agent: text(result["agent"]) }];
+  });
+}
+
+export interface ServerBrowserState {
+  tabs: ServerBrowserTab[];
+  results: ServerBrowserResult[];
+}
+
+/** the agents' tabs of `candidate`'s own browser and what they downloaded, while it runs one with its setting on; null otherwise or while not asked */
+export function useServerBrowserTabs(candidate: string | null, sessions?: MachineSessionRegistry): ServerBrowserState | null {
   // asked only of a PC that says it runs one, once it has said so
   const hosts = useHostsBrowser(candidate, sessions);
   const machineId = hosts ? candidate : null;
-  const [tabs, setTabs] = useState<ServerBrowserTab[] | null>(null);
+  const [state, setState] = useState<ServerBrowserState | null>(null);
   useEffect(() => {
-    setTabs(null);
+    setState(null);
     if (machineId === null) return;
     let alive = true;
     const read = () => {
       if (document.visibilityState === "hidden") return;
-      // a read that did not reach the PC keeps the tabs shown; only the PC's answer (none, or a list) changes them
-      void apiFetch(machinePath(machineId, "browser/tabs"), { cache: "no-store" })
-        .then(async (answer) => answer.ok ? serverBrowserTabs(await answer.json()) : null)
-        .then((next) => { if (alive) setTabs(next); }, () => {});
+      const get = <T,>(path: string, parse: (value: unknown) => T | null) => apiFetch(machinePath(machineId, path), { cache: "no-store" })
+        .then(async (answer) => answer.ok ? parse(await answer.json()) : null);
+      // a read that did not reach the PC keeps what is shown; only the PC's answer (none, or a list) changes it
+      void Promise.all([get("browser/tabs", serverBrowserTabs), get("browser/results", serverBrowserResults)])
+        .then(([tabs, results]) => { if (alive) setState(tabs === null ? null : { tabs, results: results ?? [] }); }, () => {});
     };
     read();
     const timer = setInterval(read, SERVER_BROWSER_POLL_MS);
     document.addEventListener("visibilitychange", read);
     return () => { alive = false; clearInterval(timer); document.removeEventListener("visibilitychange", read); };
   }, [machineId]);
-  return tabs;
+  return state;
+}
+
+/** fetches a download from the PC to this device as a file, only when asked (through the relay that means its bytes) */
+export async function downloadServerBrowserResult(machineId: string, result: ServerBrowserResult): Promise<boolean> {
+  try {
+    const url = await serverResourceUrl(machinePath(machineId, `browser/results/${result.id}`));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = result.name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    if (url.startsWith("blob:")) setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -66,12 +112,13 @@ export function useServerBrowserTabs(candidate: string | null, sessions?: Machin
  * given), and the one of them shown large, while that PC still lists it.
  */
 export function useServerBrowserPanel(machineId: string | null, sessions?: MachineSessionRegistry) {
-  const tabs = useServerBrowserTabs(machineId, sessions);
+  const state = useServerBrowserTabs(machineId, sessions);
+  const tabs = state?.tabs ?? null;
   const [shown, setShown] = useState<{ machineId: string; id: string } | null>(null);
   const live = machineId !== null && shown?.machineId === machineId ? tabs?.find((tab) => tab.id === shown.id) ?? null : null;
   const open = useCallback((id: string) => { if (machineId !== null) setShown({ machineId, id }); }, [machineId]);
   const close = useCallback(() => setShown(null), []);
-  return { tabs, live, open, close };
+  return { tabs, results: state?.results ?? [], live, open, close };
 }
 
 /** a still picture of one of those tabs as a data URL, kept nowhere; null when the server has none */

@@ -10,7 +10,7 @@
  * new context, another launch's tab). The browser starts when an agent first comes, and stops when no tab or
  * connection was there for IDLE_MS, when the setting is turned off, or with the server.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type CdpPage, type CdpSend, type CdpSession } from "../../shared/browser-cdp-door.ts";
 import { decide, shownAddress, type BrowserPolicy } from "../../shared/browser-policy.ts";
@@ -22,6 +22,9 @@ export const MAX_AGENT_TABS = 8;
 export const MAX_TABS = 24;
 export const IDLE_MS = 10 * 60_000;
 export const MEMORY_CAP = 4 * 1024 ** 3;
+/** a download larger than this is cancelled, and at most MAX_DOWNLOADS are kept, the oldest going first */
+export const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+export const MAX_DOWNLOADS = 50;
 const SWEEP_MS = 30_000;
 
 /** page-level Target methods a tab's session may take: its own frames and workers, never another launch's tab */
@@ -52,6 +55,19 @@ export interface ServerBrowserTab {
   agent: string | null;
 }
 
+/** a file an agent's tab downloaded, kept on this PC in the browser's folder (the right panel's Results) */
+export interface ServerBrowserResult {
+  id: string;
+  name: string;
+  /** ms since the epoch */
+  at: number;
+  bytes: number | null;
+  done: boolean;
+  /** the pane whose agent's tab downloaded it, and the agent its token was issued for */
+  owner: string | null;
+  agent: string | null;
+}
+
 export interface ServerBrowserOptions {
   /** its folder in the server's state folder: the profile, and the endpoint's port file */
   dir: string;
@@ -63,6 +79,8 @@ export interface ServerBrowserOptions {
   rules: ProxyRules;
   /** the summed memory of the browser's processes, null where it cannot be read */
   memory?(pid: number): number | null;
+  /** the largest download kept (MAX_DOWNLOAD_BYTES) */
+  maxDownloadBytes?: number;
   now?(): number;
 }
 
@@ -107,11 +125,45 @@ class Running {
   readonly own = new Map<string, (message: CdpMessage) => void>();
   /** the tabs someone watches live */
   readonly casts = new Map<string, TabCast>();
+  /** the downloads of this run, newest last, each with the launch whose tab began it */
+  readonly downloads = new Map<string, ServerBrowserResult & { grant: string }>();
   idleSince: number;
 
-  constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, now: number) {
+  constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, now: number, readonly downloadDir: string, private owner: (grant: string) => string | null, private maxDownloadBytes: number) {
     this.idleSince = now;
     pipe.listen((message) => this.receive(message));
+  }
+
+  /**
+   * A download of an agent's tab is kept in the browser's folder, under its id (`allowAndName`), and told to that
+   * launch's connections as the browser tells it; one of no agent's tab, of a refused address or past
+   * MAX_DOWNLOAD_BYTES is cancelled, and past MAX_DOWNLOADS the oldest goes.
+   */
+  private download(method: string, params: Record<string, unknown>): void {
+    const guid = params["guid"] as string;
+    const cancel = () => { void this.pipe.send("Browser.cancelDownload", { guid }).catch(() => {}); };
+    if (method === "Browser.downloadWillBegin") {
+      const grant = this.owners.get(params["frameId"] as string);
+      if (grant === undefined || !decide(String(params["url"]), this.policy()).allowed) return cancel();
+      const name = String(params["suggestedFilename"] || "download").replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 200);
+      this.downloads.set(guid, { id: guid, name, at: Date.now(), bytes: null, done: false, owner: this.owner(grant), agent: /^([a-z0-9-]+)-[0-9a-f]{32}$/.exec(grant)?.[1] ?? null, grant });
+      for (const old of [...this.downloads.keys()].slice(0, Math.max(0, this.downloads.size - MAX_DOWNLOADS))) this.forget(old);
+    } else {
+      const kept = this.downloads.get(guid);
+      if (kept === undefined) return;
+      const total = Number(params["totalBytes"]) || 0, received = Number(params["receivedBytes"]) || 0;
+      if (params["state"] === "inProgress" && Math.max(total, received) > this.maxDownloadBytes) return cancel();
+      if (params["state"] === "completed") Object.assign(kept, { done: true, bytes: received });
+    }
+    const grant = this.downloads.get(guid)?.grant;
+    for (const client of this.clients) if (client.grant.grant === grant) client.tell({ method, params });
+    // a cancelled one is told to its agent first, then gone
+    if (params["state"] === "canceled") this.forget(guid);
+  }
+
+  private forget(guid: string): void {
+    this.downloads.delete(guid);
+    rmSync(join(this.downloadDir, guid), { force: true });
   }
 
   pagesOf(grant: string): TargetInfo[] {
@@ -168,6 +220,10 @@ class Running {
         if (owner !== undefined) for (const client of this.clients) if (client.grant.grant === owner) client.destroyed(targetId);
         return;
       }
+      case "Browser.downloadWillBegin":
+      case "Browser.downloadProgress":
+        this.download(message.method, params);
+        return;
       case "Target.detachedFromTarget": {
         const sessionId = params["sessionId"] as string;
         const client = this.sessions.get(sessionId);
@@ -480,14 +536,33 @@ export class ServerBrowser {
       const info = running.targets.get(targetId);
       if (info === undefined) return [];
       const decision = decide(info.url, running.policy());
-      let owner: string | null = null;
-      try {
-        owner = readFileSync(join(this.options.tokensDir, `${grant}.pane`), "utf8").trim() || null;
-      } catch {}
+      const owner = this.paneOf(grant);
       // before a page names itself the browser titles it by its whole address, query included, which may carry a token
       const title = info.title === info.url || info.title === info.url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "") ? "" : info.title;
       return [{ id: targetId, title, address: decision.allowed ? shownAddress(decision) : "", owner, agent: /^([a-z0-9-]+)-[0-9a-f]{32}$/.exec(grant)?.[1] ?? null }];
     });
+  }
+
+  /** the pane a launch's token is beside now */
+  private paneOf(grant: string): string | null {
+    try {
+      return readFileSync(join(this.options.tokensDir, `${grant}.pane`), "utf8").trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** what the agents' tabs downloaded while the browser runs, newest first */
+  async results(): Promise<ServerBrowserResult[]> {
+    const running = await this.running?.catch(() => null);
+    return running ? [...running.downloads.values()].reverse().map(({ grant: _grant, ...result }) => result) : [];
+  }
+
+  /** where a finished download is, and its name; null for none */
+  async resultFile(id: string): Promise<{ path: string; name: string } | null> {
+    const running = await this.running?.catch(() => null);
+    const kept = running?.downloads.get(id);
+    return running && kept?.done ? { path: join(running.downloadDir, id), name: kept.name } : null;
   }
 
   /** a small JPEG of an agent's tab as it is now, at most PICTURE_WIDTH wide; null for no such tab or no picture */
@@ -592,14 +667,18 @@ export class ServerBrowser {
       proxy.stop();
       throw refused(error instanceof Error ? error.message : String(error));
     }
-    const running = new Running(pipe, proxy, policy, this.now());
+    const downloads = join(this.options.dir, "downloads");
+    // what a run before kept is no one's now: its list went with it
+    rmSync(downloads, { recursive: true, force: true });
+    mkdirSync(downloads, { recursive: true, mode: 0o700 });
+    const running = new Running(pipe, proxy, policy, this.now(), downloads, (grant) => this.paneOf(grant), this.options.maxDownloadBytes ?? MAX_DOWNLOAD_BYTES);
     void pipe.exited.then(() => {
       proxy.stop();
       this.ended(running);
       if (this.running !== null) void this.running.then((current) => { if (current === running) this.running = null; }, () => {});
     });
     await pipe.send("Target.setDiscoverTargets", { discover: true });
-    await pipe.send("Browser.setDownloadBehavior", { behavior: "deny" });
+    await pipe.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: downloads, eventsEnabled: true });
     this.current = running;
     return running;
   }

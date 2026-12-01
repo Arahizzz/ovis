@@ -232,6 +232,7 @@ export const FILES_KO: Record<string, string> = {
   "Files the browser downloads, screenshots and published pages show here.": "브라우저가 받은 파일, 스크린샷, 게시된 페이지가 여기에 나옵니다.",
   "Published page": "게시된 페이지",
   "Tabs the agents use": "에이전트가 쓰는 탭",
+  "Save to this device": "이 기기에 저장",
   "This tab was closed.": "이 탭은 닫혔습니다.",
   "This tab is gone.": "이 탭이 없습니다.",
   "Too many devices are watching this tab.": "이 탭을 보는 기기가 너무 많습니다.",

@@ -232,6 +232,7 @@ export const FILES_JA: Record<string, string> = {
   "Files the browser downloads, screenshots and published pages show here.": "ブラウザがダウンロードしたファイル、スクリーンショット、公開されたページがここに表示されます。",
   "Published page": "公開ページ",
   "Tabs the agents use": "エージェントが使うタブ",
+  "Save to this device": "この端末に保存",
   "This tab was closed.": "このタブは閉じられました。",
   "This tab is gone.": "このタブはありません。",
   "Too many devices are watching this tab.": "このタブを見ている端末が多すぎます。",

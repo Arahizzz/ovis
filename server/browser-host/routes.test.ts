@@ -1,9 +1,16 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ServerBrowser } from "./host.ts";
 import { handleServerBrowserRequest } from "./routes.ts";
 
+const kept = join(mkdtempSync(join(tmpdir(), "ovis-browser-results-")), "guid-1");
+writeFileSync(kept, "the agent's report\n");
 const browser = (enabled: boolean) => ({
   enabled,
+  results: async () => [{ id: "G1", name: "report 1.txt", at: 1, bytes: 19, done: true, owner: "p1", agent: "claude" }],
+  resultFile: async (id: string) => id === "G1" ? { path: kept, name: "report 1.txt" } : null,
   tabs: async () => [{ id: "T1", title: "Shop", address: "https://shop.example/", owner: "p1", agent: "claude" }],
   picture: async (id: string) => id === "T1" ? new Blob([new Uint8Array([0xff, 0xd8])], { type: "image/jpeg" }) : null,
 }) as unknown as ServerBrowser;
@@ -17,6 +24,14 @@ describe("the server browser's cards over HTTP", () => {
     const picture = await get("/api/browser/tabs/T1/picture", browser(true));
     expect(picture.headers.get("content-type")).toBe("image/jpeg");
     expect([...new Uint8Array(await picture.arrayBuffer())]).toEqual([0xff, 0xd8]);
+  });
+
+  it("lists the downloads and hands one over as an attachment, never as a page", async () => {
+    expect(await (await get("/api/browser/results", browser(true))).json()).toEqual({ results: [{ id: "G1", name: "report 1.txt", at: 1, bytes: 19, done: true, owner: "p1", agent: "claude" }] });
+    const file = await get("/api/browser/results/G1", browser(true));
+    expect([file.headers.get("content-type"), file.headers.get("content-disposition"), file.headers.get("x-content-type-options")]).toEqual(["application/octet-stream", "attachment; filename*=UTF-8''report%201.txt", "nosniff"]);
+    expect(await file.text()).toBe("the agent's report\n");
+    expect((await get("/api/browser/results/G2", browser(true))).status).toBe(404);
   });
 
   it("answers none where the PC runs no browser, or its setting is off, and nothing but reads", async () => {

@@ -12,7 +12,7 @@ import { agentName } from "../lib/runtimeMove.ts";
 import { useSettings } from "../lib/settings.ts";
 import { BROWSER_TOOL_AGENTS, BUILT_IN_BROWSER_TOOL } from "../../shared/browser-tools.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
-import { serverBrowserPicture, type ServerBrowserTab } from "../lib/serverBrowser.ts";
+import { downloadServerBrowserResult, serverBrowserPicture, type ServerBrowserResult, type ServerBrowserTab } from "../lib/serverBrowser.ts";
 import type { AgentStatus } from "../../shared/protocol.ts";
 
 /** how often a card's picture is taken again while the panel shows it */
@@ -32,6 +32,8 @@ export interface ServerBrowserTabs {
   /** the PC's name, shown beside the heading when it is not this one */
   name: string | null;
   tabs: ServerBrowserTab[];
+  /** what its agents' tabs downloaded, kept on that PC */
+  results?: ServerBrowserResult[];
 }
 
 /** a card's tab, wherever it runs */
@@ -67,7 +69,8 @@ export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen
   const { settings } = useSettings();
   const users = BROWSER_TOOL_AGENTS.filter((agent) => settings.agentBrowserTools[agent] === BUILT_IN_BROWSER_TOOL).map(agentName);
   const kept = browser?.results ?? [];
-  const results = artifacts.length + kept.length;
+  const fromServer = server?.results ?? [];
+  const results = artifacts.length + kept.length + fromServer.length;
   const now = Date.now();
   const when = (at: string | null) => formatChatTimestamp(at, now, locale, t);
   return (
@@ -78,6 +81,7 @@ export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen
           ? <p className="browser-side-empty">{t("Files the browser downloads, screenshots and published pages show here.")}</p>
           : <ul className="browser-side-results">
             {kept.map((result) => <ResultRow key={result.id} result={result} time={when(new Date(result.at).toISOString())} />)}
+            {server !== null && fromServer.map((result) => <ServerResultRow key={result.id} machineId={server.machineId} result={result} time={when(new Date(result.at).toISOString())} />)}
             {artifacts.map((artifact) => {
               const time = when(artifact.at);
               return <li key={artifact.url}>
@@ -116,6 +120,18 @@ function ResultRow({ result, time }: { result: DesktopBrowserResult; time: Retur
   return <li>
     <button type="button" className="browser-side-result" disabled={!result.done} aria-label={`${result.name}, ${meta}`} title={`${t("Show in folder")}: ${result.name} · ${meta}`} onClick={() => revealBrowserResult(result.id)}>
       <span className="browser-side-result-tile"><Icon aria-hidden="true" /></span>
+      <span className="browser-side-result-name">{result.name}</span>
+    </button>
+  </li>;
+}
+
+/** a file an agent's tab of a PC's own browser downloaded: kept on that PC, fetched to this device when pressed */
+function ServerResultRow({ machineId, result, time }: { machineId: string; result: ServerBrowserResult; time: ReturnType<typeof formatChatTimestamp> }) {
+  const t = useT();
+  const meta = [result.done ? t("Download") : t("Downloading…"), result.bytes === null ? null : formatBytes(result.bytes), time?.label].filter(Boolean).join(" · ");
+  return <li>
+    <button type="button" className="browser-side-result" disabled={!result.done} aria-label={`${result.name}, ${meta}`} title={`${t("Save to this device")}: ${result.name} · ${meta}`} onClick={() => void downloadServerBrowserResult(machineId, result)}>
+      <span className="browser-side-result-tile"><Download aria-hidden="true" /></span>
       <span className="browser-side-result-name">{result.name}</span>
     </button>
   </li>;
