@@ -453,6 +453,12 @@ export class BrowserTabs {
     return this.tabs.has(tab.id) ? tab.id : null;
   }
 
+  /** whether the person holds a launch's tab now */
+  heldBy(grant: string, id: number): boolean {
+    const tab = this.tabs.get(id);
+    return tab !== undefined && tab.grant === grant && tab.held;
+  }
+
   /** a launch's tab's page whether or not the person holds it (a CDP connection attaches to it either way) */
   agentContents(grant: string, id: number): WebContents | null {
     const tab = this.tabs.get(id);

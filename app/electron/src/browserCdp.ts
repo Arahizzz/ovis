@@ -303,8 +303,13 @@ class CdpClient {
     const id = this.pages.get(sessionId) ?? this.children.get(sessionId);
     if (id === undefined) throw new Error(`No session ${sessionId}.`);
     if (command.method.startsWith("Browser.") || (command.method.startsWith("Target.") && !PAGE_TARGET.has(command.method))) throw new Error(`${command.method} is not offered on a tab of the Ovis built-in browser.`);
-    const tab = this.tabs.agentTab(this.grant.grant, id);
-    // the person holds the tab: the agent waits until they hand it back
+    let tab = this.tabs.agentTab(this.grant.grant, id);
+    // the person holds the tab: the command waits until they hand it back (failing it would leave a client such as
+    // Playwright believing the page's context gone); the client's own timeouts still apply
+    while (typeof tab === "string" && this.tabs.heldBy(this.grant.grant, id)) {
+      await new Promise<void>((changed) => { const off = this.tabs.listen(() => { off(); changed(); }); });
+      tab = this.tabs.agentTab(this.grant.grant, id);
+    }
     if (typeof tab === "string") throw new Error(tab);
     const run = () => tab.contents.debugger.sendCommand(command.method, command.params ?? {}, sessionId) as Promise<object>;
     return command.method.startsWith("Input.") ? this.tabs.asAgentInput(id, run) : run();
