@@ -116,7 +116,6 @@ class CdpClient {
   private discover = false;
   private autoAttach = false;
   private listeners = new Map<number, { contents: WebContents; message: (event: unknown, method: string, params: Record<string, unknown>, child?: string) => void; detach: () => void }>();
-  private nextSession = 1;
   private unlisten: () => void;
   /** each tab's own target id in Chromium, which clients take for its main frame's id (Playwright does) */
   private ids = new Map<number, string>();
@@ -183,7 +182,7 @@ class CdpClient {
       }
       this.known.add(id);
       if (this.discover) this.send({ method: "Target.targetCreated", params: { targetInfo: this.info(tab) } });
-      if (this.autoAttach) this.attach(id);
+      if (this.autoAttach) await this.attach(id);
     }
     for (const id of [...this.known]) {
       if (now.has(id)) continue;
@@ -193,28 +192,32 @@ class CdpClient {
     }
   }
 
-  private attach(id: number): string | null {
+  /**
+   * A session of this client's own on the tab: a flat child session of the tab's in-process debugger on the tab itself, so
+   * each client (and the app's own browser tools) has its own domains enabled and is told its own execution contexts.
+   */
+  private async attach(id: number): Promise<string | null> {
+    await this.ensure(id);
     const contents = this.tabs.agentContents(this.grant.grant, id);
     const tab = this.own().find((each) => each.id === id);
-    if (contents === null || tab === undefined) return null;
+    const targetId = this.ids.get(id);
+    if (contents === null || tab === undefined || targetId === undefined) return null;
     const existing = [...this.pages].find(([, tabId]) => tabId === id)?.[0];
     if (existing) return existing;
-    if (!contents.debugger.isAttached()) contents.debugger.attach("1.3");
-    const sessionId = `OVIS${this.nextSession++}T${id}`;
-    this.pages.set(sessionId, id);
     if (!this.listeners.has(id)) {
       const message = (_event: unknown, method: string, params: Record<string, unknown>, child?: string) => {
-        const page = [...this.pages].find(([, tabId]) => tabId === id)?.[0];
-        if (page === undefined) return;
+        if (!child || (this.pages.get(child) ?? this.children.get(child)) !== id) return;
         if (method === "Target.attachedToTarget" && typeof params["sessionId"] === "string") this.children.set(params["sessionId"], id);
         if (method === "Target.detachedFromTarget" && typeof params["sessionId"] === "string") this.children.delete(params["sessionId"]);
-        this.send({ method, params, sessionId: child ? child : page });
+        this.send({ method, params, sessionId: child });
       };
       const detach = () => this.detachTab(id);
       contents.debugger.on("message", message as never);
       contents.debugger.on("detach", detach);
       this.listeners.set(id, { contents, message, detach });
     }
+    const { sessionId } = await contents.debugger.sendCommand("Target.attachToTarget", { targetId, flatten: true }) as { sessionId: string };
+    this.pages.set(sessionId, id);
     this.send({ method: "Target.attachedToTarget", params: { sessionId, targetInfo: { ...this.info(tab), attached: true }, waitingForDebugger: false } });
     return sessionId;
   }
@@ -223,6 +226,8 @@ class CdpClient {
     for (const [sessionId, tabId] of [...this.pages]) {
       if (tabId !== id) continue;
       this.pages.delete(sessionId);
+      const contents = this.tabs.agentContents(this.grant.grant, id);
+      if (contents !== null && contents.debugger.isAttached()) void contents.debugger.sendCommand("Target.detachFromTarget", { sessionId }).catch(() => {});
       this.send({ method: "Target.detachedFromTarget", params: { sessionId, targetId: this.targetId(id) } });
     }
     for (const [sessionId, tabId] of [...this.children]) if (tabId === id) this.children.delete(sessionId);
@@ -248,7 +253,7 @@ class CdpClient {
         return {};
       case "Target.setAutoAttach":
         this.autoAttach = params["autoAttach"] === true;
-        if (this.autoAttach) for (const tab of this.own()) this.attach(tab.id);
+        if (this.autoAttach) for (const tab of this.own()) await this.attach(tab.id);
         return {};
       case "Target.getTargets":
         return { targetInfos: this.own().map((tab) => this.info(tab)) };
@@ -263,7 +268,7 @@ class CdpClient {
       case "Target.attachToTarget": {
         await this.ensureAll();
         const id = this.tabOfTarget(params["targetId"]);
-        const sessionId = id === null ? null : this.attach(id);
+        const sessionId = id === null ? null : await this.attach(id);
         if (sessionId === null) throw new Error("No such target of yours.");
         return { sessionId };
       }
@@ -301,8 +306,7 @@ class CdpClient {
     const tab = this.tabs.agentTab(this.grant.grant, id);
     // the person holds the tab: the agent waits until they hand it back
     if (typeof tab === "string") throw new Error(tab);
-    const child = this.children.has(sessionId) ? sessionId : undefined;
-    return await tab.contents.debugger.sendCommand(command.method, command.params ?? {}, child) as object;
+    return await tab.contents.debugger.sendCommand(command.method, command.params ?? {}, sessionId) as object;
   }
 }
 
