@@ -382,3 +382,30 @@ it("tells the server's built version to a signed-in client only", async () => {
     expect(await health({}, "?scope=bridge")).not.toHaveProperty("version");
   } finally { app.stop(); ping.mockRestore(); rmSync(stateDir, { recursive: true, force: true }); }
 });
+
+// the right panel's cards of a PC's own browser: a paired device (a watching one too) and the connection server's bridge
+// token reach them; an open-LAN visitor and Portal do not
+it.each(["paired owner", "watching device", "open LAN visitor", "portal visitor", "bridge token on a PC with a token"])("lets only a paired device or the bridge read the server browser's tabs: %s", async (principal) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "ovis-server-browser-access-"));
+  const portal = new PortalService({ stateDir });
+  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, portal, token: principal === "bridge token on a PC with a token" ? "shared-token" : "", bridgeToken: "bridge-token", tailscaleOwner: null, machines: false, sidecar: false });
+  const proof = spyOn(portal, "vouches").mockReturnValue(principal === "portal visitor");
+  const role = spyOn(portal, "roleFor").mockReturnValue("drive");
+  try {
+    const headers = new Headers({ host: `127.0.0.1:${app.port}` });
+    let address = "192.168.1.10";
+    if (principal === "paired owner" || principal === "watching device") {
+      const store = app.context.services.devices;
+      const device = store.pair(store.startPairing().code, "Fixture device", principal === "watching device" ? "watch" : "drive");
+      if (!device) throw new Error("Fixture pairing failed");
+      headers.set("cookie", `ovis_device=${device.token}`);
+    }
+    if (principal === "portal visitor") { address = "127.0.0.1"; headers.set("x-portal-proof", "fixture"); headers.set("x-portal-user", "visitor"); headers.set("x-portal-auth", "credential"); }
+    if (principal === "bridge token on a PC with a token") { address = "127.0.0.1"; headers.set("authorization", "Bearer bridge-token"); }
+    const ctx: ServerContext = { ...app.context, requestIP: () => ({ address }), timeout() {}, upgrade() { throw new Error("Unexpected WebSocket upgrade"); } };
+    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/browser/tabs`, { headers }), ctx);
+    // past the access check, a PC whose browser is off (or that has none) answers that it runs none
+    const passed = response?.status === 404 && (await response.json() as { error?: { code?: string } }).error?.code === "no_server_browser";
+    expect(passed).toBe(principal === "paired owner" || principal === "watching device" || principal === "bridge token on a PC with a token");
+  } finally { app.stop(); proof.mockRestore(); role.mockRestore(); await portal.shutdown(); rmSync(stateDir, { recursive: true, force: true }); }
+});

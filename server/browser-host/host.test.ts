@@ -137,6 +137,14 @@ describe.skipIf(program === null)("a server's own browser behind the agents' end
       const picture = await host.picture(listed!.id);
       expect(picture?.type).toBe("image/jpeg");
       expect(jpegWidth(new Uint8Array(await picture!.arrayBuffer()))).toBeLessThanOrEqual(PICTURE_WIDTH);
+      // a dialog holds the tab: the picture is given up rather than waited for as long as the request
+      const opened = new Promise<{ dismiss(): Promise<void> }>((shown) => page.once("dialog", shown));
+      void page.evaluate(() => alert("held"));
+      const dialog = await opened;
+      const asked = performance.now();
+      expect(await host.picture(listed!.id)).toBeNull();
+      expect(performance.now() - asked).toBeLessThan(5000);
+      await dialog.dismiss();
     } finally {
       await a.close();
     }

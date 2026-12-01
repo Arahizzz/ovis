@@ -41,9 +41,10 @@ export function useServerBrowserTabs(machineId: string | null): ServerBrowserTab
     let alive = true;
     const read = () => {
       if (document.visibilityState === "hidden") return;
+      // a read that did not reach the PC keeps the tabs shown; only the PC's answer (none, or a list) changes them
       void apiFetch(machinePath(machineId, "browser/tabs"), { cache: "no-store" })
-        .then(async (answer) => answer.ok ? serverBrowserTabs(await answer.json()) : null, () => null)
-        .then((next) => { if (alive) setTabs(next); });
+        .then(async (answer) => answer.ok ? serverBrowserTabs(await answer.json()) : null)
+        .then((next) => { if (alive) setTabs(next); }, () => {});
     };
     read();
     const timer = setInterval(read, SERVER_BROWSER_POLL_MS);

@@ -37,6 +37,7 @@ interface TargetInfo {
 
 /** the widest picture of a tab the right panel is sent (shared/browser-tabs.ts) */
 export const PICTURE_WIDTH = 480;
+const PICTURE_WAIT_MS = 3000;
 
 /** an agent's tab as the right panel lists it: no query or fragment of its address, which may carry a token */
 export interface ServerBrowserTab {
@@ -302,12 +303,12 @@ export class ServerBrowser {
     this.door = new CdpDoor(() => options.enabled() ? this.back() : null, options.tokensDir, join(options.dir, "cdp.json"));
   }
 
-  /** the endpoint's port file, which the server's agent launches read (server/agent-launch.ts) */
   /** whether its setting is on: the right panel shows its cards only then */
   get enabled(): boolean {
     return this.options.enabled();
   }
 
+  /** the endpoint's port file, which the server's agent launches read (server/agent-launch.ts) */
   get portFile(): string {
     return join(this.options.dir, "cdp.json");
   }
@@ -368,6 +369,17 @@ export class ServerBrowser {
       running.pictures.set(targetId, session);
       session.catch(() => running.pictures.delete(targetId));
     }
+    // a tab held by a dialog answers no picture: it is given up after PICTURE_WAIT_MS, never held as long as the request
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>((done) => { timer = setTimeout(() => done(null), PICTURE_WAIT_MS); });
+    try {
+      return await Promise.race([this.takePicture(running, session), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async takePicture(running: Running, session: Promise<string>): Promise<Blob | null> {
     try {
       const sessionId = await session;
       const { cssVisualViewport: view } = await running.pipe.send("Page.getLayoutMetrics", {}, sessionId) as { cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number } };
