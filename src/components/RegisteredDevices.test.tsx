@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
 import { act } from "react";
 import { parseSafetyRecord, readAccountRecord, verifySafetyRecord } from "../../shared/account-records.ts";
+import { keepAddPcWaiting, readAddPcWaiting } from "../lib/account/addThisPc.ts";
 import { indexedAccountStore, newKey } from "../lib/account/store.ts";
 import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
@@ -11,6 +12,7 @@ import { AccountManageLists } from "./AccountManage.tsx";
 import { RegisteredDevices } from "./RegisteredDevices.tsx";
 
 const SERVICE = "https://account.example";
+const pendingPc = () => ({ name: "Desk", serverId: "pc", account: session.account, until: Date.now() + 30 * 60_000, listedAt: Date.now() });
 const session = { account: "acct", sign_in_id: "phone", service: SERVICE, access_token: "access", refresh_token: "refresh",
   expires_at: Date.now() + 3_600_000, provider: "google" } as const;
 const own = await newKey(), lost = await newKey();
@@ -96,7 +98,10 @@ async function submit(label: string) {
 }
 
 it.each([true, false])("signs the displayed target, contacts the PC only after a matching receipt (self: %s)", async (self) => {
+  const waiting = pendingPc();
+  keepAddPcWaiting(waiting);
   const record = await submit(self ? "Phone" : "Tablet");
+  expect(readAddPcWaiting()).toEqual(waiting);
   if (self) {
     expect(await readAccountRecord(record)).toMatchObject({ kind: "remove", key: own.public_spki, signer: own.public_spki, account: session.account });
   } else {
@@ -111,16 +116,20 @@ it.each([true, false])("signs the displayed target, contacts the PC only after a
   await act(async () => { answer.resolve(Response.json({ id: record.id })); });
   expect(pulls).toEqual(["/api/account/status"]);
   expect(signedOut).toHaveBeenCalledTimes(self ? 1 : 0);
+  expect(readAddPcWaiting()).toEqual(self ? null : waiting);
   expect(await indexedAccountStore.get("session")).toEqual(self ? undefined : session);
   expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   if (!self) expect(page.container.textContent).not.toContain("Tablet");
 });
 
 it("keeps the current registration and its confirmation on an unrelated receipt", async () => {
+  const waiting = pendingPc();
+  keepAddPcWaiting(waiting);
   await submit("Phone");
   await act(async () => { answer.resolve(Response.json({ id: "another-receipt" })); });
   expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toBe("Phone could not be removed. Try again.");
   expect(await indexedAccountStore.get("session")).toEqual(session);
+  expect(readAddPcWaiting()).toEqual(waiting);
   expect(signedOut).not.toHaveBeenCalled();
   expect(pulls).toEqual([]);
 });

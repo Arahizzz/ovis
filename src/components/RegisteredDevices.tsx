@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { ACCOUNT_OS_NAMES } from "../../shared/account-asker.ts";
 import { newRecordId, signAccountRecord, signSafetyRecord } from "../../shared/account-records.ts";
 import { LOCAL_MACHINE, machinePath } from "../../shared/machines.ts";
+import { keepAddPcWaiting } from "../lib/account/addThisPc.ts";
 import { desktopAccount } from "../lib/account/desktop.ts";
 import { shellAccountActions } from "../lib/account/hostedSignIn.ts";
 import type { RegisteredDevice } from "../lib/account/registeredDevices.ts";
@@ -77,6 +78,7 @@ export function RegisteredDevices({ account, pcHere, settling, legacy, onSignedO
         const record = await signAccountRecord({ v: 1, kind: "remove", account, key: row.key, signer: row.key,
           id: newRecordId(), issued_at: new Date().toISOString() }, key.key.private_key);
         await service.removeRegisteredDevice(record);
+        keepAddPcWaiting(null);
         if (onSignedOut) onSignedOut(); else await read();
       } else {
         const record = await signSafetyRecord({ v: 1, kind: "block", account, target: row.key, target_no: row.no,
