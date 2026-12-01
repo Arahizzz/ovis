@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerBrowser } from "./host.ts";
+import type { BrowserInstaller } from "./install.ts";
 import { handleServerBrowserRequest } from "./routes.ts";
 
 const kept = join(mkdtempSync(join(tmpdir(), "ovis-browser-results-")), "guid-1");
@@ -32,6 +33,16 @@ describe("the server browser's cards over HTTP", () => {
     expect([file.headers.get("content-type"), file.headers.get("content-disposition"), file.headers.get("x-content-type-options")]).toEqual(["application/octet-stream", "attachment; filename*=UTF-8''report%201.txt", "nosniff"]);
     expect(await file.text()).toBe("the agent's report\n");
     expect((await get("/api/browser/results/G2", browser(true))).status).toBe(404);
+  });
+
+  it("says how far getting a browser is, and starts it when asked", async () => {
+    let started = 0;
+    const installer = { status: { state: "none" }, start: () => { started += 1; } } as unknown as BrowserInstaller;
+    expect(await (await handleServerBrowserRequest(new Request("http://pc/api/browser/install"), "/api/browser/install", null, installer)).json()).toEqual({ state: "none" });
+    await handleServerBrowserRequest(new Request("http://pc/api/browser/install", { method: "POST" }), "/api/browser/install", null, installer);
+    expect(started).toBe(1);
+    expect(await (await get("/api/browser/install", browser(true))).json()).toEqual({ state: "ready" });
+    expect(await (await get("/api/browser/install", null)).json()).toEqual({ state: "none", available: false });
   });
 
   it("answers none where the PC runs no browser, or its setting is off, and nothing but reads", async () => {

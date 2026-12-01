@@ -27,7 +27,8 @@ import { readOmpHeldFilesSetting } from "./omp.ts";
 import { builtInBrowserFor, dropBuiltInBrowserLaunch, readAgentAliases, readBrowserToolSetting, useApprovalHub } from "./agent-launch.ts";
 import { BROWSER_TOKENS_DIR } from "../shared/browser-tools.ts";
 import { addressPcEndpoints, browserBlockedSites, ownAddresses } from "../shared/browser-policy.ts";
-import { chromeProgram } from "./browser-host/chrome.ts";
+import { chromeProgram, startsHere } from "./browser-host/chrome.ts";
+import { BrowserInstaller, cftPlatform } from "./browser-host/install.ts";
 import { ServerBrowser } from "./browser-host/host.ts";
 import { entryCommand } from "./entries.ts";
 import { ApprovalHub } from "./approvals/hub.ts";
@@ -556,8 +557,11 @@ export function createServer(
   // the setting is on
   const desktopApp = process.env["OVIS_DESKTOP_APP"] === "1";
   const browserProgram = desktopApp ? null : chromeProgram(process.platform, process.env["PATH"] ?? "");
-  const serverBrowser = browserProgram === null ? null : new ServerBrowser({
-    dir: join(stateDir, "browser"), tokensDir: join(stateDir, BROWSER_TOKENS_DIR), program: browserProgram,
+  // a Linux PC without Chrome or Edge may get Chrome for Testing once a person asks (server/browser-host/install.ts)
+  const browserInstaller = desktopApp || browserProgram !== null || process.platform !== "linux" || cftPlatform(process.platform, process.arch) === null ? null
+    : new BrowserInstaller(join(stateDir, "browser", "chrome"), process.platform, process.arch, (program) => startsHere(program, join(stateDir, "browser", "check-profile")));
+  const serverBrowser = browserProgram === null && browserInstaller === null ? null : new ServerBrowser({
+    dir: join(stateDir, "browser"), tokensDir: join(stateDir, BROWSER_TOKENS_DIR), program: () => browserProgram ?? browserInstaller?.program ?? null,
     enabled: () => preferences.get().settings.builtInBrowser === true,
     rules: {
       policy: () => ({
@@ -955,6 +959,7 @@ export function createServer(
     options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), hostname, token, bridgeToken, bootId, devices, joins, accountMailbox, accountList, accountWitness, pinWatch, listAdd, accountIntroductions: new AccountIntroductions(Date.now, join(stateDir, "account-introductions.json")), accountHolds, safetyLog, catchUp, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, acp, cliProxyRoutes, usageLogin, usage, usageAccounts, systemSampler, fontsDir: join(stateDir, "fonts"), voice, memory, browserSnapshot, core, seen, piReader, orderSequence, clientConnectionLog, requestLog, portalStartup, recoveryReleases, lockSignal,
     accountMove,
     serverBrowser,
+    browserInstaller,
     get localConfirms() { return devices.screenApprovalActive() ? localConfirms : undefined; },
     get pendingRedemptions() { return devices.screenApprovalActive() ? pendingRedemptions : undefined; },
     get keyProofPairings() { return devices.screenApprovalActive() ? keyProofPairings : undefined; },

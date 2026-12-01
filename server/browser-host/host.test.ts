@@ -75,7 +75,7 @@ beforeAll(async () => {
   // this PC's "own address" in the test, serving the same page
   own = Bun.serve({ port: 0, hostname: "127.0.0.2", fetch: () => new Response(PAGE, { headers: { "content-type": "text/html" } }) });
   host = new ServerBrowser({
-    dir: join(root, "browser"), tokensDir: join(root, "tokens"), program, enabled: () => enabled, now: () => clock, maxDownloadBytes: LARGEST, maxDownloads: KEPT,
+    dir: join(root, "browser"), tokensDir: join(root, "tokens"), program: () => program, enabled: () => enabled, now: () => clock, maxDownloadBytes: LARGEST, maxDownloads: KEPT,
     rules: { policy: () => ({ blocked: ["b.localhost"], ovis: [] }), ownAddresses: () => ["127.0.0.2"] },
   });
   await host.start();

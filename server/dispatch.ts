@@ -104,7 +104,8 @@ import type { UsageService } from "./usage.ts";
 import type { VoiceService } from "./voice.ts";
 import type { MemoryStore } from "./memory/store.ts";
 import type { ServerBrowser } from "./browser-host/host.ts";
-import { handleServerBrowserRequest } from "./browser-host/routes.ts";
+import type { BrowserInstaller } from "./browser-host/install.ts";
+import { handleServerBrowserRequest, SERVER_BROWSER_INSTALL } from "./browser-host/routes.ts";
 import { DIRECT, LIVE_PATH, RELAY } from "./browser-host/live.ts";
 import { LiveProxy, liveTarget } from "./browser-host/live-proxy.ts";
 
@@ -170,6 +171,8 @@ export interface RequestServices {
   readonly memory: MemoryStore;
   /** the browser this PC runs for its agents (server/browser-host/host.ts), null without one */
   readonly serverBrowser: ServerBrowser | null;
+  /** where this PC without a browser gets one (server/browser-host/install.ts), null where it has one or cannot */
+  readonly browserInstaller: BrowserInstaller | null;
   readonly browserSnapshot: <S extends SessionSnapshot>(snapshot: S) => S;
   readonly core: ReturnType<typeof createCore>;
   readonly seen: SeenStore;
@@ -831,7 +834,9 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       const upgraded = ctx.upgrade(request, { data });
       return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
     }
-    return handleServerBrowserRequest(request, pathname, ctx.services.serverBrowser);
+    // getting a browser for this PC is a download of 130 MB and a program that runs here: the PC's own person decides it
+    if (pathname === SERVER_BROWSER_INSTALL && request.method === "POST" && !ownerAccess(access)) return jsonResponse({ error: { code: "forbidden", message: "Only this PC's owner can download its browser" } }, 403);
+    return handleServerBrowserRequest(request, pathname, ctx.services.serverBrowser, ctx.services.browserInstaller);
   }
   // Settings → Memory: every change is a person's on a screen; the bridge token never reaches it (not a bridge path)
   if (pathname === "/api/memory" || pathname.startsWith("/api/memory/")) {

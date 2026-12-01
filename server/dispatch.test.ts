@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest, type ServerContext } from "./dispatch.ts";
+import type { BrowserInstaller } from "./browser-host/install.ts";
 import type { SocketData } from "./core/index.ts";
 import * as herdr from "./herdr/client.ts";
 import { createServer } from "./index.ts";
@@ -475,6 +476,27 @@ it.each(["/api/browser/results/G1", "/api/machines/remote/browser/results/G1"])(
     expect([refused?.status, (await refused!.json() as { error: { code: string } }).error.code]).toEqual([403, "read_only"]);
     // the list is no file: it is read past the access check (a PC without its browser on answers that it runs none)
     expect((await ask("/api/browser/results"))?.status).toBe(404);
+  } finally {
+    app.stop();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+// getting a browser for the PC (a 130 MB download, a program that runs there) is its owner's to start, not a watcher's
+it.each([["drive", 200], ["watch", 403]] as const)("lets only the PC's owner start getting its browser: %s", async (role, status) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-browser-install-"));
+  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
+  const store = app.context.services.devices;
+  const device = store.pair(store.startPairing().code, "Fixture device", role);
+  if (!device) throw new Error("Fixture pairing failed");
+  let started = 0;
+  const services = { ...app.context.services, browserInstaller: { status: { state: "none" }, start: () => { started += 1; } } as unknown as BrowserInstaller };
+  const ctx: ServerContext = { ...app.context, services, requestIP: () => ({ address: "192.168.1.10" }), timeout: () => {}, upgrade: () => { throw new Error("Unexpected WebSocket upgrade"); } };
+  try {
+    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/browser/install`, { method: "POST", headers: {
+      host: `127.0.0.1:${app.port}`, origin: `http://127.0.0.1:${app.port}`, cookie: `ovis_device=${device.token}`,
+    } }), ctx);
+    expect([response?.status, started]).toEqual([status, status === 200 ? 1 : 0]);
   } finally {
     app.stop();
     rmSync(stateDir, { recursive: true, force: true });

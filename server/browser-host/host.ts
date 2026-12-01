@@ -72,7 +72,8 @@ export interface ServerBrowserOptions {
   /** its folder in the server's state folder: the profile, and the endpoint's port file */
   dir: string;
   tokensDir: string;
-  program: string;
+  /** the browser program to start, null while this PC has none (server/browser-host/install.ts may get one) */
+  program(): string | null;
   /** the shared Built-in browser setting */
   enabled(): boolean;
   /** the policy without the endpoint and the proxy, which are added to its Ovis servers */
@@ -731,7 +732,9 @@ export class ServerBrowser {
     ports = [proxyPort, ...(this.door.address === null ? [] : [this.door.address])];
     let pipe: ChromePipe;
     try {
-      pipe = await ChromePipe.start({ program: this.options.program, profile, proxyPort });
+      const program = this.options.program();
+      if (program === null) throw new Error("This PC has no browser yet: download one in Settings → Chat → Built-in browser.");
+      pipe = await ChromePipe.start({ program, profile, proxyPort });
     } catch (error) {
       proxy.stop();
       throw refused(error instanceof Error ? error.message : String(error));

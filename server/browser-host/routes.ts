@@ -6,13 +6,22 @@
  */
 import { jsonResponse } from "../http.ts";
 import type { ServerBrowser } from "./host.ts";
+import type { BrowserInstaller } from "./install.ts";
 
 export const SERVER_BROWSER_TABS = "/api/browser/tabs";
 export const SERVER_BROWSER_RESULTS = "/api/browser/results";
+/** where a PC without Chrome or Edge gets one: GET says how far it is, POST starts it (a person of the PC's, server/dispatch.ts) */
+export const SERVER_BROWSER_INSTALL = "/api/browser/install";
 
 const json = (body: unknown, status = 200) => jsonResponse(body, status, { "cache-control": "no-store" });
 
-export async function handleServerBrowserRequest(request: Request, pathname: string, browser: ServerBrowser | null): Promise<Response> {
+export async function handleServerBrowserRequest(request: Request, pathname: string, browser: ServerBrowser | null, installer: BrowserInstaller | null = null): Promise<Response> {
+  if (pathname === SERVER_BROWSER_INSTALL) {
+    if (request.method === "POST") installer?.start();
+    else if (request.method !== "GET") return json({ error: { code: "method_not_allowed", message: "Use GET or POST" } }, 405);
+    // a PC that has its browser already, or one that never may get one here, answers as such
+    return json(installer?.status ?? (browser === null ? { state: "none", available: false } : { state: "ready" }));
+  }
   if (request.method !== "GET") return json({ error: { code: "method_not_allowed", message: "Use GET" } }, 405);
   if (browser === null || !browser.enabled) return json({ error: { code: "no_server_browser", message: "This PC runs no browser of its own" } }, 404);
   if (pathname === SERVER_BROWSER_TABS) return json({ tabs: await browser.tabs() });

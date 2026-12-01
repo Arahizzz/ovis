@@ -3585,6 +3585,12 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   (`GET /api/browser/tabs`), each card with the 96px picture that PC takes on request, and the PC's
   name beside the heading when it is another PC. These cards have no **x**: closing an agent's tab is
   the agent's.
+- Settings → Chat → **Built-in browser** on a Linux PC that runs only the server and has no Chrome or Edge shows,
+  in place of the switch, **Download the browser** (`브라우저 내려받기`) with one line saying what it gets (Chrome for
+  Testing's headless shell, about 130 MB, into Ovis's own folder): pressing it is the one question asked. The button then
+  says how far it is (`브라우저 받는 중… 30%`). A browser that does not run there says why under the row, a sandbox the
+  PC refuses with the one command its admin runs (Ovis never turns the sandbox off), and the button says **Try again**,
+  which starts it again without downloading it again. Only the PC's owner may press it.
 - Results lists what those tabs downloaded, kept on that PC (at most 50, 200 MB each, from this run of
   its browser), as the desktop app's own rows: pressing a finished one saves it to this device (a device
   that only watches sees the row, not the file).

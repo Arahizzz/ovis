@@ -15,6 +15,7 @@ import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { FILE_PANEL_DOCK_QUERY } from "../lib/filePanelWidth.ts";
 import { canReuseExternalLinkTab } from "../lib/externalLink.ts";
 import { hasDesktopBrowser, useServerBrowser } from "../lib/desktopBrowser.ts";
+import { useBrowserInstall } from "../lib/serverBrowser.ts";
 import { browserBlockedSites } from "../../shared/browser-policy.ts";
 
 function WrapPreview({ wrap }: { wrap: boolean }) {
@@ -150,6 +151,7 @@ export function ChatPage() {
 function BuiltInBrowserRows({ server }: { server: boolean }) {
   const t = useT();
   const { settings, update } = useSettings();
+  const { install, start } = useBrowserInstall(server);
   // what is typed in the blocked-sites box is kept when it goes away too (Settings closed with Escape before a blur);
   // a box only replaced (the list saved, or reset to its default) has no edit of its own to keep
   const update$ = useRef(update);
@@ -163,9 +165,19 @@ function BuiltInBrowserRows({ server }: { server: boolean }) {
   return <>
     <SettingsRow icon={AppWindow} label={t("Built-in browser")} description={server
       ? t("This PC runs a browser without a window for the agents Ovis starts here, one you choose as an agent's browser tool: it signs in to nothing you use elsewhere, and keeps what you sign in to for the next agent.")
-      : t("Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.")} reset={["builtInBrowser"]}>
-      <Toggle label={t("Built-in browser")} checked={settings.builtInBrowser} onChange={(builtInBrowser) => update({ builtInBrowser })} />
+      : t("Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.")} reset={["builtInBrowser"]}
+      condition={server && install?.state === "none" ? <span className="settings-condition">{t("This PC has no Chrome or Edge. Ovis can download Chrome for Testing, the build Google publishes for automation (about 130 MB), into its own folder.")}</span>
+        : server && install?.state === "failed" ? <span className="settings-condition" role="alert">{install.message}</span> : undefined}>
+      {/* a PC without Chrome or Edge gets one first, once a person asks: the button is the asking */}
+      {server && install !== null && install.state !== "ready"
+        ? <button type="button" className="btn btn-sm" disabled={install.state === "installing"} onClick={start}>
+          {install.state === "installing"
+            ? t("Downloading the browser… {percent}%", { percent: install.total ? Math.floor(install.received / install.total * 100) : 0 })
+            : install.state === "failed" ? t("Try again") : t("Download the browser")}
+        </button>
+        : <Toggle label={t("Built-in browser")} checked={settings.builtInBrowser} onChange={(builtInBrowser) => update({ builtInBrowser })} />}
     </SettingsRow>
+
     {settings.builtInBrowser && <SettingsRow icon={Ban} label={t("Blocked sites")} description={t("The built-in browser never loads these sites or their subdomains, in your tabs or an agent's. One site per line.")} wide reset={["browserBlockedSites"]}>
       <textarea ref={holdBlockedBox} key={settings.browserBlockedSites.join("\n")} className="input settings-blocked-sites" rows={4} aria-label={t("Blocked sites")} placeholder="bank.example" defaultValue={settings.browserBlockedSites.join("\n")}
         autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} onInput={(event) => { event.currentTarget.dataset["edited"] = "true"; }} onBlur={(event) => {

@@ -43,10 +43,16 @@ export function chromeArgs({ profile, proxyPort }: Omit<ChromeStart, "program">)
   ];
 }
 
+/** the one line a PC's admin runs so `program` may make its sandbox where AppArmor restricts user namespaces (Ubuntu 23.10+) */
+export function sandboxFix(program: string): string {
+  const profile = `abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile ovis-browser "${program}" flags=(unconfined) {\\n  userns,\\n}\\n`;
+  return `printf '${profile}' | sudo tee /etc/apparmor.d/ovis-browser && sudo apparmor_parser -r /etc/apparmor.d/ovis-browser`;
+}
+
 /** what a start that failed said, with the one line that fixes it where it is known */
-export function startFailure(stderr: string, code: number | null): string {
+export function startFailure(stderr: string, code: number | null, program: string): string {
   if (/No usable sandbox|setuid sandbox|zygote_host_impl/i.test(stderr)) {
-    return "The browser could not start its sandbox, which this Linux restricts: allow it for Chrome (an AppArmor profile, or `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`). Ovis never turns the sandbox off.";
+    return `The browser could not make its sandbox, which this Linux restricts. Ovis never turns the sandbox off; the PC's admin allows it once with: ${sandboxFix(program)}`;
   }
   const last = stderr.trim().split("\n").filter((line) => line.trim() !== "").at(-1) ?? "";
   return `The browser did not start (exit ${code ?? "signal"})${last === "" ? "" : `: ${last.slice(0, 300)}`}`;
@@ -64,6 +70,18 @@ export interface CdpMessage {
 export class CdpError extends Error {
   constructor(message: string, readonly code: number) {
     super(message);
+  }
+}
+
+/** whether `program` starts here (with a profile of its own in `profile` and no network): why not, or null */
+export async function startsHere(program: string, profile: string): Promise<string | null> {
+  try {
+    const pipe = await ChromePipe.start({ program, profile, proxyPort: 9 });
+    pipe.close();
+    await pipe.exited;
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -105,9 +123,11 @@ export class ChromePipe {
     let stderr = "";
     child.stderr!.on("data", (chunk: Buffer) => { if (stderr.length < 64 * 1024) stderr += chunk.toString("utf8"); });
     const pipe = new ChromePipe(child, child.stdio[3] as Writable, child.stdio[4] as Readable);
-    const failed = new Promise<never>((_, reject) => child.once("exit", (code) => reject(new Error(startFailure(stderr, code)))));
+    // read once its output closed, so what it said last is in: a start that ended is told by that, never as "closed"
+    const failed = new Promise<never>((_, reject) => child.once("close", (code) => reject(new Error(startFailure(stderr, code, options.program)))));
+    failed.catch(() => {});
     const spawnFailed = new Promise<never>((_, reject) => child.once("error", (error) => reject(new Error(`The browser did not start: ${error.message}`))));
-    await Promise.race([pipe.send("Browser.getVersion"), failed, spawnFailed]);
+    await Promise.race([pipe.send("Browser.getVersion").catch(() => failed), failed, spawnFailed]);
     return pipe;
   }
 

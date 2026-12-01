@@ -211,3 +211,51 @@ export function useServerBrowserLive(machineId: string, tab: string): LiveView &
   }, [say]);
   return { ...view, drawn, resume };
 }
+
+export type BrowserInstall =
+  | { state: "none" }
+  | { state: "installing"; received: number; total: number | null }
+  | { state: "ready" }
+  | { state: "failed"; message: string };
+
+/** the server's answer as this page reads it; null when it is none of its states */
+export function browserInstall(value: unknown): BrowserInstall | null {
+  const answer = typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+  switch (answer["state"]) {
+    case "none": return { state: "none" };
+    case "ready": return { state: "ready" };
+    case "installing": return { state: "installing", received: Number(answer["received"]) || 0, total: typeof answer["total"] === "number" ? answer["total"] : null };
+    case "failed": return { state: "failed", message: text(answer["message"]) ?? "" };
+    default: return null;
+  }
+}
+
+/** how often an install that runs is asked about again while Settings shows it */
+const INSTALL_POLL_MS = 1000;
+
+/**
+ * This PC's browser as Settings shows it where the server runs one of its own (server/browser-host/install.ts): ready,
+ * or none yet with a way to get it, read again while it installs. `asked` false reads nothing.
+ */
+export function useBrowserInstall(asked: boolean): { install: BrowserInstall | null; start: () => void } {
+  const [install, setInstall] = useState<BrowserInstall | null>(null);
+  const read = useCallback((init?: RequestInit) => apiFetch("/api/browser/install", { cache: "no-store", ...init })
+    .then(async (answer) => answer.ok ? browserInstall(await answer.json()) : null, () => null), []);
+  useEffect(() => {
+    if (!asked) { setInstall(null); return; }
+    let alive = true;
+    void read().then((next) => { if (alive) setInstall(next); });
+    return () => { alive = false; };
+  }, [asked, read]);
+  useEffect(() => {
+    if (install?.state !== "installing") return;
+    let alive = true;
+    const timer = setInterval(() => void read().then((next) => { if (alive && next !== null) setInstall(next); }), INSTALL_POLL_MS);
+    return () => { alive = false; clearInterval(timer); };
+  }, [install?.state, read]);
+  const start = useCallback(() => {
+    setInstall({ state: "installing", received: 0, total: null });
+    void read({ method: "POST" }).then((next) => { if (next !== null) setInstall(next); });
+  }, [read]);
+  return { install, start };
+}
