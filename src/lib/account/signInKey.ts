@@ -8,6 +8,8 @@
 import { newKey, type AccountSession, type AccountStore, type SignInKey } from "./store.ts";
 import { sameSignIn, SignedOutError, type AccountService } from "./service.ts";
 
+export const SIGN_IN_KEY_REGISTERED_EVENT = "ovis:sign-in-key-registered";
+
 /** This sign-in's registered key, named `label`; null when the service has no release (G5), and nothing is kept then. */
 export async function signInKey(store: AccountStore, service: AccountService, expected?: AccountSession, label?: string): Promise<(SignInKey & { readonly no: number }) | null> {
   const session = await service.session();
@@ -29,6 +31,12 @@ export async function signInKey(store: AccountStore, service: AccountService, ex
     return null;
   }
   const done = { ...pending, no: registered.no };
-  await store.update("signin_key", (current) => ours(current) && current.key.public_spki === done.key.public_spki ? done : current);
+  let numbered = false;
+  await store.update("signin_key", (current) => {
+    if (!ours(current) || current.key.public_spki !== done.key.public_spki || current.no === done.no) return current;
+    numbered = true;
+    return done;
+  });
+  if (numbered) globalThis.window?.dispatchEvent(new window.Event(SIGN_IN_KEY_REGISTERED_EVENT));
   return done;
 }

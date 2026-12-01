@@ -6,6 +6,7 @@ import { ACCOUNT_RING_EVENT } from "../lib/account/doorbell.ts";
 import { closePcNotice, pcNoticeClosed } from "../lib/account/newPcNotice.ts";
 import { ACCOUNT_SIGN_OUT_EVENT, indexedAccountService, sameSignIn, SignedOutError } from "../lib/account/service.ts";
 import { blockSignin, canBlockSignin, type ConnectedFleet } from "../lib/account/signinBlock.ts";
+import { SIGN_IN_KEY_REGISTERED_EVENT } from "../lib/account/signInKey.ts";
 import { ACCOUNT_SESSION_EVENT, indexedAccountStore, type AccountSession, type SignInKey } from "../lib/account/store.ts";
 import { refusalShown } from "../lib/account/unsentBlocks.ts";
 import { useLocale, useT } from "../lib/i18n.ts";
@@ -45,13 +46,14 @@ export function useDeviceSignins() {
     const changed = () => { void read(); };
     changed();
     const timer = window.setInterval(() => { if (active) visible(); }, 5 * 60_000);
-    for (const name of [ACCOUNT_RING_EVENT, ACCOUNT_SESSION_EVENT, ACCOUNT_SIGN_OUT_EVENT]) window.addEventListener(name, changed);
+    const events = [ACCOUNT_RING_EVENT, ACCOUNT_SESSION_EVENT, ACCOUNT_SIGN_OUT_EVENT, SIGN_IN_KEY_REGISTERED_EVENT];
+    for (const name of events) window.addEventListener(name, changed);
     window.addEventListener("focus", visible);
     document.addEventListener("visibilitychange", visible);
     return () => {
       version++;
       window.clearInterval(timer);
-      for (const name of [ACCOUNT_RING_EVENT, ACCOUNT_SESSION_EVENT, ACCOUNT_SIGN_OUT_EVENT]) window.removeEventListener(name, changed);
+      for (const name of events) window.removeEventListener(name, changed);
       window.removeEventListener("focus", visible);
       document.removeEventListener("visibilitychange", visible);
     };

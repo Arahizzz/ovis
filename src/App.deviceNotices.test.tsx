@@ -11,7 +11,8 @@ import { FakeAccountService } from "../shared/account-service-fake.ts";
 import type { OwnJoinRequest, PendingKey } from "../shared/machines.ts";
 import type { DeviceRole } from "../shared/access.ts";
 import { App } from "./App.tsx";
-import { indexedAccountService } from "./lib/account/service.ts";
+import { AccountService, indexedAccountService } from "./lib/account/service.ts";
+import { signInKey } from "./lib/account/signInKey.ts";
 import { ACCOUNT_SESSION_EVENT, indexedAccountStore, memoryAccountStore, newKey } from "./lib/account/store.ts";
 import { DEVICE_NOTICE_FEATURE, DeviceNoticeWire, deviceNotice, NOTICE_SNAPSHOT } from "./lib/deviceNoticeWire.fixture.ts";
 import { GhosttyTerminal } from "./lib/ghostty/terminal.ts";
@@ -182,6 +183,29 @@ it("one registration replaces both PCs' prompts and its older device can block i
     expect(delivered).toHaveLength(2);
     expect(delivered[0]).toEqual(delivered[1]);
     expect(await verifySafetyRecord(delivered[0]!)).toBe(true);
+  });
+});
+
+it("updates a mounted notice when registration numbers this device, without a session change", async () => {
+  const own = await newKey();
+  const signInFeed = (key: string) => Response.json({ device_signins: [
+    { key: own.public_spki, no: 3, label: "This phone" },
+    { key, no: 4, label: "New Mac" },
+  ].map(row => ({ ...row, provider: "github", at: new Date().toISOString() })) });
+  await withDeviceNotices({ signInFeed }, async ({ page }) => {
+    const card = () => page.container.querySelector("[data-device-signin]");
+    expect(card()?.textContent).toContain("This phone");
+    expect(card()?.textContent).not.toContain("Not me");
+    let changes = 0;
+    page.window.addEventListener(ACCOUNT_SESSION_EVENT, () => { changes++; });
+    await indexedAccountStore.update("signin_key", () => ({ account: "acct", sign_in_id: "test", key: own, no: null }));
+    const register = spyOn(AccountService.prototype, "registerDeviceKey").mockResolvedValue({ key: own.public_spki, no: 3 });
+    try { await act(async () => { await signInKey(indexedAccountStore, indexedAccountService); }); }
+    finally { register.mockRestore(); }
+    expect(changes).toBe(0);
+    expect(card()?.textContent).toContain("New Mac");
+    expect(card()?.querySelectorAll("button")).toHaveLength(2);
+    expect(card()?.textContent).toContain("Not me");
   });
 });
 
