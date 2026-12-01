@@ -407,5 +407,8 @@ it.each(["paired owner", "watching device", "open LAN visitor", "portal visitor"
     // past the access check, a PC whose browser is off (or that has none) answers that it runs none
     const passed = response?.status === 404 && (await response.json() as { error?: { code?: string } }).error?.code === "no_server_browser";
     expect(passed).toBe(principal === "paired owner" || principal === "watching device" || principal === "bridge token on a PC with a token");
+    // another PC's cards through this one: refused to the same visitors before anything is forwarded
+    const remote = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/machines/remote/browser/tabs`, { headers }), ctx);
+    expect(remote?.status === 403).toBe(principal === "open LAN visitor" || principal === "portal visitor");
   } finally { app.stop(); proof.mockRestore(); role.mockRestore(); await portal.shutdown(); rmSync(stateDir, { recursive: true, force: true }); }
 });

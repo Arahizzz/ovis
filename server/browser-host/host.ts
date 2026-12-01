@@ -98,6 +98,8 @@ class Running {
   readonly sessions = new Map<string, Client>();
   /** the server's own session on each tab it takes pictures of, kept while the tab lives */
   readonly pictures = new Map<string, Promise<string>>();
+  /** tabs a picture is being taken of now */
+  readonly picturing = new Set<string>();
   idleSince: number;
 
   constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, now: number) {
@@ -362,7 +364,10 @@ export class ServerBrowser {
   /** a small JPEG of an agent's tab as it is now, at most PICTURE_WIDTH wide; null for no such tab or no picture */
   async picture(targetId: string): Promise<Blob | null> {
     const running = await this.running?.catch(() => null);
-    if (!running || !running.owners.has(targetId)) return null;
+    const info = running?.targets.get(targetId);
+    // a tab the list shows no address of (its page refused) is not pictured either; one picture of a tab at a time
+    if (!running || !running.owners.has(targetId) || info === undefined || running.picturing.has(targetId)) return null;
+    if (info.url !== "about:blank" && !decide(info.url, running.policy()).allowed) return null;
     let session = running.pictures.get(targetId);
     if (session === undefined) {
       session = running.pipe.send("Target.attachToTarget", { targetId, flatten: true }).then((answer) => answer["sessionId"] as string);
@@ -372,8 +377,16 @@ export class ServerBrowser {
     // a tab held by a dialog answers no picture: it is given up after PICTURE_WAIT_MS, never held as long as the request
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<null>((done) => { timer = setTimeout(() => done(null), PICTURE_WAIT_MS); });
+    running.picturing.add(targetId);
+    const taking = this.takePicture(running, session);
+    // the tab's next picture waits for this one's answer from the browser, however late
+    void taking.then((picture) => {
+      running.picturing.delete(targetId);
+      // a session the browser ended (its renderer gone) is made anew for the next picture
+      if (picture === null && running.pictures.get(targetId) === session) running.pictures.delete(targetId);
+    });
     try {
-      return await Promise.race([this.takePicture(running, session), late]);
+      return await Promise.race([taking, late]);
     } finally {
       clearTimeout(timer);
     }

@@ -614,6 +614,11 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
         return jsonResponse(roster, 200, { "cache-control": "no-store" });
       } catch (error) { return machineReadError(error, options.machineEngine ?? "herdr", engineRefusal); }
     }
+    // another PC's browser cards, as this PC's own: a device of this PC's sees them, an open install or Portal does not
+    if (/^\/api\/machines\/[^/]+\/browser\//.test(pathname) && !bridgeAuthorized && (access.level !== "full" || access.via === "open" || access.via === "portal")) {
+      setRequestRoute("/api/browser");
+      return jsonResponse({ error: { code: "forbidden", message: "Only a device of this PC's sees its browser" } }, 403);
+    }
     if (!machines) return jsonResponse({ error: { code: "bridge_only", message: "Manage PCs on the connection server" } }, 404);
     if (pathname.startsWith("/api/machines/local/")) {
       if (!sameOrigin(request) || (request.method !== "GET" && request.headers.get("x-herdr-machine") !== "1")) return jsonResponse({ error: { code: "invalid_origin", message: "Use PC controls from this app" } }, 403);
