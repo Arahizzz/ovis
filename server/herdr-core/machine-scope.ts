@@ -1,6 +1,6 @@
 import { type ChannelHandlers, HcConnection, HcError, type HcStreamMethod, type HcTransport } from "./connection.ts";
 import type { HcMethod, HcMethods } from "./hc-api.generated.ts";
-import { isRecord } from "./snapshot.ts";
+import { isRecord, statusTimeSupported } from "./snapshot.ts";
 import { EVENT_LINE_BYTES } from "./event-stream.ts";
 
 /**
@@ -37,9 +37,10 @@ export class MachineScopedConnection extends HcConnection {
   }
 
   private async stillThis(timeoutMs?: number): Promise<boolean> {
-    const { machines } = await super.call("machine.list", {}, timeoutMs);
+    const [hello, { machines }] = await Promise.all([this.hello(), super.call("machine.list", {}, timeoutMs)]);
     const machine = machines.find((machine) => machine.name === this.machine && machine.id === this.id);
-    if (machine) return Bun.semver.satisfies(machine.version, ">=0.1.23");
+    // Old hubs update the cached remote status but leave behind its previous timestamp.
+    if (machine) return statusTimeSupported(hello.version) && statusTimeSupported(machine.version);
     throw new HcError("closed", `herdr-core no longer calls this machine ${this.machine}: it was renamed or removed`);
   }
 

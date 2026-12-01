@@ -71,6 +71,11 @@ export function agentStatusOf(status: HcStatus | null | undefined): AgentStatus 
   return agyPlanReview(status) ? "done" : reportedStatus(status?.state);
 }
 
+/** The first core that sends times in status events and applies them to cached remote records. */
+export function statusTimeSupported(version: string): boolean {
+  return Bun.semver.satisfies(version, ">=0.1.23");
+}
+
 export function coreStatusTime(status: HcStatus | null | undefined, ms: unknown): CoreStatusTime | undefined {
   const state = agentStatusOf(status);
   return state !== "unknown" && typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? { state, status_ms: ms } : undefined;

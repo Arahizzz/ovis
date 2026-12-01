@@ -2626,18 +2626,25 @@ describe("another machine of the core, as its own PC (#2497)", () => {
   const listed = () => [terminal("t5", { cwd: "/here" }), terminal("lab/t1", { cwd: "/there", pid: 41, foreground: { name: "bash", pid: 41 } }), terminal("lab/t2", { parent: "lab/t1" }), terminal("vps/t1")];
   const LAB_LAYOUT = { spaces: [{ id: "lab-s1", name: "lab work", tabs: [{ id: "lab-s1t1", name: "", root: { type: "row", id: "r", children: [{ type: "block", id: "b1", content: { terminal: "t1" } }] } }] }] };
 
-  it("carries the remote core's status time in the snapshot and live event", async () => {
+  for (const [local, remote, trusted] of [
+    ["0.1.22", "0.1.23", false],
+    ["0.1.23", "0.1.18", false],
+    ["0.1.23", "0.1.23", true],
+    ["0.1.22", undefined, false],
+    ["0.1.23", undefined, true],
+  ] as const) it(`trusts status time: local ${local}, remote ${remote ?? "none"} → ${trusted}`, async () => {
     const status = { app: "codex", state: "working" };
-    const terminals = [terminal("lab/t1", { status, status_ms: 1000 })];
-    let version = "0.1.18";
+    const address = remote === undefined ? "t1" : "lab/t1";
+    // A 0.1.22 hub can update the remote record's status to working without updating this timestamp.
+    const terminals = [terminal(address, { status, status_ms: 1000 })];
     let channel = 0;
     const { socket, cores } = await setup(terminals, {
-      "machine.list": () => ({ machines: [{ name: "lab", id: "lab-id", state: "connected", version }] }),
+      hello: () => ({ version: local }),
+      "machine.list": () => ({ machines: remote === undefined ? [] : [{ name: "lab", id: "lab-id", state: "connected", version: remote }] }),
       "events.subscribe": () => ({ channel: channel = cores.at(-1)!.channel(), seq: 1, terminals }),
-    }, undefined, "lab");
-    expect((await sessionSnapshot(socket)).panes[0]).not.toHaveProperty("core_status_time");
-    version = "0.1.23";
-    expect((await sessionSnapshot(socket)).panes[0]).toMatchObject({ core_status_time: { state: "working", status_ms: 1000 } });
+    }, undefined, remote === undefined ? undefined : "lab");
+    const pane = (await sessionSnapshot(socket)).panes[0];
+    expect(pane).toMatchObject({ pane_id: "t1", agent_status: "working" });
     const started = Promise.withResolvers<void>();
     const received = Promise.withResolvers<EventFrame>();
     const sub = subscribeEvents([{ type: "pane.agent_status_changed", pane_id: "t1" }], {
@@ -2646,8 +2653,16 @@ describe("another machine of the core, as its own PC (#2497)", () => {
     }, socket);
     cleanups.push(() => sub.close());
     await started.promise;
-    cores.at(-1)!.notify(channel, "event", { seq: 2, type: "status", terminal: "lab/t1", data: { status: { ...status, state: "blocked" }, status_ms: 2000 } });
-    expect(await received.promise).toMatchObject({ data: { pane_id: "t1", agent_status: "blocked", core_status_time: { state: "blocked", status_ms: 2000 } } });
+    cores.at(-1)!.notify(channel, "event", { seq: 2, type: "status", terminal: address, data: { status: { ...status, state: "blocked" }, status_ms: 2000 } });
+    const frame = await received.promise;
+    expect(frame).toMatchObject({ data: { pane_id: "t1", agent_status: "blocked" } });
+    if (trusted) {
+      expect(pane).toMatchObject({ core_status_time: { state: "working", status_ms: 1000 } });
+      expect(frame.data).toMatchObject({ core_status_time: { state: "blocked", status_ms: 2000 } });
+    } else {
+      expect(pane).not.toHaveProperty("core_status_time");
+      expect(frame.data).not.toHaveProperty("core_status_time");
+    }
   });
 
   it("shows only that machine's terminals, by its own addresses, laid out by its own document", async () => {
