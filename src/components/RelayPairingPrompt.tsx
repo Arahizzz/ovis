@@ -290,7 +290,7 @@ export function RelayPairingPrompt({ pairings, onDecided }: { pairings: readonly
             <Smartphone aria-hidden="true" />
             <span>
               <span id={`${id}-${pairing.id}`}>{pairing.own_window === "listed" ? pairing.title : <>{before}{digits}{after}</>}</span>
-              {pairing.own_window === "listed" && <span className="relay-pairing-left"> · {pairing.detail}</span>}
+              {pairing.own_window === "listed" && <span className="relay-pairing-left">{pairing.detail}</span>}
               {left !== null && <span className="relay-pairing-left" aria-live="off" data-testid="relay-pairing-left"> {t("{n} s left", { n: left })}</span>}
               {/* nobody else checks a first join's digits: the owner compares them with the phone here */}
               {pairing.own_window === "tailnet" && pairing.login !== null && <span className="relay-pairing-left" data-testid="relay-pairing-login"> · {pairing.login}</span>}
