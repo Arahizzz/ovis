@@ -1,18 +1,10 @@
 /** Nothing leaves this loopback-only app. */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Browser, Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 
-const playwrightCore = "playwright-core";
-const { chromium } = (await import(playwrightCore)) as typeof import("playwright-core");
-
-const evidence = process.env.UI_EVIDENCE_DIR;
-if (evidence) mkdirSync(evidence, { recursive: true });
 const PANE = panes.api;
 const WAIT = { timeout: 15_000 } as const;
 const COMPOSER_LIMIT = 20_000;
@@ -23,10 +15,10 @@ const WORDS = {
   ko: { added: "추가된 줄 5", removed: "삭제된 줄 4", unchanged: "변경 없는 줄 1", add: "메모 추가", save: "다음 메시지에 추가", done: "메모를 추가했습니다. 이 패널의 채팅에서 보내는 다음 메시지 맨 앞에 들어갑니다(슬래시 명령, ! 줄, 질문에 대한 답변에는 들어가지 않습니다)." },
 } as const;
 
-async function shot(page: Page, name: string, state: string): Promise<void> {
-  if (!evidence) return;
-  await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getTiming().iterations !== Infinity).map((animation) => animation.finished.catch(() => undefined))));
-  await page.screenshot({ path: join(evidence, `diff-line-notes-${name}-${state}.png`), animations: "disabled" });
+async function capture(session: DemoBrowserSession, page: Page, name: string, state: string): Promise<void> {
+  if (!session.evidence) return;
+  await waitForAnimations(page);
+  await session.shot(page, `diff-line-notes-${name}-${state}.png`, { animations: "disabled" });
 }
 
 async function openDiff(page: Page, phone: boolean, path: string): Promise<void> {
@@ -116,34 +108,47 @@ const stored = (page: Page): Promise<{ quote: string; comment: string; source?: 
 const place = (page: Page): Promise<string> => page.locator(".repo-diff-line-place").innerText();
 const submits = (page: Page): Promise<Submit[]> => page.evaluate(() => (window as unknown as { noteLab: { submits: Submit[] } }).noteLab.submits);
 
-async function setup(browser: Browser, origin: string, phone: boolean, theme: "dark" | "light", language: Language, pane = PANE) {
-  const context = await browser.newContext({ viewport: { width: phone ? 390 : 1280, height: phone ? 844 : 800 }, deviceScaleFactor: evidence ? 2 : 1, isMobile: phone, hasTouch: phone, colorScheme: theme, locale: language === "ko" ? "ko-KR" : "en-US" });
-  await context.addInitScript(([id, scheme, language]) => {
-    if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language, theme: scheme, palette: "codex" }));
-    localStorage.setItem(`ovis:view:${id}`, "chat");
-  }, [pane, theme, language] as const);
-  const page = await context.newPage();
-  page.setDefaultTimeout(WAIT.timeout);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(`${origin}?pane=${encodeURIComponent(pane)}`);
-  await page.getByRole("textbox", { name: language === "ko" ? "메시지" : "Message", exact: true }).waitFor();
-  return { context, page, errors };
+function withSetup(
+  session: DemoBrowserSession,
+  phone: boolean,
+  theme: "dark" | "light",
+  language: Language,
+  label: string,
+  run: (page: Page) => Promise<void>,
+  pane = PANE,
+): Promise<void> {
+  return session.openPage({
+    width: phone ? 390 : 1280,
+    height: phone ? 844 : 800,
+    phone,
+    theme,
+    language,
+    settings: { palette: "codex" },
+    preserveSettings: true,
+    storage: { [`ovis:view:${pane}`]: "chat" },
+    contextOptions: { deviceScaleFactor: session.evidence ? 2 : 1 },
+    timeoutMs: WAIT.timeout,
+    url: `${session.baseUrl}?pane=${encodeURIComponent(pane)}`,
+    checkErrors: label,
+  }, async ({ page }) => {
+    await page.getByRole("textbox", { name: language === "ko" ? "메시지" : "Message", exact: true }).waitFor();
+    await run(page);
+  });
 }
 
-async function desktop(browser: Browser, origin: string, theme: "dark" | "light"): Promise<void> {
+async function desktop(session: DemoBrowserSession, theme: "dark" | "light"): Promise<void> {
   const name = `desktop-1280-${theme}`;
-  const { context, page, errors } = await setup(browser, origin, false, theme, "en");
-  try {
+  await withSetup(session, false, theme, "en", name, async (page) => {
+    const shot = (state: string) => capture(session, page, name, state);
     const words = WORDS.en;
     await openDiff(page, false, "src/money.ts");
     assert.equal(await place(page), "Pick a line to add a note.", `${name}: the bar says how to pick a line`);
-    await shot(page, name, "rest");
+    await shot("rest");
 
     await hoverRow(page, '[data-line="4"][data-line-type="change-deletion"]');
     const plus = page.locator(".repo-diff-line-note-plus");
     assert.equal(await plus.getAttribute("aria-label"), "Add a note on this line", `${name}: the + names its action`);
-    await shot(page, name, "hover-plus");
+    await shot("hover-plus");
     await pressPlus(page, '[data-line="4"][data-line-type="change-deletion"]', true);
     const form = page.locator(".repo-diff-line-note-form");
     await form.waitFor();
@@ -151,7 +156,7 @@ async function desktop(browser: Browser, origin: string, theme: "dark" | "light"
     assert.equal(await field.evaluate((box) => box === document.activeElement), true, `${name}: the note has the focus`);
     assert.equal(await form.locator(".repo-diff-line-note-place span").first().innerText(), words.removed, `${name}: the editor names the removed line`);
     await field.fill("Keep the rounding of negative amounts.");
-    await shot(page, name, "editor");
+    await shot("editor");
     await page.keyboard.press("ControlOrMeta+Enter");
     await form.waitFor({ state: "detached" });
     assert.equal(await place(page), words.done, `${name}: the bar says where the note went`);
@@ -159,7 +164,7 @@ async function desktop(browser: Browser, origin: string, theme: "dark" | "light"
     assert.equal(notes.length, 1, `${name}: one note waits in the diff's own pane`);
     assert.equal(notes[0]!.source, "diff");
     assert.deepEqual(pick(noteParts(notes[0]!.quote)), { path: "src/money.ts", side: "old", line: 4, kind: "removed", text: "  return amount * 100;" }, `${name}: the quote holds the place and the fenced line`);
-    await shot(page, name, "added");
+    await shot("added");
 
     await page.locator(".repo-diff-body").focus();
     await page.keyboard.press("ArrowDown");
@@ -171,10 +176,10 @@ async function desktop(browser: Browser, origin: string, theme: "dark" | "light"
     for (let step = 0; step < 5; step++) await page.keyboard.press("ArrowDown");
     await page.locator(".repo-diff-line-place", { hasText: words.added }).waitFor();
     assert.deepEqual(await ringed(page), ["change-addition 5"], `${name}: ArrowDown walks every logical line, the removed one included`);
-    await shot(page, name, "keyboard-line");
+    await shot("keyboard-line");
     await page.keyboard.press("Enter");
     await form.waitFor();
-    await shot(page, name, "keyboard-editor");
+    await shot("keyboard-editor");
     await page.keyboard.press("Escape");
     await form.waitFor({ state: "detached" });
     assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("repo-diff-body") === true), true, `${name}: Escape gives the focus back to the diff`);
@@ -212,7 +217,7 @@ async function desktop(browser: Browser, origin: string, theme: "dark" | "light"
     await closeFiles(page);
     const chip = page.locator(".reply-comments-open");
     assert.equal(await chip.innerText(), "1 comment", `${name}: one chip counts the note`);
-    await shot(page, name, "chip");
+    await shot("chip");
 
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     const long = "x".repeat(COMPOSER_LIMIT - 400);
@@ -224,7 +229,7 @@ async function desktop(browser: Browser, origin: string, theme: "dark" | "light"
     await form.locator(".repo-diff-line-note-error").filter({ hasText: "This note would make your next message too long." }).waitFor();
     notes = await stored(page);
     assert.equal(notes.length, 1, `${name}: the refused note was not added`);
-    await shot(page, name, "too-long");
+    await shot("too-long");
     await form.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.keyboard.press("Escape");
     await closeFiles(page);
@@ -244,17 +249,14 @@ async function desktop(browser: Browser, origin: string, theme: "dark" | "light"
     assert.equal(message.agent_only, true, `${name}: for an agent alone`);
     await page.locator(".reply-comments").waitFor({ state: "detached" });
     assert.deepEqual(await stored(page), [], `${name}: the sent note left storage`);
-    assert.deepEqual(errors, [], `${name}: no page errors`);
-    console.log(`PASS ${name}: hover +, keys, Escape, chip, length refusal, agent-only send`);
-  } finally {
-    await context.close();
-  }
+  });
+  console.log(`PASS ${name}: hover +, keys, Escape, chip, length refusal, agent-only send`);
 }
 
-async function phone(browser: Browser, origin: string, theme: "dark" | "light", language: Language): Promise<void> {
+async function phone(session: DemoBrowserSession, theme: "dark" | "light", language: Language): Promise<void> {
   const name = `phone-390-${theme}${language === "ko" ? "-ko" : ""}`;
-  const { context, page, errors } = await setup(browser, origin, true, theme, language);
-  try {
+  await withSetup(session, true, theme, language, name, async (page) => {
+    const shot = (state: string) => capture(session, page, name, state);
     const words = WORDS[language];
     await openDiff(page, true, "src/money.ts");
     const added = await rowPoint(page, '[data-line="5"][data-line-type="change-addition"]');
@@ -265,12 +267,12 @@ async function phone(browser: Browser, origin: string, theme: "dark" | "light", 
     assert.equal(await open.innerText(), words.add);
     const box = (await open.boundingBox())!;
     assert.ok(box.height >= 44, `${name}: Add a note is a full touch target (${box.height}px)`);
-    await shot(page, name, "picked");
+    await shot("picked");
     await open.tap();
     const form = page.locator(".repo-diff-line-note-form");
     await form.waitFor();
     await form.locator("textarea").fill(language === "ko" ? "음수도 반올림을 유지하세요." : "Keep the rounding of negative amounts.");
-    await shot(page, name, "editor");
+    await shot("editor");
     const save = form.getByRole("button", { name: words.save, exact: true });
     assert.ok(((await save.boundingBox())?.height ?? 0) >= 44, `${name}: the editor's button is a full touch target`);
     await save.tap();
@@ -279,21 +281,17 @@ async function phone(browser: Browser, origin: string, theme: "dark" | "light", 
     const notes = await stored(page);
     assert.equal(notes.length, 1);
     assert.deepEqual({ ...pick(noteParts(notes[0]!.quote)), text: undefined }, { path: "src/money.ts", side: "new", line: 5, kind: "added", text: undefined }, `${name}: the note is on the added line`);
-    await shot(page, name, "added");
+    await shot("added");
     await page.locator(".repo-diff-close").tap();
     await closeFiles(page);
     await page.locator(".reply-comments-open").waitFor();
-    await shot(page, name, "chip");
-    assert.deepEqual(errors, [], `${name}: no page errors`);
-    console.log(`PASS ${name}: tap picks the line, 44px targets, note waits in the chip`);
-  } finally {
-    await context.close();
-  }
+    await shot("chip");
+  });
+  console.log(`PASS ${name}: tap picks the line, 44px targets, note waits in the chip`);
 }
 
-async function noAgent(browser: Browser, origin: string): Promise<void> {
-  const { context, page, errors } = await setup(browser, origin, false, "dark", "en", panes.shell);
-  try {
+async function noAgent(session: DemoBrowserSession): Promise<void> {
+  await withSetup(session, false, "dark", "en", "no-agent", async (page) => {
     await openDiff(page, false, "src/money.ts");
     assert.equal(await place(page), "No agent is running in the pane this diff came from.");
     assert.equal(await page.locator(".repo-diff-line-note-open").isDisabled(), true);
@@ -301,21 +299,12 @@ async function noAgent(browser: Browser, origin: string): Promise<void> {
     const plus = page.locator(".repo-diff-line-note-plus");
     assert.equal(await page.locator(".repo-diff-line-note-form").count(), 0, "no-agent: the + begins no note");
     assert.equal(await plus.getAttribute("aria-disabled"), "true");
-    await shot(page, "desktop-1280-dark", "no-agent");
-    assert.deepEqual(errors, []);
-    console.log("PASS no-agent: disabled with its reason");
-  } finally {
-    await context.close();
-  }
+    await capture(session, page, "desktop-1280-dark", "no-agent");
+  }, panes.shell);
+  console.log("PASS no-agent: disabled with its reason");
 }
 
-const app = mkdtempSync(join(tmpdir(), "herdr-diff-line-notes-demo-"));
-let server: ReturnType<typeof Bun.serve> | undefined;
-let browser: Browser | undefined;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const lab = `<script>(() => {
+const LAB = `<script>(() => {
     const lab = window.noteLab = { submits: [] };
     const DemoSocket = window.WebSocket;
     const Socket = function (...args) {
@@ -328,25 +317,14 @@ try {
     Object.setPrototypeOf(Socket, DemoSocket);
     window.WebSocket = Socket;
   })();</script>`;
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${lab}\n    <script type="module"`));
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const path = new URL(request.url).pathname;
-    const prefix = "/herdr-web-ui/demo/app/";
-    if (!path.startsWith(prefix) && !path.startsWith("/icons/")) return new Response("not found", { status: 404 });
-    let file = decodeURIComponent(path.startsWith("/icons/") ? path.slice(1) : path.slice(prefix.length));
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(app, file));
-    return await body.exists() ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true });
-  const origin = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-  for (const theme of ["dark", "light"] as const) await desktop(browser, origin, theme);
-  for (const [theme, language] of [["dark", "en"], ["light", "en"], ["dark", "ko"], ["light", "ko"]] as const) await phone(browser, origin, theme, language);
-  await noAgent(browser, origin);
+
+await withDemoBrowser({
+  tempPrefix: "herdr-diff-line-notes-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${LAB}\n    <script type="module"`),
+  serveOptions: { extraRoots: ["/icons/"] },
+}, async (session) => {
+  for (const theme of ["dark", "light"] as const) await desktop(session, theme);
+  for (const [theme, language] of [["dark", "en"], ["light", "en"], ["dark", "ko"], ["light", "ko"]] as const) await phone(session, theme, language);
+  await noAgent(session);
   console.log("diff line notes: demo OK (hover +, keys, touch, chip, agent-only send, length refusal, no agent, Korean)");
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

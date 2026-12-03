@@ -1,14 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, devices, type Browser, type BrowserContext, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { openSettingsFolds } from "./settings-page.ts";
-import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
+import { devices, type BrowserContext, type Page } from "playwright-core";
 import { KO } from "../src/lib/i18n.ko.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
+import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
+import { openSettingsFolds } from "./settings-page.ts";
 
 /**
  * The access facts on Settings → Phone & devices, over the demo's fictional answers
@@ -17,7 +12,6 @@ import { serveDemo } from "./demo-server.ts";
  * and a failed check shown as such rather than filled in, and the open-LAN warning exactly as
  * before. No herdr session is opened; the app is served on loopback from a temporary directory.
  */
-const app = mkdtempSync(join(tmpdir(), "herdr-security-summary-demo-"));
 const SECTION = '.settings-body:not([hidden]) [data-section="access"]';
 const LAN = '[data-testid="lan-exposure-notice"]';
 const LAN_TEXT = "Anyone who can reach 0.0.0.0 on your network can type into every pane: no access token is set and no device is paired yet.Devices and PCs";
@@ -96,13 +90,10 @@ async function pairedDevices(context: BrowserContext): Promise<void> {
   }, PAIRED);
 }
 
-async function open(context: BrowserContext, variant: string, settings = true, label: (name: string) => string = (name) => name): Promise<Page> {
-  const page = await context.newPage();
-  page.on("pageerror", (error) => pageErrors.push(`${variant}: ${error.message}`));
-  await page.goto(`${url}?demo_security=${variant}${settings ? "&settings=devices" : ""}`);
+async function readySecurityPage(page: Page, variant: string, settings = true, label: (name: string) => string = (name) => name): Promise<void> {
   await page.locator(".conn-live").waitFor({ state: "attached" });
   assert.equal(await page.evaluate(() => (window as unknown as { heldOpeningTurn: boolean }).heldOpeningTurn), true, `${variant}: the demo's opening turn is held`);
-  if (!settings) return page;
+  if (!settings) return;
   await page.locator(".settings-body:not([hidden])").waitFor();
   await openSettingsFolds(page);
   await page.locator(SECTION).waitFor();
@@ -111,20 +102,39 @@ async function open(context: BrowserContext, variant: string, settings = true, l
   else await page.locator(`${SECTION} .settings-fact`).nth(4).waitFor();
   if (PAIRED.includes(variant)) await page.locator(".settings-body:not([hidden]) .devices-row").nth(1).waitFor();
   else await page.locator(".settings-body:not([hidden]) .devices-panel").getByText(label("No devices paired yet.")).waitFor();
-  return page;
 }
 
-const pageErrors: string[] = [];
 const verdicts = /\b(safe|secure|protected|local only)\b/i;
 
-async function check(browser: Browser, width: 390 | 1440): Promise<void> {
-  const context = await browser.newContext(width === 390 ? { ...devices["iPhone 14"] } : { viewport: { width: 1440, height: 900 } });
-  try {
-    await holdOpeningTurn(context);
-    await pairedDevices(context);
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
-    for (const variant of [...Object.keys(FACTS), ...Object.keys(STATUS)]) {
-      const page = await open(context, variant);
+async function withSecurityPage<T>(
+  session: DemoBrowserSession,
+  options: { width: 390 | 1440; language: "en" | "ko"; theme: "dark" | "light"; variant: string; settings?: boolean; label?: (name: string) => string },
+  run: (page: Page) => Promise<T>,
+): Promise<T> {
+  const { width, language, theme, variant, settings = true, label = (name: string) => name } = options;
+  return await session.openPage({
+    phone: width === 390,
+    width,
+    theme,
+    language,
+    url: `${session.baseUrl}?demo_security=${variant}${settings ? "&settings=devices" : ""}`,
+    contextOptions: width === 390
+      ? { ...devices["iPhone 14"], ...(language === "ko" ? { locale: "ko" } : {}) }
+      : { viewport: { width: 1440, height: 900 } },
+    beforeGoto: async (_page, context) => {
+      await holdOpeningTurn(context);
+      await pairedDevices(context);
+    },
+    checkErrors: `${variant}: no page raised an error`,
+  }, async ({ page }) => {
+    await readySecurityPage(page, variant, settings, label);
+    return await run(page);
+  });
+}
+
+async function check(session: DemoBrowserSession, width: 390 | 1440): Promise<void> {
+  for (const variant of [...Object.keys(FACTS), ...Object.keys(STATUS)]) {
+    await withSecurityPage(session, { width, language: "en", theme: "dark", variant }, async (page) => {
       const seen = await read(page);
       if (variant in FACTS) {
         assert.deepEqual(seen.facts, FACTS[variant], `${variant} @${width}: each fact on its own line`);
@@ -141,9 +151,9 @@ async function check(browser: Browser, width: 390 | 1440): Promise<void> {
       const lan = page.locator(LAN);
       if (variant === "unknown") assert.equal((await lan.textContent())?.trim(), LAN_TEXT);
       else assert.equal(await lan.count(), 0, `${variant}: no LAN warning`);
-      await page.close();
-    }
-    const page = await open(context, "known");
+    });
+  }
+  await withSecurityPage(session, { width, language: "en", theme: "dark", variant: "known" }, async (page) => {
     const refresh = (next: string) => page.evaluate((value) => { sessionStorage.setItem("ovis:demo-security", value); document.dispatchEvent(new Event("visibilitychange")); }, next);
     await refresh("error");
     await page.locator(`${SECTION} [role='status']`, { hasText: STATUS["error"]! }).waitFor();
@@ -181,56 +191,31 @@ async function check(browser: Browser, width: 390 | 1440): Promise<void> {
     const late = await read(page);
     assert.deepEqual(late.facts, {}, "an older answer landing after a newer failure shows none of its facts");
     assert.equal(late.status, STATUS["error"]);
-    await page.close();
-    assert.deepEqual(pageErrors, [], "no page raised an error");
-    console.log(`PASS @${width}: current, unknown, proxy, gated, funnel, unavailable, watch, older-server, loading and error states; no controls; LAN warning unchanged; no stale facts`);
-  } finally {
-    await context.close();
-  }
+  });
+  console.log(`PASS @${width}: current, unknown, proxy, gated, funnel, unavailable, watch, older-server, loading and error states; no controls; LAN warning unchanged; no stale facts`);
 }
 
 /** a Korean phone in the light theme: each fact, its value and an unanswered check in Korean */
-async function checkKorean(browser: Browser): Promise<void> {
+async function checkKorean(session: DemoBrowserSession): Promise<void> {
   const ko = (name: string): string => { assert.ok(KO[name], `"${name}" has a Korean entry`); return KO[name]!; };
-  const context = await browser.newContext({ ...devices["iPhone 14"], locale: "ko" });
-  try {
-    await holdOpeningTurn(context);
-    await pairedDevices(context);
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "ko", theme: "light" })));
-    for (const variant of ["known", "error"]) {
-      const page = await open(context, variant, true, ko);
+  for (const variant of ["known", "error"]) {
+    await withSecurityPage(session, { width: 390, language: "ko", theme: "light", variant, label: ko }, async (page) => {
       const seen = await read(page);
       if (variant === "known") assert.deepEqual(seen.facts, Object.fromEntries(Object.entries(known).map(([name, value]) => [ko(name), ko(value)])), "ko: each fact and its value in Korean");
       else assert.equal(seen.status, ko(STATUS[variant]!), "ko: an unanswered check says so in Korean");
       assert.deepEqual(seen.overflow, [], `${variant} ko: nothing clipped or scrolling sideways`);
-      await page.close();
-    }
-    assert.deepEqual(pageErrors, [], "no page raised an error");
-    console.log("PASS @390 Korean, light: the facts and the error state in Korean, nothing clipped");
-  } finally {
-    await context.close();
+    });
   }
+  console.log("PASS @390 Korean, light: the facts and the error state in Korean, nothing clipped");
 }
 
-let url = "";
-export async function runSecuritySummary(): Promise<void> { try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`));
-  const server = serveDemo(app);
-  url = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      await check(browser, 1440);
-      await check(browser, 390);
-      await checkKorean(browser);
-    } finally {
-      await browser.close();
-    }
-  } finally {
-    server.stop(true);
-  }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-} }
+export async function runSecuritySummary(): Promise<void> {
+  await withDemoBrowser({
+    tempPrefix: "herdr-security-summary-demo-",
+    transformIndex: (html) => html.replace(/<script type="module"/, () => `${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`),
+  }, async (session) => {
+    await check(session, 1440);
+    await check(session, 390);
+    await checkKorean(session);
+  });
+}

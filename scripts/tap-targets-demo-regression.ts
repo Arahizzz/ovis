@@ -17,27 +17,20 @@
  * Captures go to UI_EVIDENCE_DIR as tap-targets-<width>-<state>.png when it is set.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { appFaces } from "./app-faces.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
 import { openMoreGroup } from "./header-more.ts";
 import { sheetRisen } from "./settings-page.ts";
-import { serveDemo } from "./demo-server.ts";
 
 const TARGET = 44;
 const POINTER = 24;
 /** the walk's step (measure): Chromium hit-tests on device pixels (3x here), so an edge reads up to a step either way */
 const RESOLUTION = 0.25;
-
-const app = mkdtempSync(join(tmpdir(), "ovis-tap-targets-demo-"));
-const evidence = process.env["UI_EVIDENCE_DIR"];
-if (evidence) mkdirSync(evidence, { recursive: true });
+const STILL = ".voice-bars, .voice-meter, .voice-timer, .chat-time { visibility: hidden !important; }";
 
 interface Target { name: string; selector: string; neighbour?: boolean }
 interface Box { left: number; top: number; right: number; bottom: number }
@@ -99,7 +92,7 @@ const measure = (page: Page, targets: Target[], finger: boolean): Promise<Area[]
 
 async function settle(page: Page): Promise<void> {
   await page.evaluate(() => document.fonts.ready);
-  await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getComputedTiming().endTime !== Infinity).map((animation) => animation.finished.catch(() => undefined))));
+  await waitForAnimations(page);
   await page.mouse.move(-50, -50);
   await page.evaluate(() => new Promise<void>((resolve, reject) => {
     const shape = () => [...document.querySelectorAll("textarea, .composer-surface, .terminal-input, .sidebar")].map((element) => { const box = element.getBoundingClientRect(); return `${box.x},${box.y},${box.width},${box.height}`; }).join("|");
@@ -115,11 +108,6 @@ async function settle(page: Page): Promise<void> {
     };
     requestAnimationFrame(frame);
   }));
-}
-
-const STILL = ".voice-bars, .voice-meter, .voice-timer, .chat-time { visibility: hidden !important; }";
-async function capture(page: Page, width: string, state: string): Promise<void> {
-  if (evidence) await page.screenshot({ path: join(evidence, `tap-targets-${width.replace(" ", "-")}-${state}.png`), animations: "disabled", style: STILL });
 }
 
 const view = (phone: boolean): Target[] => phone ? [{ name: "the lens button", selector: ".app-header .lens-toggle" }] : [
@@ -191,59 +179,57 @@ function assertFloor(areas: Area[], where: string, floor: number): string[] {
   return failures;
 }
 
-async function floors(browser: Browser, server: { port: number }): Promise<string[]> {
+async function floors({ baseUrl, openPage, shot }: DemoBrowserSession): Promise<string[]> {
   const failures: string[] = [];
-  const base = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-  const open = async (width: number, height: number, phone: boolean, settings: Record<string, unknown>, filesPanel: boolean) => {
-    const context = await browser.newContext({ viewport: { width, height }, isMobile: phone, hasTouch: phone, deviceScaleFactor: phone ? 3 : 1, colorScheme: "dark", locale: "en-US" });
-    await context.addInitScript(([settings, panel]) => {
-      if (localStorage.getItem("ovis:settings") !== null) return;
-      localStorage.setItem("ovis:settings", settings);
-      if (panel) localStorage.setItem("ovis:files-panel", "true");
-      localStorage.setItem("ovis:phone-tabs", JSON.stringify("header"));
-    }, [JSON.stringify({ language: "en", theme: "dark", darkTheme: "codex", defaultView: "chat", alertsOn: false, ...settings }), filesPanel] as const);
-    const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${base}?pane=${encodeURIComponent(panes.api)}&view=chat`);
-    await page.locator(".conn-live").waitFor({ state: "attached" });
-    await appFaces(page);
-    return { context, page, errors };
-  };
+  const capture = (page: Page, width: string, state: string) =>
+    shot(page, `tap-targets-${width.replace(" ", "-")}-${state}.png`, { animations: "disabled", style: STILL });
+  const open = (width: number, height: number, phone: boolean, settings: Record<string, unknown>, filesPanel: boolean, run: (page: Page, errors: string[]) => Promise<void>) =>
+    openPage({
+      width,
+      height,
+      phone,
+      theme: "dark",
+      language: "en",
+      settings: { darkTheme: "codex", defaultView: "chat", alertsOn: false, ...settings },
+      preserveSettings: true,
+      storage: { "ovis:phone-tabs": JSON.stringify("header"), ...(filesPanel ? { "ovis:files-panel": "true" } : {}) },
+      timeoutMs: 15_000,
+      url: `${baseUrl}?pane=${encodeURIComponent(panes.api)}&view=chat`,
+    }, async ({ page, errors }) => {
+      await page.locator(".conn-live").waitFor({ state: "attached" });
+      await appFaces(page);
+      await run(page, errors);
+    });
 
-  {
-    const { context, page, errors } = await open(360, 780, true, {}, false);
-    try {
-      await page.locator(".header-more-button").tap();
-      await page.locator(".row-sheet .row-sheet-cancel").waitFor();
-      await sheetRisen(page, ".modal");
-      await settle(page);
-      await capture(page, "360", "sheet");
-      failures.push(...assertFloor(await measure(page, [{ name: "the sheet's Cancel", selector: ".row-sheet .row-sheet-cancel" }], true), "360 More sheet", TARGET));
-      await openMoreGroup(page, "pane");
-      await page.getByRole("button", { name: "Rename pane", exact: true }).tap();
-      await page.locator("form.pane-rename-form input.input").waitFor();
-      await sheetRisen(page, ".modal");
-      await settle(page);
-      await capture(page, "360", "rename");
-      failures.push(...assertFloor(await measure(page, [{ name: "the Rename pane field", selector: "form.pane-rename-form input.input" }], true), "360 Rename pane", TARGET));
-      await page.goBack();
-      await page.locator("form.pane-rename-form").waitFor({ state: "detached" });
-      await page.keyboard.press("ControlOrMeta+Shift+Comma");
-      await page.locator(".settings-dialog input.settings-search-input").waitFor();
-      await sheetRisen(page);
-      await settle(page);
-      await capture(page, "360", "settings");
-      failures.push(...assertFloor(await measure(page, [{ name: "Settings' search field", selector: ".settings-dialog input.settings-search-input" }], true), "360 Settings", TARGET));
-      assert.deepEqual(errors, [], "360: no page errors");
-    } finally { await context.close(); }
-  }
+  await open(360, 780, true, {}, false, async (page, errors) => {
+    await page.locator(".header-more-button").tap();
+    await page.locator(".row-sheet .row-sheet-cancel").waitFor();
+    await sheetRisen(page, ".modal");
+    await settle(page);
+    await capture(page, "360", "sheet");
+    failures.push(...assertFloor(await measure(page, [{ name: "the sheet's Cancel", selector: ".row-sheet .row-sheet-cancel" }], true), "360 More sheet", TARGET));
+    await openMoreGroup(page, "pane");
+    await page.getByRole("button", { name: "Rename pane", exact: true }).tap();
+    await page.locator("form.pane-rename-form input.input").waitFor();
+    await sheetRisen(page, ".modal");
+    await settle(page);
+    await capture(page, "360", "rename");
+    failures.push(...assertFloor(await measure(page, [{ name: "the Rename pane field", selector: "form.pane-rename-form input.input" }], true), "360 Rename pane", TARGET));
+    await page.goBack();
+    await page.locator("form.pane-rename-form").waitFor({ state: "detached" });
+    await page.keyboard.press("ControlOrMeta+Shift+Comma");
+    await page.locator(".settings-dialog input.settings-search-input").waitFor();
+    await sheetRisen(page);
+    await settle(page);
+    await capture(page, "360", "settings");
+    failures.push(...assertFloor(await measure(page, [{ name: "Settings' search field", selector: ".settings-dialog input.settings-search-input" }], true), "360 Settings", TARGET));
+    assert.deepEqual(errors, [], "360: no page errors");
+  });
+
   for (const density of ["comfortable", "compact"] as const) {
-    const { context, page, errors } = await open(1280, 900, false, { density, fileOpen: "panel" }, true);
     const label = density === "compact" ? "1280 compact" : "1280";
-    try {
-      await page.goto(`${base}?pane=${encodeURIComponent(panes.api)}&view=chat&file=README.md`);
+    await open(1280, 900, false, { density, fileOpen: "panel" }, true, async (page, errors) => {
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}&view=chat&file=README.md`);
       await page.locator("aside.file-panel .file-viewer-toolbar .file-viewer-modes > button").first().waitFor();
       await settle(page);
       await capture(page, label, "docked-file");
@@ -260,50 +246,57 @@ async function floors(browser: Browser, server: { port: number }): Promise<strin
         failures.push(...assertFloor(await measure(page, [{ name: "Restore defaults", selector: ".settings-dialog .settings-body:not([hidden]) .settings-reset" }], false), `${label} Settings`, POINTER));
       }
       assert.deepEqual(errors, [], `${label}: no page errors`);
-    } finally { await context.close(); }
+    });
   }
   return failures;
 }
 
-async function scenario(browser: Browser, server: { port: number }, width: number, height: number, phone: boolean, density: "comfortable" | "compact"): Promise<string[]> {
+async function scenario({ baseUrl, openPage, shot }: DemoBrowserSession, width: number, height: number, phone: boolean, density: "comfortable" | "compact"): Promise<string[]> {
   const label = density === "compact" ? `${width} compact` : String(width);
-  const context = await browser.newContext({ viewport: { width, height }, isMobile: phone, hasTouch: phone, deviceScaleFactor: phone ? 3 : 1, colorScheme: "dark", locale: "en-US" });
   const failures: string[] = [];
-  try {
-    await context.addInitScript((density) => {
-      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", darkTheme: "codex", defaultView: "chat", alertsOn: false, voiceInput: "on", showUsage: true, density }));
-      class Recognition { onaudiostart: (() => void) | null = null; onend: (() => void) | null = null; start() { queueMicrotask(() => this.onaudiostart?.()); } stop() { this.onend?.(); } abort() { this.onend?.(); } }
-      Object.defineProperty(window, "webkitSpeechRecognition", { value: Recognition, configurable: true });
-      Object.defineProperty(window, "SpeechRecognition", { value: Recognition, configurable: true });
-      const later = window.setTimeout.bind(window);
-      const held: number[] = [];
-      Object.defineProperty(window, "tapTargetsHeld", { value: held });
-      window.setTimeout = ((callback: TimerHandler, ms?: number, ...args: unknown[]) => {
-        if (ms === 4500 || ms === 2400) { held.push(ms); return 0; }
-        return later(callback, ms, ...args);
-      }) as typeof window.setTimeout;
-    }, density);
-    const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    const base = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
+  const capture = (page: Page, state: string) =>
+    shot(page, `tap-targets-${label.replace(" ", "-")}-${state}.png`, { animations: "disabled", style: STILL });
+
+  await openPage({
+    width,
+    height,
+    phone,
+    theme: "dark",
+    language: "en",
+    settings: { darkTheme: "codex", defaultView: "chat", alertsOn: false, voiceInput: "on", showUsage: true, density },
+    preserveSettings: true,
+    timeoutMs: 15_000,
+    url: `${baseUrl}?pane=${encodeURIComponent(panes.api)}&view=chat`,
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript(() => {
+        class Recognition { onaudiostart: (() => void) | null = null; onend: (() => void) | null = null; start() { queueMicrotask(() => this.onaudiostart?.()); } stop() { this.onend?.(); } abort() { this.onend?.(); } }
+        Object.defineProperty(window, "webkitSpeechRecognition", { value: Recognition, configurable: true });
+        Object.defineProperty(window, "SpeechRecognition", { value: Recognition, configurable: true });
+        const later = window.setTimeout.bind(window);
+        const held: number[] = [];
+        Object.defineProperty(window, "tapTargetsHeld", { value: held });
+        window.setTimeout = ((callback: TimerHandler, ms?: number, ...args: unknown[]) => {
+          if (ms === 4500 || ms === 2400) { held.push(ms); return 0; }
+          return later(callback, ms, ...args);
+        }) as typeof window.setTimeout;
+      });
+    },
+  }, async ({ page, errors }) => {
     const check = phone ? assertFinger : assertMouse;
     const tap = (selector: string) => phone ? page.locator(selector).tap() : page.locator(selector).click();
 
-    await page.goto(`${base}?pane=${encodeURIComponent(panes.api)}&view=chat`);
     await page.locator(".composer-controls-left .voice-mic").waitFor();
     await page.locator(".composer-controls-left .bg-tasks-toggle").waitFor();
     await appFaces(page);
     assert.ok((await page.evaluate(() => (window as unknown as { tapTargetsHeld: number[] }).tapTargetsHeld)).includes(4500), `${label}: the demo's turn completion was held, so the plan chip stays at work`);
     await settle(page);
-    await capture(page, label, "chat");
+    await capture(page, "chat");
     failures.push(...check(await measure(page, chatTargets(phone), phone), `${label} chat`));
 
     await tap(".composer-controls-left .voice-mic");
     await page.locator('.composer .voice-pill.is-open[data-state="recording"]').waitFor();
     await settle(page);
-    await capture(page, label, "dictation");
+    await capture(page, "dictation");
     failures.push(...check(await measure(page, DICTATION, phone), `${label} dictation`));
     await tap(".composer .voice-pill.is-open .voice-cancel");
     await page.locator(".composer .voice-pill.is-open").waitFor({ state: "detached" });
@@ -312,38 +305,33 @@ async function scenario(browser: Browser, server: { port: number }, width: numbe
       await tap(".app-header .drawer-toggle");
       await page.locator(".sidebar.is-open .sidebar-footer-settings").waitFor();
       await settle(page);
-      await capture(page, label, "drawer");
+      await capture(page, "drawer");
       failures.push(...check(await measure(page, DRAWER, phone), `${label} drawer`));
     } else {
       failures.push(...check(await measure(page, [{ name: "Settings", selector: ".sidebar-footer-settings" }], phone), `${label} sidebar`));
     }
     if (phone) {
       await page.evaluate(() => localStorage.setItem("ovis:settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("ovis:settings") ?? "{}"), terminalInputMode: "line" })));
-      await page.goto(`${base}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
       await page.locator(".terminal-input .terminal-input-mic .voice-mic").waitFor();
       await settle(page);
-      await capture(page, label, "terminal-line");
+      await capture(page, "terminal-line");
       failures.push(...check(await measure(page, [...view(phone), ...LINE], phone), `${label} terminal line`));
     }
     assert.deepEqual(errors, [], `${width}: no page errors`);
-  } finally { await context.close(); }
+  });
   return failures;
 }
 
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${DEMO_FILE_PREVIEW_SCRIPT}<script type="module"`));
-  const prefix = "/herdr-web-ui/demo/app/";
-  const server = serveDemo(app, { prefix });
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true });
-    try {
-      const failures: string[] = [];
-      for (const [width, height, phone, density] of [[390, 844, true, "comfortable"], [412, 915, true, "comfortable"], [390, 844, true, "compact"], [1280, 900, false, "comfortable"]] as const) failures.push(...await scenario(browser, server, width, height, phone, density));
-      failures.push(...await floors(browser, server));
-      assert.deepEqual(failures, [], `hit areas:\n${failures.join("\n")}`);
-      console.log("PASS tap targets: every control takes a finger's 44x44 on a phone, wholly its own, and only its drawn box under a mouse; a sheet's Cancel, the Rename pane and Settings search fields take 44 on a short phone, Restore defaults and a docked file's modes 24 under a mouse");
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
-} finally { rmSync(app, { recursive: true, force: true }); }
+await withDemoBrowser({
+  tempPrefix: "ovis-tap-targets-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${DEMO_FILE_PREVIEW_SCRIPT}<script type="module"`),
+}, async (session) => {
+  const failures: string[] = [];
+  for (const [width, height, phone, density] of [[390, 844, true, "comfortable"], [412, 915, true, "comfortable"], [390, 844, true, "compact"], [1280, 900, false, "comfortable"]] as const) {
+    failures.push(...await scenario(session, width, height, phone, density));
+  }
+  failures.push(...await floors(session));
+  assert.deepEqual(failures, [], `hit areas:\n${failures.join("\n")}`);
+  console.log("PASS tap targets: every control takes a finger's 44x44 on a phone, wholly its own, and only its drawn box under a mouse; a sheet's Cancel, the Rename pane and Settings search fields take 44 on a short phone, Restore defaults and a docked file's modes 24 under a mouse");
+});

@@ -1,19 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { appFaces } from "./app-faces.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app and no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "herdr-chat-math-demo-"));
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-if (evidence !== null) mkdirSync(evidence, { recursive: true });
-
 const PANE = panes.omp;
 const REPLY = [
   "Inline: the energy is $E = mc^2$ and the sum is $\\sum_{i=1}^n i = \\frac{n(n+1)}{2}$.",
@@ -39,12 +29,7 @@ const TURNS = [
   { role: "assistant", ts: "2026-10-31T10:00:05.000Z", parts: [{ kind: "text", text: REPLY }] },
 ];
 
-async function prepareDemo(): Promise<void> {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  const override = `<script>(() => {
+const OVERRIDE = `<script>(() => {
     const demo = window.fetch;
     const turns = ${JSON.stringify(TURNS).replaceAll("<", "\\u003c")};
     window.fetch = (input, init) => {
@@ -56,24 +41,18 @@ async function prepareDemo(): Promise<void> {
       return demo(input, init);
     };
   })();</script>`;
-  writeFileSync(index, html.replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${override}\n    <script type="module"`));
-}
 
-async function check(browser: Browser, origin: string, width: number, theme: "dark" | "light"): Promise<void> {
-  const phone = width <= 480;
-  const context = await browser.newContext(phone
-    ? { viewport: { width, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en-US" }
-    : { viewport: { width, height: 900 }, locale: "en-US" });
-  try {
-    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
-    await context.addInitScript(([settings, pane]) => {
-      localStorage.setItem("ovis:settings", settings!);
-      localStorage.setItem(`ovis:view:${pane}`, "chat");
-    }, [JSON.stringify({ language: "en", alertsOn: false, theme, palette: "codex", darkTheme: "codex", lightTheme: "codex" }), PANE]);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(PANE)}`);
+async function check({ origin, baseUrl, openPage, shot }: DemoBrowserSession, width: number, theme: "dark" | "light"): Promise<void> {
+  await openPage({
+    width,
+    theme,
+    language: "en",
+    settings: { alertsOn: false, palette: "codex", darkTheme: "codex", lightTheme: "codex" },
+    storage: { [`ovis:view:${PANE}`]: "chat" },
+    beforeGoto: async (_page, context) => { await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin }); },
+    url: `${baseUrl}?pane=${encodeURIComponent(PANE)}`,
+    checkErrors: true,
+  }, async ({ page }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     const scope = page.locator(`[data-layout-pane=${JSON.stringify(PANE)}].is-current`);
     await scope.locator(".terminal-stack.is-chat").waitFor();
@@ -94,29 +73,22 @@ async function check(browser: Browser, origin: string, width: number, theme: "da
     for (const color of colors) assert.equal(color.katex, color.text, `${width} ${theme}: every formula is drawn in the reply's text color`);
 
     await scope.locator(".markdown-math-display").first().scrollIntoViewIfNeeded();
-    if (evidence !== null) await page.screenshot({ path: join(evidence, `chat-math-codex-${theme}-${width}.png`) });
+    await shot(page, `chat-math-codex-${theme}-${width}.png`);
     const reply = scope.locator("article.chat-turn-agent").last();
     await reply.scrollIntoViewIfNeeded();
     await reply.hover();
     await reply.getByRole("button", { name: "Copy as markdown", exact: true }).click();
     const copied = await page.evaluate(() => navigator.clipboard.readText());
     assert.equal(copied, REPLY, `${width} ${theme}: MD copy keeps the source`);
-    assert.deepEqual(errors, []);
-    console.log(`PASS ${width}px ${theme}: 3 inline and 3 display formulas in the text color, prices as text, MD copy is the source`);
-  } finally { await context.close(); }
+  });
+  console.log(`PASS ${width}px ${theme}: 3 inline and 3 display formulas in the text color, prices as text, MD copy is the source`);
 }
 
-try {
-  await prepareDemo();
-  const server = serveDemo(app);
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      for (const width of [1280, 390]) {
-        for (const theme of ["dark", "light"] as const) await check(browser, `http://127.0.0.1:${server.port}`, width, theme);
-      }
-    } finally { await browser.close(); }
-  } finally { await server.stop(true); }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+await withDemoBrowser({
+  tempPrefix: "herdr-chat-math-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${OVERRIDE}\n    <script type="module"`),
+}, async (session) => {
+  for (const width of [1280, 390]) {
+    for (const theme of ["dark", "light"] as const) await check(session, width, theme);
+  }
+});

@@ -1,16 +1,13 @@
 /** Usage: bun scripts/sidebar-machine-removal-demo-regression.ts */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Locator, type Page } from "playwright-core";
-import { chromePath } from "./chrome-path.ts";
-import { prepareMachineControlsDemo } from "./sidebar-machine-controls-fixture.ts";
+import type { Browser, Locator, Page } from "playwright-core";
+import { withBrowserPage } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
+import { MACHINE_CONTROLS_FIXTURE_SCRIPT } from "./sidebar-machine-controls-fixture.ts";
 import { SUPPORTED_ENTRIES } from "../src/lib/themes.ts";
-import { serveDemo } from "./demo-server.ts";
 
-const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-machine-removal-"));
-const evidenceDir = process.env.UI_EVIDENCE_DIR;
 const REMOTE_NAME = "Demo remote PC";
 const RENAME_LABEL = "Rename…";
 const REMOVE_ITEM = "Remove PC…";
@@ -183,9 +180,9 @@ async function checkDangerItem(item: Locator, theme: Scenario["theme"]): Promise
   console.log(`CONTRAST ${theme} Remove PC… item: ${contrast.toFixed(2)}:1`);
 }
 
-async function capture(target: Locator, scenario: Scenario, state: "menu" | "confirm"): Promise<void> {
-  if (!evidenceDir) return;
-  await target.screenshot({ path: join(evidenceDir, `sidebar-machine-removal-${scenario.theme}-${state}.png`) });
+async function capture(target: Locator, evidence: string | null, scenario: Scenario, state: "menu" | "confirm"): Promise<void> {
+  if (!evidence) return;
+  await target.screenshot({ path: join(evidence, `sidebar-machine-removal-${scenario.theme}-${state}.png`) });
 }
 
 async function openMenu(page: Page, group: Locator): Promise<Locator> {
@@ -196,17 +193,15 @@ async function openMenu(page: Page, group: Locator): Promise<Locator> {
   return menu;
 }
 
-async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>, url: string, scenario: Scenario): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en-US", deviceScaleFactor: 1 });
-  const errors: string[] = [];
-  try {
-    await context.addInitScript((theme) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme, density: "comfortable", defaultView: "chat" }));
-      localStorage.setItem("ovis:sidebar-width", "520");
-    }, scenario.theme);
-    const page = await context.newPage();
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(url);
+async function withScenario(browser: Browser, url: string, evidence: string | null, scenario: Scenario): Promise<void> {
+  await withBrowserPage(browser, {
+    url,
+    viewport: { width: 1440, height: 900 },
+    contextOptions: { locale: "en-US", deviceScaleFactor: 1 },
+    settings: { language: "en", theme: scenario.theme, density: "comfortable", defaultView: "chat" },
+    storage: { "ovis:sidebar-width": "520" },
+    checkErrors: scenario.theme,
+  }, async ({ page }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     assert.equal(await page.locator("html").getAttribute("data-theme"), scenario.theme, `${scenario.theme} theme is active`);
 
@@ -216,7 +211,7 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     const removeItem = menu.getByRole("menuitem", { name: REMOVE_ITEM, exact: true });
     assert.match(await removeItem.getAttribute("class") ?? "", /\bis-danger\b/, `${scenario.theme} Remove PC… is a danger item`);
     await checkDangerItem(removeItem, scenario.theme);
-    await capture(menu, scenario, "menu");
+    await capture(menu, evidence, scenario, "menu");
 
     await removeItem.click();
     const dialog = page.getByRole("alertdialog");
@@ -225,7 +220,7 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     assert.ok((await dialog.textContent() ?? "").includes(REMOVE_EXPLANATION), `${scenario.theme} the dialog says what removal affects`);
     const confirm = dialog.getByRole("button", { name: CONFIRM_LABEL, exact: true });
     assert.equal(await confirm.getAttribute("class"), "btn btn-danger", `${scenario.theme} the dialog's Remove PC is danger styled`);
-    await capture(dialog, scenario, "confirm");
+    await capture(dialog, evidence, scenario, "confirm");
     await checkDangerPresentation(page, scenario.theme, "confirm", confirm);
     await checkEveryPalette(confirm, scenario.theme);
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -279,24 +274,15 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     assert.equal(await fixtureValue(page, "calls.deleteAttempts"), 2, `${scenario.theme} one retry sends one additional DELETE`);
     assert.equal(await fixtureValue(page, "calls.deleteCount"), 1, `${scenario.theme} successful retry removes exactly once`);
     console.log(`PASS ${scenario.theme} PC removal styling, confirmation, busy guard, failure recovery and one successful retry`);
-    assert.deepEqual(errors, [], `${scenario.theme} has no uncaught browser errors`);
-  } finally {
-    await context.close();
-  }
+  });
 }
 
-let server: ReturnType<typeof Bun.serve> | undefined;
-let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-try {
-  if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
-  await prepareMachineControlsDemo(app);
-  server = serveDemo(app, { prefix: "/" });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const url = `http://127.0.0.1:${server.port}/`;
-  for (const scenario of scenarios) await withScenario(browser, url, scenario);
+await withDemoBrowser({
+  tempPrefix: "herdr-sidebar-machine-removal-",
+  prefix: "/",
+  prepareApp: (app) => { writeFileSync(join(app, "machine-controls-fixture.js"), MACHINE_CONTROLS_FIXTURE_SCRIPT); },
+  transformIndex: (html) => html.replace('<script type="module"', '<script src="./machine-controls-fixture.js"></script>\n    <script type="module"'),
+}, async ({ browser, baseUrl, evidence }) => {
+  for (const scenario of scenarios) await withScenario(browser, baseUrl, evidence, scenario);
   console.log("PASS sidebar machine removal visual and behavior regression");
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

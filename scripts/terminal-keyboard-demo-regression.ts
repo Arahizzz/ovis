@@ -7,20 +7,16 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { appFaces } from "./app-faces.ts";
-import { shownRow, shownRows } from "./shown-rows.ts";
-import { serveDemo } from "./demo-server.ts";
 import { RECONNECTING_SHOWN_AFTER_MS } from "../src/lib/headerConnection.ts";
+import { appFaces } from "./app-faces.ts";
+import { waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
+import { shownRow, shownRows } from "./shown-rows.ts";
 
-const SETTINGS_KEY = "ovis:settings";
-const PREFIX = "/herdr-web-ui/demo/app/";
 /**
  * Fake time run past the last change: PaneTerminal fits a changed host RESIZE_SETTLE_MS (120 ms) after
  * its ResizeObserver saw it, so a fit, resize or deferred focus the toggle caused has run by then
@@ -58,11 +54,7 @@ interface ControlState {
   frames: string[];
 }
 
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const serveIos = process.argv.includes("--serve-ios");
-
-const app = mkdtempSync(join(tmpdir(), "herdr-terminal-keyboard-demo-"));
-let origin = "";
 
 const RECORDER = `<script>(() => {
   const Demo = window.WebSocket;
@@ -83,40 +75,54 @@ const RECORDER = `<script>(() => {
   window.WebSocket = Recorded;
 })();</script>`;
 
-function serve(): ReturnType<typeof Bun.serve> {
-  return serveDemo(app, { prefix: PREFIX });
-}
-
 const settled = (page: Page): Promise<void> => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
-async function phone(browser: Browser, settings: Settings, viewport = PHONE): Promise<BrowserContext> {
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en-US" });
-  await context.addInitScript(({ key, settings, pane, height }) => {
-    if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(settings));
-    localStorage.setItem(`ovis:view:${pane}`, "terminal");
-    if (localStorage.getItem("ovis:phone-tabs") === null) localStorage.setItem("ovis:phone-tabs", JSON.stringify("header"));
-    const visual = window.visualViewport!;
-    let current = height;
-    Object.defineProperty(visual, "height", { get: () => current });
-    (window as unknown as { viewportQA: Recorded["viewportQA"] }).viewportQA = {
-      resize: (value) => { current = value; visual.dispatchEvent(new Event("resize")); },
-    };
-  }, { key: SETTINGS_KEY, settings, pane: panes.shell, height: viewport.height });
-  return context;
+interface PhoneOptions {
+  readonly viewport?: { width: number; height: number };
+  readonly clock?: boolean;
+  readonly capture?: boolean;
+  readonly storage?: Record<string, string>;
 }
 
-/** `clock`: the scenario pages take Playwright's clock (it runs on its own until `flushTimers` pauses it) */
-async function open(context: BrowserContext, clock = false): Promise<{ page: Page; errors: string[] }> {
-  const page = await context.newPage();
-  page.setDefaultTimeout(10_000);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  if (clock) await page.clock.install();
-  await page.goto(`${origin}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await page.locator(shownRows(".pane-frame:not(.is-hidden)")).waitFor();
-  await appFaces(page);
-  return { page, errors };
+type PhoneRunner = <T>(
+  settings: Settings,
+  options: PhoneOptions,
+  run: (session: { page: Page; errors: string[] }) => Promise<T>,
+) => Promise<T>;
+
+function makePhoneRunner({ baseUrl, openPage }: DemoBrowserSession): PhoneRunner {
+  return (settings, { viewport = PHONE, clock = false, capture = false, storage }, run) => openPage({
+    viewport,
+    phone: true,
+    language: (settings["language"] as string | undefined) ?? "en",
+    theme: settings["theme"] as "light" | "dark" | undefined,
+    settings,
+    preserveSettings: true,
+    storage: { [`ovis:view:${panes.shell}`]: "terminal", ...storage },
+    timeoutMs: 10_000,
+    url: `${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal`,
+    beforeGoto: async (page, context) => {
+      await context.addInitScript((height) => {
+        if (localStorage.getItem("ovis:phone-tabs") === null) localStorage.setItem("ovis:phone-tabs", JSON.stringify("header"));
+        const visual = window.visualViewport!;
+        let current = height;
+        Object.defineProperty(visual, "height", { get: () => current });
+        (window as unknown as { viewportQA: Recorded["viewportQA"] }).viewportQA = {
+          resize: (value) => { current = value; visual.dispatchEvent(new Event("resize")); },
+        };
+      }, viewport.height);
+      if (clock || capture) await page.clock.install();
+    },
+  }, async ({ page, errors }) => {
+    await page.locator(".conn-live").waitFor({ state: "attached" });
+    await page.locator(shownRows(".pane-frame:not(.is-hidden)")).waitFor();
+    await appFaces(page);
+    if (capture) {
+      await page.clock.runFor(5_000);
+      await page.addStyleTag({ content: ".droplet { visibility: hidden !important; }" });
+    }
+    return run({ page, errors });
+  });
 }
 
 /**
@@ -220,7 +226,7 @@ async function tabTo(page: Page): Promise<string[]> {
   throw new Error(`Tab from the input line did not reach the keyboard control: ${stops.join(" -> ")}`);
 }
 
-const composition = (page: Page, field: Locator, type: "compositionstart" | "compositionend", data = ""): Promise<void> =>
+const composition = (field: Locator, type: "compositionstart" | "compositionend", data = ""): Promise<void> =>
   field.evaluate((node, { type, data }) => { node.dispatchEvent(new CompositionEvent(type, { bubbles: true, cancelable: true, data })); }, { type, data });
 
 const socket = (page: Page, frame: Record<string, unknown>): Promise<void> =>
@@ -247,10 +253,10 @@ async function switchMode(page: Page, to: "line" | "direct"): Promise<void> {
   await ready(page);
 }
 
-async function currentModeKeyboard(browser: Browser): Promise<Record<string, unknown>> {
-  const context = await phone(browser, { language: "en", theme: "dark", terminalInputMode: "line", defaultView: "terminal" });
-  try {
-    const { page, errors } = await open(context, true);
+const DARK_LINE: Settings = { language: "en", theme: "dark", terminalInputMode: "line", defaultView: "terminal" };
+
+async function currentModeKeyboard(withPhone: PhoneRunner): Promise<Record<string, unknown>> {
+  return withPhone(DARK_LINE, { clock: true }, async ({ page, errors }) => {
     await ready(page);
     const key = keyOf(page);
     const cycles: Record<string, unknown>[] = [];
@@ -381,7 +387,7 @@ async function currentModeKeyboard(browser: Browser): Promise<Record<string, unk
     console.log("PASS mode switch, keyboard down: neither direction focuses the new mode's field, though the old one kept the focus");
     assert.deepEqual(errors, []);
     return { scenario: "current-mode-keyboard", cycles, keyboardRoute: { route, before: routeBefore, after: routeAfter } };
-  } finally { await context.close(); }
+  });
 }
 
 const fieldState = (page: Page, field: string): Promise<{ inputmode: string | null; focused: boolean }> => page.evaluate((field) => {
@@ -397,13 +403,13 @@ const tapAndInputmode = (page: Page, field: string): Promise<{ atFocus: string |
   return { atFocus, focused: document.activeElement === node };
 }, field);
 
-async function keyboardOnRequest(browser: Browser): Promise<Record<string, unknown>> {
+async function keyboardOnRequest(withPhone: PhoneRunner): Promise<Record<string, unknown>> {
   const results: Record<string, unknown>[] = [];
   for (const onRequest of [false, true]) {
-    const context = await phone(browser, { language: "en", theme: "dark", terminalInputMode: "line", defaultView: "terminal" });
-    if (onRequest) await context.addInitScript(() => { localStorage.setItem("ovis:terminal-keyboard-on-request", "true"); });
-    try {
-      const { page, errors } = await open(context, true);
+    await withPhone(DARK_LINE, {
+      clock: true,
+      storage: onRequest ? { "ovis:terminal-keyboard-on-request": "true" } : undefined,
+    }, async ({ page, errors }) => {
       await ready(page);
       const held = onRequest ? "none" : null;
       for (const mode of ["line", "direct"] as const) {
@@ -464,7 +470,7 @@ async function keyboardOnRequest(browser: Browser): Promise<Record<string, unkno
       }
       assert.deepEqual(errors, []);
       console.log(`PASS keyboard only from the key bar ${onRequest ? "on" : "off"}: line and grid ${onRequest ? "carry inputmode=none until Show, again after Hide or the system's dismissal" : "carry no inputmode, as on main"}`);
-    } finally { await context.close(); }
+    });
   }
   return { scenario: "keyboard-on-request", results };
 }
@@ -485,13 +491,12 @@ const foldState = (page: Page): Promise<FoldState> => page.evaluate(() => {
   };
 });
 
-async function foldKeyBar(browser: Browser): Promise<Record<string, unknown>> {
+async function foldKeyBar(withPhone: PhoneRunner): Promise<Record<string, unknown>> {
   const results: Record<string, unknown> = {};
   for (const fold of [false, true]) {
-    const context = await phone(browser, { language: "en", theme: "dark", terminalInputMode: "line", defaultView: "terminal" });
-    if (fold) await context.addInitScript(() => { localStorage.setItem("ovis:terminal-fold-key-bar", "true"); });
-    try {
-      const { page, errors } = await open(context);
+    await withPhone(DARK_LINE, {
+      storage: fold ? { "ovis:terminal-fold-key-bar": "true" } : undefined,
+    }, async ({ page, errors }) => {
       const keys = page.locator(".pane-frame:not(.is-hidden) .terminal-input-keys");
       const bar = page.locator(".pane-frame:not(.is-hidden) .key-bar");
       if (fold) await keys.waitFor();
@@ -503,7 +508,7 @@ async function foldKeyBar(browser: Browser): Promise<Record<string, unknown>> {
         assert.deepEqual([rest.bar, rest.barModeFirst, rest.lineKeys], [true, true, null], "off: the key bar stays under the line with its mode key first, as on main");
         assert.deepEqual(errors, []);
         console.log("PASS fold the key bar off: the key bar and its mode key under the input line, as on main");
-        continue;
+        return;
       }
       const off = results["off"] as FoldState;
       assert.deepEqual([rest.bar, rest.lineKeys], [false, "false"], "on: the key bar is folded, Terminal keys sits in the line");
@@ -537,18 +542,16 @@ async function foldKeyBar(browser: Browser): Promise<Record<string, unknown>> {
       assert.equal((await foldState(page)).lineKeys, "false", "on: back in the line the row is folded again");
       assert.deepEqual(errors, []);
       console.log(`PASS fold the key bar on: folded under a bottom input line (+${rest.gridHeight - off.gridHeight}px of grid), Terminal keys opens and folds it, a fold lets go of held modifiers, direct typing keeps the whole bar`);
-    } finally { await context.close(); }
+    });
   }
   return { scenario: "fold-key-bar", results };
 }
 
-async function composingOrUnavailableTarget(browser: Browser): Promise<Record<string, unknown>> {
-  const context = await phone(browser, { language: "en", theme: "dark", terminalInputMode: "line", defaultView: "terminal" });
+async function composingOrUnavailableTarget(withPhone: PhoneRunner): Promise<Record<string, unknown>> {
   const checks: Record<string, unknown> = {};
-  try {
-    let { page, errors } = await open(context, true);
+  await withPhone(DARK_LINE, { clock: true }, async ({ page, errors }) => {
     await ready(page);
-    let key = keyOf(page);
+    const key = keyOf(page);
 
     const claimed = await tapAndState(page);
     assert.deepEqual([claimed.active, claimed.pressed, claimed.label], ["terminal-input-text", "true", "Hide keyboard"], "the tap's word: the control claims the keyboard while the measurement has not answered");
@@ -563,7 +566,7 @@ async function composingOrUnavailableTarget(browser: Browser): Promise<Record<st
 
     await raise(page);
     const line = lineOf(page);
-    await composition(page, line, "compositionstart");
+    await composition(line, "compositionstart");
     await page.waitForFunction(() => document.querySelector('.pane-frame:not(.is-hidden) .key-bar [data-key="keyboard"]')?.getAttribute("aria-disabled") === "true");
     const composing = await control(page);
     assert.equal(composing.disabled, false, "a refusing control is live, not disabled: a press on it must not move the focus");
@@ -572,7 +575,7 @@ async function composingOrUnavailableTarget(browser: Browser): Promise<Record<st
     const refused = await control(page);
     assert.deepEqual([refused.active, refused.keyboard, refused.refused], ["terminal-input-text", true, true], "a tap during a composition is refused: the field keeps the focus and the composition");
     assert.deepEqual(await lineState(page), ["git status", 4, 4], "the word being composed and its caret stay");
-    await composition(page, line, "compositionend", "git status");
+    await composition(line, "compositionend", "git status");
     await page.waitForFunction(() => document.querySelector('.pane-frame:not(.is-hidden) .key-bar [data-key="keyboard"]')?.getAttribute("aria-disabled") !== "true");
     await flushTimers(page);
     const afterComposition = await control(page);
@@ -659,12 +662,12 @@ async function composingOrUnavailableTarget(browser: Browser): Promise<Record<st
     checks["siblingPane"] = { shownFrame, hiddenFrame, sibling, switched };
     console.log("PASS split tab: the control focuses only the shown pane's field, before and after a pane switch");
     assert.deepEqual(errors, []);
-    await page.close();
+  });
 
-    // no field the control may show the keyboard for: an observer has no control, a held, offline or ended pane a disabled one
-    ({ page, errors } = await open(context, true));
+  // no field the control may show the keyboard for: an observer has no control, a held, offline or ended pane a disabled one
+  await withPhone(DARK_LINE, { clock: true }, async ({ page, errors }) => {
     await ready(page);
-    key = keyOf(page);
+    const key = keyOf(page);
     await role(page, "observe");
     await page.locator(".terminal-banner-observe").waitFor();
     assert.equal(await key.count(), 0, "an observer's bar is gone with its input: no keyboard control");
@@ -705,8 +708,8 @@ async function composingOrUnavailableTarget(browser: Browser): Promise<Record<st
     console.log("PASS ended: disabled, focuses nothing");
     checks["unavailable"] = states;
     assert.deepEqual(errors, []);
-    return { scenario: "composing-unavailable-target", checks };
-  } finally { await context.close(); }
+  });
+  return { scenario: "composing-unavailable-target", checks };
 }
 
 /**
@@ -714,10 +717,8 @@ async function composingOrUnavailableTarget(browser: Browser): Promise<Record<st
  * control's own focus moves are not the user's: Show and Hide send nothing, in either mode, while a
  * focus the user makes still reports.
  */
-async function focusReports(browser: Browser): Promise<Record<string, unknown>> {
-  const context = await phone(browser, { language: "en", theme: "dark", terminalInputMode: "line", defaultView: "terminal" });
-  try {
-    const { page, errors } = await open(context, true);
+async function focusReports(withPhone: PhoneRunner): Promise<Record<string, unknown>> {
+  return withPhone(DARK_LINE, { clock: true }, async ({ page, errors }) => {
     await ready(page);
     const key = keyOf(page);
     const inputs = (from: number): Promise<string[]> => page.evaluate(({ from, types }) => (window as unknown as { sentFrames: Array<{ type: string; text?: string }> }).sentFrames.slice(from)
@@ -786,25 +787,17 @@ async function focusReports(browser: Browser): Promise<Record<string, unknown>> 
     assert.deepEqual(errors, []);
     console.log("PASS focus reporting (DECSET 1004): Show and Hide send no ESC [ I / ESC [ O in line or direct mode, an already focused Show's blur-and-refocus sends none, and a user's own focus still reports");
     return { scenario: "focus-reports", userFocus, lineMode, directMode, focusedBranch, userAgain };
-  } finally { await context.close(); }
-}
-
-async function openForCapture(context: BrowserContext): Promise<Page> {
-  const { page } = await open(context, true);
-  await page.clock.runFor(5_000);
-  await page.addStyleTag({ content: ".droplet { visibility: hidden !important; }" });
-  return page;
+  });
 }
 
 interface Capture { file: string; width: number; height: number; viewport: { width: number; height: number }; theme: string; language: string; state: string; sha256: string; capturedAt: string }
 
-async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
-  mkdirSync(dir, { recursive: true });
+async function captureSet(session: DemoBrowserSession, withPhone: PhoneRunner, dir: string): Promise<Capture[]> {
   const captures: Capture[] = [];
   const shot = async (page: Page, name: string, meta: { theme: string; language: string; state: string }, held = false): Promise<void> => {
     if (held) await nextRender(page);
     else await settled(page);
-    await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getTiming().iterations !== Infinity).map((animation) => animation.finished.catch(() => undefined))));
+    await waitForAnimations(page);
     const file = `terminal-keyboard-${name}.png`;
     const path = join(dir, file);
     await page.screenshot({ path });
@@ -815,9 +808,7 @@ async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
   };
   for (const theme of ["dark", "light"] as const) {
     const language = "en";
-    const context = await phone(browser, { language, theme, terminalInputMode: "line", defaultView: "terminal" });
-    try {
-      const page = await openForCapture(context);
+    await withPhone({ language, theme, terminalInputMode: "line", defaultView: "terminal" }, { capture: true }, async ({ page }) => {
       await ready(page);
       const key = keyOf(page);
       const meta = (state: string) => ({ theme, language, state });
@@ -826,10 +817,10 @@ async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
       await page.keyboard.type("echo 한글 draft");
       await raise(page);
       await shot(page, `390-${theme}-line-up`, meta("line mode, keyboard measured up (pressed), line focused with a draft"));
-      await composition(page, lineOf(page), "compositionstart");
+      await composition(lineOf(page), "compositionstart");
       await page.waitForFunction(() => document.querySelector('.pane-frame:not(.is-hidden) .key-bar [data-key="keyboard"]')?.getAttribute("aria-disabled") === "true");
       await shot(page, `390-${theme}-line-refused`, meta("line mode, composition in the line: the control refuses (aria-disabled)"));
-      await composition(page, lineOf(page), "compositionend", "echo 한글 draft");
+      await composition(lineOf(page), "compositionend", "echo 한글 draft");
       await page.keyboard.press("End");
       for (const word of [" && git log --oneline -20", " && bun test ./src/lib/keyboard.test.ts", " && echo a line long enough to wrap the box", " && echo the last line of a long draft"]) await page.keyboard.type(word);
       await lineOf(page).evaluate((node: HTMLTextAreaElement) => { node.scrollTop = node.scrollHeight; });
@@ -895,21 +886,16 @@ async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
       await shot(page, `390-${theme}-observe`, meta("view only: the bar and its controls are not shown"));
       await role(page, "interact");
       await ready(page);
-      await page.close();
-    } finally { await context.close(); }
-    const landscape = await phone(browser, { language, theme, terminalInputMode: "line", defaultView: "terminal" }, LANDSCAPE);
-    try {
-      const page = await openForCapture(landscape);
+    });
+    await withPhone({ language, theme, terminalInputMode: "line", defaultView: "terminal" }, { viewport: LANDSCAPE, capture: true }, async ({ page }) => {
       await ready(page);
       await keyOf(page).tap();
       await page.keyboard.type("echo landscape");
       await raise(page, KEYBOARD_LANDSCAPE);
       await shot(page, `390-${theme}-landscape-up`, { theme, language, state: "landscape (844x390), line mode, keyboard measured up: the bar at the keyboard's edge" });
-    } finally { await landscape.close(); }
+    });
   }
-  const korean = await phone(browser, { language: "ko", theme: "dark", terminalInputMode: "line", defaultView: "terminal" });
-  try {
-    const page = await openForCapture(korean);
+  await withPhone({ language: "ko", theme: "dark", terminalInputMode: "line", defaultView: "terminal" }, { capture: true }, async ({ page }) => {
     await ready(page);
     const key = keyOf(page);
     assert.equal(await key.getAttribute("aria-label"), "키보드 보이기");
@@ -922,15 +908,25 @@ async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
     assert.equal(await key.getAttribute("aria-label"), "키보드 숨기기");
     assert.equal(await key.getAttribute("title"), "키보드 숨기기");
     await shot(page, "390-dark-ko-line-up", { theme: "dark", language: "ko", state: "line mode, keyboard measured up: the control is named 키보드 숨기기" });
-  } finally { await korean.close(); }
+  });
   for (const theme of ["dark", "light"] as const) {
-    const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en-US" });
-    try {
-      await desktop.addInitScript(({ key, settings, pane }) => {
-        if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(settings));
-        localStorage.setItem(`ovis:view:${pane}`, "terminal");
-      }, { key: SETTINGS_KEY, settings: { language: "en", theme, terminalInputMode: "line", defaultView: "terminal" }, pane: panes.shell });
-      const page = await openForCapture(desktop);
+    await session.openPage({
+      width: 1440,
+      height: 900,
+      theme,
+      language: "en",
+      settings: { terminalInputMode: "line", defaultView: "terminal" },
+      preserveSettings: true,
+      storage: { [`ovis:view:${panes.shell}`]: "terminal" },
+      timeoutMs: 10_000,
+      url: `${session.baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal`,
+      beforeGoto: async (page) => { await page.clock.install(); },
+    }, async ({ page }) => {
+      await page.locator(".conn-live").waitFor({ state: "attached" });
+      await page.locator(shownRows(".pane-frame:not(.is-hidden)")).waitFor();
+      await appFaces(page);
+      await page.clock.runFor(5_000);
+      await page.addStyleTag({ content: ".droplet { visibility: hidden !important; }" });
       assert.equal(await page.locator(".key-bar").isVisible(), false, "a desktop shows no key bar under the terminal");
       assert.equal(await page.locator('[data-key="keyboard"]').count(), 0, "and so no phone keyboard control");
       await shot(page, `1440-${theme}-rest`, { theme, language: "en", state: "desktop, line mode: no key bar, so the phone-only control is intentionally absent" });
@@ -939,37 +935,34 @@ async function captureSet(browser: Browser, dir: string): Promise<Capture[]> {
       await page.waitForFunction(() => document.activeElement?.classList.contains("terminal-input-text") === true);
       await page.keyboard.type("echo desktop");
       await shot(page, `1440-${theme}-focus`, { theme, language: "en", state: "desktop, Mod+Shift+E focused the input line: the desktop equivalent of Show keyboard" });
-    } finally { await desktop.close(); }
+    });
   }
   return captures;
 }
 
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  writeFileSync(index, html.replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${RECORDER}\n    <script type="module"`));
-  const server = serve();
-  origin = `http://127.0.0.1:${server.port}${PREFIX}`;
-  try {
-    if (serveIos) {
-      console.log(`SERVING ${origin}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
-      await new Promise<void>((resolve) => { process.once("SIGINT", () => resolve()); process.once("SIGTERM", () => resolve()); });
-      console.log("stopping");
-    } else {
-      const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-      try {
-        const reports = [await currentModeKeyboard(browser), await keyboardOnRequest(browser), await foldKeyBar(browser), await composingOrUnavailableTarget(browser), await focusReports(browser)];
-        if (evidence) {
-          mkdirSync(evidence, { recursive: true });
-          for (const report of reports) writeFileSync(join(evidence, `terminal-keyboard-${report["scenario"]}.json`), JSON.stringify({ ...report, synthetic: "Chromium with scripted visualViewport geometry; not a native keyboard" }, null, 2));
-          const captures = await captureSet(browser, evidence);
-          writeFileSync(join(evidence, "manifest.json"), JSON.stringify(captures, null, 2));
-          console.log(`PASS captures: ${captures.length} files under ${evidence}`);
-        }
-      } finally { await browser.close(); }
-      console.log("PASS terminal keyboard control: current-mode focus, measured state, composition refusal, sibling pane, observe/held/offline/ended");
-    }
-  } finally { server.stop(true); }
-} finally { rmSync(app, { recursive: true, force: true }); }
+await withDemoBrowser({
+  tempPrefix: "herdr-terminal-keyboard-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${RECORDER}\n    <script type="module"`),
+}, async (session) => {
+  if (serveIos) {
+    console.log(`SERVING ${session.baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
+    await new Promise<void>((resolve) => { process.once("SIGINT", () => resolve()); process.once("SIGTERM", () => resolve()); });
+    console.log("stopping");
+    return;
+  }
+  const withPhone = makePhoneRunner(session);
+  const reports = [
+    await currentModeKeyboard(withPhone),
+    await keyboardOnRequest(withPhone),
+    await foldKeyBar(withPhone),
+    await composingOrUnavailableTarget(withPhone),
+    await focusReports(withPhone),
+  ];
+  if (session.evidence) {
+    for (const report of reports) writeFileSync(join(session.evidence, `terminal-keyboard-${report["scenario"]}.json`), JSON.stringify({ ...report, synthetic: "Chromium with scripted visualViewport geometry; not a native keyboard" }, null, 2));
+    const captures = await captureSet(session, withPhone, session.evidence);
+    writeFileSync(join(session.evidence, "manifest.json"), JSON.stringify(captures, null, 2));
+    console.log(`PASS captures: ${captures.length} files under ${session.evidence}`);
+  }
+  console.log("PASS terminal keyboard control: current-mode focus, measured state, composition refusal, sibling pane, observe/held/offline/ended");
+});

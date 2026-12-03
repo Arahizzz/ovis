@@ -5,13 +5,7 @@
  * it was typed blind, and what the screen shows then may be a password or a y/n prompt.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
 interface Fixture {
   sent: Array<{ type: string; pane_id?: string; text?: string; keys?: string[] }>;
@@ -42,30 +36,23 @@ function installEarlyKeysFixture(): void {
   window.WebSocket = Recorded as unknown as typeof WebSocket;
 }
 
-const app = mkdtempSync(join(tmpdir(), "ovis-early-keys-demo-"));
-let server: ReturnType<typeof Bun.serve> | null = null;
-let browser: Browser | null = null;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n<script>(${installEarlyKeysFixture.toString()})()</script>\n<script type="module"`));
-  const prefix = "/herdr-web-ui/demo/app/";
-  server = serveDemo(app, { prefix });
-  const url = `http://127.0.0.1:${server.port}${prefix}`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" });
-  try {
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", defaultView: "terminal", terminalInputMode: "direct", alertsOn: false })));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(url);
+await withDemoBrowser({
+  tempPrefix: "ovis-early-keys-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `<script>(${installEarlyKeysFixture.toString()})()</script>\n<script type="module"`),
+}, async ({ baseUrl, openPage }) => {
+  await openPage({
+    width: 1280,
+    height: 900,
+    theme: "dark",
+    language: "en",
+    settings: { defaultView: "terminal", terminalInputMode: "direct", alertsOn: false },
+  }, async ({ page, errors }) => {
     const pane = await page.evaluate(async () => {
       const roster = await (await fetch("/api/machines")).json() as { machines: Array<{ id: string; snapshot?: { panes: Array<{ pane_id: string; agent?: string | null }> } }> };
       return roster.machines.find((machine) => machine.id === "local")?.snapshot?.panes.find((pane) => !pane.agent)?.pane_id ?? null;
     });
     assert.ok(pane, "the demo has a shell pane");
-    await page.goto(`${url}?pane=${encodeURIComponent(pane)}`);
+    await page.goto(`${baseUrl}?pane=${encodeURIComponent(pane)}`);
     const frame = page.locator(`[data-layout-pane="${pane}"]`);
     await page.waitForFunction((pane) => window.earlyKeys.sent.some((sent) => sent.type === "attach" && sent.pane_id === pane)
       && window.earlyKeys.heldReady.length > 0, pane, { timeout: 10_000 });
@@ -89,7 +76,7 @@ try {
     await page.keyboard.press("x");
     await page.keyboard.press("y");
     await page.keyboard.press("Escape");
-    await frame.getByText("Not sent: the terminal is not ready for keys.").first().waitFor({ state: "attached", timeout: 10_000 })
+    await notReady.first().waitFor({ state: "attached", timeout: 10_000 })
       .catch(async () => assert.fail(`an Escape typed before input-ready was dropped without a word: ${JSON.stringify(await typedOf(pane))}`));
     await frame.getByRole("button", { name: "Discard held input" }).first().waitFor({ state: "attached", timeout: 10_000 });
     assert.equal(await frame.locator("code", { hasText: /^xy$/ }).count() > 0, true, "the text typed before input-ready is held in the draft");
@@ -102,9 +89,5 @@ try {
     assert.deepEqual(await typedOf(pane), ["\x1b"], "nothing typed before input-ready is sent by itself; the key typed after it is");
     assert.deepEqual(errors, [], "no browser errors");
     console.log("PASS keys typed before the terminal took input are held or told, and never sent by themselves");
-  } finally { await context.close(); }
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+  });
+});

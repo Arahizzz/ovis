@@ -3,14 +3,8 @@
  * the pane and a copy request in it does not write the clipboard.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { pickTab } from "./tab-pick.ts";
-import { serveDemo } from "./demo-server.ts";
 
 interface Fixture {
   copies: string[];
@@ -53,27 +47,21 @@ const ESC = "\x1b", BEL = "\x07";
 // rows are painted a frame after a parse, so on a loaded runner the line was cleared before any
 // frame had drawn it. The mode is set as the view parses, and the replay's clear keeps it.
 const VIEW = `${ESC}[6n${ESC}]52;c;aGlzdG9yeQ==${BEL}${ESC}[?1000h`;
-const evidence = process.env["UI_EVIDENCE_DIR"];
-const app = mkdtempSync(join(tmpdir(), "ovis-view-replay-demo-"));
-let server: ReturnType<typeof Bun.serve> | null = null;
-let browser: Browser | null = null;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n<script>(${installViewFixture.toString()})()</script>\n<script type="module"`));
-  const prefix = "/herdr-web-ui/demo/app/";
-  server = serveDemo(app, { prefix });
-  const url = `http://127.0.0.1:${server.port}${prefix}`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+
+await withDemoBrowser({
+  tempPrefix: "ovis-view-replay-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `<script>(${installViewFixture.toString()})()</script>\n<script type="module"`),
+}, async ({ baseUrl, openPage, shot }) => {
   for (const width of [1280, 390]) {
     const phone = width === 390;
-    const context = await browser.newContext({ viewport: { width, height: phone ? 800 : 900 }, isMobile: phone, hasTouch: phone, colorScheme: "dark" });
-    try {
-      await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", defaultView: "terminal", terminalInputMode: "direct", alertsOn: false, paneClipboard: true, releasePaneAway: false })));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
+    await openPage({
+      width,
+      height: phone ? 800 : 900,
+      phone,
+      theme: "dark",
+      language: "en",
+      settings: { defaultView: "terminal", terminalInputMode: "direct", alertsOn: false, paneClipboard: true, releasePaneAway: false },
+    }, async ({ page, errors }) => {
       const pick = await page.evaluate(async () => {
         const roster = await (await fetch("/api/machines")).json() as { machines: Array<{ id: string; snapshot?: { panes: Array<{ pane_id: string; tab_id: string; workspace_id: string }> } }> };
         const panes = roster.machines.find((machine) => machine.id === "local")?.snapshot?.panes ?? [];
@@ -85,79 +73,56 @@ try {
       });
       assert.ok(pick, "the demo has a workspace with two tabs");
       const { a, b, tabA, tabB } = pick;
-      await page.goto(`${url}?pane=${encodeURIComponent(a)}`);
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(a)}`);
       const frame = (id: string) => page.locator(`[data-layout-pane="${id}"]`);
       await frame(a).locator("[data-pane-content]").waitFor();
       const mouseMode = () => frame(a).locator(".xterm").evaluate((element) => element.classList.contains("enable-mouse-events"));
+      const sentCount = () => page.evaluate(() => window.viewFixture.sent.length);
       const sentSince = (start: number) => page.evaluate((start) => window.viewFixture.sent.slice(start), start);
+      const waitForSent = (type: string, start: number) => page.waitForFunction(
+        ({ pane, type, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === type && sent.pane_id === pane),
+        { pane: a, type, start },
+        { timeout: 10_000 },
+      );
+      const pushData = (type: "pty-data" | "watch-data", data: string) => page.evaluate(({ pane, type, data }) => {
+        for (const socket of window.viewFixture.sockets) socket.push({ type, pane_id: pane, data });
+      }, { pane: a, type, data });
+
       await pickTab(page, tabB!);
       await frame(b).locator("[data-pane-content]").waitFor();
-      await page.waitForFunction((pane) => window.viewFixture.sent.some((sent) => sent.type === "watch" && sent.pane_id === pane), a, { timeout: 10_000 });
-      await page.evaluate(({ pane, data }) => {
-        for (const socket of window.viewFixture.sockets) socket.push({ type: "watch-data", pane_id: pane, data });
-      }, { pane: a, data: VIEW });
+      await waitForSent("watch", 0);
+      await pushData("watch-data", VIEW);
       assert.equal(await mouseMode(), false, "a hidden tab keeps its view unparsed");
-      const back = await page.evaluate(() => window.viewFixture.sent.length);
+      const back = await sentCount();
       await pickTab(page, tabA!);
       await page.waitForFunction((pane) => document.querySelector(`[data-layout-pane="${pane}"] .xterm`)?.classList.contains("enable-mouse-events"), a, { timeout: 10_000 });
-      await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "attach" && sent.pane_id === pane), { pane: a, start: back }, { timeout: 10_000 });
+      await waitForSent("attach", back);
       // the reply xterm would type is sent as the view parses: the attach's own output, parsed after it, settles that
       await frame(a).locator("[data-pane-content]").waitFor();
       const after = await sentSince(back);
       const replies = after.filter((sent) => (sent.type === "input" || sent.type === "keys") && /\x1b\[\d+;\d+R/.test(String(sent.text ?? "")));
       assert.deepEqual(replies, [], `${width}: a query in a hidden tab's view is not answered into the pane`);
       assert.deepEqual(await page.evaluate(() => window.viewFixture.copies), [], `${width}: a copy request in a hidden tab's view does not write the clipboard`);
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, `view-replay-${width}.png`) });
-      }
+      await shot(page, `view-replay-${width}.png`);
       assert.deepEqual(errors, [], "no browser errors");
       console.log(`PASS ${width}: a hidden tab's view is drawn on return without answering its queries or copying`);
-      if (phone) continue;
+      if (phone) return;
 
-      // A hidden page drops a recent tab's view, and the terminal reset it began with. Back on that
-      // tab before its next view frame, the attach starts from a reset, as any tab's does: a mode the
-      // old screen set (mouse tracking, which the replay's clear keeps) does not outlive it.
-      await page.evaluate((pane) => {
-        for (const socket of window.viewFixture.sockets) socket.push({ type: "pty-data", pane_id: pane, data: "\x1b[?1000h" });
-      }, a);
-      await page.waitForFunction((pane) => document.querySelector(`[data-layout-pane="${pane}"] .xterm`)?.classList.contains("enable-mouse-events"), a, { timeout: 10_000 });
-      const leaving = await page.evaluate(() => window.viewFixture.sent.length);
-      await pickTab(page, tabB!);
-      await frame(b).locator("[data-pane-content]").waitFor();
-      await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "watch" && sent.pane_id === pane), { pane: a, start: leaving }, { timeout: 10_000 });
-      const visibility = (hidden: boolean) => page.evaluate((hide) => {
-        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => hide ? "hidden" : "visible" });
-        Object.defineProperty(document, "hasFocus", { configurable: true, value: () => !hide });
-        document.dispatchEvent(new Event("visibilitychange"));
-      }, hidden);
-      const hiding = await page.evaluate(() => window.viewFixture.sent.length);
-      await visibility(true);
-      await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "unwatch" && sent.pane_id === pane), { pane: a, start: hiding }, { timeout: 10_000 });
-      await visibility(false);
-      const returning = await page.evaluate(() => window.viewFixture.sent.length);
-      await pickTab(page, tabA!);
-      await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "attach" && sent.pane_id === pane), { pane: a, start: returning }, { timeout: 10_000 });
-      await frame(a).locator("[data-pane-content]").waitFor();
-      await page.waitForFunction((pane) => document.querySelector(`[data-layout-pane="${pane}"] .xterm`)?.classList.contains("enable-mouse-events") === false, a, { timeout: 10_000 })
-        .catch(() => undefined);
-      assert.equal(await mouseMode(), false, `${width}: a recent tab whose view a hidden page dropped starts again from a reset`);
-      assert.deepEqual(errors, [], "no browser errors");
-      console.log(`PASS ${width}: a recent tab whose view a hidden page dropped attaches from a reset`);
-
+      // A hidden page, an outgrown view buffer, or a focus cycle drops a recent tab's view, and
+      // the terminal reset it began with. Back on that tab before its next view frame, the attach
+      // starts from a reset, as any tab's does: a mode the old screen set (mouse tracking, which
+      // the replay's clear keeps) does not outlive it.
       const returnsFromReset = async (label: string, away: () => Promise<void>) => {
-        await page.evaluate((pane) => {
-          for (const socket of window.viewFixture.sockets) socket.push({ type: "pty-data", pane_id: pane, data: "\x1b[?1000h" });
-        }, a);
+        await pushData("pty-data", "\x1b[?1000h");
         await page.waitForFunction((pane) => document.querySelector(`[data-layout-pane="${pane}"] .xterm`)?.classList.contains("enable-mouse-events"), a, { timeout: 10_000 });
-        const left = await page.evaluate(() => window.viewFixture.sent.length);
+        const left = await sentCount();
         await pickTab(page, tabB!);
         await frame(b).locator("[data-pane-content]").waitFor();
-        await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "watch" && sent.pane_id === pane), { pane: a, start: left }, { timeout: 10_000 });
+        await waitForSent("watch", left);
         await away();
-        const back = await page.evaluate(() => window.viewFixture.sent.length);
+        const returning = await sentCount();
         await pickTab(page, tabA!);
-        await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "attach" && sent.pane_id === pane), { pane: a, start: back }, { timeout: 10_000 });
+        await waitForSent("attach", returning);
         await frame(a).locator("[data-pane-content]").waitFor();
         await page.waitForFunction((pane) => document.querySelector(`[data-layout-pane="${pane}"] .xterm`)?.classList.contains("enable-mouse-events") === false, a, { timeout: 10_000 })
           .catch(() => undefined);
@@ -165,27 +130,33 @@ try {
         assert.deepEqual(errors, [], "no browser errors");
         console.log(`PASS ${width}: ${label} attaches from a reset`);
       };
-      await returnsFromReset("a recent tab whose view outgrew its buffer", () => page.evaluate((pane) => {
-        for (const socket of window.viewFixture.sockets) socket.push({ type: "watch-data", pane_id: pane, data: "x".repeat(600 * 1024) });
-      }, a));
+
+      const visibility = (hidden: boolean) => page.evaluate((hide) => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => hide ? "hidden" : "visible" });
+        Object.defineProperty(document, "hasFocus", { configurable: true, value: () => !hide });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await returnsFromReset("a recent tab whose view a hidden page dropped", async () => {
+        const hiding = await sentCount();
+        await visibility(true);
+        await waitForSent("unwatch", hiding);
+        await visibility(false);
+      });
+      await returnsFromReset("a recent tab whose view outgrew its buffer", () => pushData("watch-data", "x".repeat(600 * 1024)));
       await returnsFromReset("a recent tab back before its restarted view's first frame", async () => {
-        const blurred = await page.evaluate(() => window.viewFixture.sent.length);
+        const blurred = await sentCount();
         await page.evaluate(() => {
           Object.defineProperty(document, "hasFocus", { configurable: true, value: () => false });
           window.dispatchEvent(new Event("blur"));
         });
-        await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "unwatch" && sent.pane_id === pane), { pane: a, start: blurred }, { timeout: 10_000 });
-        const focused = await page.evaluate(() => window.viewFixture.sent.length);
+        await waitForSent("unwatch", blurred);
+        const focused = await sentCount();
         await page.evaluate(() => {
           Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
           window.dispatchEvent(new Event("focus"));
         });
-        await page.waitForFunction(({ pane, start }) => window.viewFixture.sent.slice(start).some((sent) => sent.type === "watch" && sent.pane_id === pane), { pane: a, start: focused }, { timeout: 10_000 });
+        await waitForSent("watch", focused);
       });
-    } finally { await context.close(); }
+    });
   }
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

@@ -1,53 +1,42 @@
 import assert from "node:assert/strict";
 import type { Browser } from "playwright-core";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium } from "playwright-core";
-import { createServer } from "../server/index.ts";
 import { FLING_STOPPED_MS } from "../src/lib/touchFling.ts";
 import { TOUCH_WHEEL_REPORTS_PER_FRAME } from "../src/lib/touchWheelPacer.ts";
-import { workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
-import { UsageService } from "../server/usage.ts";
-import { chromePath } from "./chrome-path.ts";
-import { shownRows } from "./shown-rows.ts";
+import { waitUntil, withBrowserPage } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
-
-async function until(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (!(await check())) {
-    assert(Date.now() < deadline, label);
-    await Bun.sleep(25);
-  }
-}
+import { shownRows } from "./shown-rows.ts";
 
 export async function checkTerminalPinch(browser: Browser, origin: string, paneId: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "en-US" });
-  await context.addInitScript(({ paneId }) => {
-    if (!localStorage.getItem("ovis:settings")) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    localStorage.setItem(`ovis:view:${paneId}`, "terminal");
-    const touchWindow = window as Window & { wheels_: number; wheelModes_: number[]; remaining_: number[]; touchEnds_: number };
-    touchWindow.wheels_ = 0;
-    touchWindow.wheelModes_ = [];
-    touchWindow.remaining_ = [];
-    touchWindow.touchEnds_ = 0;
-    document.addEventListener("touchend", (event) => {
-      touchWindow.touchEnds_++;
-      touchWindow.remaining_ = Array.from(event.touches, (touch) => touch.identifier);
-    }, { capture: true });
-    document.addEventListener("wheel", (event) => {
-      touchWindow.wheels_++;
-      touchWindow.wheelModes_.push(event.deltaMode);
-    }, { capture: true });
-  }, { paneId });
-  try {
-    const page = await context.newPage();
+  await withBrowserPage(browser, {
+    viewport: { width: 390, height: 844 },
+    contextOptions: { isMobile: true, hasTouch: true },
+    language: "en",
+    preserveSettings: true,
+    storage: { [`ovis:view:${paneId}`]: "terminal" },
+    checkErrors: "pinch regression",
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript(() => {
+        const touchWindow = window as Window & { wheels_: number; wheelModes_: number[]; remaining_: number[]; touchEnds_: number };
+        touchWindow.wheels_ = 0;
+        touchWindow.wheelModes_ = [];
+        touchWindow.remaining_ = [];
+        touchWindow.touchEnds_ = 0;
+        document.addEventListener("touchend", (event) => {
+          touchWindow.touchEnds_++;
+          touchWindow.remaining_ = Array.from(event.touches, (touch) => touch.identifier);
+        }, { capture: true });
+        document.addEventListener("wheel", (event) => {
+          touchWindow.wheels_++;
+          touchWindow.wheelModes_.push(event.deltaMode);
+        }, { capture: true });
+      });
+    },
+  }, async ({ context, page }) => {
     const badge = page.locator(".terminal-font-size");
-    const errors: string[] = [];
     let ready = false;
     let resizes = 0;
     let lastResize: { cols: number; rows: number } | undefined;
-    page.on("pageerror", (error) => errors.push(error.message));
     page.on("websocket", (socket) => {
       socket.on("framereceived", ({ payload }) => {
         const message = JSON.parse(String(payload));
@@ -79,7 +68,7 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     }));
     await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
     await page.locator(shownRows()).first().waitFor();
-    await until(() => ready, "owned terminal must accept input");
+    await waitUntil(() => ready, "owned terminal must accept input", 10_000);
     // The 120 ms resize settle plus margin bounds the negative resize assertions.
     await Bun.sleep(400);
     const box = (await page.locator(".pane-terminal").boundingBox())!;
@@ -156,8 +145,8 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     const r0 = resizes;
     const w0 = (await probe()).wheels;
     await spreadTo(100, 154);
-    await until(async () => (await probe()).fontPx === 20, "pinch out renders 20 px before release");
-    await until(async () => (await probe()).rows < baseline.rows, "pinch out refits fewer local rows before release");
+    await waitUntil(async () => (await probe()).fontPx === 20, "pinch out renders 20 px before release", 10_000);
+    await waitUntil(async () => (await probe()).rows < baseline.rows, "pinch out refits fewer local rows before release", 10_000);
     const moving = await probe();
     assert.equal(moving.transform, "", "pinch applies no inline transform to the terminal");
     assert.equal(moving.computedTransform, "none", "pinch leaves the terminal visually unscaled");
@@ -168,7 +157,7 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     assert.equal(moving.wheels, w0, "pinch sends no wheel events");
     assert(moving.rows < baseline.rows, "live larger font fits fewer rows than the baseline");
     await release();
-    await until(async () => (await probe()).saved === 20, "pinch out commits and saves 20 px");
+    await waitUntil(async () => (await probe()).saved === 20, "pinch out commits and saves 20 px", 10_000);
     const enlarged = await probe();
     assert.equal(enlarged.fontPx, 20, "release keeps the live 20 px font");
     assert.equal(enlarged.transform, "", "release leaves the terminal untransformed");
@@ -183,10 +172,10 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
 
     const rBack = resizes;
     await spreadTo(154, 100);
-    await until(async () => (await probe()).fontPx === 13, "pinch in renders 13 px before release");
+    await waitUntil(async () => (await probe()).fontPx === 13, "pinch in renders 13 px before release", 10_000);
     assert.equal(resizes, rBack, "pinch in sends no resize frames before release");
     await release();
-    await until(async () => (await probe()).saved === 13, "pinch in commits and saves 13 px");
+    await waitUntil(async () => (await probe()).saved === 13, "pinch in commits and saves 13 px", 10_000);
     await Bun.sleep(400);
     const reduced = await probe();
     assert.equal(reduced.saved, 13, "pinch in saves 13 px after settling");
@@ -194,11 +183,11 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     for (const [from, to, size] of [[100, 240, 22], [240, 60, 10], [100, 130, 13]] as const) {
       const rClamp = resizes;
       await spreadTo(from, to);
-      await until(async () => (await probe()).fontPx === size, `pinch ${from} to ${to} renders ${size} px before release`);
+      await waitUntil(async () => (await probe()).fontPx === size, `pinch ${from} to ${to} renders ${size} px before release`, 10_000);
       if (size === 22) assert.equal(await badge.textContent(), "22px", "badge shows the clamped upper limit");
       assert.equal(resizes, rClamp, `pinch ${from} to ${to} sends no resize frames before release`);
       await release();
-      await until(async () => (await probe()).saved === size, `pinch ${from} to ${to} commits and saves ${size} px`);
+      await waitUntil(async () => (await probe()).saved === size, `pinch ${from} to ${to} commits and saves ${size} px`, 10_000);
       await Bun.sleep(400);
       const clamped = await probe();
       assert.equal(clamped.saved, size, `pinch ${from} to ${to} saves ${size} px after settling`);
@@ -207,9 +196,9 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
 
     const r1 = resizes;
     await spreadTo(100, 154);
-    await until(async () => (await probe()).fontPx === 20, "cancelled pinch renders 20 px before cancellation");
+    await waitUntil(async () => (await probe()).fontPx === 20, "cancelled pinch renders 20 px before cancellation", 10_000);
     await cdp.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
-    await until(async () => (await probe()).fontPx === 13, "cancel restores the 13 px font");
+    await waitUntil(async () => (await probe()).fontPx === 13, "cancel restores the 13 px font", 10_000);
     assert.equal((await probe()).transform, "", "cancel leaves the terminal untransformed");
     assert(!(await badge.isVisible()), "cancel hides the size badge");
     await Bun.sleep(400);
@@ -226,7 +215,7 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     // Chrome's CDP touchEnd points name the fingers to lift, not those left on screen.
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [{ x: cx + 77, y: cy, id: 2 }] });
     assert.deepEqual((await probe()).remaining, [1], "partial release really leaves the original first finger down");
-    await until(async () => (await probe()).saved === 20, "first lifted finger commits and saves 20 px");
+    await waitUntil(async () => (await probe()).saved === 20, "first lifted finger commits and saves 20 px", 10_000);
     assert.equal((await probe()).fontPx, 20, "partial release keeps the live 20 px font");
     assert.equal((await probe()).saved, 20, "partial release saves 20 px");
     assert(!(await badge.isVisible()), "the first lifted finger hides the size badge");
@@ -284,28 +273,15 @@ export async function checkTerminalPinch(browser: Browser, origin: string, paneI
     ready = false;
     await page.reload();
     await page.locator(shownRows()).first().waitFor();
-    await until(() => ready, "reloaded terminal must accept input");
-    await until(async () => (await probe()).fontPx === 20, "saved font survives reload");
-    assert.deepEqual(errors, [], "pinch regression has no page errors");
+    await waitUntil(() => ready, "reloaded terminal must accept input", 10_000);
+    await waitUntil(async () => (await probe()).fontPx === 20, "saved font survives reload", 10_000);
     console.log("PASS terminal pinch: live font and badge while pinching, no resize until release, exactly one on release, clamps 10–22, cancel restores, no scroll during or after a pinch, kept after reload");
-  } finally { await context.close(); }
+  });
 }
 
 if (import.meta.main) {
-  // Importing the reusable check must not start herdr; bootstrap only the standalone fixture.
-  await import("./test-herdr.ts");
-  const root = mkdtempSync(join(tmpdir(), "herdr-terminal-pinch-qa-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "", usage: new UsageService(undefined, []) });
-  let browser: Browser | undefined;
-  let workspace: string | undefined;
-  try {
-    const made = await workspaceCreate({ cwd: root, label: "ovis-test-terminal-pinch", focus: false });
-    workspace = made.workspace.workspace_id;
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    await checkTerminalPinch(browser, `http://127.0.0.1:${server.port}`, made.root_pane.pane_id);
-  } finally {
-    await browser?.close(); server.stop();
-    if (workspace) await workspaceClose(workspace);
-    rmSync(root, { recursive: true, force: true });
-  }
+  await withLiveBrowser({ tempPrefix: "herdr-terminal-pinch-qa-" }, async ({ root, browser, origin, createWorkspace }) => {
+    const made = await createWorkspace({ cwd: root, label: "ovis-test-terminal-pinch", focus: false });
+    await checkTerminalPinch(browser, origin, made.root_pane.pane_id);
+  });
 }

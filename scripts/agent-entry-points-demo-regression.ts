@@ -3,51 +3,41 @@
  * Open setup guide: an install types into a terminal on the PC, which it may not do.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
-const app = mkdtempSync(join(tmpdir(), "ovis-agent-entry-"));
 const evidence = process.env["UI_EVIDENCE_DIR"] ? join(process.env["UI_EVIDENCE_DIR"], "agent-entry-points") : null;
 if (evidence) mkdirSync(evidence, { recursive: true });
 const INSTALLED = ["Claude Code", "Codex", "Oh My Pi", "pi", "Hermes"];
 const ADD_ROW = "Add another agent…";
 const settled = (page: Page) => page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))).then(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
 
-let server: ReturnType<typeof Bun.serve> | undefined;
-let browser: Browser | undefined;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    <script type="module"`));
-  server = serveDemo(app);
-  const root = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(panes.api)}`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+await withDemoBrowser({ tempPrefix: "ovis-agent-entry-" }, async ({ baseUrl, openPage }) => {
+  const root = `${baseUrl}?pane=${encodeURIComponent(panes.api)}`;
   for (const width of [1280, 390] as const) {
     for (const theme of ["dark", "light"] as const) {
       const at = `${width}-${theme}`;
-      const context = await browser.newContext(width === 390
-        ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, locale: "en-US", colorScheme: theme }
-        : { viewport: { width: 1280, height: 800 }, locale: "en-US", colorScheme: theme });
-      await context.addInitScript((value) => { localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, palette: "codex", darkTheme: "codex", lightTheme: "codex" })); }, theme);
-      const page = await context.newPage();
-      page.setDefaultTimeout(10_000);
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      const shot = async (name: string): Promise<void> => {
-        if (!evidence) return;
-        await settled(page);
-        await page.screenshot({ path: join(evidence, `${name}-${at}.png`) });
-      };
-      const press = (locator: ReturnType<Page["locator"]>) => width === 390 ? locator.tap() : locator.click();
-      try {
-        const base = `${root}&demo_devices=empty`;
-        await page.goto(`${base}&new=workspace`);
+      const base = `${root}&demo_devices=empty`;
+      await openPage({
+        width,
+        height: width === 390 ? 844 : 800,
+        theme,
+        language: "en",
+        settings: { palette: "codex", darkTheme: "codex", lightTheme: "codex" },
+        timeoutMs: 10_000,
+        url: `${base}&new=workspace`,
+        checkErrors: at,
+      }, async ({ page }) => {
+        const shot = async (name: string): Promise<void> => {
+          if (!evidence) return;
+          await settled(page);
+          await page.screenshot({ path: join(evidence, `${name}-${at}.png`) });
+        };
+        const press = (locator: ReturnType<Page["locator"]>) => width === 390 ? locator.tap() : locator.click();
+
         const dialog = page.getByRole("dialog", { name: /^New workspace · / });
         await dialog.waitFor();
         await press(dialog.locator(".agent-picker-trigger"));
@@ -185,15 +175,7 @@ try {
         assert.equal(await body.locator(".setup-tile-install").count(), 0, `a watching device gets no Install ${at}`);
         assert.equal(await body.getByRole("button", { name: "Open setup guide", exact: true }).count(), 0, `a watching device gets no Open setup guide ${at}`);
         console.log(`PASS a watching device lists the agents but gets no ${ADD_ROW}, Install or Open setup guide (${at})`);
-
-        assert.deepEqual(errors, [], `no page errors ${at}`);
-      } finally {
-        await context.close();
-      }
+      });
     }
   }
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

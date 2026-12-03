@@ -1,22 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser, type Locator, type Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { appFaces } from "./app-faces.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 
 // A list's markers sit outside its items, in the list's indent, and are drawn in the Chat font: in
 // a monospace face each digit and the ". " after it take a whole cell, so "1. " outgrew the old
 // fixed 20px and was cut off at the transcript's left edge (#1993), and "10." or "100." need more.
 // All files and HTTP traffic stay in this disposable, loopback-only app and no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "herdr-chat-list-markers-demo-"));
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-if (evidence !== null) mkdirSync(evidence, { recursive: true });
-
 const PANE = panes.omp;
 const REPLY = [
   "Short:", "", "1. one", "2. two", "3. three", "",
@@ -90,12 +81,7 @@ async function markers(page: Page, scope: Locator): Promise<Marker[]> {
   } finally { await cdp.detach(); }
 }
 
-async function prepareDemo(): Promise<void> {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  const override = `<script>(() => {
+const OVERRIDE = `<script>(() => {
     const demo = window.fetch;
     const turns = ${JSON.stringify(TURNS)};
     window.fetch = (input, init) => {
@@ -107,24 +93,17 @@ async function prepareDemo(): Promise<void> {
       return demo(input, init);
     };
   })();</script>`;
-  writeFileSync(index, html.replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${override}\n    <script type="module"`));
-}
 
-async function check(browser: Browser, origin: string, width: number, testCase: (typeof CASES)[number]): Promise<void> {
-  const phone = width <= 480;
-  const context = await browser.newContext(phone
-    ? { viewport: { width, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en-US" }
-    : { viewport: { width, height: 900 }, locale: "en-US" });
-  try {
-    // the demo's other agents finish turns now and then: their in-app alerts stay off over the transcript
-    await context.addInitScript(([settings, pane]) => {
-      localStorage.setItem("ovis:settings", settings!);
-      localStorage.setItem(`ovis:view:${pane}`, "chat");
-    }, [JSON.stringify({ language: "en", alertsOn: false, ...testCase.settings }), PANE]);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(PANE)}`);
+async function check({ baseUrl, evidence, openPage, shot }: DemoBrowserSession, width: number, testCase: (typeof CASES)[number]): Promise<void> {
+  // the demo's other agents finish turns now and then: their in-app alerts stay off over the transcript
+  await openPage({
+    width,
+    language: "en",
+    settings: { alertsOn: false, ...testCase.settings },
+    storage: { [`ovis:view:${PANE}`]: "chat" },
+    url: `${baseUrl}?pane=${encodeURIComponent(PANE)}`,
+    checkErrors: true,
+  }, async ({ page }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     const scope = page.locator(`[data-layout-pane=${JSON.stringify(PANE)}].is-current`);
     await scope.locator(".terminal-stack.is-chat").waitFor();
@@ -142,27 +121,20 @@ async function check(browser: Browser, origin: string, width: number, testCase: 
       const bulletIndents = [...new Set(found.filter((marker) => !/\d/.test(marker.text)).map((marker) => marker.indent))];
       assert.deepEqual(bulletIndents, [20], `${width}px: in the default face a bullet list keeps its 20px indent`);
     }
-    assert.deepEqual(errors, []);
     if (evidence !== null) {
       await scope.locator(".markdown-list").first().scrollIntoViewIfNeeded();
-      await page.screenshot({ path: join(evidence, `chat-list-markers-${testCase.name}-${width}.png`) });
+      await shot(page, `chat-list-markers-${testCase.name}-${width}.png`);
     }
     const widest = found.reduce((most, marker) => marker.width > most.width ? marker : most);
     console.log(`PASS ${width}px ${testCase.name}: ${found.length} markers fit their indents (widest "${widest.text.trim()}" ${widest.width.toFixed(1)}px in ${widest.indent.toFixed(1)}px)`);
-  } finally { await context.close(); }
+  });
 }
 
-try {
-  await prepareDemo();
-  const server = serveDemo(app);
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      for (const width of [390, 1440]) {
-        for (const testCase of CASES) await check(browser, `http://127.0.0.1:${server.port}`, width, testCase);
-      }
-    } finally { await browser.close(); }
-  } finally { await server.stop(true); }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+await withDemoBrowser({
+  tempPrefix: "herdr-chat-list-markers-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${OVERRIDE}\n    <script type="module"`),
+}, async (session) => {
+  for (const width of [390, 1440]) {
+    for (const testCase of CASES) await check(session, width, testCase);
+  }
+});

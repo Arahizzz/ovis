@@ -4,15 +4,9 @@
  * no view to start the screen again from, so nothing resets it.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { shownRows } from "./shown-rows.ts";
 import terminalFixture from "../site/demo/fixtures/terminal.json";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
+import { shownRows } from "./shown-rows.ts";
 
 interface Fixture {
   sent: Array<{ type: string; pane_id?: string }>;
@@ -40,30 +34,24 @@ function installReleaseFixture(): void {
 }
 
 const MARK = "RELEASED-SCREEN-MARK";
-const app = mkdtempSync(join(tmpdir(), "ovis-release-no-watch-demo-"));
-let server: ReturnType<typeof Bun.serve> | null = null;
-let browser: Browser | null = null;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n<script>(${installReleaseFixture.toString()})()</script>\n<script type="module"`));
-  const prefix = "/herdr-web-ui/demo/app/";
-  server = serveDemo(app, { prefix });
-  const url = `http://127.0.0.1:${server.port}${prefix}`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" });
-  try {
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", defaultView: "terminal", terminalInputMode: "direct", alertsOn: false, releasePaneAway: true })));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(url);
+
+await withDemoBrowser({
+  tempPrefix: "ovis-release-no-watch-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `<script>(${installReleaseFixture.toString()})()</script>\n<script type="module"`),
+}, async ({ baseUrl, openPage }) => {
+  await openPage({
+    width: 1280,
+    height: 900,
+    theme: "dark",
+    language: "en",
+    settings: { defaultView: "terminal", terminalInputMode: "direct", alertsOn: false, releasePaneAway: true },
+  }, async ({ page, errors }) => {
     const pane = await page.evaluate(async () => {
       const roster = await (await fetch("/api/machines")).json() as { machines: Array<{ id: string; snapshot?: { panes: Array<{ pane_id: string; agent?: string | null }> } }> };
       return roster.machines.find((machine) => machine.id === "local")?.snapshot?.panes.find((pane) => !pane.agent)?.pane_id ?? null;
     });
     assert.ok(pane, "the demo has a shell pane");
-    await page.goto(`${url}?pane=${encodeURIComponent(pane)}`);
+    await page.goto(`${baseUrl}?pane=${encodeURIComponent(pane)}`);
     const frame = page.locator(`[data-layout-pane="${pane}"]`);
     await frame.locator("[data-pane-content]").waitFor();
     const sentOf = (type: string) => page.evaluate(({ pane, type }) => window.releaseFixture.sent.filter((sent) => sent.type === type && sent.pane_id === pane).length, { pane, type });
@@ -101,9 +89,5 @@ try {
     await page.waitForFunction(({ pane, attaches }) => window.releaseFixture.sent.filter((sent) => sent.type === "attach" && sent.pane_id === pane).length > attaches, { pane, attaches }, { timeout: 10_000 });
     assert.deepEqual(errors, [], "no browser errors");
     console.log("PASS a pane released without watch keeps its screen, and attaches again on return");
-  } finally { await context.close(); }
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+  });
+});

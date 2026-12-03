@@ -1,23 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { appFaces } from "./app-faces.ts";
-import { shownRows } from "./shown-rows.ts";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
+import { appFaces } from "./app-faces.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { openLens } from "./header-lens.ts";
+import { shownRows } from "./shown-rows.ts";
 
 // Real client and demo transport. Only receipts and demo-turn completion are held, then released
 // explicitly: no provider, live herdr, sleeps or deadline-dependent assertions.
-const app = mkdtempSync(join(tmpdir(), "terminal-autoswitch-"));
 const evidence = join(process.env.UI_EVIDENCE_DIR || "/tmp/terminal-autoswitch-shots", "edges");
 mkdirSync(evidence, { recursive: true });
-await buildDemoApp(app);
-const html = await Bun.file(join(app, "index.html")).text();
-const setup = `<script>(() => {
+
+const BEFORE_TRANSPORT = `<script>(() => {
 const turnsToFinish = [];
 const later = window.setTimeout.bind(window);
 window.setTimeout = (fn, ms, ...args) => {
@@ -29,7 +25,9 @@ window.sentFrames = [];
 window.receiptMode = "normal";
 window.releaseReceipt = null;
 window.discardOnSteer = false;
-})();</script><script src="/demo-transport.js"></script><script>(() => {
+})();</script>`;
+
+const AFTER_TRANSPORT = `<script>(() => {
 const Socket = window.WebSocket;
 window.WebSocket = function(...args) {
   const socket = new Socket(...args);
@@ -92,13 +90,7 @@ Response.prototype.json = async function() {
   return value;
 };
 })();</script>`;
-const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-  const path = new URL(request.url).pathname;
-  if (path === "/") return new Response(html.replace('<script type="module"', `${setup}<script type="module"`), { headers: { "Content-Type": "text/html" } });
-  if (path.includes("..")) return new Response("not found", { status: 404 });
-  return new Response(Bun.file(join(app, path.slice(1))));
-} });
-const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+
 const owner = panes.flaky;
 const AUTO_NOTE = "Chat may come back when you close it";
 type Frame = { type: string; pane_id?: string; text?: string };
@@ -133,20 +125,55 @@ const logState = (page: Page) => page.evaluate((pane) => {
   return { same: log !== null && log === (window as unknown as PeekWindow).chatLog, visibility: log === null ? null : getComputedStyle(log).visibility };
 }, owner);
 const gridFocused = (page: Page) => page.evaluate(() => document.activeElement?.classList.contains("xterm-helper-textarea") === true);
-try {
+
+await withDemoBrowser({
+  tempPrefix: "terminal-autoswitch-",
+  beforeTransport: BEFORE_TRANSPORT,
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${AFTER_TRANSPORT}<script type="module"`),
+}, async ({ baseUrl, openPage }) => {
+  const withAutoswitch = (
+    options: {
+      width: number;
+      theme?: "light" | "dark";
+      settings?: Record<string, unknown>;
+      views?: string[];
+      session?: Record<string, string>;
+      url?: string;
+    },
+    run: (session: { page: Page; errors: string[] }) => Promise<void>,
+  ) => {
+    const touch = options.width === 390;
+    const views = options.views ?? [owner];
+    return openPage({
+      width: options.width,
+      height: 844,
+      phone: touch,
+      contextOptions: { deviceScaleFactor: 1 },
+      theme: options.theme ?? "light",
+      language: "en",
+      settings: { darkTheme: "amber", lightTheme: "amber", autoSendQueued: true, ...options.settings },
+      storage: Object.fromEntries(views.map((pane) => [`ovis:view:${pane}`, "chat"])),
+      timeoutMs: 10_000,
+      url: options.url,
+      beforeGoto: async (page, context) => {
+        page.on("pageerror", (error) => console.error(error.message));
+        if (options.session) {
+          await context.addInitScript((entries) => {
+            for (const [key, value] of Object.entries(entries)) sessionStorage.setItem(key, value);
+          }, options.session);
+        }
+      },
+    }, async ({ page, errors }) => run({ page, errors }));
+  };
+
   for (const width of [1280, 390]) for (const theme of ["light", "dark"] as const) {
     const touch = width === 390;
-    const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: touch, hasTouch: touch, locale: "en-US" });
-    try {
-      await context.addInitScript(({ theme, pane }) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme, darkTheme: "amber", lightTheme: "amber", autoSendQueued: true, voiceInput: "auto" }));
-        localStorage.setItem(`ovis:view:${pane}`, "chat");
-      }, { theme, pane: owner });
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
-      page.setDefaultTimeout(10_000);
-      await page.goto(`${server.url}?pane=${encodeURIComponent(owner)}`);
+    await withAutoswitch({
+      width,
+      theme,
+      settings: { voiceInput: "auto" },
+      url: `${baseUrl}?pane=${encodeURIComponent(owner)}`,
+    }, async ({ page, errors }) => {
       await chat(page).locator(".composer").waitFor();
       await appFaces(page);
       page.on("console", (message) => { if (message.type() === "error") console.error(message.text()); });
@@ -261,7 +288,7 @@ try {
         return row && log && Math.abs(row.getBoundingClientRect().top - log.getBoundingClientRect().top - place.offset) < 3;
       }, { pane: owner, place }).catch(async (error) => {
         await capture(page, `${tag}-position-failure`);
-        console.error(JSON.stringify({ place, rows: await chat(page).getByRole("log").evaluate((node) => [...node.querySelectorAll("[data-chat-row]")].map(row => ({ text: row.textContent?.slice(0, 60), offset: row.getBoundingClientRect().top - node.getBoundingClientRect().top }))) }));
+        console.error(JSON.stringify({ place, rows: await chat(page).getByRole("log").evaluate((node) => [...node.querySelectorAll("[data-chat-row]")].map((row) => ({ text: row.textContent?.slice(0, 60), offset: row.getBoundingClientRect().top - node.getBoundingClientRect().top }))) }));
         throw error;
       });
       assert.equal(await box(page).inputValue(), "");
@@ -540,21 +567,16 @@ try {
       assert.deepEqual(errors, []);
       await capture(page, `${tag}-watch-only`);
       console.log(`PASS ${tag}: watch-only stays in Chat without a composer; no focus or takeover frames`);
-    } finally { await context.close(); }
+    });
   }
 
   for (const width of [1280, 390]) {
     const touch = width === 390;
-    const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: touch, hasTouch: touch, locale: "en-US" });
-    try {
-      await context.addInitScript((views) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "light", darkTheme: "amber", lightTheme: "amber", autoSendQueued: true }));
-        for (const pane of views) localStorage.setItem(`ovis:view:${pane}`, "chat");
-      }, [owner, panes.omp]);
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
-      page.setDefaultTimeout(10_000);
+    await withAutoswitch({
+      width,
+      views: [owner, panes.omp],
+      url: undefined,
+    }, async ({ page, errors }) => {
       const tag = `screens-${width}`;
       const STILL_OPEN = "/btw is still open in the terminal";
       const of = (pane: string) => ({
@@ -564,7 +586,7 @@ try {
         box: page.locator(`.terminal-stack.is-chat[data-pane-owner="${pane}"] .composer-text`),
       });
       const open = async (pane: string, probe: string) => {
-        await page.goto(`${server.url}?pane=${encodeURIComponent(pane)}`);
+        await page.goto(`${baseUrl}?pane=${encodeURIComponent(pane)}`);
         await of(pane).chat.locator(".composer").waitFor();
         await of(pane).box.fill(probe);
         await page.locator(".menu-item[data-terminal]").first().waitFor();
@@ -689,22 +711,15 @@ try {
       assert.deepEqual(await page.evaluate("window.focusCalls"), [], "no peek or notice moves herdr's focus");
       assert.deepEqual(errors, []);
       console.log(`PASS ${tag}: a screen left open through the terminal lens holds Send behind the notice; its close clears it`);
-    } finally { await context.close(); }
+    });
   }
 
   for (const hold of ["later", "all"] as const) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 844 }, locale: "en-US" });
-    try {
-      await context.addInitScript(({ pane, hold }) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "light", darkTheme: "amber", lightTheme: "amber", autoSendQueued: true }));
-        localStorage.setItem(`ovis:view:${pane}`, "chat");
-        sessionStorage.setItem("qa:hold-command-reads", hold);
-      }, { pane: owner, hold });
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
-      page.setDefaultTimeout(10_000);
-      await page.goto(`${server.url}?pane=${encodeURIComponent(owner)}`);
+    await withAutoswitch({
+      width: 1280,
+      session: { "qa:hold-command-reads": hold },
+      url: `${baseUrl}?pane=${encodeURIComponent(owner)}`,
+    }, async ({ page, errors }) => {
       await chat(page).locator(".composer").waitFor();
       await page.waitForFunction(() => (window as unknown as PeekWindow).promptReads > 0);
       type HoldWindow = PeekWindow & { heldCommandReads: unknown[]; commandsParsed: number; releaseReceipt: (() => void) | null };
@@ -730,21 +745,14 @@ try {
       await page.evaluate(() => { (window as unknown as { releaseCommandReads: () => void }).releaseCommandReads(); });
       assert.deepEqual(errors, []);
       console.log(`PASS catalog race (${hold}): one read of the pane's commands, and its receipt reads that list and opens the peek`);
-    } finally { await context.close(); }
+    });
   }
 
-  const context = await browser.newContext({ viewport: { width: 1280, height: 844 }, locale: "en-US" });
-  try {
-    await context.addInitScript(({ pane, other }) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "light", darkTheme: "amber", lightTheme: "amber", autoSendQueued: true }));
-      localStorage.setItem(`ovis:view:${pane}`, "chat");
-      sessionStorage.setItem("ovis:split", JSON.stringify({ other: { machineId: "local", paneId: other }, bSide: "right", active: "a" }));
-    }, { pane: owner, other: panes.api });
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
-    page.setDefaultTimeout(10_000);
-    await page.goto(`${server.url}?pane=${encodeURIComponent(owner)}`);
+  await withAutoswitch({
+    width: 1280,
+    session: { "ovis:split": JSON.stringify({ other: { machineId: "local", paneId: panes.api }, bSide: "right", active: "a" }) },
+    url: `${baseUrl}?pane=${encodeURIComponent(owner)}`,
+  }, async ({ page, errors }) => {
     await chat(page).locator(".composer").waitFor();
     const half = page.locator(".pane-slot.is-active");
     await half.getByRole("button", { name: "Show the terminal", exact: true }).waitFor();
@@ -762,10 +770,6 @@ try {
     await half.getByRole("button", { name: "Show the terminal", exact: true }).waitFor();
     assert.deepEqual(errors, []);
     console.log("PASS split: a half's lens button says the chat during a peek and ends it");
-  } finally { await context.close(); }
-} finally {
-  await browser.close();
-  server.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+  });
+});
 console.log(`PASS terminal autoswitch edge cases; screenshots in ${evidence}`);

@@ -1,14 +1,10 @@
 /** Usage: bun scripts/sidebar-spacing-demo-regression.ts */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { serveDemo } from "./demo-server.ts";
-import { checkChromeTmpdir } from "./chrome-path.ts";
+import type { Page } from "playwright-core";
+import { withDemoBrowser } from "./demo-browser.ts";
 
-const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-spacing-demo-"));
 const spacing = 16;
 
 // the demo's one PC as two, each with the demo's own roster: only this disposable fixture rewrites it (as
@@ -80,28 +76,22 @@ const layout = (page: Page) => page.evaluate(() => {
   };
 });
 
-let server: ReturnType<typeof Bun.serve> | undefined;
-try {
-  await buildDemoApp(app);
-  writeFileSync(join(app, "two-pcs.js"), twoPcs);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, '<script src="./demo-transport.js"></script>\n    <script src="./two-pcs.js"></script>\n    <script type="module"'));
-  server = serveDemo(app, { prefix: "/app/" });
-
+await withDemoBrowser({
+  tempPrefix: "herdr-sidebar-spacing-demo-",
+  prefix: "/app/",
+  prepareApp: (app) => writeFileSync(join(app, "two-pcs.js"), twoPcs),
+  transformIndex: (html) => html.replace(/<script type="module"/, () => '<script src="./two-pcs.js"></script>\n    <script type="module"'),
+}, async ({ baseUrl, openPage }) => {
   for (const [mobile, empty] of [[false, false], [true, false], [false, true], [true, true]] as const) {
     const label = `${mobile ? "390px" : "desktop"}${empty ? " with no agents" : ""}`;
-    checkChromeTmpdir();
-    const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      const context = await browser.newContext({
-        viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
-        isMobile: mobile,
-        hasTouch: mobile,
-        locale: "en-US",
-      });
-      await context.addInitScript(() => { localStorage.removeItem("ovis:pc-collapsed:local"); localStorage.removeItem("ovis:pc-collapsed:work"); });
-      const page = await context.newPage();
-      await page.goto(`http://127.0.0.1:${server.port}/app/`);
+    await openPage({
+      phone: mobile,
+      url: baseUrl,
+      contextOptions: mobile ? { deviceScaleFactor: 1 } : {},
+      beforeGoto: async (_page, context) => {
+        await context.addInitScript(() => { localStorage.removeItem("ovis:pc-collapsed:local"); localStorage.removeItem("ovis:pc-collapsed:work"); });
+      },
+    }, async ({ page }) => {
       await page.locator(".conn-live").waitFor({ state: "attached" });
       if (empty) assert.ok(await closeAgentWorkspaces(page) > 0, `${label} closed the demo's agent workspaces`);
       if (mobile) await page.locator(".drawer-toggle").tap();
@@ -181,12 +171,6 @@ try {
       assert.equal(await agentToggle.getAttribute("aria-expanded"), "false");
       assert.equal(await page.locator(".agent-list-contents").getAttribute("hidden"), "");
       console.log(`PASS ${label} sidebar spacing after folding the PC section`);
-      await context.close();
-    } finally {
-      await browser.close();
-    }
+    });
   }
-} finally {
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

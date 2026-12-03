@@ -10,14 +10,10 @@
  */
 /** UI_EVIDENCE_DIR=<dir> also saves screenshots; REPLAY_CLIPBOARD_REPORT=<file> writes the results. */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, devices, type Browser, type BrowserContext, type Page } from "playwright-core";
+import { writeFileSync } from "node:fs";
+import { devices, type BrowserContext, type Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 
 interface Step { data: string; replay?: true }
 interface Probe { open: boolean; id: number; idComplete: boolean; parsingReplay: boolean; replayOscOpen: boolean; retired: boolean; queued: number; inFlight: number; peakInFlight: number; writes: number; written: string; frameSettled: boolean }
@@ -41,7 +37,6 @@ const ESC = "\x1b", BEL = "\x07", CAN = "\x18", SUB = "\x1a", NUL = "\x00";
 const HISTORY = btoa("history");
 const LIVE = btoa("live");
 const LIVE_COPY = `${ESC}]52;c;${LIVE}${BEL}`;
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const reportPath = process.env["REPLAY_CLIPBOARD_REPORT"];
 const report: Record<string, unknown[]> = { "live-copy-after-replay": [], "split-origin": [], "reconnect-replay": [] };
 
@@ -173,8 +168,8 @@ const CASES: Case[] = [
   { name: "replay selector 5 completed as 53, live copy in that frame (fail-closed edge)", group: "split-origin", steps: [R(`${ESC}]5`), L(`3;eA==${BEL}${LIVE_COPY}`)], copies: [], probes: [{ open: true, id: 5, idComplete: false, replayOscOpen: true }, { replayOscOpen: false }] },
   { name: "replay selector 5 completed as 53, live copy in the next frame", group: "split-origin", steps: [R(`${ESC}]5`), L(`3;eA==${BEL}`), L(LIVE_COPY)], copies: ["live"], copiesAfter: [0, 0, 1], probes: [{ replayOscOpen: true }, { open: false, replayOscOpen: false }, {}] },
   { name: "partial identifier: ESC ] only", group: "split-origin", steps: [R(`${ESC}]`), L(CAN)], copies: [], probes: [{ open: true, id: -1, idComplete: false, replayOscOpen: true }, { open: false, replayOscOpen: false }] },
-  { name: "partial identifier: 05", group: "split-origin", steps: [R(`${ESC}]05`), L(CAN)], copies: [], probes: [{ open: true, id: 5, idComplete: false, replayOscOpen: true }, { replayOscOpen: false }] },
-  { name: "partial identifier: 52 before its separator", group: "split-origin", steps: [R(`${ESC}]52`), L(`;c;${HISTORY}${BEL}`)], copies: [], probes: [{ open: true, id: 52, idComplete: false, replayOscOpen: true }, { replayOscOpen: false }] },
+  { name: "partial identifier: 05", group: "split-origin", steps: [R(`${ESC}]05`), L(CAN)], copies: [], probes: [{ open: true, id: 5, idComplete: false, replayOscOpen: true }, { open: false, replayOscOpen: false }] },
+  { name: "partial identifier: 52 before its separator", group: "split-origin", steps: [R(`${ESC}]52`), L(`;c;${HISTORY}${BEL}`)], copies: [], probes: [{ open: true, id: 52, idComplete: false, replayOscOpen: true }, { open: false, replayOscOpen: false }] },
   { name: "complete identifier 53 is not kept", group: "split-origin", steps: [R(`${ESC}]53;`), L(`eA==${BEL}${LIVE_COPY}`)], copies: ["live"], probes: [{ open: true, id: 53, idComplete: true, replayOscOpen: false }, {}] },
   { name: "C1 OSC is left to xterm", group: "split-origin", steps: [R(`\x9d52;c;${HISTORY}`), L(BEL), L(LIVE_COPY)], copies: ["live"] },
   { name: "query is not answered", group: "split-origin", steps: [L(`${ESC}]52;c;?${BEL}`), L(`${ESC}]52;c;${BEL}`)], copies: [] },
@@ -211,197 +206,195 @@ async function runCase(page: Page, test: Case): Promise<Record<string, unknown>>
   return result;
 }
 
-const settings = (extra: Record<string, unknown>) => JSON.stringify({ language: "en", theme: "dark", defaultView: "terminal", terminalInputMode: "direct", alertsOn: false, paneClipboard: true, ...extra });
+async function waitTerminalReady(page: Page, pane?: string): Promise<void> {
+  if (pane !== undefined) await page.waitForFunction((paneId) => window.replayFixture.sent.some((frame) => frame.type === "attach" && frame.pane_id === paneId), pane);
+  else await page.waitForFunction(() => window.replayFixture?.sent.some((frame) => frame.type === "attach"));
+  await page.waitForFunction(() => typeof (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe?: unknown } | null)?.outputProbe === "function");
+}
 
-async function openPage(context: BrowserContext, url: string, pane = panes.shell): Promise<Page> {
+async function reloadWithClipboard(page: Page, enabled: boolean): Promise<void> {
+  await page.evaluate((paneClipboard) => localStorage.setItem("ovis:settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("ovis:settings")!), paneClipboard })), enabled);
+  await page.reload();
+  await waitTerminalReady(page);
+}
+
+async function openExtraTab(context: BrowserContext, baseUrl: string, pane = panes.shell): Promise<Page> {
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  Object.assign(page, { errors });
-  await page.goto(`${url}?pane=${encodeURIComponent(pane)}&view=terminal`);
+  await page.goto(`${baseUrl}?pane=${encodeURIComponent(pane)}&view=terminal`);
   await page.locator(".conn-live").waitFor({ state: "attached" });
-  await page.waitForFunction((paneId) => window.replayFixture.sent.some((frame) => frame.type === "attach" && frame.pane_id === paneId), pane);
-  await page.waitForFunction(() => typeof (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe?: unknown } | null)?.outputProbe === "function");
+  await waitTerminalReady(page, pane);
   return page;
-}
-const pageErrors = (page: Page): string[] => (page as unknown as { errors: string[] }).errors;
-
-async function newContext(browser: Browser, url: string, options: { phone?: boolean; theme?: "light" | "dark"; language?: string; extra?: Record<string, unknown> } = {}): Promise<BrowserContext> {
-  const base = options.phone ? devices["iPhone 14"] : { viewport: { width: 1440, height: 900 } };
-  const context = await browser.newContext({ ...base, locale: options.language === "ko" ? "ko-KR" : "en-US" });
-  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(url).origin });
-  await context.addInitScript((value) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", value); }, settings({ theme: options.theme ?? "dark", language: options.language ?? "en", ...options.extra }));
-  // these cases read GhosttyTerminal.oscStringState, so every OSC reaches libghostty's parser hooks
-  // (src/lib/ghostty/hooks.ts) here: the clipboard guard is applied at that boundary
-  return context;
 }
 
 const LONG = "unbroken-" + "x".repeat(260);
 const RESTORED = `${ESC}[2J${ESC}[H${ESC}[1;32mrestored screen${ESC}[0m from before this attach\r\n${ESC}[33m$ ${ESC}[0mcat notes.txt\r\n${LONG}\r\n${ESC}]52;c;${HISTORY}${BEL}${ESC}[36mrelease $ ${ESC}[0m`;
 
-async function shot(page: Page, name: string): Promise<string | null> {
-  if (!evidence) return null;
-  const file = join(evidence, `${name}.png`);
-  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  await page.screenshot({ path: file });
-  return file;
-}
-
-const app = mkdtempSync(join(tmpdir(), "herdr-replay-clipboard-demo-"));
-let server: ReturnType<typeof Bun.serve> | null = null;
-let browser: Browser | null = null;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n<script>(${installReplayFixture.toString()})()</script>\n<script type="module"`));
-  const prefix = "/herdr-web-ui/demo/app/";
-  server = serveDemo(app, { prefix });
-  const url = `http://127.0.0.1:${server.port}${prefix}`;
-  if (evidence) mkdirSync(evidence, { recursive: true });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-
-  {
-    const context = await newContext(browser, url);
-    try {
-      const page = await openPage(context, url);
-      for (const test of CASES) {
-        await runCase(page, test);
-        console.log(`PASS ${test.group}: ${test.name}`);
+await withDemoBrowser({
+  tempPrefix: "herdr-replay-clipboard-demo-",
+  transformIndex: (html) => html.replace('<script type="module"', `<script>(${installReplayFixture.toString()})()</script>\n<script type="module"`),
+}, async ({ baseUrl, evidence, origin, openPage, shot: saveShot }: DemoBrowserSession) => {
+  // these cases read GhosttyTerminal.oscStringState, so every OSC reaches libghostty's parser hooks
+  // (src/lib/ghostty/hooks.ts) here: the clipboard guard is applied at that boundary
+  const withTerminalPage = async (
+    options: { phone?: boolean; theme?: "light" | "dark"; language?: string; extra?: Record<string, unknown>; pane?: string },
+    run: (session: { context: BrowserContext; page: Page }) => Promise<void>,
+  ): Promise<void> => {
+    const pane = options.pane ?? panes.shell;
+    await openPage({
+      viewport: options.phone ? undefined : { width: 1440, height: 900 },
+      phone: options.phone,
+      theme: options.theme ?? "dark",
+      language: options.language ?? "en",
+      preserveSettings: true,
+      settings: { defaultView: "terminal", terminalInputMode: "direct", alertsOn: false, paneClipboard: true, ...options.extra },
+      contextOptions: options.phone ? { ...devices["iPhone 14"] } : {},
+      timeoutMs: 10000,
+      url: `${baseUrl}?pane=${encodeURIComponent(pane)}&view=terminal`,
+      checkErrors: true,
+      beforeGoto: async (_page, context) => {
+        await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+      },
+    }, async ({ context, page }) => {
+      await page.locator(".conn-live").waitFor({ state: "attached" });
+      await waitTerminalReady(page, pane);
+      try {
+        await run({ context, page });
+      } finally {
+        await fixture(page, (state) => state.restore());
       }
-      // an older bridge sends no replay origin: its replay cannot be told from live output
-      await resetCase(page);
-      await frames(page, [L(`${ESC}]52;c;${HISTORY}${BEL}`)]);
-      const omitted = await fixture(page, (state) => [...state.copies]);
-      assert.deepEqual(omitted, ["history"], "an unmarked frame is live output (the documented limit for older bridges)");
-      report["reconnect-replay"]!.push({ name: "older bridge omits replay: treated as live (documented limit)", copies: omitted });
-      // permission off: no copy at all, live or replayed; on again, the next live copy works
-      await page.evaluate(() => localStorage.setItem("ovis:settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("ovis:settings")!), paneClipboard: false })));
-      await page.reload();
-      await page.waitForFunction(() => window.replayFixture?.sent.some((frame) => frame.type === "attach"));
-      await page.waitForFunction(() => typeof (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe?: unknown } | null)?.outputProbe === "function");
-      await frames(page, [R(RESTORED), L(LIVE_COPY)]);
-      const off = await fixture(page, (state) => [...state.copies]);
-      assert.deepEqual(off, [], "permission off: no clipboard call");
-      await page.evaluate(() => localStorage.setItem("ovis:settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("ovis:settings")!), paneClipboard: true })));
-      await page.reload();
-      await page.waitForFunction(() => window.replayFixture?.sent.some((frame) => frame.type === "attach"));
-      await page.waitForFunction(() => typeof (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe?: unknown } | null)?.outputProbe === "function");
-      await frames(page, [R(RESTORED), L(LIVE_COPY)]);
-      const on = await fixture(page, (state) => [...state.copies]);
-      assert.deepEqual(on, ["live"], "permission on again: the next live copy, and not the replayed one");
-      await fixture(page, (state) => { state.copies.length = 0; state.deny = true; });
-      await frames(page, [L(LIVE_COPY)]);
-      await page.locator(".terminal-banner", { hasText: "clipboard write blocked by the browser" }).waitFor();
-      await frames(page, [R(`${ESC}]52;c;${HISTORY}${BEL}`)]);
-      const denied = await fixture(page, (state) => [...state.copies]);
-      assert.deepEqual(denied, ["live"], "a denied live copy is tried once; the replayed one never");
-      report["reconnect-replay"]!.push({ name: "permission off, then on", off, on }, { name: "browser denies the write", copies: denied, banner: "clipboard write blocked by the browser" });
-      assert.deepEqual(pageErrors(page), []);
-      await fixture(page, (state) => state.restore());
-      console.log("PASS permission off/on, denied write, older-bridge limit");
-    } finally { await context.close(); }
-  }
+    });
+  };
 
-  {
-    const context = await newContext(browser, url);
-    try {
-      const page = await openPage(context, url);
-      await frames(page, [R(`${ESC}]52;c;${HISTORY}`)]);
-      assert.equal((await probeOf(page)).replayOscOpen, true);
-      const sockets = await fixture(page, (state) => state.sockets.length);
-      await fixture(page, (state) => state.sockets.at(-1)!.close());
-      await page.waitForFunction((count) => window.replayFixture.sent.some((frame) => frame.type === "attach" && frame.socket >= count), sockets);
-      const reopened = await probeOf(page);
-      // the reconnect's replay closes the old OSC under its own flag; neither part copies
-      const { acks } = await frames(page, [R(`${ESC}\\${ESC}[2J${ESC}[Hrestored after reconnect${ESC}]52;c;${HISTORY}${BEL}`), L(LIVE_COPY)]);
-      const reconnect = await fixture(page, (state) => ({ copies: [...state.copies], acks: state.acks.map((ack) => `${ack.socket}:${ack.offset}`) }));
-      assert.deepEqual(reconnect.copies, ["live"], "reconnect: no historical copy, the live one once");
-      assert.equal(new Set(reconnect.acks).size, reconnect.acks.length, "no duplicate ACK across the reconnect");
-      assert.equal(acks[0]!.probe!.replayOscOpen, false, "the replayed OSC is gone after the new replay");
-      report["reconnect-replay"]!.push({ name: "reconnect", replayOscOpenAfterDisconnect: reopened.replayOscOpen, oscOpenAfterDisconnect: reopened.open, copies: reconnect.copies, acks: reconnect.acks, afterReplay: acks.map((ack) => ack.probe && { open: ack.probe.open, replayOscOpen: ack.probe.replayOscOpen }) });
-      console.log("PASS reconnect");
+  const shot = async (page: Page, name: string): Promise<void> => {
+    if (!evidence) return;
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await saveShot(page, `${name}.png`);
+  };
 
-      const second = await openPage(context, url);
-      await frames(second, [R(RESTORED), R(`${ESC}]52;c;${HISTORY}`), L(BEL)]);
-      const tabs = { second: await fixture(second, (state) => [...state.copies]), first: await fixture(page, (state) => [...state.copies]) };
-      assert.deepEqual(tabs, { second: [], first: ["live"] }, "a second tab's replay copies nothing in either tab");
-      report["reconnect-replay"]!.push({ name: "second tab", ...tabs });
-      await second.close();
-      console.log("PASS second tab");
+  await withTerminalPage({}, async ({ page }) => {
+    for (const test of CASES) {
+      await runCase(page, test);
+      console.log(`PASS ${test.group}: ${test.name}`);
+    }
+    // an older bridge sends no replay origin: its replay cannot be told from live output
+    await resetCase(page);
+    await frames(page, [L(`${ESC}]52;c;${HISTORY}${BEL}`)]);
+    const omitted = await fixture(page, (state) => [...state.copies]);
+    assert.deepEqual(omitted, ["history"], "an unmarked frame is live output (the documented limit for older bridges)");
+    report["reconnect-replay"]!.push({ name: "older bridge omits replay: treated as live (documented limit)", copies: omitted });
+    // permission off: no copy at all, live or replayed; on again, the next live copy works
+    await reloadWithClipboard(page, false);
+    await frames(page, [R(RESTORED), L(LIVE_COPY)]);
+    const off = await fixture(page, (state) => [...state.copies]);
+    assert.deepEqual(off, [], "permission off: no clipboard call");
+    await reloadWithClipboard(page, true);
+    await frames(page, [R(RESTORED), L(LIVE_COPY)]);
+    const on = await fixture(page, (state) => [...state.copies]);
+    assert.deepEqual(on, ["live"], "permission on again: the next live copy, and not the replayed one");
+    await fixture(page, (state) => { state.copies.length = 0; state.deny = true; });
+    await frames(page, [L(LIVE_COPY)]);
+    await page.locator(".terminal-banner", { hasText: "clipboard write blocked by the browser" }).waitFor();
+    await frames(page, [R(`${ESC}]52;c;${HISTORY}${BEL}`)]);
+    const denied = await fixture(page, (state) => [...state.copies]);
+    assert.deepEqual(denied, ["live"], "a denied live copy is tried once; the replayed one never");
+    report["reconnect-replay"]!.push({ name: "permission off, then on", off, on }, { name: "browser denies the write", copies: denied, banner: "clipboard write blocked by the browser" });
+    console.log("PASS permission off/on, denied write, older-bridge limit");
+  });
 
-      // whole frames queued in the client when the pane switches: none of the old pane's history copies,
-      // no frame is acknowledged twice, and the next pane starts clean
-      await resetCase(page);
-      const oldHost = await page.locator(".pane-frame.is-current .pane-terminal").evaluateHandle((host) => host);
-      const switched = await page.evaluate(([shell, web]) => {
-        const state = window.replayFixture;
-        void state.frames(shell, [{ data: `${"\x1b"}]52;c;aGlzdG9yeQ==`, replay: true }, { data: "\x07" }, { data: "after the switch" }], false);
-        const { inFlight, queued } = (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe(): Probe }).outputProbe();
-        (document.querySelector(`.workspace-select[data-pane="${web}"]`) as HTMLElement).click();
-        return { acks: state.acks.length, inFlight, queued };
-      }, [panes.shell, panes.web] as const);
-      assert.deepEqual({ inFlight: switched.inFlight, queued: switched.queued }, { inFlight: 1, queued: 2 }, "pane switch: one write pending and two queued when it happens");
-      await page.waitForFunction((paneId) => window.replayFixture.sent.some((frame) => frame.type === "attach" && frame.pane_id === paneId), panes.web);
-      await page.waitForFunction((host) => {
-        const probe = (host as unknown as { outputProbe(): Probe }).outputProbe();
-        return probe.queued === 0 && probe.inFlight === 0;
-      }, oldHost);
-      const old = await oldHost.evaluate((host) => ({ connected: host.isConnected, current: host === document.querySelector(".pane-frame.is-current .pane-terminal"), probe: (host as unknown as { outputProbe(): Probe }).outputProbe() }));
-      const switchCopies = await fixture(page, (state) => [...state.copies]);
-      const lateAcks = await fixture(page, (state) => state.acks.map((ack) => `${ack.socket}:${ack.stream_id}:${ack.offset}`));
-      assert.deepEqual(switchCopies, [], "pane switch: the old pane's queued history copies nothing");
-      assert.equal(new Set(lateAcks).size, lateAcks.length, "pane switch: no frame acknowledged twice");
-      assert.equal(old.probe.queued, 0);
-      assert.equal(old.probe.peakInFlight, 1);
-      const next = await frames(page, [R(RESTORED), L(LIVE_COPY)], panes.web);
-      const afterSwitch = await fixture(page, (state) => [...state.copies]);
-      assert.deepEqual(afterSwitch, ["live"], "the next pane's live copy works after its own replay");
-      assert.equal(next.acks.at(-1)!.probe!.replayOscOpen, false);
-      report["reconnect-replay"]!.push({ name: "pane switch with whole writes queued", acksBeforeSwitch: switched, oldTerminal: { mounted: old.connected, reusedForNextPane: old.current, replayOscOpen: old.probe.replayOscOpen, queued: old.probe.queued, peakInFlight: old.probe.peakInFlight }, copies: switchCopies, acks: lateAcks, nextPane: afterSwitch });
-      console.log(`PASS pane switch (${old.current ? "same terminal, reset" : old.connected ? "old terminal kept as a cached tab" : "old terminal disposed"})`);
+  await withTerminalPage({}, async ({ context, page }) => {
+    await frames(page, [R(`${ESC}]52;c;${HISTORY}`)]);
+    assert.equal((await probeOf(page)).replayOscOpen, true);
+    const sockets = await fixture(page, (state) => state.sockets.length);
+    await fixture(page, (state) => state.sockets.at(-1)!.close());
+    await page.waitForFunction((count) => window.replayFixture.sent.some((frame) => frame.type === "attach" && frame.socket >= count), sockets);
+    const reopened = await probeOf(page);
+    // the reconnect's replay closes the old OSC under its own flag; neither part copies
+    const { acks } = await frames(page, [R(`${ESC}\\${ESC}[2J${ESC}[Hrestored after reconnect${ESC}]52;c;${HISTORY}${BEL}`), L(LIVE_COPY)]);
+    const reconnect = await fixture(page, (state) => ({ copies: [...state.copies], acks: state.acks.map((ack) => `${ack.socket}:${ack.offset}`) }));
+    assert.deepEqual(reconnect.copies, ["live"], "reconnect: no historical copy, the live one once");
+    assert.equal(new Set(reconnect.acks).size, reconnect.acks.length, "no duplicate ACK across the reconnect");
+    assert.equal(acks[0]!.probe!.replayOscOpen, false, "the replayed OSC is gone after the new replay");
+    report["reconnect-replay"]!.push({ name: "reconnect", replayOscOpenAfterDisconnect: reopened.replayOscOpen, oscOpenAfterDisconnect: reopened.open, copies: reconnect.copies, acks: reconnect.acks, afterReplay: acks.map((ack) => ack.probe && { open: ack.probe.open, replayOscOpen: ack.probe.replayOscOpen }) });
+    console.log("PASS reconnect");
 
-      // an observer: history replayed to it copies nothing, and it sends no input of its own
-      const sentBefore = await fixture(page, (state) => state.sent.length);
-      await fixture(page, (state) => state.sockets.at(-1)!.send(JSON.stringify({ type: "role", mode: "observe" })));
-      await page.locator(".pane-frame.is-current .terminal-banner").filter({ has: page.locator("svg.lucide-eye") }).waitFor();
-      await fixture(page, (state) => { state.copies.length = 0; });
-      await frames(page, [R(`${ESC}]52;c;${HISTORY}${BEL}`), L("observed output\r\n")], panes.web);
-      const observed = await fixture(page, (state) => ({ copies: [...state.copies], sent: state.sent.map((frame) => frame.type) }));
-      assert.deepEqual(observed.copies, []);
-      assert.deepEqual(observed.sent.slice(sentBefore).filter((type) => ["input", "keys", "resize", "submit"].includes(type)), [], "an observer sends no input");
-      report["reconnect-replay"]!.push({ name: "observer", copies: observed.copies, framesSent: observed.sent.slice(sentBefore) });
-      console.log("PASS observer");
+    const second = await openExtraTab(context, baseUrl);
+    await frames(second, [R(RESTORED), R(`${ESC}]52;c;${HISTORY}`), L(BEL)]);
+    const tabs = { second: await fixture(second, (state) => [...state.copies]), first: await fixture(page, (state) => [...state.copies]) };
+    assert.deepEqual(tabs, { second: [], first: ["live"] }, "a second tab's replay copies nothing in either tab");
+    report["reconnect-replay"]!.push({ name: "second tab", ...tabs });
+    await second.close();
+    console.log("PASS second tab");
 
-      await page.locator(`.workspace-select[data-pane="${panes.shell}"]`).click();
-      await page.locator(`.pane-frame.is-current[data-layout-pane="${panes.shell}"] .pane-terminal`).waitFor({ state: "attached" });
-      await resetCase(page);
-      const disposedHost = await page.locator(".pane-frame.is-current .pane-terminal").evaluateHandle((host) => host);
-      await frames(page, [R(`${ESC}]52;c;${HISTORY}`)]);
-      const atDispose = await probeOf(page);
-      assert.equal(atDispose.replayOscOpen, true);
-      const acksBefore = await fixture(page, (state) => state.acks.length);
-      for (const pane of [panes.web, panes.flaky, panes.omp, panes.cli]) {
-        await page.locator(`.workspace-select[data-pane="${pane}"]`).click();
-        await page.locator(`.pane-frame.is-current[data-layout-pane="${pane}"]`).waitFor({ state: "attached" });
-      }
-      await page.waitForFunction((host) => !host.isConnected, disposedHost);
-      const disposed = await disposedHost.evaluate((host) => (host as unknown as { outputProbe(): Probe }).outputProbe());
-      const disposeAcks = await fixture(page, (state) => state.acks.map((ack) => `${ack.socket}:${ack.stream_id}:${ack.offset}`));
-      const disposeCopies = await fixture(page, (state) => [...state.copies]);
-      assert.equal(disposed.queued, 0, "nothing is left queued in a disposed terminal");
-      assert.equal(disposed.replayOscOpen, false, "dispose forgets the replayed OSC");
-      assert.equal(disposed.parsingReplay, false);
-      assert.equal(disposed.peakInFlight, 1);
-      assert.equal(disposeAcks.length, acksBefore, "a disposed terminal acknowledges nothing more");
-      assert.equal(new Set(disposeAcks).size, disposeAcks.length, "no frame acknowledged twice");
-      assert.deepEqual(disposeCopies, [], "a disposed terminal copies nothing");
-      report["reconnect-replay"]!.push({ name: "dispose with a replayed OSC open", beforeDispose: { open: atDispose.open, id: atDispose.id, replayOscOpen: atDispose.replayOscOpen }, disposedTerminal: { queued: disposed.queued, replayOscOpen: disposed.replayOscOpen, parsingReplay: disposed.parsingReplay, writes: disposed.writes, peakInFlight: disposed.peakInFlight }, acksAfterDispose: disposeAcks.length - acksBefore, copies: disposeCopies });
-      console.log("PASS dispose");
-      assert.deepEqual(pageErrors(page), []);
-      await fixture(page, (state) => state.restore());
-    } finally { await context.close(); }
-  }
+    // whole frames queued in the client when the pane switches: none of the old pane's history copies,
+    // no frame is acknowledged twice, and the next pane starts clean
+    await resetCase(page);
+    const oldHost = await page.locator(".pane-frame.is-current .pane-terminal").evaluateHandle((host) => host);
+    const switched = await page.evaluate(([shell, web]) => {
+      const state = window.replayFixture;
+      void state.frames(shell, [{ data: `${"\x1b"}]52;c;aGlzdG9yeQ==`, replay: true }, { data: "\x07" }, { data: "after the switch" }], false);
+      const { inFlight, queued } = (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe(): Probe }).outputProbe();
+      (document.querySelector(`.workspace-select[data-pane="${web}"]`) as HTMLElement).click();
+      return { acks: state.acks.length, inFlight, queued };
+    }, [panes.shell, panes.web] as const);
+    assert.deepEqual({ inFlight: switched.inFlight, queued: switched.queued }, { inFlight: 1, queued: 2 }, "pane switch: one write pending and two queued when it happens");
+    await page.waitForFunction((paneId) => window.replayFixture.sent.some((frame) => frame.type === "attach" && frame.pane_id === paneId), panes.web);
+    await page.waitForFunction((host) => {
+      const probe = (host as unknown as { outputProbe(): Probe }).outputProbe();
+      return probe.queued === 0 && probe.inFlight === 0;
+    }, oldHost);
+    const old = await oldHost.evaluate((host) => ({ connected: host.isConnected, current: host === document.querySelector(".pane-frame.is-current .pane-terminal"), probe: (host as unknown as { outputProbe(): Probe }).outputProbe() }));
+    const switchCopies = await fixture(page, (state) => [...state.copies]);
+    const lateAcks = await fixture(page, (state) => state.acks.map((ack) => `${ack.socket}:${ack.stream_id}:${ack.offset}`));
+    assert.deepEqual(switchCopies, [], "pane switch: the old pane's queued history copies nothing");
+    assert.equal(new Set(lateAcks).size, lateAcks.length, "pane switch: no frame acknowledged twice");
+    assert.equal(old.probe.queued, 0);
+    assert.equal(old.probe.peakInFlight, 1);
+    const next = await frames(page, [R(RESTORED), L(LIVE_COPY)], panes.web);
+    const afterSwitch = await fixture(page, (state) => [...state.copies]);
+    assert.deepEqual(afterSwitch, ["live"], "the next pane's live copy works after its own replay");
+    assert.equal(next.acks.at(-1)!.probe!.replayOscOpen, false);
+    report["reconnect-replay"]!.push({ name: "pane switch with whole writes queued", acksBeforeSwitch: switched, oldTerminal: { mounted: old.connected, reusedForNextPane: old.current, replayOscOpen: old.probe.replayOscOpen, queued: old.probe.queued, peakInFlight: old.probe.peakInFlight }, copies: switchCopies, acks: lateAcks, nextPane: afterSwitch });
+    console.log(`PASS pane switch (${old.current ? "same terminal, reset" : old.connected ? "old terminal kept as a cached tab" : "old terminal disposed"})`);
+
+    // an observer: history replayed to it copies nothing, and it sends no input of its own
+    const sentBefore = await fixture(page, (state) => state.sent.length);
+    await fixture(page, (state) => state.sockets.at(-1)!.send(JSON.stringify({ type: "role", mode: "observe" })));
+    await page.locator(".pane-frame.is-current .terminal-banner").filter({ has: page.locator("svg.lucide-eye") }).waitFor();
+    await fixture(page, (state) => { state.copies.length = 0; });
+    await frames(page, [R(`${ESC}]52;c;${HISTORY}${BEL}`), L("observed output\r\n")], panes.web);
+    const observed = await fixture(page, (state) => ({ copies: [...state.copies], sent: state.sent.map((frame) => frame.type) }));
+    assert.deepEqual(observed.copies, []);
+    assert.deepEqual(observed.sent.slice(sentBefore).filter((type) => ["input", "keys", "resize", "submit"].includes(type)), [], "an observer sends no input");
+    report["reconnect-replay"]!.push({ name: "observer", copies: observed.copies, framesSent: observed.sent.slice(sentBefore) });
+    console.log("PASS observer");
+
+    await page.locator(`.workspace-select[data-pane="${panes.shell}"]`).click();
+    await page.locator(`.pane-frame.is-current[data-layout-pane="${panes.shell}"] .pane-terminal`).waitFor({ state: "attached" });
+    await resetCase(page);
+    const disposedHost = await page.locator(".pane-frame.is-current .pane-terminal").evaluateHandle((host) => host);
+    await frames(page, [R(`${ESC}]52;c;${HISTORY}`)]);
+    const atDispose = await probeOf(page);
+    assert.equal(atDispose.replayOscOpen, true);
+    const acksBefore = await fixture(page, (state) => state.acks.length);
+    for (const pane of [panes.web, panes.flaky, panes.omp, panes.cli]) {
+      await page.locator(`.workspace-select[data-pane="${pane}"]`).click();
+      await page.locator(`.pane-frame.is-current[data-layout-pane="${pane}"]`).waitFor({ state: "attached" });
+    }
+    await page.waitForFunction((host) => !host.isConnected, disposedHost);
+    const disposed = await disposedHost.evaluate((host) => (host as unknown as { outputProbe(): Probe }).outputProbe());
+    const disposeAcks = await fixture(page, (state) => state.acks.map((ack) => `${ack.socket}:${ack.stream_id}:${ack.offset}`));
+    const disposeCopies = await fixture(page, (state) => [...state.copies]);
+    assert.equal(disposed.queued, 0, "nothing is left queued in a disposed terminal");
+    assert.equal(disposed.replayOscOpen, false, "dispose forgets the replayed OSC");
+    assert.equal(disposed.parsingReplay, false);
+    assert.equal(disposed.peakInFlight, 1);
+    assert.equal(disposeAcks.length, acksBefore, "a disposed terminal acknowledges nothing more");
+    assert.equal(new Set(disposeAcks).size, disposeAcks.length, "no frame acknowledged twice");
+    assert.deepEqual(disposeCopies, [], "a disposed terminal copies nothing");
+    report["reconnect-replay"]!.push({ name: "dispose with a replayed OSC open", beforeDispose: { open: atDispose.open, id: atDispose.id, replayOscOpen: atDispose.replayOscOpen }, disposedTerminal: { queued: disposed.queued, replayOscOpen: disposed.replayOscOpen, parsingReplay: disposed.parsingReplay, writes: disposed.writes, peakInFlight: disposed.peakInFlight }, acksAfterDispose: disposeAcks.length - acksBefore, copies: disposeCopies });
+    console.log("PASS dispose");
+  });
 
   // A write still pending when its output ends: xterm holds the first frame unparsed and the rest
   // wait in the client. After a reconnect, a reset or a dispose, nothing from before copies, no frame
@@ -414,9 +407,7 @@ try {
       { name: "live OSC 52 left open in flight, a live copy queued", steps: [L(`${ESC}]52;c;c3RhbGU=`), L(STALE_COPY)], replayOscOpen: true, next: [L(`${BEL}${LIVE_COPY}`)] },
       { name: "a frame opening a synchronized update queued", steps: [L("pending"), L(`${ESC}[?2026hhalf a frame`)], replayOscOpen: false },
     ];
-    const context = await newContext(browser, url, { extra: { releasePaneAway: true } });
-    try {
-      const page = await openPage(context, url);
+    await withTerminalPage({ extra: { releasePaneAway: true } }, async ({ page }) => {
       const acked = (): Promise<string[]> => fixture(page, (state) => state.acks.map((ack) => `${ack.socket}:${ack.stream_id}:${ack.offset}`));
       const settled = (host: unknown): Promise<unknown> => page.waitForFunction((element) => {
         const probe = (element as { outputProbe(): Probe }).outputProbe();
@@ -576,9 +567,7 @@ try {
         report["reconnect-replay"]!.push({ name: "pending write at dispose", pending: { inFlight: held.inFlight, queued: held.queued }, afterDispose: { queued: disposed.queued, inFlight: disposed.inFlight, replayOscOpen: disposed.replayOscOpen, parsingReplay: disposed.parsingReplay }, copies, acksAfterDispose: acks.length - before.length, writesAfterRelease: after.writes - held.writes, inFlightAfterRelease: after.inFlight });
         console.log("PASS pending write at dispose");
       }
-      assert.deepEqual(pageErrors(page), []);
-      await fixture(page, (state) => state.restore());
-    } finally { await context.close(); }
+    });
   }
 
   if (evidence) {
@@ -589,9 +578,7 @@ try {
     ] as const;
     for (const combo of combos) {
       const name = (state: string) => `replay-clipboard-${combo.size}-${combo.theme}${combo.language === "ko" ? "-ko" : ""}-${state}`;
-      const context = await newContext(browser, url, { phone: combo.phone, theme: combo.theme, language: combo.language });
-      try {
-        const page = await openPage(context, url);
+      await withTerminalPage({ phone: combo.phone, theme: combo.theme, language: combo.language }, async ({ page }) => {
         await frames(page, [R(RESTORED)]);
         assert.deepEqual(await fixture(page, (state) => [...state.copies]), []);
         await shot(page, name("replay-restored"));
@@ -603,10 +590,7 @@ try {
           await frames(page, [L(`${ESC}]52;c;${LIVE}${BEL}`)]);
           await page.locator(".terminal-banner", { hasText: "clipboard write blocked by the browser" }).waitFor();
           await shot(page, name("denied"));
-          await page.evaluate(() => localStorage.setItem("ovis:settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("ovis:settings")!), paneClipboard: false })));
-          await page.reload();
-          await page.waitForFunction(() => window.replayFixture?.sent.some((frame) => frame.type === "attach"));
-          await page.waitForFunction(() => typeof (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe?: unknown } | null)?.outputProbe === "function");
+          await reloadWithClipboard(page, false);
           await frames(page, [R(RESTORED), L(LIVE_COPY)]);
           assert.deepEqual(await fixture(page, (state) => [...state.copies]), []);
           assert.equal(await page.locator(".terminal-banner", { hasText: "clipboard" }).count(), 0, "permission off says nothing");
@@ -619,15 +603,9 @@ try {
           await page.getByText("Reconnecting to Ovis…").waitFor();
           await shot(page, name("reconnecting"));
         }
-        assert.deepEqual(pageErrors(page), []);
-        await fixture(page, (state) => state.restore());
-      } finally { await context.close(); }
+      });
     }
   }
   if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 1));
   console.log("PASS replay clipboard: corpus, permission, denial, reconnect, second tab, pane switch, observer");
-} finally {
-  await browser?.close();
-  await server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

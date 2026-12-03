@@ -6,11 +6,13 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type BrowserContext, type Page } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 import { build as viteBuild } from "vite";
 import { repoDiffResponse } from "../server/repo-diff.ts";
 import { serveStatic } from "../server/static.ts";
+import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { buildDemoApp } from "./demo-build.ts";
+import { DEMO_PREFIX, serveDemo } from "./demo-server.ts";
 import { startRendererTiming } from "./repo-diff-task-timing.ts";
 import { KO as KO_TEXT } from "../src/lib/i18n.ko.ts";
 
@@ -21,8 +23,7 @@ const BIG_LINES = 10_000;
 const SMALL_LINES = 400;
 const LARGE_LINES = 8_000;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-repo-diff-")));
-const evidence = process.env.UI_EVIDENCE_DIR;
-if (evidence) mkdirSync(evidence, { recursive: true });
+const evidence = ensureEvidenceDir();
 
 function git(cwd: string, ...args: string[]): string {
   const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
@@ -341,12 +342,8 @@ async function note(page: Page): Promise<string> {
   await text.waitFor();
   return (await text.textContent()) ?? "";
 }
-async function shot(page: Page, name: string): Promise<void> {
-  if (evidence) await page.screenshot({ path: join(evidence, `repo-diff-${name}.png`) });
-}
-async function branchShot(page: Page, name: string): Promise<void> {
-  if (evidence) await page.screenshot({ path: join(evidence, `branch-review-${name}.png`) });
-}
+const shot = (page: Page, name: string): Promise<void> => saveEvidence(page, evidence, `repo-diff-${name}.png`);
+const branchShot = (page: Page, name: string): Promise<void> => saveEvidence(page, evidence, `branch-review-${name}.png`);
 async function refRows(page: Page): Promise<string[]> {
   const list = page.locator(".repo-changes-refs:not([aria-busy='true'])");
   await list.waitFor();
@@ -680,9 +677,7 @@ async function foundAt(page: Page, count: string, place: string, step: string): 
   }
   return found(page);
 }
-async function findShot(page: Page, width: number, theme: string, state: string): Promise<void> {
-  if (evidence) await page.screenshot({ path: join(evidence, `diff-find-${width}-${theme}-${state}.png`) });
-}
+const findShot = (page: Page, width: number, theme: string, state: string): Promise<void> => saveEvidence(page, evidence, `diff-find-${width}-${theme}-${state}.png`);
 
 function hunkRowTexts(patch: string, count: number): string[] {
   const body = patch.slice(patch.indexOf("\n@@"));
@@ -698,13 +693,11 @@ try {
   await viteBuild({ configFile: join(repo, "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
   const policy = (await serveStatic("/")).headers.get("content-security-policy");
   assert.ok(policy, "build the app before its enforcing CSP regression");
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const url = new URL(request.url);
-    const answer = await api(request, url);
-    if (answer) return answer;
-    if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
-    return new Response(Bun.file(join(output, url.pathname === "/" ? "index.html" : url.pathname.slice(1))), { headers: { "content-security-policy": policy } });
-  } });
+  server = serveDemo(output, {
+    prefix: "/",
+    headers: { "content-security-policy": policy },
+    handle: async (request, url) => (await api(request, url)) ?? (url.pathname === "/favicon.ico" ? new Response(null, { status: 204 }) : null),
+  });
   const origin = `http://127.0.0.1:${server.port}`;
   const moneyPatch = await (await repoDiffResponse("file", repos.main, new URLSearchParams({ scope: "workspace", path: "src/money.ts" }))).json() as { patch: string };
   assert.ok(moneyPatch.patch.includes("@@"), "the fixture's money.ts has a patch");
@@ -715,26 +708,31 @@ try {
   for (const [width, theme] of [[1440, "dark"], [1440, "light"], [390, "dark"], [390, "light"]] as const) {
     const label = `${width}px ${theme}`;
     const phone = width === 390;
-    const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, deviceScaleFactor: phone ? 3 : 1, isMobile: phone, hasTouch: phone, colorScheme: theme });
-    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-    await context.addInitScript((theme) => {
-      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme }));
-      const tasks: { start: number; elapsed: number }[] = [];
-      Reflect.set(window, "repoDiffLongTasks", tasks);
-      new PerformanceObserver((list) => {
-        for (const entry of list.getEntries()) tasks.push({ start: entry.startTime, elapsed: entry.duration });
-      }).observe({ type: "longtask" });
-    }, theme);
-    const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => {
-      if (message.type() !== "error") return;
-      if (/Failed to load resource/.test(message.text()) && /\/workspace\/diff\//.test(message.location().url ?? "") && /status of (?:400|403|404|409|503)/.test(message.text())) return;
-      errors.push(`console: ${message.text()}`);
-    });
-    await page.goto(origin);
+    await withBrowserPage(browser, {
+      url: origin,
+      width,
+      height: phone ? 844 : 900,
+      phone,
+      theme,
+      language: "en",
+      preserveSettings: true,
+      timeoutMs: 15_000,
+      beforeGoto: async (page, context) => {
+        await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+        await context.addInitScript(() => {
+          const tasks: { start: number; elapsed: number }[] = [];
+          Reflect.set(window, "repoDiffLongTasks", tasks);
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) tasks.push({ start: entry.startTime, elapsed: entry.duration });
+          }).observe({ type: "longtask" });
+        });
+      },
+    }, async ({ page, errors }) => {
+      page.on("console", (message) => {
+        if (message.type() !== "error") return;
+        if (/Failed to load resource/.test(message.text()) && /\/workspace\/diff\//.test(message.location().url ?? "") && /status of (?:400|403|404|409|503)/.test(message.text())) return;
+        errors.push(`console: ${message.text()}`);
+      });
 
     await openFiles(page, "pane-main");
     const rows = await changeRows(page);
@@ -1225,28 +1223,14 @@ try {
 
     await branchReview(page, label, width, theme, EN);
     assert.deepEqual(errors, [], `${label}: no errors at the end`);
-    await context.close();
+    });
   }
 
-  {
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, colorScheme: "dark" });
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "ko", theme: "dark" })));
-    const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(origin);
+  await withBrowserPage(browser, { url: origin, phone: true, theme: "dark", language: "ko", timeoutMs: 15_000, checkErrors: "ko" }, async ({ page }) => {
     await branchReview(page, "390px dark ko", 390, "dark", KO);
-    assert.deepEqual(errors, [], "ko: no errors");
-    await context.close();
-  }
+  });
 
-  {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
-    const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    await page.goto(origin);
+  await withBrowserPage(browser, { url: origin, width: 1440, height: 900, language: "en", settings: { language: "en", theme: "dark" }, timeoutMs: 15_000 }, async ({ page }) => {
     let release = (): void => {};
     branchHeld = { promise: new Promise<void>((resolve) => { release = resolve; }), release: () => release() };
     await openFiles(page, "pane-fork", "slow-fixture");
@@ -1264,70 +1248,56 @@ try {
     await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/machines/slow-fixture/workspace/diff/refs") && (entry as PerformanceResourceTiming).responseEnd > 0));
     assert.deepEqual(await refRows(page), local, "the late answer of the PC switched away from is not taken");
     await closeFiles(page);
-    await context.close();
     console.log("PASS a branch list still on its way is dropped when the reader switches PC");
-  }
+  });
 
   for (const width of [1440, 390] as const) {
-    const phone = width === 390;
-    const context: BrowserContext = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, deviceScaleFactor: phone ? 3 : 1, isMobile: phone, hasTouch: phone });
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
-    const page: Page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(origin);
-    const base = page.getByRole("combobox", { name: EN.base, exact: true });
-    const compare = page.getByRole("button", { name: EN.compare, exact: true });
-    const awaiting = page.locator(".repo-changes-list .repo-changes-note").filter({ hasText: "Choose a base, then Compare." });
-    const targets = [["pane-fork", "local"], ["pane-main", "local"], ["pane-main", "remote-fixture"]] as const;
-    await openFiles(page, targets[0][0], targets[0][1]);
-    await changeRows(page);
-    await page.getByRole("button", { name: EN.branch, exact: true }).click();
-    for (let index = 1; index < targets.length; index += 1) {
-      await base.fill("main");
-      await compare.click();
-      await page.locator(".repo-changes-list[data-scope='branch']").waitFor();
-      diffQueries.length = 0;
-      const [paneId, machine] = targets[index]!;
-      await openFiles(page, paneId, machine);
+    await withBrowserPage(browser, { url: origin, width, height: width === 390 ? 844 : 900, settings: { language: "en", theme: "dark" }, timeoutMs: 15_000, checkErrors: `${width}px across target switches` }, async ({ page }) => {
+      const base = page.getByRole("combobox", { name: EN.base, exact: true });
+      const compare = page.getByRole("button", { name: EN.compare, exact: true });
+      const awaiting = page.locator(".repo-changes-list .repo-changes-note").filter({ hasText: "Choose a base, then Compare." });
+      const targets = [["pane-fork", "local"], ["pane-main", "local"], ["pane-main", "remote-fixture"]] as const;
+      await openFiles(page, targets[0][0], targets[0][1]);
+      await changeRows(page);
+      await page.getByRole("button", { name: EN.branch, exact: true }).click();
+      for (let index = 1; index < targets.length; index += 1) {
+        await base.fill("main");
+        await compare.click();
+        await page.locator(".repo-changes-list[data-scope='branch']").waitFor();
+        diffQueries.length = 0;
+        const [paneId, machine] = targets[index]!;
+        await openFiles(page, paneId, machine);
+        await awaiting.waitFor();
+        const state = { base: await base.inputValue(), compareDisabled: await compare.isDisabled(), branchPressed: await page.getByRole("button", { name: EN.branch, exact: true }).getAttribute("aria-pressed"), repositoryLines: await page.locator(".repo-changes-repo").count(), branchReads: diffQueries.filter((query) => query.includes("/diff/files") && query.includes("scope=branch")) };
+        assert.deepEqual(state, { base: "", compareDisabled: true, branchPressed: "true", repositoryLines: 0, branchReads: [] }, `${width}px: ${paneId} on ${machine} starts the Branch scope over: ${JSON.stringify(state)}`);
+        if (index === 1) await branchShot(page, `${width}-dark-target-change`);
+      }
+      await page.getByRole("button", { name: "Working tree", exact: true }).click();
+      await changeRows(page);
+      const staleList = holdNext("files");
+      await openFiles(page, "pane-fork", "local");
+      await staleList.reached;
+      await page.getByRole("button", { name: EN.branch, exact: true }).click();
+      await openFiles(page, "pane-main", "local");
       await awaiting.waitFor();
-      const state = { base: await base.inputValue(), compareDisabled: await compare.isDisabled(), branchPressed: await page.getByRole("button", { name: EN.branch, exact: true }).getAttribute("aria-pressed"), repositoryLines: await page.locator(".repo-changes-repo").count(), branchReads: diffQueries.filter((query) => query.includes("/diff/files") && query.includes("scope=branch")) };
-      assert.deepEqual(state, { base: "", compareDisabled: true, branchPressed: "true", repositoryLines: 0, branchReads: [] }, `${width}px: ${paneId} on ${machine} starts the Branch scope over: ${JSON.stringify(state)}`);
-      if (index === 1) await branchShot(page, `${width}-dark-target-change`);
-    }
-    await page.getByRole("button", { name: "Working tree", exact: true }).click();
-    await changeRows(page);
-    const staleList = holdNext("files");
-    await openFiles(page, "pane-fork", "local");
-    await staleList.reached;
-    await page.getByRole("button", { name: EN.branch, exact: true }).click();
-    await openFiles(page, "pane-main", "local");
-    await awaiting.waitFor();
-    const landed = page.waitForResponse((response) => response.url().includes("/workspace/diff/files") && response.url().includes("pane_id=pane-fork"));
-    staleList.release();
-    await (await landed).finished();
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const after: Record<string, number | boolean> = { rows: await page.locator(".repo-change").count(), repositoryLines: await page.locator(".repo-changes-repo").count(), awaiting: await awaiting.count(), compareDisabled: await compare.isDisabled() };
-    assert.deepEqual(after, { rows: 0, repositoryLines: 0, awaiting: 1, compareDisabled: true }, `${width}px: the late list of the pane left behind is dropped: ${JSON.stringify(after)}`);
-    await branchShot(page, `${width}-dark-stale-list-dropped`);
-    const closing = holdNext("files");
-    await page.getByRole("button", { name: "Working tree", exact: true }).click();
-    await openFiles(page, "pane-fork", "local");
-    await closing.reached;
-    await closeFiles(page);
-    closing.release();
-    assert.deepEqual(errors, [], `${width}px: no errors across the target switches`);
-    await context.close();
-    console.log(`PASS ${width}px: another pane, folder or PC starts the Branch scope over, and a list read for the target left behind is dropped`);
+      const landed = page.waitForResponse((response) => response.url().includes("/workspace/diff/files") && response.url().includes("pane_id=pane-fork"));
+      staleList.release();
+      await (await landed).finished();
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const after: Record<string, number | boolean> = { rows: await page.locator(".repo-change").count(), repositoryLines: await page.locator(".repo-changes-repo").count(), awaiting: await awaiting.count(), compareDisabled: await compare.isDisabled() };
+      assert.deepEqual(after, { rows: 0, repositoryLines: 0, awaiting: 1, compareDisabled: true }, `${width}px: the late list of the pane left behind is dropped: ${JSON.stringify(after)}`);
+      await branchShot(page, `${width}-dark-stale-list-dropped`);
+      const closing = holdNext("files");
+      await page.getByRole("button", { name: "Working tree", exact: true }).click();
+      await openFiles(page, "pane-fork", "local");
+      await closing.reached;
+      await closeFiles(page);
+      closing.release();
+      console.log(`PASS ${width}px: another pane, folder or PC starts the Branch scope over, and a list read for the target left behind is dropped`);
+    });
   }
 
-  {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
-    const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    await page.goto(origin);
+  await withBrowserPage(browser, { url: origin, width: 1440, height: 900, settings: { language: "en", theme: "dark" }, timeoutMs: 15_000 }, async ({ page }) => {
     requests.length = 0;
     await openFiles(page, "pane-main", "remote-fixture");
     await changeRows(page);
@@ -1337,64 +1307,59 @@ try {
     await page.getByRole("dialog", { name: "money.ts", exact: true }).waitFor();
     assert.deepEqual(requests.filter((path) => path.includes("/workspace/diff/")), ["/api/machines/remote-fixture/workspace/diff/files", "/api/machines/remote-fixture/workspace/diff/file"], `remote diff requests: ${requests.join(", ")}`);
     assert.ok(requests.some((path) => path === "/api/machines/remote-fixture/fs/stat"), `remote file requests: ${requests.join(", ")}`);
-    await context.close();
     console.log("PASS a remote PC's changes and files read through its bridge");
-  }
+  });
 
   {
     const app = join(root, "demo");
     await buildDemoApp(app);
     const index = join(app, "index.html");
     writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    <script type="module"`));
-    demoServer = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-      const path = new URL(request.url).pathname;
-      const prefix = "/herdr-web-ui/demo/app/";
-      if (!path.startsWith(prefix) && !path.startsWith("/icons/")) return new Response("not found", { status: 404 });
-      let file = decodeURIComponent(path.startsWith("/icons/") ? path.slice(1) : path.slice(prefix.length));
-      if (!file || file.endsWith("/")) file += "index.html";
-      const body = Bun.file(join(app, file));
-      return await body.exists() ? new Response(body) : new Response("not found", { status: 404 });
-    } });
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
-    const page = await context.newPage();
-    page.setDefaultTimeout(20_000);
+    demoServer = serveDemo(app, { extraRoots: ["/icons/"] });
     const missing: string[] = [];
-    page.on("response", (response) => { if (response.status() === 404) missing.push(response.url()); });
-    await page.clock.install();
-    await page.goto(`http://127.0.0.1:${demoServer.port}/herdr-web-ui/demo/app/`);
-    await page.clock.runFor(4_500);
-    await page.locator(".header-files-button").click();
-    await page.getByRole("dialog", { name: "Files", exact: true }).waitFor();
-    await page.getByRole("button", { name: "Changes", exact: true }).click();
-    const demoRows = await changeRows(page);
-    assert.deepEqual(demoRows, ["M docs/checkout-flow.png Binary", "R src/idempotency.ts → src/lib/idempotency.ts +0−0", "? src/money.test.ts", "M src/money.ts +4−1"], `the demo's changes: ${JSON.stringify(demoRows)}`);
-    await openChange(page, "src/money.ts");
-    await waitRows(page);
-    const demoDiff = await mounted(page);
-    assert.ok(demoDiff.rows >= 8 && demoDiff.rows < 40, `the demo's diff rows: ${JSON.stringify(demoDiff)}`);
-    await shot(page, "demo-1440-dark");
-    await closeDiff(page);
-    await openChange(page, "src/lib/idempotency.ts");
-    assert.equal(await note(page), "No lines changed.", "a pure rename has no lines");
-    await closeDiff(page);
-    await page.getByRole("button", { name: EN.branch, exact: true }).click();
-    await page.getByRole("button", { name: EN.choose, exact: true }).click();
-    const demoRefs = await refRows(page);
-    assert.deepEqual(demoRefs, ["main", "origin/main"], `the demo's branches: ${JSON.stringify(demoRefs)}`);
-    await page.locator(".repo-changes-refs [role='option']").filter({ has: page.locator(".menu-item-main", { hasText: /^main$/ }) }).click();
-    await page.getByRole("button", { name: EN.compare, exact: true }).click();
-    const demoBranch = await changeRows(page, "branch");
-    assert.deepEqual(demoBranch, ["M docs/checkout-flow.png Binary", "R src/idempotency.ts \u2192 src/lib/idempotency.ts +0\u22120", "? src/money.test.ts", "M src/money.ts +4\u22121", "M src/routes/payments.ts +3\u22121"], `the demo's branch changes: ${JSON.stringify(demoBranch)}`);
-    await openChange(page, "src/routes/payments.ts");
-    await waitRows(page);
-    assert.ok((await page.locator(".repo-diff-meta").first().textContent())?.includes("Since main"), "the demo's branch patch names its base");
-    await shot(page, "demo-branch-1440-dark");
-    await closeDiff(page);
+    await withBrowserPage(browser, {
+      url: `http://127.0.0.1:${demoServer.port}${DEMO_PREFIX}`,
+      width: 1440,
+      height: 900,
+      settings: { language: "en", theme: "dark" },
+      timeoutMs: 20_000,
+      beforeGoto: async (page) => {
+        page.on("response", (response) => { if (response.status() === 404) missing.push(response.url()); });
+        await page.clock.install();
+      },
+    }, async ({ page }) => {
+      await page.clock.runFor(4_500);
+      await page.locator(".header-files-button").click();
+      await page.getByRole("dialog", { name: "Files", exact: true }).waitFor();
+      await page.getByRole("button", { name: "Changes", exact: true }).click();
+      const demoRows = await changeRows(page);
+      assert.deepEqual(demoRows, ["M docs/checkout-flow.png Binary", "R src/idempotency.ts → src/lib/idempotency.ts +0−0", "? src/money.test.ts", "M src/money.ts +4−1"], `the demo's changes: ${JSON.stringify(demoRows)}`);
+      await openChange(page, "src/money.ts");
+      await waitRows(page);
+      const demoDiff = await mounted(page);
+      assert.ok(demoDiff.rows >= 8 && demoDiff.rows < 40, `the demo's diff rows: ${JSON.stringify(demoDiff)}`);
+      await shot(page, "demo-1440-dark");
+      await closeDiff(page);
+      await openChange(page, "src/lib/idempotency.ts");
+      assert.equal(await note(page), "No lines changed.", "a pure rename has no lines");
+      await closeDiff(page);
+      await page.getByRole("button", { name: EN.branch, exact: true }).click();
+      await page.getByRole("button", { name: EN.choose, exact: true }).click();
+      const demoRefs = await refRows(page);
+      assert.deepEqual(demoRefs, ["main", "origin/main"], `the demo's branches: ${JSON.stringify(demoRefs)}`);
+      await page.locator(".repo-changes-refs [role='option']").filter({ has: page.locator(".menu-item-main", { hasText: /^main$/ }) }).click();
+      await page.getByRole("button", { name: EN.compare, exact: true }).click();
+      const demoBranch = await changeRows(page, "branch");
+      assert.deepEqual(demoBranch, ["M docs/checkout-flow.png Binary", "R src/idempotency.ts \u2192 src/lib/idempotency.ts +0\u22120", "? src/money.test.ts", "M src/money.ts +4\u22121", "M src/routes/payments.ts +3\u22121"], `the demo's branch changes: ${JSON.stringify(demoBranch)}`);
+      await openChange(page, "src/routes/payments.ts");
+      await waitRows(page);
+      assert.ok((await page.locator(".repo-diff-meta").first().textContent())?.includes("Since main"), "the demo's branch patch names its base");
+      await shot(page, "demo-branch-1440-dark");
+      await closeDiff(page);
 
-    assert.deepEqual(missing, [], `no missing route in the demo: ${missing.join(", ")}`);
-    await context.close();
-    console.log("PASS the static demo lists its fixture's changes and draws a diff with no missing route");
+      assert.deepEqual(missing, [], `no missing route in the demo: ${missing.join(", ")}`);
+      console.log("PASS the static demo lists its fixture's changes and draws a diff with no missing route");
+    });
   }
   console.log("repository diff: browser OK (list, bounded rows, unified/split, fold, copy, open file, Back/Close/focus, unavailable kinds, staged/commits/errors, branch against a base, remote, demo)");
 } finally {

@@ -8,25 +8,15 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Browser, Page } from "playwright-core";
-import { appFaces } from "./app-faces.ts";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import terminalFixture from "../site/demo/fixtures/terminal.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { shownRow, shownRows } from "./shown-rows.ts";
-import { serveDemo } from "./demo-server.ts";
 import { KO } from "../src/lib/i18n.ko.ts";
-
-const playwrightCore = "playwright-core";
-const { chromium } = (await import(playwrightCore)) as typeof import("playwright-core");
-
-const app = mkdtempSync(join(tmpdir(), "herdr-paste-insert-demo-"));
-const evidence = process.env.UI_EVIDENCE_DIR;
-if (evidence) mkdirSync(evidence, { recursive: true });
+import { appFaces } from "./app-faces.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
+import { shownRow, shownRows } from "./shown-rows.ts";
 
 interface Hook {
   sent: { type: string; id?: number; pane_id?: string; text?: string }[];
@@ -138,33 +128,17 @@ const screenText = (page: Page) => page.locator(shownRows(".pane-frame.is-curren
 const drafts = (page: Page) => page.evaluate(() => Object.fromEntries(Object.keys(localStorage).filter((key) => key.startsWith("ovis:terminal-line:")).map((key) => [key, localStorage.getItem(key)])));
 const settled = (page: Page) => page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
 
-async function openShell(browser: Browser, origin: string, variant: Variant) {
-  const phone = variant.width === 390;
-  const context = await browser.newContext(phone
-    ? { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: variant.language === "ko" ? "ko-KR" : "en-US" }
-    : { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, locale: "en-US" });
-  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(origin).origin });
-  await context.addInitScript(([theme, language, paneId]) => {
-    localStorage.setItem("ovis:settings", JSON.stringify({ language, theme, terminalInputMode: "line", alertsOn: false, shortcutOverrides: { "previous-pane": "1", "next-pane": "2" } }));
-    localStorage.setItem(`ovis:view:${paneId}`, "terminal");
-  }, [variant.theme, variant.language, panes.shell] as const);
-  const page = await context.newPage();
-  page.setDefaultTimeout(10_000);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(`${origin}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await page.locator(".pane-frame.is-current .terminal-input-text").waitFor();
-  await screenShows(page, "parses amounts to cents");
-  await appFaces(page);
-  return { context, page, errors, phone };
-}
-
 const ready = (page: Page) => page.waitForFunction(() => {
   const insert = document.querySelector<HTMLButtonElement>(".pane-frame.is-current .terminal-input-insert");
   const paste = document.querySelector<HTMLButtonElement>('.pane-frame.is-current .key-bar [data-key="paste"]');
   return insert !== null && (paste === null || !paste.disabled) && document.querySelector(".conn-live") !== null;
 }, undefined, { timeout: 15_000 });
+
+const waitReconnected = async (page: Page, timeout?: number): Promise<void> => {
+  await page.locator(".conn-live").waitFor({ state: "attached", ...(timeout ? { timeout } : {}) });
+  await ready(page);
+  await replayed(page);
+};
 
 /** the line as if typed: fill fires the input events a keyboard would, which also clear the line's note (twice, so a same value still fires one) */
 async function setLine(page: Page, text: string): Promise<void> {
@@ -174,7 +148,7 @@ async function setLine(page: Page, text: string): Promise<void> {
   await lineValue(page, text);
 }
 
-async function capture(page: Page, variant: Variant, state: string): Promise<void> {
+async function capture(page: Page, variant: Variant, state: string, evidence: string | null): Promise<void> {
   if (!evidence) return;
   await settled(page);
   const file = `terminal-insert-${label(variant)}-${state}.png`;
@@ -466,9 +440,7 @@ async function checkOlderBridgeAndUncertainty(page: Page): Promise<void> {
   const typedBefore = await h.typedFrames();
   await h.set({ olderBridge: true });
   await h.closeSockets();
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await ready(page);
-  await replayed(page);
+  await waitReconnected(page);
   await setLine(page, "git log");
   await insert.tap();
   await noteText(page, "Update this PC to insert without Enter. Nothing was sent.");
@@ -476,9 +448,7 @@ async function checkOlderBridgeAndUncertainty(page: Page): Promise<void> {
   check("the line keeps its text on an older bridge", await line.inputValue() === "git log", await line.inputValue());
   await h.set({ olderBridge: false });
   await h.closeSockets();
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await ready(page);
-  await replayed(page);
+  await waitReconnected(page);
   // the connection drops while the bridge's answer is on its way: not confirmed, kept, never sent again
   await h.set({ holdInsert: true });
   const before = (await h.inserts()).length;
@@ -487,9 +457,7 @@ async function checkOlderBridgeAndUncertainty(page: Page): Promise<void> {
   await page.waitForFunction((count) => window.pasteInsertTest.sent.filter((frame) => frame.type === "insert").length > count, before);
   await h.closeSockets();
   await noteText(page, "Not confirmed: the terminal did not confirm the text. Check it before inserting again.");
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await ready(page);
-  await replayed(page);
+  await waitReconnected(page);
   check("the unconfirmed line stays", await line.inputValue() === "git log", await line.inputValue());
   check("nothing is sent again on the new connection", (await h.inserts()).length === before + 1, (await h.inserts()).length - before);
   await h.set({ holdInsert: false });
@@ -503,63 +471,31 @@ async function checkOlderBridgeAndUncertainty(page: Page): Promise<void> {
   console.log("PASS an older bridge, a drop before the answer and a refused block keep the line with a note and send nothing else");
 }
 
-/** a Korean phone in the dark theme: the line, Insert, Send and Paste in Korean, a refused insert's note too, Tab reaching Insert and no sideways scroll */
-async function checkKorean(browser: Browser, origin: string): Promise<void> {
-  scenario = "korean";
-  const ko = (name: string): string => { assert.ok(KO[name], `"${name}" has a Korean entry`); return KO[name]!; };
-  const { context, page, errors } = await openShell(browser, origin, { width: 390, theme: "dark", language: "ko" });
-  try {
-    const insert = page.locator(".pane-frame.is-current .terminal-input-insert");
-    const send = page.locator(".pane-frame.is-current .terminal-input-send");
-    await ready(page);
-    const words = {
-      label: await page.locator(".pane-frame.is-current .terminal-input-label").textContent(),
-      insert: [await insert.getAttribute("aria-label"), await insert.locator(".terminal-input-caption").textContent()],
-      send: await send.getAttribute("aria-label"),
-      paste: await page.locator('.pane-frame.is-current .key-bar [data-key="paste"]').getAttribute("aria-label"),
-    };
-    check("the line, Insert, Send and Paste are named in Korean", JSON.stringify(words) === JSON.stringify({
-      label: ko("Input line"), insert: [ko("Insert text without Enter"), ko("Insert text")], send: ko("Press Enter in the terminal"), paste: ko("Paste into the input line"),
-    }), words);
-    const line = page.locator(".pane-frame.is-current .terminal-input-text");
-    await setLine(page, "git status");
-    await line.focus();
-    for (let i = 0; i < 4 && !(await insert.evaluate((node) => node === document.activeElement)); i++) await page.keyboard.press("Tab");
-    check("Tab reaches Insert", await insert.evaluate((node) => node === document.activeElement), "ko");
-    check("no horizontal scroll", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "ko");
-    await setLine(page, "one\ntwo");
-    await insert.tap();
-    await noteText(page, ko("Insert takes one line. Send several lines, or insert them one at a time."));
-    await setLine(page, "");
-    assert.deepEqual(errors, []);
-    console.log("PASS a Korean phone in the dark theme names the line, Insert, Send and Paste, and notes a refused insert, in Korean; Tab reaches Insert, nothing scrolls sideways");
-  } finally { await context.close(); }
-}
-
-async function captureStates(page: Page, variant: Variant, phone: boolean): Promise<void> {
+async function captureStates(page: Page, variant: Variant, phone: boolean, evidence: string | null): Promise<void> {
   if (!evidence) return;
   const h = hook(page);
   const line = page.locator(".pane-frame.is-current .terminal-input-text");
   const insert = page.locator(".pane-frame.is-current .terminal-input-insert");
   const paste = page.locator('.pane-frame.is-current .key-bar [data-key="paste"]');
   const press = (locator: ReturnType<Page["locator"]>) => phone ? locator.tap() : locator.click();
+  const snap = (state: string) => capture(page, variant, state, evidence);
   await ready(page);
   await setLine(page, "");
-  await capture(page, variant, "empty");
+  await snap("empty");
   await setLine(page, "git status");
-  await capture(page, variant, "rest");
+  await snap("rest");
   await line.focus();
   for (let i = 0; i < 4 && !(await insert.evaluate((node) => node === document.activeElement)); i++) await page.keyboard.press("Tab");
   check("Tab reaches Insert", await insert.evaluate((node) => node === document.activeElement), label(variant));
-  await capture(page, variant, "focus-visible");
+  await snap("focus-visible");
   if (!phone) {
     await insert.hover();
-    await capture(page, variant, "hover");
+    await snap("hover");
   }
   const box = (await insert.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
-  await capture(page, variant, "pressed");
+  await snap("pressed");
   await page.mouse.move(box.x - 40, box.y + box.height / 2);
   await page.mouse.up();
   await lineValue(page, "git status");
@@ -568,7 +504,7 @@ async function captureStates(page: Page, variant: Variant, phone: boolean): Prom
   await press(insert);
   await page.waitForFunction((count) => window.pasteInsertTest.sent.filter((frame) => frame.type === "insert").length > count, before);
   await page.waitForFunction(() => document.querySelector<HTMLButtonElement>(".pane-frame.is-current .terminal-input-insert")?.disabled === true);
-  await capture(page, variant, "in-flight");
+  await snap("in-flight");
   await h.releaseInsert();
   await lineValue(page, "");
   await h.set({ holdInsert: false });
@@ -579,31 +515,31 @@ async function captureStates(page: Page, variant: Variant, phone: boolean): Prom
     await setLine(page, "git ");
     await paste.tap();
     await page.locator(".pane-frame.is-current .terminal-input-note.is-pending").waitFor();
-    await capture(page, variant, "loading-permission");
+    await snap("loading-permission");
     await page.keyboard.type("x");
     await h.releaseClipboard();
     await page.locator(".pane-frame.is-current .terminal-input-note:not(.is-pending)").waitFor();
-    await capture(page, variant, "paste-cancelled");
+    await snap("paste-cancelled");
     await h.set({ clipboardMode: "reject" });
     await paste.tap();
     await page.locator(".pane-frame.is-current .terminal-input-note:not(.is-pending)").waitFor();
-    await capture(page, variant, "clipboard-error");
+    await snap("clipboard-error");
     await h.hideClipboard(true);
     await setLine(page, "git ");
     await paste.tap();
     await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-    await capture(page, variant, "clipboard-missing");
+    await snap("clipboard-missing");
     await h.hideClipboard(false);
     await h.set({ clipboardMode: "text", clipboardText: "" });
     await setLine(page, "git ");
     await paste.tap();
     await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-    await capture(page, variant, "clipboard-empty");
+    await snap("clipboard-empty");
     await h.set({ clipboardMode: "text", clipboardText: "y".repeat(40_000) });
     await setLine(page, "");
     await paste.tap();
     await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-    await capture(page, variant, "limit");
+    await snap("limit");
     await h.set({ clipboardMode: "real" });
     const direct = page.locator('.pane-frame.is-current .key-bar [data-key="direct"]');
     await setLine(page, "");
@@ -611,7 +547,7 @@ async function captureStates(page: Page, variant: Variant, phone: boolean): Prom
     await line.waitFor({ state: "detached" });
     await paste.tap();
     await page.locator(".pane-frame.is-current .key-bar .key-bar-note").waitFor();
-    await capture(page, variant, "direct-mode-guidance");
+    await snap("direct-mode-guidance");
     await direct.tap();
     await line.waitFor();
   }
@@ -619,20 +555,20 @@ async function captureStates(page: Page, variant: Variant, phone: boolean): Prom
   await line.dispatchEvent("compositionstart", { data: "" });
   await press(insert);
   await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-  await capture(page, variant, "composition");
+  await snap("composition");
   await line.dispatchEvent("compositionend", { data: "한" });
   await setLine(page, "x".repeat(420));
   await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".pane-frame.is-current .terminal-input-text")?.rows === 4);
-  await capture(page, variant, "long-unbroken");
+  await snap("long-unbroken");
   await line.evaluate((node) => { node.scrollTop = node.scrollHeight; });
-  await capture(page, variant, "long-unbroken-scrolled-end");
+  await snap("long-unbroken-scrolled-end");
   await setLine(page, "one\ntwo\nthree\nfour\nfive");
   await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".pane-frame.is-current .terminal-input-text")?.rows === 4);
   await press(insert);
   await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-  await capture(page, variant, "multiline");
+  await snap("multiline");
   await line.evaluate((node) => { node.scrollTop = node.scrollHeight; });
-  await capture(page, variant, "multiline-scrolled-end");
+  await snap("multiline-scrolled-end");
   const refusals: [string, { code: string; message: string }, string][] = [
     ["read-only", { code: "read_only", message: "observe" }, "Not inserted: this view only watches the pane."],
     ["too-long", { code: "insert_too_long", message: "long" }, "Not inserted: the text is too long for the terminal."],
@@ -648,38 +584,32 @@ async function captureStates(page: Page, variant: Variant, phone: boolean): Prom
     await press(insert);
     await noteText(page, note);
     check(`a ${state} refusal keeps the line`, await line.inputValue() === "git status", await line.inputValue());
-    await capture(page, variant, `refused-${state}`);
+    await snap(`refused-${state}`);
   }
   await h.set({ forceInsert: null });
   await setLine(page, "git status");
   await page.evaluate(() => { window.pasteInsertTest.closeSockets(); document.querySelector<HTMLButtonElement>(".pane-frame.is-current .terminal-input-insert")!.click(); });
   await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-  await capture(page, variant, "disconnected-under-tap");
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await ready(page);
-  await replayed(page);
+  await snap("disconnected-under-tap");
+  await waitReconnected(page);
   if (phone) {
     await setLine(page, "git status");
     await page.evaluate(() => { window.pasteInsertTest.closeSockets(); document.querySelector<HTMLButtonElement>('.pane-frame.is-current .key-bar [data-key="paste"]')!.click(); });
     await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-    await capture(page, variant, "paste-not-ready");
+    await snap("paste-not-ready");
     await page.locator(".conn-live").waitFor({ state: "attached" });
     await ready(page);
   }
   await h.set({ olderBridge: true });
   await h.closeSockets();
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await ready(page);
-  await replayed(page);
+  await waitReconnected(page);
   await setLine(page, "git status");
   await press(insert);
   await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-  await capture(page, variant, "unsupported-older-bridge");
+  await snap("unsupported-older-bridge");
   await h.set({ olderBridge: false });
   await h.closeSockets();
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await ready(page);
-  await replayed(page);
+  await waitReconnected(page);
   await h.set({ holdInsert: true });
   await setLine(page, "git status");
   const sent = (await h.inserts()).length;
@@ -687,21 +617,19 @@ async function captureStates(page: Page, variant: Variant, phone: boolean): Prom
   await page.waitForFunction((count) => window.pasteInsertTest.sent.filter((frame) => frame.type === "insert").length > count, sent);
   await h.closeSockets();
   await page.locator(".pane-frame.is-current .terminal-input-note").waitFor();
-  await capture(page, variant, "uncertain-acknowledgement");
+  await snap("uncertain-acknowledgement");
   await h.set({ holdInsert: false });
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await ready(page);
-  await replayed(page);
+  await waitReconnected(page);
   // a password prompt on screen: the masked input stands in, no Paste or Insert
   await h.push({ type: "pty-data", pane_id: panes.shell, data: "\r\nPassword:" });
   await page.locator(".pane-frame.is-current .secret-input").waitFor();
-  await capture(page, variant, "secret-hidden");
+  await snap("secret-hidden");
   await h.push({ type: "pty-data", pane_id: panes.shell, data: "\r\n\x1b[38;5;214mrelease\x1b[0m $ " });
   await line.waitFor();
   // a view-only connection: neither control
   await h.push({ type: "role-ack", mode: "observe" });
   await page.locator(".pane-frame.is-current .terminal-banner-observe").waitFor();
-  await capture(page, variant, "observe");
+  await snap("observe");
   await h.push({ type: "role-ack", mode: "interact" });
   await line.waitFor();
   await ready(page);
@@ -710,58 +638,103 @@ async function captureStates(page: Page, variant: Variant, phone: boolean): Prom
   await h.closeSockets();
   await page.locator(".pane-frame.is-current .terminal-banner-warning").waitFor();
   await page.waitForFunction(() => document.querySelector<HTMLButtonElement>(".pane-frame.is-current .terminal-input-insert")?.disabled === true);
-  await capture(page, variant, "offline");
+  await snap("offline");
   await h.set({ blockConnections: false });
-  await page.locator(".conn-live").waitFor({ state: "attached", timeout: 20_000 });
-  await ready(page);
-  await replayed(page);
+  await waitReconnected(page, 20_000);
   await setLine(page, "");
   check("no horizontal scroll", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), label(variant));
 }
 
-export async function runPasteInsert(): Promise<void> { try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  writeFileSync(index, html.replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${HOOK}\n    <script type="module"`));
-  const prefix = "/herdr-web-ui/demo/app/";
-  const server = serveDemo(app, { prefix });
-  const origin = `http://127.0.0.1:${server.port}${prefix}`;
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      const main: Variant = { width: 390, theme: "light", language: "en" };
-      const { context, page, errors } = await openShell(browser, origin, main);
-      try {
-        await checkAcknowledgedInsert(page);
-        await checkClipboardTargetChanged(page);
-        await checkOlderBridgeAndUncertainty(page);
-        scenario = `captures-${label(main)}`;
-        await captureStates(page, main, true);
-        assert.deepEqual(errors, []);
-      } finally { await context.close(); }
-      await checkKorean(browser, origin);
-      if (evidence) {
-        for (const variant of [{ width: 1440, theme: "light", language: "en" }] as const) {
-          const opened = await openShell(browser, origin, variant);
-          try {
-            scenario = `captures-${label(variant)}`;
-            await captureStates(opened.page, variant, opened.phone);
-            assert.deepEqual(opened.errors, []);
-          } finally { await opened.context.close(); }
-        }
-        writeFileSync(join(evidence, "manifest.json"), JSON.stringify(manifest, null, 2));
-        writeFileSync(join(evidence, "measurements.json"), JSON.stringify(measurements, null, 2));
-        console.log(`PASS ${manifest.length} captures in ${evidence}`);
+function withShell(
+  { origin, baseUrl, openPage }: DemoBrowserSession,
+  variant: Variant,
+  run: (session: { page: Page; errors: string[]; phone: boolean }) => Promise<void>,
+): Promise<void> {
+  const phone = variant.width === 390;
+  return openPage({
+    width: variant.width,
+    height: phone ? 844 : 900,
+    phone,
+    theme: variant.theme,
+    language: variant.language,
+    settings: { terminalInputMode: "line", alertsOn: false, shortcutOverrides: { "previous-pane": "1", "next-pane": "2" } },
+    storage: { [`ovis:view:${panes.shell}`]: "terminal" },
+    timeoutMs: 10_000,
+    url: `${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal`,
+    beforeGoto: async (_page, context) => {
+      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+    },
+  }, async ({ page, errors }) => {
+    await page.locator(".conn-live").waitFor({ state: "attached" });
+    await page.locator(".pane-frame.is-current .terminal-input-text").waitFor();
+    await screenShows(page, "parses amounts to cents");
+    await appFaces(page);
+    await run({ page, errors, phone });
+  });
+}
+
+export async function runPasteInsert(): Promise<void> {
+  await withDemoBrowser({
+    tempPrefix: "herdr-paste-insert-demo-",
+    transformIndex: (html) => html.replace(/<script type="module"/, () => `${HOOK}\n    <script type="module"`),
+  }, async (session) => {
+    const { evidence } = session;
+    const main: Variant = { width: 390, theme: "light", language: "en" };
+    await withShell(session, main, async ({ page, errors }) => {
+      await checkAcknowledgedInsert(page);
+      await checkClipboardTargetChanged(page);
+      await checkOlderBridgeAndUncertainty(page);
+      scenario = `captures-${label(main)}`;
+      await captureStates(page, main, true, evidence);
+      assert.deepEqual(errors, []);
+    });
+
+    /** a Korean phone in the dark theme: the line, Insert, Send and Paste in Korean, a refused insert's note too, Tab reaching Insert and no sideways scroll */
+    scenario = "korean";
+    const ko = (name: string): string => { assert.ok(KO[name], `"${name}" has a Korean entry`); return KO[name]!; };
+    await withShell(session, { width: 390, theme: "dark", language: "ko" }, async ({ page, errors }) => {
+      const insert = page.locator(".pane-frame.is-current .terminal-input-insert");
+      const send = page.locator(".pane-frame.is-current .terminal-input-send");
+      await ready(page);
+      const words = {
+        label: await page.locator(".pane-frame.is-current .terminal-input-label").textContent(),
+        insert: [await insert.getAttribute("aria-label"), await insert.locator(".terminal-input-caption").textContent()],
+        send: await send.getAttribute("aria-label"),
+        paste: await page.locator('.pane-frame.is-current .key-bar [data-key="paste"]').getAttribute("aria-label"),
+      };
+      check("the line, Insert, Send and Paste are named in Korean", JSON.stringify(words) === JSON.stringify({
+        label: ko("Input line"), insert: [ko("Insert text without Enter"), ko("Insert text")], send: ko("Press Enter in the terminal"), paste: ko("Paste into the input line"),
+      }), words);
+      const line = page.locator(".pane-frame.is-current .terminal-input-text");
+      await setLine(page, "git status");
+      await line.focus();
+      for (let i = 0; i < 4 && !(await insert.evaluate((node) => node === document.activeElement)); i++) await page.keyboard.press("Tab");
+      check("Tab reaches Insert", await insert.evaluate((node) => node === document.activeElement), "ko");
+      check("no horizontal scroll", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "ko");
+      await setLine(page, "one\ntwo");
+      await insert.tap();
+      await noteText(page, ko("Insert takes one line. Send several lines, or insert them one at a time."));
+      await setLine(page, "");
+      assert.deepEqual(errors, []);
+      console.log("PASS a Korean phone in the dark theme names the line, Insert, Send and Paste, and notes a refused insert, in Korean; Tab reaches Insert, nothing scrolls sideways");
+    });
+
+    if (evidence) {
+      for (const variant of [{ width: 1440, theme: "light", language: "en" }] as const) {
+        await withShell(session, variant, async ({ page, errors, phone }) => {
+          scenario = `captures-${label(variant)}`;
+          await captureStates(page, variant, phone, evidence);
+          assert.deepEqual(errors, []);
+        });
       }
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
-  if (evidence) {
-    const tool = "UI_EVIDENCE_DIR=<evidence>/visual bun scripts/terminal-paste-insert-demo-regression.ts";
-    for (const name of ["paste-acknowledged-insert", "clipboard-target-changed", "older-bridge-and-uncertainty"]) {
-      writeFileSync(join(evidence, `${name}.json`), JSON.stringify({ scenario: name, tool, at: new Date().toISOString(), checks: results[name] ?? [] }, null, 2));
+      writeFileSync(join(evidence, "manifest.json"), JSON.stringify(manifest, null, 2));
+      writeFileSync(join(evidence, "measurements.json"), JSON.stringify(measurements, null, 2));
+      console.log(`PASS ${manifest.length} captures in ${evidence}`);
+      const tool = "UI_EVIDENCE_DIR=<evidence>/visual bun scripts/terminal-paste-insert-demo-regression.ts";
+      for (const name of ["paste-acknowledged-insert", "clipboard-target-changed", "older-bridge-and-uncertainty"]) {
+        writeFileSync(join(evidence, `${name}.json`), JSON.stringify({ scenario: name, tool, at: new Date().toISOString(), checks: results[name] ?? [] }, null, 2));
+      }
+      writeFileSync(join(evidence, "results.json"), JSON.stringify(results, null, 2));
     }
-    writeFileSync(join(evidence, "results.json"), JSON.stringify(results, null, 2));
-  }
-} finally { rmSync(app, { recursive: true, force: true }); } }
+  });
+}

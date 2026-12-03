@@ -1,18 +1,14 @@
 /** Usage: UI_EVIDENCE_DIR=<dir> bun scripts/sidebar-declutter-demo-regression.ts */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import type { Page } from "playwright-core";
+import { waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { closeSettings } from "./settings-pages-harness.ts";
-import { serveDemo } from "./demo-server.ts";
 
 // No herdr session is opened, and nothing leaves the loopback.
-const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-declutter-"));
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const patch = `(() => {
   const fetchDemo = window.fetch.bind(window), EventSourceDemo = window.EventSource;
   const params = new URLSearchParams(location.search);
@@ -58,44 +54,57 @@ const rosterLabels = (page: Page): Promise<string[]> => page.evaluate(async () =
   return (machines.find((machine) => machine.id === "local")?.snapshot?.workspaces ?? []).map((workspace) => workspace.label).sort();
 });
 
-let url = "";
+async function ensurePhoneDrawer(page: Page, phone: boolean): Promise<void> {
+  if (!phone || await page.locator(".sidebar.is-open").count() > 0) return;
+  await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+  await page.locator(".sidebar.is-open").waitFor();
+}
 
-async function newPage(browser: Browser, scene: Scene, search: string, stored: Record<string, string> = {}, openSidebar = true): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
-  const context = await browser.newContext(scene.phone
-    ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, locale: "en-US", colorScheme: scene.theme }
-    : { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, locale: "en-US", colorScheme: scene.theme });
-  await context.addInitScript(({ settings, stored }) => {
-    if (sessionStorage.getItem("declutter-seeded") !== null) return;
-    sessionStorage.setItem("declutter-seeded", "1");
-    localStorage.setItem("ovis:settings", JSON.stringify(settings));
-    for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
-  }, { settings: { language: "en", theme: scene.theme, defaultView: "chat" }, stored });
-  const page = await context.newPage();
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(`${url}?${search}`);
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await page.locator(".machine-list .machine-group").first().waitFor({ state: "attached" });
-  if (scene.phone && openSidebar) {
-    await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-    await page.locator(".sidebar.is-open").waitFor();
-  }
-  await page.evaluate(() => document.fonts.ready);
-  return { context, page, errors };
+async function withScenePage(
+  session: DemoBrowserSession,
+  scene: Scene,
+  search: string,
+  run: (page: Page) => Promise<void>,
+  stored: Record<string, string> = {},
+  openSidebar = true,
+): Promise<void> {
+  await session.openPage({
+    phone: scene.phone,
+    width: scene.phone ? 390 : 1440,
+    height: scene.phone ? 844 : 900,
+    theme: scene.theme,
+    settings: false,
+    url: `${session.origin}/?${search}`,
+    contextOptions: { deviceScaleFactor: scene.phone ? 3 : 1 },
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript(({ settings, stored }) => {
+        if (sessionStorage.getItem("declutter-seeded") !== null) return;
+        sessionStorage.setItem("declutter-seeded", "1");
+        localStorage.setItem("ovis:settings", JSON.stringify(settings));
+        for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
+      }, { settings: { language: "en", theme: scene.theme, defaultView: "chat" }, stored });
+    },
+    checkErrors: true,
+  }, async ({ page }) => {
+    await page.locator(".conn-live").waitFor({ state: "attached" });
+    await page.locator(".machine-list .machine-group").first().waitFor({ state: "attached" });
+    if (openSidebar) await ensurePhoneDrawer(page, scene.phone);
+    await page.evaluate(() => document.fonts.ready);
+    await run(page);
+  });
 }
 
 const manifest: { file: string; state: string; viewport: number; theme: Theme }[] = [];
-async function capture(page: Page, scene: Scene, state: string, wholePage = false): Promise<void> {
-  if (!evidence) return;
-  mkdirSync(evidence, { recursive: true });
+async function capture(session: DemoBrowserSession, page: Page, scene: Scene, state: string, wholePage = false): Promise<void> {
+  if (!session.evidence) return;
   const file = `sidebar-declutter-${sceneName(scene)}-${state}.png`;
-  await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getComputedTiming().endTime !== Infinity).map((animation) => animation.finished.catch(() => undefined))));
+  await waitForAnimations(page);
   const style = ".droplet { visibility: hidden !important; }";
   if (scene.phone || wholePage) {
     await page.mouse.move(-50, -50);
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.screenshot({ path: join(evidence, file), style });
-  } else await page.locator(".sidebar").screenshot({ path: join(evidence, file), style });
+    await session.shot(page, file, { style });
+  } else await session.shot(page.locator(".sidebar"), file, { style });
   manifest.push({ file, state, viewport: scene.phone ? 390 : 1440, theme: scene.theme });
 }
 
@@ -140,10 +149,9 @@ async function drawerKeyboard(page: Page): Promise<void> {
   await page.locator(".sidebar.is-open").waitFor();
 }
 
-async function loneHost(browser: Browser, scene: Scene): Promise<void> {
+async function loneHost(session: DemoBrowserSession, scene: Scene): Promise<void> {
   // a fold stored while the Host had a header must not hide its workspaces now that nothing can open them
-  const { context, page, errors } = await newPage(browser, scene, "", { "ovis:pc-collapsed:local": "1", "ovis:sidebar-filter-shown": "true" });
-  try {
+  await withScenePage(session, scene, "", async (page) => {
     assert.equal(await headers(page).count(), 0, `${sceneName(scene)}: a lone Host is drawn without its header`);
     const entry = newWorkspace(page, scene);
     await entry.waitFor();
@@ -166,110 +174,86 @@ async function loneHost(browser: Browser, scene: Scene): Promise<void> {
       assert.equal(await entry.getAttribute("title"), "New workspace");
       assert.equal(await newRow(page).count(), 0, "a desktop's one-line list draws no New workspace row");
     }
-    await capture(page, scene, "lone-host");
+    await capture(session, page, scene, "lone-host");
     await entry.click();
     const dialog = page.getByRole("dialog", { name: /^New workspace/ });
     await dialog.waitFor();
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
-    if (scene.phone && await page.locator(".sidebar.is-open").count() === 0) {
-      await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-      await page.locator(".sidebar.is-open").waitFor();
-    }
+    await ensurePhoneDrawer(page, scene.phone);
     await page.locator(".sidebar-filter-input").fill(LABELS[0]!);
     await page.locator(".sidebar-filter-clear").waitFor();
     assert.equal(await newRow(page).count(), 0, "a filtered list draws no New workspace row");
     assert.ok((await shownWorkspaces(page)).includes(LABELS[0]!), "the filter still finds the lone Host's rows");
     await page.locator(".sidebar-filter-clear").click();
     await entry.waitFor();
-    assert.deepEqual(errors, []);
     console.log(`PASS ${sceneName(scene)}: a lone Host has no header, never folds, and starts a workspace from ${scene.phone ? "the row closing its list" : "the + beside the logo"}`);
-  } finally { await context.close(); }
+  }, { "ovis:pc-collapsed:local": "1", "ovis:sidebar-filter-shown": "true" });
 }
 
 /** A device that only watches, in a phone's drawer: the lone Host keeps its New workspace row, off, its + dimmed, and the header over the drawer says why. */
-async function loneHostWatching(browser: Browser, scene: Scene): Promise<void> {
-  const { context, page, errors } = await newPage(browser, scene, "demo_devices=watch");
-  try {
+async function loneHostWatching(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, "demo_devices=watch", async (page) => {
     const row = newRow(page);
     await row.waitFor();
     assert.equal(await row.isDisabled(), true, "a watching device's New workspace row is off");
     const mark = Number(await row.locator(".sidebar-mark").evaluate((mark) => getComputedStyle(mark).opacity));
     assert.ok(mark < 1, `its + is dimmed (${mark})`);
     assert.equal(await page.locator(".app-header .context-watch").isVisible(), true, "the header over the drawer says the device only watches");
-    await capture(page, scene, "lone-host-watching");
-    assert.deepEqual(errors, []);
+    await capture(session, page, scene, "lone-host-watching");
     console.log(`PASS ${sceneName(scene)}: a watching device's lone Host keeps its New workspace row, off`);
-  } finally { await context.close(); }
+  });
 }
 
-async function loneHostOffline(browser: Browser, scene: Scene): Promise<void> {
-  const { context, page, errors } = await newPage(browser, scene, "offline=1");
-  try {
+async function loneHostOffline(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, "offline=1", async (page) => {
     const state = page.locator(".machine-list .machine-state:not(.visually-hidden)");
     await state.waitFor();
     assert.equal((await state.locator(".machine-state-word").innerText()).trim(), "Disconnected", "the state words stay without the header");
     assert.equal(await headers(page).count(), 0);
     assert.equal(await newRow(page).count(), 0, "an offline Host offers no New workspace row");
-    await capture(page, scene, "lone-host-offline");
-    assert.deepEqual(errors, []);
+    await capture(session, page, scene, "lone-host-offline");
     console.log(`PASS ${sceneName(scene)}: an offline lone Host still says it is disconnected`);
-  } finally { await context.close(); }
+  });
 }
 
-async function twoPcs(browser: Browser, scene: Scene): Promise<void> {
-  {
-    const { context, page, errors } = await newPage(browser, scene, "pcs=2");
-    try {
-      await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-header").length === 2);
-      assert.equal(await newRow(page).count(), 0, "two PCs keep their own +");
-      assert.deepEqual(await page.locator(".machine-list .machine-name").allInnerTexts(), ["Laptop", "Work PC"]);
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await newPage(browser, scene, "pcs=2", { "ovis:hidden-pcs": JSON.stringify(["work"]) });
-    try {
-      await newWorkspace(page, scene).waitFor();
-      assert.equal(await (scene.phone ? newPlus(page) : newRow(page)).count(), 0, scene.phone ? "a phone's drawer draws no + in its top row" : "a desktop's one-line list draws no New workspace row");
-      assert.equal(await headers(page).count(), 0, "the Host shown alone of two has no header");
-      assert.equal(await page.locator(".pcs-sidebar > :not(.machine-list)").count(), 0, "no PCs head or hidden count above the list");
-      await capture(page, scene, "host-shown-of-two");
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await newPage(browser, scene, "pcs=2", { "ovis:hidden-pcs": JSON.stringify(["local"]) });
-    try {
-      await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-header").length === 1);
-      assert.equal((await page.locator(".machine-list .machine-name").innerText()).trim(), "Work PC", "a lone PC that is not the Host keeps its name");
-      assert.equal(await page.locator(".machine-list .machine-manage").count(), 1, "and its manage menu");
-      if (!scene.phone) await page.locator(".machine-list .machine-header").hover();
-      await page.locator(".machine-list .machine-manage").click();
-      const menu = page.locator(".row-menu, .row-sheet");
-      await menu.waitFor();
-      assert.ok((await menu.locator(".menu-item, .row-sheet-item").allInnerTexts()).some((label) => label.trim() === "Reconnect / setup"), "the menu lists the PC's actions");
-      assert.equal(await menu.getByText("Hide on this device", { exact: true }).count(), 0, "and no Hide on this device for the last PC shown");
-      await page.keyboard.press("Escape");
-      await menu.waitFor({ state: "detached" });
-      assert.equal(await newRow(page).count(), 0);
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await newPage(browser, scene, "pcs=2&offline=1");
-    try {
-      const work = page.locator('section.machine-group[aria-label="PC Work PC"] .machine-header');
-      await work.waitFor();
-      if (!scene.phone) await work.hover();
-      await work.locator(".machine-manage").click();
-      await page.locator(".row-menu, .row-sheet").getByText("Hide on this device", { exact: true }).click();
-      await work.waitFor({ state: "detached" });
-      await page.waitForFunction(() => document.activeElement !== null && document.activeElement !== document.body && document.activeElement.closest(".sidebar") !== null, undefined, { timeout: 5000 })
-        .catch(async () => assert.fail(`the focus fell to ${await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 80) ?? "nothing")}`));
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
+async function twoPcs(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, "pcs=2", async (page) => {
+    await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-header").length === 2);
+    assert.equal(await newRow(page).count(), 0, "two PCs keep their own +");
+    assert.deepEqual(await page.locator(".machine-list .machine-name").allInnerTexts(), ["Laptop", "Work PC"]);
+  });
+  await withScenePage(session, scene, "pcs=2", async (page) => {
+    await newWorkspace(page, scene).waitFor();
+    assert.equal(await (scene.phone ? newPlus(page) : newRow(page)).count(), 0, scene.phone ? "a phone's drawer draws no + in its top row" : "a desktop's one-line list draws no New workspace row");
+    assert.equal(await headers(page).count(), 0, "the Host shown alone of two has no header");
+    assert.equal(await page.locator(".pcs-sidebar > :not(.machine-list)").count(), 0, "no PCs head or hidden count above the list");
+    await capture(session, page, scene, "host-shown-of-two");
+  }, { "ovis:hidden-pcs": JSON.stringify(["work"]) });
+  await withScenePage(session, scene, "pcs=2", async (page) => {
+    await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-header").length === 1);
+    assert.equal((await page.locator(".machine-list .machine-name").innerText()).trim(), "Work PC", "a lone PC that is not the Host keeps its name");
+    assert.equal(await page.locator(".machine-list .machine-manage").count(), 1, "and its manage menu");
+    if (!scene.phone) await page.locator(".machine-list .machine-header").hover();
+    await page.locator(".machine-list .machine-manage").click();
+    const menu = page.locator(".row-menu, .row-sheet");
+    await menu.waitFor();
+    assert.ok((await menu.locator(".menu-item, .row-sheet-item").allInnerTexts()).some((label) => label.trim() === "Reconnect / setup"), "the menu lists the PC's actions");
+    assert.equal(await menu.getByText("Hide on this device", { exact: true }).count(), 0, "and no Hide on this device for the last PC shown");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "detached" });
+    assert.equal(await newRow(page).count(), 0);
+  }, { "ovis:hidden-pcs": JSON.stringify(["local"]) });
+  await withScenePage(session, scene, "pcs=2&offline=1", async (page) => {
+    const work = page.locator('section.machine-group[aria-label="PC Work PC"] .machine-header');
+    await work.waitFor();
+    if (!scene.phone) await work.hover();
+    await work.locator(".machine-manage").click();
+    await page.locator(".row-menu, .row-sheet").getByText("Hide on this device", { exact: true }).click();
+    await work.waitFor({ state: "detached" });
+    await page.waitForFunction(() => document.activeElement !== null && document.activeElement !== document.body && document.activeElement.closest(".sidebar") !== null, undefined, { timeout: 5000 })
+      .catch(async () => assert.fail(`the focus fell to ${await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 80) ?? "nothing")}`));
+  });
   console.log(`PASS ${sceneName(scene)}: two PCs keep both headers; the Host shown alone of two has none; a lone remote PC keeps its own; hiding one keeps the focus in the sidebar`);
 }
 
@@ -283,17 +267,13 @@ async function paletteFilter(page: Page): Promise<void> {
   await page.waitForFunction(() => document.activeElement?.classList.contains("sidebar-filter-input") ?? false);
 }
 
-async function filterHidden(browser: Browser, scene: Scene): Promise<void> {
-  const { context, page, errors } = await newPage(browser, scene, "", { "ovis:sidebar-filter-shown": "false" }, false);
-  try {
-    if (scene.phone) {
-      await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-      await page.locator(".sidebar.is-open").waitFor();
-    }
+async function filterHidden(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, "", async (page) => {
+    await ensurePhoneDrawer(page, scene.phone);
     await newWorkspace(page, scene).waitFor();
     const LABELS = await rosterLabels(page);
     assert.equal(await filterRow(page).count(), 0, `${sceneName(scene)}: the filter row is out`);
-    await capture(page, scene, "filter-off");
+    await capture(session, page, scene, "filter-off");
     if (scene.phone) {
       await page.mouse.click(page.viewportSize()!.width - 8, page.viewportSize()!.height / 2);
       await page.locator(".sidebar.is-open").waitFor({ state: "detached" });
@@ -304,7 +284,7 @@ async function filterHidden(browser: Browser, scene: Scene): Promise<void> {
     await page.keyboard.type(LABELS[1]!);
     await page.waitForFunction((label) => [...document.querySelectorAll<HTMLElement>(".machine-list .workspace-group")].filter((row) => !row.closest("[hidden]")).some((row) => row.textContent?.includes(label)), LABELS[1]!);
     assert.ok((await shownWorkspaces(page)).length < LABELS.length, "typing filters the rows");
-    await capture(page, scene, "filter-asked-typing");
+    await capture(session, page, scene, "filter-asked-typing");
     await page.locator(".sidebar-filter-clear").click();
     assert.equal(await page.locator(".sidebar-filter-input").inputValue(), "");
     assert.ok(await filterFocused(page), "the clear keeps the field, focused");
@@ -343,32 +323,26 @@ async function filterHidden(browser: Browser, scene: Scene): Promise<void> {
       assert.equal(await filterRow(page).count(), 0);
     }
     assert.equal(await page.evaluate(() => localStorage.getItem("ovis:sidebar-filter-shown")), "false", "using it never turns the setting back on");
-    assert.deepEqual(errors, []);
     console.log(`PASS ${sceneName(scene)}: Sidebar filter off leaves the field out, and the palette's Filter workspaces and agents opens and focuses it`);
-  } finally { await context.close(); }
+  }, { "ovis:sidebar-filter-shown": "false" }, false);
 }
 
-async function filterEdges(browser: Browser, scene: Scene): Promise<void> {
-  {
-    const { context, page, errors } = await newPage(browser, scene, "flat=1", { "ovis:sidebar-filter-shown": "true" });
-    try {
-      await filterRow(page).waitFor();
-      await page.locator(".sidebar-filter-input").fill("zz");
-      await page.locator(".sidebar-footer-settings").click();
-      await openSettingsPage(page, "Appearance");
-      await page.locator(".settings-dialog").getByRole("switch", { name: "Sidebar filter", exact: true }).click();
-      await page.waitForFunction(() => localStorage.getItem("ovis:sidebar-filter-shown") === "false");
-      await closeSettings(page);
-      assert.equal(await page.locator(".sidebar-filter-input").inputValue(), "zz", "the field keeps its words");
-      await page.getByRole("button", { name: "Clear filter", exact: true }).click();
-      await page.getByRole("button", { name: "Close filter", exact: true }).click();
-      await filterRow(page).waitFor({ state: "detached" });
-      assert.ok(await page.evaluate(() => document.activeElement?.closest(".machine-list") !== null && document.activeElement.getClientRects().length > 0), `Close filter gives the focus to a row it can be seen on when its opener is gone (on ${await focusHeld(page)})`);
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  const { context, page, errors } = await newPage(browser, scene, "", { "ovis:sidebar-filter-shown": "false" });
-  try {
+async function filterEdges(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, "flat=1", async (page) => {
+    await filterRow(page).waitFor();
+    await page.locator(".sidebar-filter-input").fill("zz");
+    await page.locator(".sidebar-footer-settings").click();
+    await openSettingsPage(page, "Appearance");
+    await page.locator(".settings-dialog").getByRole("switch", { name: "Sidebar filter", exact: true }).click();
+    await page.waitForFunction(() => localStorage.getItem("ovis:sidebar-filter-shown") === "false");
+    await closeSettings(page);
+    assert.equal(await page.locator(".sidebar-filter-input").inputValue(), "zz", "the field keeps its words");
+    await page.getByRole("button", { name: "Clear filter", exact: true }).click();
+    await page.getByRole("button", { name: "Close filter", exact: true }).click();
+    await filterRow(page).waitFor({ state: "detached" });
+    assert.ok(await page.evaluate(() => document.activeElement?.closest(".machine-list") !== null && document.activeElement.getClientRects().length > 0), `Close filter gives the focus to a row it can be seen on when its opener is gone (on ${await focusHeld(page)})`);
+  }, { "ovis:sidebar-filter-shown": "true" });
+  await withScenePage(session, scene, "", async (page) => {
     await newPlus(page).waitFor();
     await paletteFilter(page);
     const row = page.locator(".machine-list .workspace-select").first();
@@ -409,18 +383,13 @@ async function filterEdges(browser: Browser, scene: Scene): Promise<void> {
     });
     assert.ok(late.committed, "the words were in the field before it lost the focus again");
     assert.equal(late.value, "zz", "a blur's late check keeps words typed after it");
-    assert.deepEqual(errors, []);
     console.log(`PASS ${sceneName(scene)}: the asked-for field gives the focus to a row, keeps a row's menu as the sidebar and no tab's, and keeps later words`);
-  } finally { await context.close(); }
+  }, { "ovis:sidebar-filter-shown": "false" });
 }
 
-async function filterSetting(browser: Browser, scene: Scene): Promise<void> {
-  const { context, page, errors } = await newPage(browser, scene, "", {}, false);
-  try {
-    if (scene.phone) {
-      await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-      await page.locator(".sidebar.is-open").waitFor();
-    }
+async function filterSetting(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, "", async (page) => {
+    await ensurePhoneDrawer(page, scene.phone);
     await newWorkspace(page, scene).waitFor();
     assert.equal(await filterRow(page).count(), 0, "out by default");
     assert.equal(await page.evaluate(() => localStorage.getItem("ovis:sidebar-filter-shown")), null, "with nothing stored");
@@ -431,48 +400,33 @@ async function filterSetting(browser: Browser, scene: Scene): Promise<void> {
     await toggle.click();
     await page.waitForFunction(() => localStorage.getItem("ovis:sidebar-filter-shown") === "true");
     assert.equal(JSON.parse(await page.evaluate(() => localStorage.getItem("ovis:settings") ?? "{}")).sidebarFilter, undefined, "kept out of ovis:settings");
-    await capture(page, scene, "settings-appearance", true);
+    await capture(session, page, scene, "settings-appearance", true);
     await closeSettings(page);
-    if (scene.phone && await page.locator(".sidebar.is-open").count() === 0) {
-      await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-      await page.locator(".sidebar.is-open").waitFor();
-    }
+    await ensurePhoneDrawer(page, scene.phone);
     await filterRow(page).waitFor();
     await page.reload();
     await page.locator(".machine-list .machine-group").first().waitFor({ state: "attached" });
-    if (scene.phone && await page.locator(".sidebar.is-open").count() === 0) {
-      await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-      await page.locator(".sidebar.is-open").waitFor();
-    }
+    await ensurePhoneDrawer(page, scene.phone);
     await filterRow(page).waitFor();
-    assert.deepEqual(errors, []);
     console.log(`PASS ${sceneName(scene)}: Settings → Appearance → Sidebar filter is off by default and turns the row on, kept after a reload`);
-  } finally { await context.close(); }
+  }, {}, false);
 }
 
-try {
-  await buildDemoApp(app);
-  writeFileSync(join(app, "sidebar-declutter.js"), patch);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, '<script src="./demo-transport.js"></script><script src="./sidebar-declutter.js"></script><script type="module"'));
-  const server = serveDemo(app, { prefix: "/" });
-  url = `http://127.0.0.1:${server.port}/`;
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
-        const scene: Scene = { phone, theme };
-        await loneHost(browser, scene);
-        if (phone) await loneHostWatching(browser, scene);
-        await loneHostOffline(browser, scene);
-        await twoPcs(browser, scene);
-        await filterHidden(browser, scene);
-        if (!phone) await filterEdges(browser, scene);
-        await filterSetting(browser, scene);
-      }
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
-  if (evidence) writeFileSync(join(evidence, "manifest.json"), JSON.stringify(manifest, null, 2));
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+await withDemoBrowser({
+  tempPrefix: "herdr-sidebar-declutter-",
+  prefix: "/",
+  prepareApp: (app) => writeFileSync(join(app, "sidebar-declutter.js"), patch),
+  transformIndex: (html) => html.replace(/<script type="module"/, () => '<script src="./sidebar-declutter.js"></script><script type="module"'),
+}, async (session) => {
+  for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
+    const scene: Scene = { phone, theme };
+    await loneHost(session, scene);
+    if (phone) await loneHostWatching(session, scene);
+    await loneHostOffline(session, scene);
+    await twoPcs(session, scene);
+    await filterHidden(session, scene);
+    if (!phone) await filterEdges(session, scene);
+    await filterSetting(session, scene);
+  }
+  if (session.evidence) writeFileSync(join(session.evidence, "manifest.json"), JSON.stringify(manifest, null, 2));
+});

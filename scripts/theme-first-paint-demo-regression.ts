@@ -9,21 +9,20 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, devices, type Browser, type BrowserContextOptions, type Page, type Response } from "playwright-core";
+import { devices, type Browser, type BrowserContextOptions, type Page, type Response } from "playwright-core";
 import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
 import { loadSettings, resolveTheme } from "../src/lib/settings.ts";
 import { themeFor } from "../src/lib/themeFor.ts";
 import { rowFor, type ThemeEntry } from "../src/lib/themes.ts";
 import { isReportableWindowError } from "../src/lib/uncaughtErrors.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withBrowserPage } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
+import { DEMO_PREFIX, serveDemo, type ServeDemoOptions } from "./demo-server.ts";
 import { unlessGone } from "./response-gone.ts";
-import { buildDemoApp } from "./demo-build.ts";
 
 const repo = join(import.meta.dir, "..");
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
 const SETTINGS_KEY = "ovis:settings";
 const THEMES_KEY = "ovis:themes";
-const DEMO_PREFIX = "/herdr-web-ui/demo/app/";
 
 type Stored = string | object | null;
 interface Case {
@@ -166,30 +165,28 @@ function bootOrder(page: Page): Promise<BootOrder> {
   });
 }
 
-const builds = mkdtempSync(join(tmpdir(), "herdr-theme-first-paint-"));
-const demoDir = join(builds, "demo");
-const rootDir = join(builds, "root");
-const servers: ReturnType<typeof Bun.serve>[] = [];
-let browser: Browser | null = null;
 const runs: Run[] = [];
 const warm: Record<string, unknown>[] = [];
 let failed = false;
 
-function serve(dir: string, prefix: string): string {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const csp = { "content-security-policy": CONTENT_SECURITY_POLICY };
-    const path = new URL(request.url).pathname;
-    if (path.startsWith("/api/") || path === "/ws") return Response.json({ error: "no server in this check" }, { status: 503, headers: csp });
-    if (!path.startsWith(prefix)) return new Response("not found", { status: 404, headers: csp });
-    let file = decodeURIComponent(path.slice(prefix.length));
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400, headers: csp });
-    const body = Bun.file(join(dir, file));
-    if (!(await body.exists())) return new Response("not found", { status: 404, headers: csp });
-    return new Response(body, { headers: { ...csp, "content-type": body.type, "cache-control": file.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-cache" } });
-  } });
-  servers.push(server);
-  return `http://127.0.0.1:${server.port}${prefix}`;
+function serveOpts(dir: string, prefix: string): ServeDemoOptions {
+  const csp = { "content-security-policy": CONTENT_SECURITY_POLICY };
+  return {
+    prefix,
+    headers: { ...csp, "cache-control": "no-cache" },
+    handle: async (_request, url) => {
+      const path = url.pathname;
+      if (path.startsWith("/api/") || path === "/ws") return Response.json({ error: "no server in this check" }, { status: 503, headers: csp });
+      if (path.startsWith(`${prefix}assets/`)) {
+        let file: string;
+        try { file = decodeURIComponent(path.slice(prefix.length)); } catch { return new Response("bad path", { status: 400, headers: csp }); }
+        if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400, headers: csp });
+        const body = Bun.file(join(dir, file));
+        if (await body.exists()) return new Response(body, { headers: { ...csp, "content-type": body.type, "cache-control": "public, max-age=31536000, immutable" } });
+      }
+      return null;
+    },
+  };
 }
 
 async function sample(decoder: Page, png: string): Promise<{ center: number[]; corner: number[]; luminance: number }> {
@@ -219,16 +216,19 @@ function nextFrame(frames: { count: number; waiters: (() => void)[] }, what: str
   });
 }
 
-async function runCase(item: Case, base: "root" | "demo", url: string, width: "390" | "1440", decoder: Page): Promise<Run> {
+async function runCase(browser: Browser, evidence: string | null, item: Case, base: "root" | "demo", url: string, width: "390" | "1440", decoder: Page): Promise<Run> {
   const row = appRow(item);
   const [id, mode] = item.expected;
   const failures: string[] = [];
   if (row !== rowFor(id, mode) || row.id !== id || row.mode !== mode) failures.push(`loadSettings draws ${row.id}/${row.mode}, the case expects ${id}/${mode}`);
   const locale = item.korean ? "ko-KR" : "en-US";
-  const context = await browser!.newContext({ ...VIEWPORTS[width], colorScheme: item.scheme, locale, serviceWorkers: "block" });
-  try {
-    await context.addInitScript(pageSetup, { main: item.main, themes: item.themes, blocked: item.blocked ?? false, keys: [SETTINGS_KEY, THEMES_KEY] as [string, string] });
-    const page = await context.newPage();
+  return withBrowserPage(browser, {
+    viewport: null,
+    contextOptions: { ...VIEWPORTS[width], colorScheme: item.scheme, locale, serviceWorkers: "block" },
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript(pageSetup, { main: item.main, themes: item.themes, blocked: item.blocked ?? false, keys: [SETTINGS_KEY, THEMES_KEY] as [string, string] });
+    },
+  }, async ({ context, page }) => {
     const origin = new URL(url).origin;
     let boot: Record<string, unknown> | null = null;
     let documentCsp: string | null = null;
@@ -336,9 +336,7 @@ async function runCase(item: Case, base: "root" | "demo", url: string, width: "3
     return { case: item.name, base, width, expected: { id, mode, bg: row.bg }, frames: sampled.map(({ png: _png, ...frame }) => frame),
       firstVisible: sampled[0] ? { ...sampled[0], png: undefined } : null, preCss, bootOrder: { atCommit, afterApp }, lang, locale: pageLocale, boot: bootResponse, documentCsp, violations: seen.violations,
       errors: seen.errors, values: [...new Set(seen.values)], finalBackground, failures };
-  } finally {
-    await context.close();
-  }
+  });
 }
 
 function controlled(page: Page): Promise<"already controlled" | "controllerchange"> {
@@ -373,14 +371,17 @@ function workerCache(worker: string): string | null {
  * from the worker and sets the theme. fromServiceWorker() alone cannot prove the worker's cache: it
  * is also true when a cache-first answer missed and the worker passed the request on.
  */
-async function warmServiceWorker(url: string): Promise<Record<string, unknown>> {
+async function warmServiceWorker(browser: Browser, rootDir: string, url: string): Promise<Record<string, unknown>> {
   const item = CASES[0]!;
   const row = appRow(item);
-  const context = await browser!.newContext({ ...VIEWPORTS["1440"], colorScheme: item.scheme, serviceWorkers: "allow" });
-  try {
-    await context.addInitScript(pageSetup, { main: item.main, themes: item.themes, blocked: false, keys: [SETTINGS_KEY, THEMES_KEY] as [string, string] });
-    const page = await context.newPage();
-    await page.goto(url);
+  return withBrowserPage(browser, {
+    url,
+    viewport: null,
+    contextOptions: { ...VIEWPORTS["1440"], colorScheme: item.scheme, serviceWorkers: "allow" },
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript(pageSetup, { main: item.main, themes: item.themes, blocked: false, keys: [SETTINGS_KEY, THEMES_KEY] as [string, string] });
+    },
+  }, async ({ context, page }) => {
     await page.evaluate(async () => { await navigator.serviceWorker.ready; });
     const firstControl = await controlled(page);
     const answered = async (response: Response): Promise<{ url: string; fromServiceWorker: boolean; status: number; sha256: string }> => ({ url: response.url(), fromServiceWorker: response.fromServiceWorker(),
@@ -469,51 +470,50 @@ async function warmServiceWorker(url: string): Promise<Record<string, unknown>> 
     if (result.values.some((value) => value !== `data-theme=${row.mode}` && value !== `data-palette=${row.id}`)) failures.push(`root values ${result.values.join(", ")}`);
     if (result.violations.length) failures.push(`CSP violations ${result.violations.join("; ")}`);
     return { ...result, failures };
-  } finally {
-    await context.close();
-  }
+  });
 }
 
-try {
-  // one after the other: both builds write the same xterm source cache (vite.config.ts)
-  await buildDemoApp(demoDir);
-  const vite = Bun.spawn([process.execPath, "--bun", join(repo, "node_modules/.bin/vite"), "build", "--outDir", rootDir, "--emptyOutDir", "--logLevel", "warn"], { cwd: repo, stdout: "ignore", stderr: "pipe" });
-  if ((await vite.exited) !== 0) throw new Error(`the production build failed:\n${await new Response(vite.stderr).text()}`);
-  const demoIndex = join(demoDir, "index.html");
-  writeFileSync(demoIndex, readFileSync(demoIndex, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    <script type="module"`));
-  for (const dir of [rootDir, demoDir]) {
-    const html = readFileSync(join(dir, "index.html"), "utf8");
-    const boot = html.indexOf("theme-bootstrap-");
-    assert.ok(boot > 0 && boot < html.indexOf('rel="stylesheet"') && boot < html.indexOf('type="module"'), `${dir}: the boot script is not ahead of the stylesheet and the modules`);
-  }
-  const urls = { root: serve(rootDir, "/"), demo: serve(demoDir, DEMO_PREFIX) };
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const decoderContext = await browser.newContext();
-  const decoder = await decoderContext.newPage();
-  for (const base of ["root", "demo"] as const) {
-    for (const item of CASES) {
-      for (const width of item.widths ?? (item.headline ? (["390", "1440"] as const) : (["390"] as const))) {
-        const run = await runCase(item, base, urls[base], width, decoder);
-        runs.push(run);
-        const status = run.failures.length ? "FAIL" : "ok";
-        console.log(`${status} ${base} ${width} ${item.name}: ${run.expected.id}/${run.expected.mode}, ${run.frames.length} frames${run.failures.length ? `\n  ${run.failures.join("\n  ")}` : ""}`);
-      }
+await withDemoBrowser({
+  tempPrefix: "herdr-theme-first-paint-demo-",
+  serveOptions: (app) => serveOpts(app, DEMO_PREFIX),
+}, async ({ app: demoDir, browser, baseUrl: demoUrl, evidence }) => {
+  const rootDir = mkdtempSync(join(tmpdir(), "herdr-theme-first-paint-root-"));
+  let rootServer: ReturnType<typeof Bun.serve> | null = null;
+  try {
+    // one after the other: both builds write the same xterm source cache (vite.config.ts)
+    const vite = Bun.spawn([process.execPath, "--bun", join(repo, "node_modules/.bin/vite"), "build", "--outDir", rootDir, "--emptyOutDir", "--logLevel", "warn"], { cwd: repo, stdout: "ignore", stderr: "pipe" });
+    if ((await vite.exited) !== 0) throw new Error(`the production build failed:\n${await new Response(vite.stderr).text()}`);
+    for (const dir of [rootDir, demoDir]) {
+      const html = readFileSync(join(dir, "index.html"), "utf8");
+      const boot = html.indexOf("theme-bootstrap-");
+      assert.ok(boot > 0 && boot < html.indexOf('rel="stylesheet"') && boot < html.indexOf('type="module"'), `${dir}: the boot script is not ahead of the stylesheet and the modules`);
     }
+    rootServer = serveDemo(rootDir, serveOpts(rootDir, "/"));
+    const urls = { root: `http://127.0.0.1:${rootServer.port}/`, demo: demoUrl };
+    await withBrowserPage(browser, {}, async ({ page: decoder }) => {
+      for (const base of ["root", "demo"] as const) {
+        for (const item of CASES) {
+          for (const width of item.widths ?? (item.headline ? (["390", "1440"] as const) : (["390"] as const))) {
+            const run = await runCase(browser, evidence, item, base, urls[base], width, decoder);
+            runs.push(run);
+            const status = run.failures.length ? "FAIL" : "ok";
+            console.log(`${status} ${base} ${width} ${item.name}: ${run.expected.id}/${run.expected.mode}, ${run.frames.length} frames${run.failures.length ? `\n  ${run.failures.join("\n  ")}` : ""}`);
+          }
+        }
+      }
+      const warmRun = await warmServiceWorker(browser, rootDir, urls.root);
+      warm.push(warmRun);
+      console.log(`${(warmRun["failures"] as string[]).length ? "FAIL" : "ok"} root warm service worker${(warmRun["failures"] as string[]).length ? `\n  ${(warmRun["failures"] as string[]).join("\n  ")}` : ""}`);
+    });
+    failed = runs.some((run) => run.failures.length > 0) || warm.some((run) => (run["failures"] as string[]).length > 0);
+  } finally {
+    if (evidence) {
+      writeFileSync(join(evidence, "theme-first-paint-report.json"), `${JSON.stringify({ csp: CONTENT_SECURITY_POLICY, runs, warm }, null, 1)}\n`);
+    }
+    rootServer?.stop(true);
+    rmSync(rootDir, { recursive: true, force: true });
   }
-  const warmRun = await warmServiceWorker(urls.root);
-  warm.push(warmRun);
-  console.log(`${(warmRun["failures"] as string[]).length ? "FAIL" : "ok"} root warm service worker${(warmRun["failures"] as string[]).length ? `\n  ${(warmRun["failures"] as string[]).join("\n  ")}` : ""}`);
-  await decoderContext.close();
-  failed = runs.some((run) => run.failures.length > 0) || warm.some((run) => (run["failures"] as string[]).length > 0);
-} finally {
-  if (evidence) {
-    mkdirSync(evidence, { recursive: true });
-    writeFileSync(join(evidence, "theme-first-paint-report.json"), `${JSON.stringify({ csp: CONTENT_SECURITY_POLICY, runs, warm }, null, 1)}\n`);
-  }
-  await browser?.close();
-  for (const server of servers) await server.stop(true);
-  rmSync(builds, { recursive: true, force: true });
-}
+});
 assert.ok(runs.length > 0, "no case ran");
 assert.equal(failed, false, "a frame showed another theme than the saved one; see the lines above");
 console.log(`theme first paint: ${runs.length} runs and the warm service worker drew the saved row from the first frame`);

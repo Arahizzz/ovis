@@ -1,21 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { appFaces } from "./app-faces.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 
 // A ```svg fence in a reply (#2441) is drawn as an <img> from a data: URL in the theme's colors,
 // and one that could run or load something stays the code block it is. All files and HTTP traffic
 // stay in this disposable, loopback-only app and no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "herdr-chat-svg-figures-demo-"));
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-if (evidence !== null) mkdirSync(evidence, { recursive: true });
-
 const PANE = panes.omp;
 const FIGURE = [
   '<svg viewBox="0 0 360 120">',
@@ -46,12 +36,7 @@ const TURNS = [
   { role: "assistant", ts: "2026-10-31T10:00:05.000Z", parts: [{ kind: "text", text: REPLY }] },
 ];
 
-async function prepareDemo(): Promise<void> {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  const override = `<script>(() => {
+const OVERRIDE = `<script>(() => {
     const demo = window.fetch;
     const turns = ${JSON.stringify(TURNS).replaceAll("<", "\\u003c")};
     window.fetch = (input, init) => {
@@ -63,25 +48,21 @@ async function prepareDemo(): Promise<void> {
       return demo(input, init);
     };
   })();</script>`;
-  writeFileSync(index, html.replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${override}\n    <script type="module"`));
-}
 
-async function check(browser: Browser, origin: string, width: number, theme: "dark" | "light"): Promise<void> {
-  const phone = width <= 480;
-  const context = await browser.newContext(phone
-    ? { viewport: { width, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en-US" }
-    : { viewport: { width, height: 900 }, locale: "en-US" });
-  try {
-    await context.addInitScript(([settings, pane]) => {
-      localStorage.setItem("ovis:settings", settings!);
-      localStorage.setItem(`ovis:view:${pane}`, "chat");
-    }, [JSON.stringify({ language: "en", alertsOn: false, theme, palette: "codex", darkTheme: "codex", lightTheme: "codex" }), PANE]);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    const outside: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("request", (request) => { if (!request.url().startsWith(origin) && !request.url().startsWith("data:")) outside.push(request.url()); });
-    await page.goto(`${origin}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(PANE)}`);
+async function check({ origin, baseUrl, openPage, shot }: DemoBrowserSession, width: number, theme: "dark" | "light"): Promise<void> {
+  const outside: string[] = [];
+  await openPage({
+    width,
+    theme,
+    language: "en",
+    settings: { alertsOn: false, palette: "codex", darkTheme: "codex", lightTheme: "codex" },
+    storage: { [`ovis:view:${PANE}`]: "chat" },
+    beforeGoto: async (page) => {
+      page.on("request", (request) => { if (!request.url().startsWith(origin) && !request.url().startsWith("data:")) outside.push(request.url()); });
+    },
+    url: `${baseUrl}?pane=${encodeURIComponent(PANE)}`,
+    checkErrors: true,
+  }, async ({ page }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     const scope = page.locator(`[data-layout-pane=${JSON.stringify(PANE)}].is-current`);
     await scope.locator(".terminal-stack.is-chat").waitFor();
@@ -110,12 +91,12 @@ async function check(browser: Browser, origin: string, width: number, theme: "da
     assert.deepEqual(outside, [], `${width} ${theme}: nothing is fetched from outside the app`);
 
     await figure.scrollIntoViewIfNeeded();
-    if (evidence !== null) await page.screenshot({ path: join(evidence, `chat-svg-figures-codex-${theme}-${width}.png`) });
+    await shot(page, `chat-svg-figures-codex-${theme}-${width}.png`);
     await scope.getByRole("button", { name: "Enlarge diagram" }).click();
     const zoomed = page.locator(".mermaid-lightbox-canvas img");
     await zoomed.waitFor();
     assert.equal(await zoomed.getAttribute("src"), drawn.src, `${width} ${theme}: the enlarge view shows the same image`);
-    if (evidence !== null) await page.screenshot({ path: join(evidence, `chat-svg-figures-codex-${theme}-${width}-enlarged.png`) });
+    await shot(page, `chat-svg-figures-codex-${theme}-${width}-enlarged.png`);
     await page.keyboard.press("Escape");
     await zoomed.waitFor({ state: "detached" });
     const other = theme === "dark" ? "light" : "dark";
@@ -124,22 +105,15 @@ async function check(browser: Browser, origin: string, width: number, theme: "da
     const redrawn = await figure.evaluate((img: HTMLImageElement) => ({ src: img.src, text: getComputedStyle(document.documentElement).getPropertyValue("--text").trim() }));
     assert.notEqual(redrawn.text, drawn.text, `${width} ${theme}: the ${other} theme has another text color`);
     assert.ok(decodeURIComponent(redrawn.src.slice(redrawn.src.indexOf(",") + 1)).includes(`color="${redrawn.text}"`), `${width} ${theme}: after the switch currentColor is ${redrawn.text}`);
-    assert.deepEqual(errors, []);
     console.log(`PASS ${width}px ${theme}: figure ${drawn.width}x${drawn.height} in theme colors, each unsafe fence a code block, nothing ran or loaded, enlarge view, redrawn on a theme switch`);
-  } finally { await context.close(); }
+  });
 }
 
-try {
-  await prepareDemo();
-  const server = serveDemo(app);
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      for (const width of [1280, 390]) {
-        for (const theme of ["dark", "light"] as const) await check(browser, `http://127.0.0.1:${server.port}`, width, theme);
-      }
-    } finally { await browser.close(); }
-  } finally { await server.stop(true); }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+await withDemoBrowser({
+  tempPrefix: "herdr-chat-svg-figures-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${OVERRIDE}\n    <script type="module"`),
+}, async (session) => {
+  for (const width of [1280, 390]) {
+    for (const theme of ["dark", "light"] as const) await check(session, width, theme);
+  }
+});

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
 import { openSettingsFolds, openSettingsPage, pressInSettings, sheetRisen, themeSide } from "./settings-page.ts";
 import { PAGES, SETTINGS, closeSettings, dialogOf, historyHolds, openSettings } from "./settings-pages-harness.ts";
@@ -16,10 +15,8 @@ import { rowFor, THEME_IDS, type ThemeId } from "../src/lib/themes.ts";
 import baseline from "../src/lib/themes.legacy-baseline.json";
 import { comboKey, LEGACY_COMBOS } from "./theme-baseline.ts";
 import { openLens } from "./header-lens.ts";
-import { checkChromeTmpdir } from "./chrome-path.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "herdr-settings-demo-"));
 
 const entryOf = (page: Page): Promise<{ page: string | null; keyBar: boolean; depth: number } | null> =>
   page.evaluate(() => (history.state as Record<string, unknown> | null)?.["ovis:settings"] as never ?? null);
@@ -44,52 +41,53 @@ interface HeldSteps { holdSteps: (timers?: boolean) => void; releaseSteps: () =>
  * only once it has landed: a step that lands after Settings' landing deadline is no longer known for
  * its own, and a slow runner must not reach that deadline before the step lands.
  */
-async function lateCloseStep(browser: import("playwright-core").Browser, url: string): Promise<void> {
+async function lateCloseStep(openPage: DemoBrowserSession["openPage"]): Promise<void> {
   for (const width of [1440, 390] as const) {
-    const context = await browser.newContext(width === 390 ? { viewport: { width, height: 844 }, isMobile: true, hasTouch: true } : { viewport: { width, height: 900 } });
-    try {
-      await context.addInitScript((settings) => {
-        localStorage.setItem("ovis:settings", settings);
-        const go = history.go.bind(history), back = history.back.bind(history);
-        const held: (() => void)[] = [];
-        let holding = false;
-        const setTimer = window.setTimeout.bind(window), clearTimer = window.clearTimeout.bind(window);
-        const timers = new Map<number, Parameters<typeof setTimeout> | number>();
-        let holdingTimers = false, heldId = 0;
-        window.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
-          if (!holdingTimers) return setTimer(...args);
-          timers.set(--heldId, args);
-          return heldId;
-        }) as typeof setTimeout;
-        window.clearTimeout = (id?: number) => {
-          const timer = id === undefined ? undefined : timers.get(id);
-          if (timer === undefined) clearTimer(id);
-          else { timers.delete(id!); if (typeof timer === "number") clearTimer(timer); }
-        };
-        const steps = window as unknown as HeldSteps;
-        steps.holdSteps = (timers = true) => { holding = true; holdingTimers = timers; };
-        steps.releaseSteps = () => { holding = false; for (const step of held.splice(0)) step(); };
-        steps.releaseTimers = () => {
-          holdingTimers = false;
-          for (const [id, timer] of timers) if (typeof timer !== "number") timers.set(id, setTimer(...timer));
-        };
-        steps.heldSteps = () => held.length;
-        steps.landed = 0;
-        addEventListener("popstate", () => { steps.landed += 1; });
-        // a browser picks a traversal's entry when it is asked for, and lands on it later: the held
-        // step goes to the entry it named then, whatever was pushed meanwhile
-        const navigation = (window as unknown as { navigation: { currentEntry: { index: number } | null; entries: () => { key: string }[]; traverseTo: (key: string) => { committed: Promise<unknown>; finished: Promise<unknown> } } }).navigation;
-        const later = (delta: number): void => {
-          const target = navigation.entries()[(navigation.currentEntry?.index ?? 0) + delta];
-          if (target) held.push(() => { const step = navigation.traverseTo(target.key); step.committed.catch(() => undefined); step.finished.catch(() => undefined); });
-        };
-        history.go = (delta?: number) => { if (holding) later(delta ?? 0); else go(delta); };
-        history.back = () => { if (holding) later(-1); else back(); };
-      }, JSON.stringify(SETTINGS));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
+    await openPage({
+      width,
+      height: width === 390 ? 844 : 900,
+      settings: SETTINGS,
+      beforeGoto: async (_page, context) => {
+        await context.addInitScript(() => {
+          const go = history.go.bind(history), back = history.back.bind(history);
+          const held: (() => void)[] = [];
+          let holding = false;
+          const setTimer = window.setTimeout.bind(window), clearTimer = window.clearTimeout.bind(window);
+          const timers = new Map<number, Parameters<typeof setTimeout> | number>();
+          let holdingTimers = false, heldId = 0;
+          window.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+            if (!holdingTimers) return setTimer(...args);
+            timers.set(--heldId, args);
+            return heldId;
+          }) as typeof setTimeout;
+          window.clearTimeout = (id?: number) => {
+            const timer = id === undefined ? undefined : timers.get(id);
+            if (timer === undefined) clearTimer(id);
+            else { timers.delete(id!); if (typeof timer === "number") clearTimer(timer); }
+          };
+          const steps = window as unknown as HeldSteps;
+          steps.holdSteps = (timers = true) => { holding = true; holdingTimers = timers; };
+          steps.releaseSteps = () => { holding = false; for (const step of held.splice(0)) step(); };
+          steps.releaseTimers = () => {
+            holdingTimers = false;
+            for (const [id, timer] of timers) if (typeof timer !== "number") timers.set(id, setTimer(...timer));
+          };
+          steps.heldSteps = () => held.length;
+          steps.landed = 0;
+          addEventListener("popstate", () => { steps.landed += 1; });
+          // a browser picks a traversal's entry when it is asked for, and lands on it later: the held
+          // step goes to the entry it named then, whatever was pushed meanwhile
+          const navigation = (window as unknown as { navigation: { currentEntry: { index: number } | null; entries: () => { key: string }[]; traverseTo: (key: string) => { committed: Promise<unknown>; finished: Promise<unknown> } } }).navigation;
+          const later = (delta: number): void => {
+            const target = navigation.entries()[(navigation.currentEntry?.index ?? 0) + delta];
+            if (target) held.push(() => { const step = navigation.traverseTo(target.key); step.committed.catch(() => undefined); step.finished.catch(() => undefined); });
+          };
+          history.go = (delta?: number) => { if (holding) later(delta ?? 0); else go(delta); };
+          history.back = () => { if (holding) later(-1); else back(); };
+        });
+      },
+      checkErrors: true,
+    }, async ({ page }) => {
       await page.locator(".conn-live").waitFor({ state: "attached" });
       await page.locator(".composer-text").focus();
       await openSettings(page);
@@ -120,10 +118,7 @@ async function lateCloseStep(browser: import("playwright-core").Browser, url: st
         assert.equal(await page.locator(".settings-dialog").count(), 1, "a Settings opened before the palette's step back landed stays open");
         await closeSettings(page);
       }
-      assert.deepEqual(errors, []);
-    } finally {
-      await context.close();
-    }
+    });
   }
   console.log("PASS a Settings opened again before its closing step back lands stays open, at 1440 and 390px");
 }
@@ -153,42 +148,26 @@ const checkSelectArrows = async (page: Page): Promise<void> => {
   }
 };
 
-try {
-  await buildDemoApp(app);
-  for (const [dir, extra] of [[app, ""]] as const) {
-    const index = join(dir, "index.html");
-    writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${extra}${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`));
-  }
-  const roots = { "/herdr-web-ui/demo/app/": app };
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const path = new URL(request.url).pathname;
-    const [prefix, root] = Object.entries(roots).find(([prefix]) => path.startsWith(prefix)) ?? [];
-    if (prefix === undefined || root === undefined) return new Response("not found", { status: 404 });
-    let file: string;
-    try { file = decodeURIComponent(path.slice(prefix.length)); }
-    catch { return new Response("bad path", { status: 400 }); }
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(root, file));
-    return await body.exists() ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  const url = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-  try {
-    checkChromeTmpdir();
-    const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox"] });
-    try {
+await withDemoBrowser({
+  tempPrefix: "herdr-settings-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`),
+}, async ({ origin, baseUrl: url, evidence, openPage, shot }) => {
       for (const [width, language] of [[390, "en"], [320, "en"], [320, "ko"], [320, "ja"], [320, "zh"]] as const) {
         const started = performance.now();
         const strings: Record<string, string> = language === "ko" ? KO : language === "ja" ? JA : language === "zh" ? ZH : {};
         const label = (name: string): string => strings[name] ?? name;
-        const context = await browser.newContext({ viewport: { width, height: 760 }, isMobile: true, hasTouch: true, locale: language });
-        try {
-          await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(url).origin });
-          await context.addInitScript((settings) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings); }, JSON.stringify({ ...SETTINGS, language }));
-          const page = await context.newPage();
-          const errors: string[] = [];
-          page.on("pageerror", (error) => errors.push(error.message));
-          await page.goto(url);
+        await openPage({
+          width,
+          height: 760,
+          phone: true,
+          contextOptions: { deviceScaleFactor: 1, locale: language },
+          settings: { ...SETTINGS, language },
+          preserveSettings: true,
+          beforeGoto: async (_page, context) => {
+            await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+          },
+          checkErrors: true,
+        }, async ({ page }) => {
           await page.locator(".conn-live").waitFor({ state: "attached" });
           const terminal = page.locator(".pane-terminal");
           await terminal.waitFor({ state: "attached" });
@@ -205,7 +184,7 @@ try {
             await openSettingsPage(page, label(name), label("Back to settings"));
             await page.waitForFunction((loading) => ![...document.querySelectorAll(".settings-body [role='status']")].some((node) => loading.includes(node.textContent?.trim() ?? "")),
               [label("Loading…")]);
-            if (name === "Appearance" && process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `select-arrows-${width}-${language}.png`), animations: "disabled" });
+            if (name === "Appearance") await shot(page, `select-arrows-${width}-${language}.png`, { animations: "disabled" });
             await checkSelectArrows(page);
             if (name === "Agents") await page.locator(".usage-accounts-row").first().waitFor();
             if (name === "Chat") {
@@ -327,7 +306,7 @@ try {
                 await checkSelectArrows(page);
                 assert.equal((await stored()).palette, id);
                 assert.deepEqual(await drift([...Object.entries(combos[key]!.resolved), ...xtermTokens(mode, id)]), [], `${key}: the page computes the frozen colors, and --term-* as the theme xterm is given`);
-                if (key === "catppuccin/dark" && process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `catppuccin-palette-${width}.png`), fullPage: true });
+                if (key === "catppuccin/dark") await shot(page, `catppuccin-palette-${width}.png`, { fullPage: true });
               }
               await themes.getByRole("button", { name: "Dark", exact: true }).tap();
               await pickers.light.selectOption("amber");
@@ -372,7 +351,6 @@ try {
             assert.equal(await replies.count(), (JSON.parse(await page.evaluate(() => localStorage.getItem("ovis:settings")!)) as { quickReplies: string[] }).quickReplies.length);
             await page.getByRole("button", { name: "Restore defaults", exact: true }).tap();
           }
-          assert.deepEqual(errors, []);
           await page.getByRole("button", { name: label("Close settings"), exact: true }).tap();
           if (language === "en") {
             const composer = page.locator(".composer-text");
@@ -424,40 +402,39 @@ try {
             console.log(`PASS fuzzy commands and offscreen keyboard selection (${width}px)`);
           }
           console.log(`PASS every Settings page and key bar fit a ${width}px phone (${language}); ${(performance.now() - started).toFixed(0)}ms`);
-        } finally {
-          await context.close();
-        }
+        });
       }
 
-      const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "en-US" });
-      try {
-        await phone.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-        await phone.addInitScript(() => {
-          const trace: string[] = [];
-          (window as unknown as { historyTrace: string[] }).historyTrace = trace;
-          const note = (what: string): void => { trace.push(`${Math.round(performance.now())}ms ${what} ${JSON.stringify(history.state)} ${location.search}`); };
-          for (const method of ["go", "back", "pushState", "replaceState"] as const) {
-            const call = (history[method] as (...args: unknown[]) => void).bind(history);
-            (history as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => { note(`before ${method}(${method === "go" ? String(args[0]) : ""})`); call(...args); note(`after ${method}`); };
-          }
-          addEventListener("popstate", () => note("popstate"), true);
-          note("loaded");
-        });
-        await phone.addInitScript(() => {
-          if (sessionStorage.getItem("hold-steps-back") !== "1") return;
-          sessionStorage.removeItem("hold-steps-back");
-          const page = window as unknown as { releaseStepsBack: () => void; settingsShown: boolean };
-          const go = history.go.bind(history);
-          const held: Array<() => void> = [];
-          history.go = (delta?: number) => { held.push(() => go(delta)); };
-          page.releaseStepsBack = () => { history.go = go; for (const step of held.splice(0)) step(); };
-          page.settingsShown = false;
-          new MutationObserver(() => { if (document.querySelector(".settings-dialog") !== null) page.settingsShown = true; }).observe(document, { childList: true, subtree: true });
-        });
-        const page = await phone.newPage();
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.goto(url);
+      await openPage({
+        phone: true,
+        contextOptions: { deviceScaleFactor: 1 },
+        settings: SETTINGS,
+        beforeGoto: async (_page, context) => {
+          await context.addInitScript(() => {
+            const trace: string[] = [];
+            (window as unknown as { historyTrace: string[] }).historyTrace = trace;
+            const note = (what: string): void => { trace.push(`${Math.round(performance.now())}ms ${what} ${JSON.stringify(history.state)} ${location.search}`); };
+            for (const method of ["go", "back", "pushState", "replaceState"] as const) {
+              const call = (history[method] as (...args: unknown[]) => void).bind(history);
+              (history as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => { note(`before ${method}(${method === "go" ? String(args[0]) : ""})`); call(...args); note(`after ${method}`); };
+            }
+            addEventListener("popstate", () => note("popstate"), true);
+            note("loaded");
+          });
+          await context.addInitScript(() => {
+            if (sessionStorage.getItem("hold-steps-back") !== "1") return;
+            sessionStorage.removeItem("hold-steps-back");
+            const page = window as unknown as { releaseStepsBack: () => void; settingsShown: boolean };
+            const go = history.go.bind(history);
+            const held: Array<() => void> = [];
+            history.go = (delta?: number) => { held.push(() => go(delta)); };
+            page.releaseStepsBack = () => { history.go = go; for (const step of held.splice(0)) step(); };
+            page.settingsShown = false;
+            new MutationObserver(() => { if (document.querySelector(".settings-dialog") !== null) page.settingsShown = true; }).observe(document, { childList: true, subtree: true });
+          });
+        },
+        checkErrors: true,
+      }, async ({ page, errors }) => {
         await page.locator(".conn-live").waitFor({ state: "attached" });
         const dialog = dialogOf(page);
         const list = dialog.getByRole("tablist");
@@ -550,22 +527,12 @@ try {
         });
         assert.equal(await page.locator(".settings-dialog").count(), 0, "Back under an unrelated entry does not reopen Settings");
         assert.equal(await page.evaluate(() => (window as unknown as { settingsShown: boolean }).settingsShown), false, "the buried entries are stepped over without showing Settings");
-        assert.deepEqual(errors, []);
         console.log("PASS Back past an unrelated entry steps over the Settings entries it buried");
-      } finally {
-        await phone.close();
-      }
+      });
 
-      if (process.env.UI_EVIDENCE_DIR) {
+      if (evidence) {
         for (const width of [1280, 390]) {
-          const context = await browser.newContext({
-            viewport: { width, height: width === 390 ? 844 : 800 },
-            isMobile: width === 390, hasTouch: width === 390, locale: "en-US",
-          });
-          try {
-            await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-            const page = await context.newPage();
-            await page.goto(url);
+          await openPage({ width, height: width === 390 ? 844 : 800, settings: SETTINGS }, async ({ page }) => {
             await page.locator(".conn-live").waitFor({ state: "attached" });
             await openSettings(page);
             await openSettingsPage(page, "Appearance");
@@ -573,28 +540,24 @@ try {
               await pressInSettings(page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: mode === "dark" ? "Dark" : "Light", exact: true }));
               await page.waitForFunction((mode) => document.documentElement.dataset.theme === mode, mode);
               await checkSelectArrows(page);
-              await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `select-arrows-${width}-${mode}.png`), animations: "disabled" });
+              await shot(page, `select-arrows-${width}-${mode}.png`, { animations: "disabled" });
             }
-          } finally {
-            await context.close();
-          }
+          });
         }
       }
 
-      const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-      try {
-        await desktop.addInitScript((settings) => {
-          if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings);
-        }, JSON.stringify(SETTINGS));
-        const page = await desktop.newPage();
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.goto(url);
+      await openPage({
+        width: 1280,
+        height: 800,
+        settings: SETTINGS,
+        preserveSettings: true,
+        checkErrors: true,
+      }, async ({ page, errors }) => {
         await page.locator(".conn-live").waitFor({ state: "attached" });
         await openSettings(page);
         await openSettingsPage(page, "Appearance");
         await checkSelectArrows(page);
-        if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "select-arrows-desktop.png"), animations: "disabled" });
+        await shot(page, "select-arrows-desktop.png", { animations: "disabled" });
         const themePicker = page.getByLabel("Interface font", { exact: true });
         await themePicker.focus();
         await page.keyboard.press("ArrowDown");
@@ -621,10 +584,10 @@ try {
           assert.notEqual(surfaces[0], surfaces[1], `${id} border differs from elevated surface`);
           assert.notEqual(surfaces[0], surfaces[2], `${id} border differs from input surface`);
           await checkSelectArrows(page);
-          if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `${id}-appearance-1280.png`), animations: "disabled" });
+          await shot(page, `${id}-appearance-1280.png`, { animations: "disabled" });
           await closeSettings(page);
           await page.locator(".composer-text").waitFor();
-          if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `${id}-chat-1280.png`), animations: "disabled" });
+          await shot(page, `${id}-chat-1280.png`, { animations: "disabled" });
         }
         await openSettings(page);
         await openSettingsPage(page, "Appearance");
@@ -633,7 +596,7 @@ try {
         await page.waitForFunction(() => document.documentElement.dataset.palette === "dracula" && document.documentElement.dataset.theme === "dark" && getComputedStyle(document.documentElement).colorScheme === "dark");
         assert.equal(await page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: "Light", exact: true }).getAttribute("aria-pressed"), "true");
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("ovis:settings")!).theme), "light");
-        if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "dracula-light-side-1280.png"), animations: "disabled" });
+        await shot(page, "dracula-light-side-1280.png", { animations: "disabled" });
         await page.evaluate(() => {
           const settings = JSON.parse(localStorage.getItem("ovis:settings")!);
           localStorage.setItem("ovis:settings", JSON.stringify({ ...settings, theme: "light", lightTheme: "not-a-theme" }));
@@ -642,7 +605,7 @@ try {
         await page.reload();
         await page.locator(".conn-live").waitFor({ state: "attached" });
         await page.waitForFunction(() => document.documentElement.dataset.palette === "codex" && document.documentElement.dataset.theme === "light" && getComputedStyle(document.documentElement).colorScheme === "light");
-        if (process.env.UI_EVIDENCE_DIR) writeFileSync(join(process.env.UI_EVIDENCE_DIR, "any-side.txt"), "PASS Light mode with lightTheme=dracula draws data-theme=dark, data-palette=dracula, color-scheme=dark.\nPASS injected lightTheme=not-a-theme reloads codex light, the default.\nPASS Dracula, Nord and Vesper do not pre-fill a sibling.\n");
+        if (evidence) writeFileSync(join(evidence, "any-side.txt"), "PASS Light mode with lightTheme=dracula draws data-theme=dark, data-palette=dracula, color-scheme=dark.\nPASS injected lightTheme=not-a-theme reloads codex light, the default.\nPASS Dracula, Nord and Vesper do not pre-fill a sibling.\n");
         console.log("PASS dark-only themes on either side, distinct borders, no siblings, and unknown-id reload");
         await historyHolds(page, "the reload with Settings open", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
         await openSettings(page);
@@ -705,22 +668,8 @@ try {
         await page.locator("aside.file-panel .file-viewer").waitFor({ state: "detached" });
         await historyHolds(page, "Back from the reloaded preview", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
         assert.equal(await page.locator(".settings-dialog").count(), 0, "Back from the reloaded preview does not reopen Settings");
-        assert.deepEqual(errors, []);
         console.log("PASS a reload on a preview opened over Settings closes Settings and keeps the file");
-      } finally {
-        await desktop.close();
-      }
+      });
 
-      await lateCloseStep(browser, url);
-    } finally {
-      await browser.close();
-      console.log("CLEANUP browser closed");
-    }
-  } finally {
-    server.stop(true);
-    console.log("CLEANUP loopback demo server stopped");
-  }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-  console.log("CLEANUP disposable demo apps removed");
-}
+      await lateCloseStep(openPage);
+});

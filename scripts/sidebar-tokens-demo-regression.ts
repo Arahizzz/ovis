@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
 // The demo roster with what herdr plugins report on its panes (#1209): the Quota plugin's usage and
 // a summary on checkout-api's Claude, a task's progress on web-dashboard's Codex, a plugin's line for
@@ -14,8 +12,6 @@ import { serveDemo } from "./demo-server.ts";
 // rewritten; no live session is read. A roster the page reads carries the same as one pushed to it:
 // the page reads it again every 30 seconds, and a read without them would take them off the rows
 // until the next push.
-const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-tokens-"));
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const LONG = "reviewing the authentication middleware and the session refresh path before the release branch is cut";
 const patch = `(() => {
   const EventSourceDemo = window.EventSource;
@@ -70,7 +66,7 @@ const row = (page: Page, pane: string) => page.locator(`.agent-list .agent-item[
 const tokensOf = (page: Page, pane: string) => row(page, pane).locator(".agent-tokens");
 const box = async (page: Page, pane: string, selector: string) => (await row(page, pane).locator(selector).boundingBox())!;
 async function sheetReach(page: Page, scroller: string): Promise<{ title: boolean; pin: boolean; cancel: boolean; scrolls: boolean }> {
-  await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getComputedTiming().endTime !== Infinity).map((animation) => animation.finished)));
+  await waitForAnimations(page);
   return page.evaluate((selector) => {
     const hittable = (target: string): boolean => {
       const element = document.querySelector(target);
@@ -84,26 +80,23 @@ async function sheetReach(page: Page, scroller: string): Promise<{ title: boolea
   }, scroller);
 }
 
-try {
-  await buildDemoApp(app);
-  writeFileSync(join(app, "sidebar-tokens.js"), patch);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, '<script src="./demo-transport.js"></script><script src="./sidebar-tokens.js"></script><script type="module"'));
-  const server = serveDemo(app, { prefix: "/" });
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      for (const phone of [false, true]) for (const rows of ["one", "two"] as const) {
-        const theme = rows === "one" ? "dark" : "light";
-        const context = await browser.newContext(phone
-          ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "en-US", colorScheme: theme }
-          : { viewport: { width: 1280, height: 900 }, locale: "en-US", colorScheme: theme });
-        try {
-          await context.addInitScript(([value, sidebarRows]) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, sidebarRows })), [theme, rows] as const);
-          const page = await context.newPage();
-          const errors: string[] = [];
-          page.on("pageerror", (error) => errors.push(error.message));
-          await page.goto(`http://127.0.0.1:${server.port}/?pane=${encodeURIComponent(panes.shell)}`);
+await withDemoBrowser({
+  tempPrefix: "herdr-sidebar-tokens-",
+  prefix: "/",
+  prepareApp: (app) => writeFileSync(join(app, "sidebar-tokens.js"), patch),
+  transformIndex: (html) => html.replace(/<script type="module"/, () => '<script src="./sidebar-tokens.js"></script><script type="module"'),
+}, async ({ origin, openPage, shot }) => {
+  for (const phone of [false, true]) for (const rows of ["one", "two"] as const) {
+    const theme = rows === "one" ? "dark" : "light";
+    await openPage({
+      phone,
+      theme,
+      language: "en",
+      settings: { sidebarRows: rows },
+      url: `${origin}/?pane=${encodeURIComponent(panes.shell)}`,
+      contextOptions: phone ? { deviceScaleFactor: 1 } : {},
+      checkErrors: true,
+    }, async ({ page }) => {
           if (phone) {
             await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
             const toggle = page.locator(".agent-section-toggle");
@@ -135,17 +128,14 @@ try {
           }));
           assert.ok(sizes.tokens < sizes.title, "smaller than the title");
           assert.equal(sizes.color, sizes.place, "dim as the place");
-          if (evidence) {
-            mkdirSync(evidence, { recursive: true });
-            await page.locator(".agents-sidebar").screenshot({ path: join(evidence, `tokens-${phone ? "phone" : "desktop"}-${rows}-line.png`) });
-          }
+          await shot(page.locator(".agents-sidebar"), `tokens-${phone ? "phone" : "desktop"}-${rows}-line.png`);
 
           if (phone) {
             await row(page, panes.api).locator(".row-menu-toggle").click();
             const detail = page.locator(".row-sheet .row-sheet-detail");
             assert.equal(await detail.textContent(), `5h 95% · Wk 67% · ${LONG}`, "the sheet says every token whole");
             assert.ok(await detail.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "the sheet wraps instead of cutting");
-            if (evidence && rows === "one") await page.locator(".row-sheet").screenshot({ path: join(evidence, "tokens-phone-sheet.png") });
+            if (rows === "one") await shot(page.locator(".row-sheet"), "tokens-phone-sheet.png");
             await page.evaluate((pane) => (window as unknown as { __tokens: { report(paneId: string, tokens: object): void } }).__tokens.report(pane, { quota: "5h 40% \u00b7 Wk 70%" }), panes.api);
             await page.waitForFunction(() => document.querySelector(".row-sheet .row-sheet-detail")?.textContent === "5h 40% \u00b7 Wk 70%");
             await page.locator(".row-sheet-cancel").click();
@@ -157,7 +147,7 @@ try {
             await row(page, panes.api).locator(".row-menu-toggle").click();
             await detail.waitFor();
             assert.deepEqual(await sheetReach(page, ".row-sheet .row-sheet-detail"), { title: true, pin: true, cancel: true, scrolls: true }, "long tokens scroll in the sheet and leave its title and actions in reach");
-            if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-many.png") });
+            if (rows === "one") await shot(page, "tokens-phone-sheet-many.png");
             await page.locator(".row-sheet-cancel").click();
             await page.locator(".row-sheet").waitFor({ state: "detached" });
             await page.evaluate(([pane, summary]) => (window as unknown as { __tokens: { report(paneId: string, tokens: object): void } }).__tokens.report(pane, { quota: "5h 95% \u00b7 Wk 67%", summary }), [panes.api, LONG] as const);
@@ -169,7 +159,7 @@ try {
             await waitsFor.waitFor();
             assert.equal(await waitsFor.textContent(), reason, "the sheet says what the agent waits for, whole");
             const reasonReach = await sheetReach(page, ".row-sheet .row-sheet-alert");
-            if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-long-reason.png") });
+            if (rows === "one") await shot(page, "tokens-phone-sheet-long-reason.png");
             assert.deepEqual(reasonReach, { title: true, pin: true, cancel: true, scrolls: true }, "a long waiting reason scrolls in the sheet and leaves its title and actions in reach");
             await page.locator(".row-sheet-cancel").click();
             await page.locator(".row-sheet").waitFor({ state: "detached" });
@@ -186,13 +176,8 @@ try {
           await page.waitForFunction((pane) => document.querySelector(`.agent-list .agent-item[data-pane="${pane}"] .agent-tokens`)?.textContent === "5h 40% · Wk 70%", panes.api);
           await page.evaluate((pane) => (window as unknown as { __tokens: { report(paneId: string, tokens: object): void } }).__tokens.report(pane, { quota: "0% left" }), panes.api);
           await page.waitForFunction((pane) => document.querySelector(`.agent-list .agent-item[data-pane="${pane}"] .agent-tokens`) === null, panes.api);
-          if (evidence && !phone && rows === "one") await page.locator(".agents-sidebar").screenshot({ path: join(evidence, "tokens-desktop-herdr-rows.png") });
-          assert.deepEqual(errors, []);
+          if (!phone && rows === "one") await shot(page.locator(".agents-sidebar"), "tokens-desktop-herdr-rows.png");
           console.log(`PASS ${label}: plugin tokens draw a dim line of their own, cut with the whole text in the tooltip${phone ? " and the sheet" : ""}, follow herdr's rows and change live`);
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+    });
+  }
+});

@@ -1,22 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { searchPattern, searchTurns } from "../shared/conversation-search.ts";
 import type { ConversationTurn } from "../shared/protocol.ts";
 import { appFaces } from "./app-faces.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { openMoreGroup } from "./header-more.ts";
-import { serveDemo } from "./demo-server.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app and no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "herdr-chat-request-details-demo-"));
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-if (evidence !== null) mkdirSync(evidence, { recursive: true });
-
 const PANE = panes.omp;
 const ERRORS = [
   "503 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
@@ -35,12 +25,7 @@ const TURNS = [
 const QUERY = "connection error";
 const SEARCH = { history_id: "request-details", cursor: null, matches: searchTurns(TURNS, searchPattern(QUERY)!) };
 
-async function prepareDemo(): Promise<void> {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  const override = `<script>(() => {
+const OVERRIDE = `<script>(() => {
     const demo = window.fetch;
     const turns = ${JSON.stringify(TURNS)};
     window.fetch = (input, init) => {
@@ -55,27 +40,24 @@ async function prepareDemo(): Promise<void> {
       return demo(input, init);
     };
   })();</script>`;
-  writeFileSync(index, html.replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${override}\n    <script type="module"`));
-}
 
-async function check(browser: Browser, origin: string, width: number, theme: "light" | "dark", storedOff: boolean): Promise<void> {
+async function check({ baseUrl, evidence, openPage, shot }: DemoBrowserSession, width: number, theme: "light" | "dark", storedOff: boolean): Promise<void> {
   const phone = width <= 480;
-  const context = await browser.newContext(phone
-    ? { viewport: { width, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en-US", colorScheme: theme }
-    : { viewport: { width, height: 900 }, locale: "en-US", colorScheme: theme });
   const name = `${width}px ${theme}${storedOff ? " with the old switch stored off" : ""}`;
-  try {
-    // the demo's other agents finish turns now and then: their in-app alerts stay off over the transcript
-    await context.addInitScript(([settings, pane, stored]) => {
-      localStorage.setItem("ovis:settings", settings!);
-      localStorage.setItem("ovis:phone-tabs", JSON.stringify("header"));
-      localStorage.setItem(`ovis:view:${pane}`, "chat");
-      if (stored === "true") localStorage.setItem("ovis:chat-request-details", "false");
-    }, [JSON.stringify({ language: "en", alertsOn: false, theme }), PANE, String(storedOff)]);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(PANE)}`);
+  // the demo's other agents finish turns now and then: their in-app alerts stay off over the transcript
+  await openPage({
+    width,
+    theme,
+    language: "en",
+    settings: { alertsOn: false },
+    storage: {
+      "ovis:phone-tabs": JSON.stringify("header"),
+      [`ovis:view:${PANE}`]: "chat",
+      ...(storedOff ? { "ovis:chat-request-details": "false" } : {}),
+    },
+    url: `${baseUrl}?pane=${encodeURIComponent(PANE)}`,
+    checkErrors: true,
+  }, async ({ page }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     const scope = page.locator(`[data-layout-pane=${JSON.stringify(PANE)}].is-current`);
     await scope.locator(".terminal-stack.is-chat").waitFor();
@@ -114,33 +96,26 @@ async function check(browser: Browser, origin: string, width: number, theme: "li
       assert.ok(await row.getByText("Connection error.", { exact: true }).isVisible(), `${name}: the pick opens the folded row to the error it found`);
       if (evidence !== null) {
         await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-        await page.screenshot({ path: join(evidence, `chat-request-details-search-${width}-${theme}.png`) });
+        await shot(page, `chat-request-details-search-${width}-${theme}.png`);
       }
       assert.match(compact, /Conversation compacted · 762k tokens before · 493k tokens saved/, `${name}: the compaction card names its recorded counts`);
     }
     assert.ok(await scope.getByText("the fix awaits the payment event", { exact: false }).isVisible(), `${name}: the answer stays drawn`);
-    assert.deepEqual(errors, []);
     if (evidence !== null) {
       await scope.locator(".chat-compact").first().scrollIntoViewIfNeeded();
-      await page.screenshot({ path: join(evidence, `chat-request-details-${storedOff ? "stored-off" : "on"}-${width}-${theme}.png`) });
+      await shot(page, `chat-request-details-${storedOff ? "stored-off" : "on"}-${width}-${theme}.png`);
     }
-    console.log(`PASS ${name}`);
-  } finally { await context.close(); }
+  });
+  console.log(`PASS ${name}`);
 }
 
-try {
-  await prepareDemo();
-  const server = serveDemo(app);
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      for (const width of [390, 1280]) {
-        for (const theme of ["light", "dark"] as const) {
-          for (const storedOff of [false, true]) await check(browser, `http://127.0.0.1:${server.port}`, width, theme, storedOff);
-        }
-      }
-    } finally { await browser.close(); }
-  } finally { await server.stop(true); }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+await withDemoBrowser({
+  tempPrefix: "herdr-chat-request-details-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${OVERRIDE}\n    <script type="module"`),
+}, async (session) => {
+  for (const width of [390, 1280]) {
+    for (const theme of ["light", "dark"] as const) {
+      for (const storedOff of [false, true]) await check(session, width, theme, storedOff);
+    }
+  }
+});

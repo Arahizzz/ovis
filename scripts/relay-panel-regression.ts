@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser, BrowserContext, ConsoleMessage, Page, Request, Response, WebSocket } from "playwright-core";
+import type { Browser, ConsoleMessage, Page, Request, Response, WebSocket } from "playwright-core";
 import { startBunRelay } from "../relay/bun.ts";
 import { createServer } from "../server/index.ts";
 import { RelayService } from "../server/relay/service.ts";
@@ -26,6 +26,7 @@ import { UsageService } from "../server/usage.ts";
 import { FakeAccountService } from "../shared/account-service-fake.ts";
 import type { PairedDevice, PairingCode, RelayStatus, RemoteAccess } from "../shared/protocol.ts";
 import { decodeOffer } from "../shared/relay-offer.ts";
+import { withBrowserPage, type BrowserPageSession } from "./browser-page.ts";
 import { routeDrained } from "./drained-route.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
@@ -83,49 +84,74 @@ const TAILNET: RemoteAccess = { port: 0, tailscale: { state: "running", dns_name
 
 const ACCOUNT_SERVICE = "https://account.ovis.sh";
 
-const englishContext = async (browser: Browser, access: RemoteAccess = NO_TAILSCALE, { account = false, ownWindow = true } = {}): Promise<BrowserContext> => {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
-  await context.route("**/api/access", (route) => route.fulfill({ json: access }));
-  // a window the PC does not call its own (a browser reaching it through a forward, say) signs in on the link page
-  if (!ownWindow) await context.route("**/api/health?scope=bridge", async (route) => {
-    const response = await route.fetch();
-    const { own_window: _own, ...body } = await response.json() as Record<string, unknown>;
-    await route.fulfill({ response, json: body });
-  });
-  if (account) {
-    const service = new FakeAccountService();
-    service.offerLinkPage(["github", "google"]);
-    // added by an init script, not by rewriting the page in a route: Chrome treats a page a route fulfilled as public,
-    // and its local-network check then blocks the app's WebSocket to 127.0.0.1.
-    await context.addInitScript((service) => document.addEventListener("DOMContentLoaded", () => {
-      const meta = document.createElement("meta");
-      meta.name = "ovis-pc-account-service";
-      meta.content = service;
-      document.head.append(meta);
-    }), ACCOUNT_SERVICE);
-    await context.route(`${ACCOUNT_SERVICE}/**`, async (route) => {
-      const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
-      if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
-      const path = new URL(route.request().url()).pathname;
-      if (path === "/v1/pcs") return route.fulfill({ headers: cors, json: { pcs: [] } });
-      if (path === "/link") return route.fulfill({ contentType: "text/html", body: '<!doctype html><title>Sign-in fixture</title><p>Sign-in fixture</p><button onclick="fetch(`/approve${location.search}`, {method: \'POST\'})">Approve</button>' });
-      if (path === "/approve") {
-        const code = new URL(route.request().url()).searchParams.get("code");
-        assert.ok(code);
-        service.approveOnLinkPage(code, "acct_fixture", "github");
-        return route.fulfill({ status: 204 });
-      }
-      if (!["/v1/providers", "/v1/signin/ovis/device", "/v1/token"].includes(path)) return route.fulfill({ status: 404, headers: cors, json: { error: { code: "not_found" } } });
-      const body = route.request().postData();
-      const response = await service.fetch(route.request().url(), {
-        method: route.request().method(), headers: route.request().headers(), ...(body === null ? {} : { body }),
+async function withEnglishPage<T>(
+  browser: Browser,
+  { access = NO_TAILSCALE, account = false, ownWindow = true, timeoutMs = 15_000, checkErrors = "the relay panel" }: {
+    access?: RemoteAccess; account?: boolean; ownWindow?: boolean; timeoutMs?: number; checkErrors?: boolean | string;
+  },
+  run: (session: BrowserPageSession) => Promise<T>,
+): Promise<T> {
+  return withBrowserPage(browser, {
+    viewport: { width: 1280, height: 800 },
+    language: "en",
+    timeoutMs,
+    checkErrors,
+    beforeGoto: async (_page, context) => {
+      await context.route("**/api/access", (route) => route.fulfill({ json: access }));
+      // a window the PC does not call its own (a browser reaching it through a forward, say) signs in on the link page
+      if (!ownWindow) await context.route("**/api/health?scope=bridge", async (route) => {
+        const response = await route.fetch();
+        const { own_window: _own, ...body } = await response.json() as Record<string, unknown>;
+        await route.fulfill({ response, json: body });
       });
-      return route.fulfill({ status: response.status, headers: { ...Object.fromEntries(response.headers), ...cors }, body: await response.text() });
-    });
-  }
-  return context;
-};
+      if (account) {
+        const service = new FakeAccountService();
+        service.offerLinkPage(["github", "google"]);
+        // added by an init script, not by rewriting the page in a route: Chrome treats a page a route fulfilled as public,
+        // and its local-network check then blocks the app's WebSocket to 127.0.0.1.
+        await context.addInitScript((service) => document.addEventListener("DOMContentLoaded", () => {
+          const meta = document.createElement("meta");
+          meta.name = "ovis-pc-account-service";
+          meta.content = service;
+          document.head.append(meta);
+        }), ACCOUNT_SERVICE);
+        await context.route(`${ACCOUNT_SERVICE}/**`, async (route) => {
+          const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
+          if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
+          const path = new URL(route.request().url()).pathname;
+          if (path === "/v1/pcs") return route.fulfill({ headers: cors, json: { pcs: [] } });
+          if (path === "/link") return route.fulfill({ contentType: "text/html", body: '<!doctype html><title>Sign-in fixture</title><p>Sign-in fixture</p><button onclick="fetch(`/approve${location.search}`, {method: \'POST\'})">Approve</button>' });
+          if (path === "/approve") {
+            const code = new URL(route.request().url()).searchParams.get("code");
+            assert.ok(code);
+            service.approveOnLinkPage(code, "acct_fixture", "github");
+            return route.fulfill({ status: 204 });
+          }
+          if (!["/v1/providers", "/v1/signin/ovis/device", "/v1/token"].includes(path)) return route.fulfill({ status: 404, headers: cors, json: { error: { code: "not_found" } } });
+          const body = route.request().postData();
+          const response = await service.fetch(route.request().url(), {
+            method: route.request().method(), headers: route.request().headers(), ...(body === null ? {} : { body }),
+          });
+          return route.fulfill({ status: response.status, headers: { ...Object.fromEntries(response.headers), ...cors }, body: await response.text() });
+        });
+      }
+    },
+  }, run);
+}
+
+async function withSignedInRelayUi(
+  browser: Browser,
+  origin: string,
+  access: RemoteAccess,
+  run: (page: Page, ui: ReturnType<typeof relayUi>) => Promise<void>,
+): Promise<void> {
+  await withEnglishPage(browser, { access, account: true }, async ({ page }) => {
+    await openPhoneSettings(page, origin);
+    await signIn(page);
+    await openPhoneSettings(page, origin);
+    await run(page, relayUi(page));
+  });
+}
 
 const signIn = (page: Page): Promise<void> => page.evaluate((service) => new Promise<void>((resolve, reject) => {
   const request = indexedDB.open("ovis-account", 1);
@@ -234,34 +260,24 @@ const spaced = (code: string): string => `${code.slice(0, 3)} ${code.slice(3)}`;
 
 export async function checkRelayPanel(browser: Browser): Promise<void> {
   const fixtures: RelayFixture[] = [];
-  const contexts: BrowserContext[] = [];
-  const pageErrors: string[] = [];
   try {
     const fixture = startRelayFixture();
     fixtures.push(fixture);
     const relayState = async (): Promise<RelayStatus> => (await fetch(`${fixture.origin}/api/relay`)).json() as Promise<RelayStatus>;
     // the PC's own window signs in at the provider and back: the relay tab offers the providers, not a code
-    const ownContext = await englishContext(browser, NO_TAILSCALE, { account: true });
-    contexts.push(ownContext);
-    const ownPage = await ownContext.newPage();
-    ownPage.setDefaultTimeout(15_000);
-    ownPage.on("pageerror", (error) => pageErrors.push(error.message));
-    await openPhoneSettings(ownPage, fixture.origin);
-    const own = relayUi(ownPage);
-    await own.connect.click();
-    await own.openTab("relay");
-    await own.relayTab.getByTestId("connect-signin").getByRole("button", { name: "Continue with Google", exact: true }).waitFor();
-    assert.equal(await own.relayTab.getByRole("button", { name: "Sign in to Ovis", exact: true }).count(), 0, "the PC's own window is offered no code sign-in");
-    await ownContext.close();
+    await withEnglishPage(browser, { account: true }, async ({ page: ownPage }) => {
+      await openPhoneSettings(ownPage, fixture.origin);
+      const own = relayUi(ownPage);
+      await own.connect.click();
+      await own.openTab("relay");
+      await own.relayTab.getByTestId("connect-signin").getByRole("button", { name: "Continue with Google", exact: true }).waitFor();
+      assert.equal(await own.relayTab.getByRole("button", { name: "Sign in to Ovis", exact: true }).count(), 0, "the PC's own window is offered no code sign-in");
+    });
 
-    const context = await englishContext(browser, NO_TAILSCALE, { account: true, ownWindow: false });
-    contexts.push(context);
-    const page = await context.newPage();
-    page.setDefaultTimeout(15_000);
-    page.on("pageerror", (error) => pageErrors.push(error.message));
-    await openPhoneSettings(page, fixture.origin);
-    const ui = relayUi(page);
-    const { dialog, connect, sheet, tabs, relayTab, tailscaleTab, sshTab, toggle, addRelayOff, addPlain, tailscaleCode, moreState, moreSwitch } = ui;
+    await withEnglishPage(browser, { account: true, ownWindow: false }, async ({ context, page }) => {
+      await openPhoneSettings(page, fixture.origin);
+      const ui = relayUi(page);
+      const { dialog, connect, sheet, tabs, relayTab, tailscaleTab, sshTab, toggle, addRelayOff, addPlain, tailscaleCode, moreState, moreSwitch } = ui;
     const pairStart = () => answered(page, "/api/devices/pair/start");
     const startedCode = async (answer: Promise<Response>) => {
       const response = await answer;
@@ -522,49 +538,47 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await dialog.locator('[data-section="devices"]').getByText("Paired: Wi-Fi phone.", { exact: true }).waitFor();
 
     // Even a Portal visitor with a saved drive role cannot control the relay (owner_only).
-    const visitorContext = await englishContext(browser);
-    contexts.push(visitorContext);
-    const visitor = await visitorContext.newPage();
-    const drainVisitorHealth = await routeDrained(visitor, "**/api/health*", async (route) => {
-      const response = await route.fetch();
-      const body = await response.json() as { auth: Record<string, unknown> };
-      await route.fulfill({ response, json: { ...body, auth: { ...body.auth, via: "portal", role: "drive" } } });
-    });
-    // a drain that fails too must not hide what the checks found: both errors are reported then
-    let failure: { error: unknown } | undefined;
-    try {
-      const visitorMutations: string[] = [];
-      await visitor.route("**/api/relay/**", (route) => {
-        if (route.request().method() !== "POST") return route.continue();
-        visitorMutations.push(new URL(route.request().url()).pathname);
-        return route.fulfill({ status: 403, json: { error: { code: "owner_only", message: "Use the access token or a paired device." } } });
+    await withEnglishPage(browser, { timeoutMs: undefined, checkErrors: false }, async ({ page: visitor }) => {
+      const drainVisitorHealth = await routeDrained(visitor, "**/api/health*", async (route) => {
+        const response = await route.fetch();
+        const body = await response.json() as { auth: Record<string, unknown> };
+        await route.fulfill({ response, json: { ...body, auth: { ...body.auth, via: "portal", role: "drive" } } });
       });
-      await openPhoneSettings(visitor, fixture.origin);
-      const seen = relayUi(visitor);
-      // the visitor's sheet holds only what it can use: no tab, no pairing code, no SSH and no relay; More settings has
-      // no relay group for it
-      await seen.connect.click();
-      await seen.sheet.getByText("Open Ovis on the PC itself to add a connection.", { exact: true }).waitFor();
-      assert.equal(await seen.sheet.locator(".connect-tabs").count(), 0, "a Portal visitor gets one way, so no tabs");
-      assert.equal(await seen.relayTab.count(), 0, "nor the relay's tab");
-      assert.equal(await seen.sheet.locator(".connect-phone-code").count(), 0, "a Portal visitor is offered no pairing code");
-      assert.equal(await seen.sheet.locator(".compact-pair").count(), 0, "nor a code to type");
-      assert.equal(await seen.sheet.getByRole("switch").count(), 0, "a Portal visitor gets no relay switch");
-      assert.equal(await seen.sheet.getByRole("button", { name: "Sign in to Ovis", exact: true }).count(), 0, "nor the sign-in");
-      assert.equal(await seen.sheet.getByRole("img").count(), 0, "a Portal visitor is shown no pairing offer");
-      assert.equal(await seen.relayGroup.count(), 0, "a Portal visitor's More settings has no relay group");
-      assert.deepEqual(visitorMutations, [], "a Portal visitor never requests an owner-only relay mutation");
-    } catch (error) {
-      failure = { error };
-    }
-    try {
-      await drainVisitorHealth();
-    } catch (drainError) {
-      if (failure === undefined) throw drainError;
-      throw new AggregateError([failure.error, drainError], "the Portal visitor's checks failed, and so did draining its health route");
-    }
-    if (failure !== undefined) throw failure.error;
-    await visitorContext.close();
+      // a drain that fails too must not hide what the checks found: both errors are reported then
+      let failure: { error: unknown } | undefined;
+      try {
+        const visitorMutations: string[] = [];
+        await visitor.route("**/api/relay/**", (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          visitorMutations.push(new URL(route.request().url()).pathname);
+          return route.fulfill({ status: 403, json: { error: { code: "owner_only", message: "Use the access token or a paired device." } } });
+        });
+        await openPhoneSettings(visitor, fixture.origin);
+        const seen = relayUi(visitor);
+        // the visitor's sheet holds only what it can use: no tab, no pairing code, no SSH and no relay; More settings has
+        // no relay group for it
+        await seen.connect.click();
+        await seen.sheet.getByText("Open Ovis on the PC itself to add a connection.", { exact: true }).waitFor();
+        assert.equal(await seen.sheet.locator(".connect-tabs").count(), 0, "a Portal visitor gets one way, so no tabs");
+        assert.equal(await seen.relayTab.count(), 0, "nor the relay's tab");
+        assert.equal(await seen.sheet.locator(".connect-phone-code").count(), 0, "a Portal visitor is offered no pairing code");
+        assert.equal(await seen.sheet.locator(".compact-pair").count(), 0, "nor a code to type");
+        assert.equal(await seen.sheet.getByRole("switch").count(), 0, "a Portal visitor gets no relay switch");
+        assert.equal(await seen.sheet.getByRole("button", { name: "Sign in to Ovis", exact: true }).count(), 0, "nor the sign-in");
+        assert.equal(await seen.sheet.getByRole("img").count(), 0, "a Portal visitor is shown no pairing offer");
+        assert.equal(await seen.relayGroup.count(), 0, "a Portal visitor's More settings has no relay group");
+        assert.deepEqual(visitorMutations, [], "a Portal visitor never requests an owner-only relay mutation");
+      } catch (error) {
+        failure = { error };
+      }
+      try {
+        await drainVisitorHealth();
+      } catch (drainError) {
+        if (failure === undefined) throw drainError;
+        throw new AggregateError([failure.error, drainError], "the Portal visitor's checks failed, and so did draining its health route");
+      }
+      if (failure !== undefined) throw failure.error;
+    });
 
     await ui.openMore();
     await moreSwitch.click();
@@ -582,36 +596,28 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     const tailnetFixture = startRelayFixture();
     fixtures.push(tailnetFixture);
     const tailnetRelay = async (): Promise<RelayStatus> => (await fetch(`${tailnetFixture.origin}/api/relay`)).json() as Promise<RelayStatus>;
-    const tailnetContext = await englishContext(browser, TAILNET, { account: true });
-    contexts.push(tailnetContext);
-    const tailnet = await tailnetContext.newPage();
-    tailnet.setDefaultTimeout(15_000);
-    tailnet.on("pageerror", (error) => pageErrors.push(error.message));
-    await openPhoneSettings(tailnet, tailnetFixture.origin);
-    await signIn(tailnet);
-    await openPhoneSettings(tailnet, tailnetFixture.origin);
-    const net = relayUi(tailnet);
-    await net.moreState.filter({ hasText: "Off." }).waitFor({ state: "attached" });
-    await net.connect.click();
-    await net.openTab("relay");
-    await net.addRelayOff.waitFor();
-    assert.equal(await net.sheet.getByRole("switch").count(), 0, "the relay's tab has no switch on a tailnet either");
-    await net.addRelayOff.and(tailnet.locator("[title]")).waitFor();
-    assert.equal(await net.addRelayOff.getAttribute("title"), GATE_NOTE, "its one button keeps the gate note as its tooltip");
-    const netStart = answered(tailnet, "/api/devices/pair/start");
-    await net.openTab("tailscale");
-    await netStart;
-    // the answer arrives before React draws the code: wait for the QR itself, then count it
-    await net.tailscaleTab.locator(".connect-phone-scan [role='img']").first().waitFor();
-    assert.equal(await net.tailscaleTab.locator(".connect-phone-scan [role='img']").count(), 1, "the Tailscale tab's phone QR code carries the Tailscale address");
-    assert.equal((await tailnetRelay()).phase, "off", "opening the sheet turns nothing on");
-    await net.openTab("relay");
-    await net.addRelayOff.click();
-    // this fixture's account service lists no PC: the add stops there, after the relay came on
-    await net.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
-    assert.equal((await tailnetRelay()).phase, "online", "the one button turned the server's relay on as it added the PC");
-    await net.closeSheet();
-    await tailnetContext.close();
+    await withSignedInRelayUi(browser, tailnetFixture.origin, TAILNET, async (tailnet, net) => {
+      await net.moreState.filter({ hasText: "Off." }).waitFor({ state: "attached" });
+      await net.connect.click();
+      await net.openTab("relay");
+      await net.addRelayOff.waitFor();
+      assert.equal(await net.sheet.getByRole("switch").count(), 0, "the relay's tab has no switch on a tailnet either");
+      await net.addRelayOff.and(tailnet.locator("[title]")).waitFor();
+      assert.equal(await net.addRelayOff.getAttribute("title"), GATE_NOTE, "its one button keeps the gate note as its tooltip");
+      const netStart = answered(tailnet, "/api/devices/pair/start");
+      await net.openTab("tailscale");
+      await netStart;
+      // the answer arrives before React draws the code: wait for the QR itself, then count it
+      await net.tailscaleTab.locator(".connect-phone-scan [role='img']").first().waitFor();
+      assert.equal(await net.tailscaleTab.locator(".connect-phone-scan [role='img']").count(), 1, "the Tailscale tab's phone QR code carries the Tailscale address");
+      assert.equal((await tailnetRelay()).phase, "off", "opening the sheet turns nothing on");
+      await net.openTab("relay");
+      await net.addRelayOff.click();
+      // this fixture's account service lists no PC: the add stops there, after the relay came on
+      await net.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
+      assert.equal((await tailnetRelay()).phase, "online", "the one button turned the server's relay on as it added the PC");
+      await net.closeSheet();
+    });
 
     const paired: PairedDevice = { id: "0123456789abcdef", label: "Pixel 9", role: "drive", created_at: new Date().toISOString(), last_seen_at: null, current: false, via_relay: true,
       connection: { route: "relay", relay: "wss://relay-ap.ovis.sh", rtt_ms: 148, since: new Date().toISOString() } };
@@ -643,60 +649,45 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     assert.equal(await accountGroup.count(), 1, "the Account group is drawn");
     assert.equal(await accountGroup.evaluate((group) => group.closest("details") === null), true, "the account is on the page itself, not folded into More settings");
     await page.unroute("**/api/devices");
+    });
 
     // serve-only: no switch anywhere, the reason in More settings, and no reset
     const serveOnly = startRelayFixture({ serveOnly: true });
     fixtures.push(serveOnly);
-    const blockedContext = await englishContext(browser, NO_TAILSCALE, { account: true });
-    contexts.push(blockedContext);
-    const blockedPage = await blockedContext.newPage();
-    blockedPage.setDefaultTimeout(15_000);
-    blockedPage.on("pageerror", (error) => pageErrors.push(error.message));
-    await openPhoneSettings(blockedPage, serveOnly.origin);
-    await signIn(blockedPage);
-    await openPhoneSettings(blockedPage, serveOnly.origin);
-    const blocked = relayUi(blockedPage);
-    await blocked.openMore();
-    await blocked.moreState.filter({ hasText: "Blocked: OVIS_TAILSCALE_SERVE_ONLY" }).waitFor();
-    assert.equal(await blocked.moreSwitch.count(), 0, "a serve-only install shows no relay switch in More settings");
-    assert.equal(await blocked.relayGroup.getByText("Reset relay identity", { exact: true }).count(), 0, "a serve-only install is offered no reset, which it would refuse");
-    await blocked.connect.click();
-    await blocked.openTab("relay");
-    await blocked.relayTab.getByTestId("connect-signin").waitFor();
-    assert.equal(await blocked.relayTab.getByText("Turn on the relay, then add this PC to your account.", { exact: true }).count(), 0, "a relay that cannot be turned on is not asked to be (More settings says why)");
-    assert.equal(await blocked.sheet.getByRole("switch").count(), 0, "nor in the sheet");
-    assert.equal(await blocked.relayTab.getByRole("img").count(), 0, "no offer on a blocked install");
-    assert.equal(await blocked.sheet.getByRole("button", { name: /^Reset/ }).count(), 0, "nor a reset in the sheet");
-    assert.equal(await blocked.relayTab.locator("[title]").filter({ hasText: "Add this PC to my account" }).count(), 0, "a relay that cannot be turned on carries no note about turning it on");
+    await withSignedInRelayUi(browser, serveOnly.origin, NO_TAILSCALE, async (_blockedPage, blocked) => {
+      await blocked.openMore();
+      await blocked.moreState.filter({ hasText: "Blocked: OVIS_TAILSCALE_SERVE_ONLY" }).waitFor();
+      assert.equal(await blocked.moreSwitch.count(), 0, "a serve-only install shows no relay switch in More settings");
+      assert.equal(await blocked.relayGroup.getByText("Reset relay identity", { exact: true }).count(), 0, "a serve-only install is offered no reset, which it would refuse");
+      await blocked.connect.click();
+      await blocked.openTab("relay");
+      await blocked.relayTab.getByTestId("connect-signin").waitFor();
+      assert.equal(await blocked.relayTab.getByText("Turn on the relay, then add this PC to your account.", { exact: true }).count(), 0, "a relay that cannot be turned on is not asked to be (More settings says why)");
+      assert.equal(await blocked.sheet.getByRole("switch").count(), 0, "nor in the sheet");
+      assert.equal(await blocked.relayTab.getByRole("img").count(), 0, "no offer on a blocked install");
+      assert.equal(await blocked.sheet.getByRole("button", { name: /^Reset/ }).count(), 0, "nor a reset in the sheet");
+      assert.equal(await blocked.relayTab.locator("[title]").filter({ hasText: "Add this PC to my account" }).count(), 0, "a relay that cannot be turned on carries no note about turning it on");
+    });
 
     const unwritable = startRelayFixture();
     fixtures.push(unwritable);
     const savedChoice = join(unwritable.stateDir, "relay", "state.json");
     mkdirSync(savedChoice, { recursive: true });
-    const failedContext = await englishContext(browser, NO_TAILSCALE, { account: true });
-    contexts.push(failedContext);
-    const failedPage = await failedContext.newPage();
-    failedPage.setDefaultTimeout(15_000);
-    failedPage.on("pageerror", (error) => pageErrors.push(error.message));
-    await openPhoneSettings(failedPage, unwritable.origin);
-    await signIn(failedPage);
-    await openPhoneSettings(failedPage, unwritable.origin);
-    const failed = relayUi(failedPage);
-    await failed.connect.click();
-    await failed.openTab("relay");
-    await failed.addRelayOff.click();
-    await failed.relayTab.getByRole("alert").waitFor();
-    await failed.addRelayOff.waitFor();
-    assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "off", "a start that failed leaves the relay off, and the button there to try again");
-    rmSync(savedChoice, { recursive: true });
-    await failed.addRelayOff.click();
-    await failed.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
-    assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "online", "the button turned the relay on once the cause was gone");
-    await failed.relayTab.getByRole("alert").filter({ hasText: /relay/i }).waitFor({ state: "detached" });
-    assert.deepEqual(pageErrors, [], "the relay panel raises no page error");
+    await withSignedInRelayUi(browser, unwritable.origin, NO_TAILSCALE, async (_failedPage, failed) => {
+      await failed.connect.click();
+      await failed.openTab("relay");
+      await failed.addRelayOff.click();
+      await failed.relayTab.getByRole("alert").waitFor();
+      await failed.addRelayOff.waitFor();
+      assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "off", "a start that failed leaves the relay off, and the button there to try again");
+      rmSync(savedChoice, { recursive: true });
+      await failed.addRelayOff.click();
+      await failed.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
+      assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "online", "the button turned the relay on once the cause was gone");
+      await failed.relayTab.getByRole("alert").filter({ hasText: /relay/i }).waitFor({ state: "detached" });
+    });
     console.log("PASS Add a connection's tabs: Ovis relay, Tailscale and SSH, the relay's Pair with a code and Tailscale's phone QR code (a kept pairing code that closes the sheet once used), the relay's (the sign-in, then one Add this PC); the relay turns off from More settings and resets the identity; a Portal visitor and a serve-only install get no switch; a relay-paired device says how it reaches the PC now, or that it is offline");
   } finally {
-    for (const context of contexts) await context.close();
     for (const fixture of fixtures) await fixture.stop();
   }
 }

@@ -26,10 +26,14 @@ const LIVE_HERDR = ["HERDR_SOCKET", "HERDR_SOCKET_PATH", "HERDR_ENV", "HERDR_PAN
 /** Shared script helpers that nearly every browser script loads; importing one does not tie a script to one feature. */
 const SHARED_HARNESS_SCRIPTS = new Set([
   "scripts/browser-evidence.ts",
+  "scripts/browser-page.ts",
   "scripts/chrome-path.ts",
+  "scripts/demo-browser.ts",
   "scripts/demo-build.ts",
   "scripts/demo-server.ts",
   "scripts/disposable-config.ts",
+  "scripts/fixture-browser-harness.ts",
+  "scripts/live-browser-harness.ts",
   "scripts/own-herdr.ts",
   "scripts/own-processes.ts",
   "scripts/settings-page.ts",
