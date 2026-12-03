@@ -1,13 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import type { Page } from "playwright-core";
+import { waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 
-const evidence = process.env.UI_EVIDENCE_DIR;
-if (evidence) mkdirSync(evidence, { recursive: true });
 const HINT = { en: "Searches this loaded patch, including context. Content outside the patch is not searched.", ko: "불러온 이 패치를 문맥까지 포함해\u00a0검색합니다. 패치 밖의 내용은 검색하지\u00a0않습니다." } as const;
 type Language = keyof typeof HINT;
 
@@ -42,10 +37,10 @@ async function settled(page: Page, count: string, place: string, step: string): 
  * hover fading would be caught at a moment of its own: every finite animation ends first, then any
  * transition still running is taken to its end for the shot.
  */
-async function shot(page: Page, name: string, state: string): Promise<void> {
-  if (!evidence) return;
-  await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getTiming().iterations !== Infinity).map((animation) => animation.finished.catch(() => undefined))));
-  await page.screenshot({ path: join(evidence, `diff-find-${name}-${state}.png`), animations: "disabled" });
+async function capture(session: DemoBrowserSession, page: Page, name: string, state: string): Promise<void> {
+  if (!session.evidence) return;
+  await waitForAnimations(page);
+  await session.shot(page, `diff-find-${name}-${state}.png`, { animations: "disabled" });
 }
 /**
  * The page's clock is Playwright's (installed before the load, it runs on its own): run past the demo's
@@ -73,20 +68,22 @@ async function rows(page: Page): Promise<void> {
   await page.waitForFunction(() => (document.querySelector(".repo-diff diffs-container")?.shadowRoot?.querySelectorAll("[data-line]").length ?? 0) > 0);
 }
 
-async function check(browser: Browser, origin: string, width: 390 | 1440, theme: "light" | "dark", language: Language): Promise<void> {
+async function check(session: DemoBrowserSession, width: 390 | 1440, theme: "light" | "dark", language: Language): Promise<void> {
   const phone = width === 390;
   const name = `${width}-${theme}${language === "ko" ? "-ko" : ""}`;
   const label = `${width}px ${theme} ${language}`;
-  const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, deviceScaleFactor: phone ? 3 : 1, isMobile: phone, hasTouch: phone, colorScheme: theme, locale: language === "ko" ? "ko-KR" : "en-US" });
-  try {
-    await context.addInitScript((theme) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme })); }, theme);
-    const page = await context.newPage();
-    page.setDefaultTimeout(20_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => { if (message.type() === "error") errors.push(`console: ${message.text()}`); });
-    await page.clock.install();
-    await page.goto(origin);
+  await session.openPage({
+    width,
+    theme,
+    language: "en",
+    preserveSettings: true,
+    contextOptions: { locale: language === "ko" ? "ko-KR" : "en-US" },
+    timeoutMs: 20_000,
+    consoleErrors: true,
+    beforeGoto: async (page) => { await page.clock.install(); },
+    checkErrors: label,
+  }, async ({ page }) => {
+    const shot = (state: string) => capture(session, page, name, state);
     await pastDemoTurn(page);
     await openDiff(page, phone, "src/money.ts");
     if (language === "ko") {
@@ -100,10 +97,10 @@ async function check(browser: Browser, origin: string, width: 390 | 1440, theme:
     const query = page.locator(".repo-diff-find input");
     const [previous, next] = [page.locator(".repo-diff-find .find-bar-controls button").nth(0), page.locator(".repo-diff-find .find-bar-controls button").nth(1)];
     assert.equal(await findButton.getAttribute("aria-label"), language === "ko" ? "변경 내용에서 찾기" : "Find in diff", `${label}: the header's first action is Find`);
-    await shot(page, name, "rest");
+    await shot("rest");
     if (!phone) {
       await findButton.hover();
-      await shot(page, name, "hover");
+      await shot("hover");
     }
 
     // the diff and file requests the page makes while it searches: none (the demo's transport answers /api/ in the page; the app's own polling goes on)
@@ -136,37 +133,37 @@ async function check(browser: Browser, origin: string, width: 390 | 1440, theme:
     assert.equal(await page.locator('.find-bar[aria-label="Find in terminal"]').count(), 0, `${label}: the terminal's find stays closed`);
     assert.equal(await findButton.getAttribute("aria-pressed"), "true", `${label}: Find shows as on`);
     assert.equal((await bar(page)).hint, HINT[language], `${label}: the bar says what it searches`);
-    await shot(page, name, "empty");
-    await shot(page, name, "pressed");
+    await shot("empty");
+    await shot("pressed");
 
     if (language === "ko") {
       await query.fill("amount");
       await settled(page, "4개 중 1", "변경 없는 줄 4", `${label} first`);
-      await shot(page, name, "context");
+      await shot("context");
       await query.press("Enter");
       await settled(page, "4개 중 2", "삭제된 줄 4", `${label} removed`);
-      await shot(page, name, "deleted");
+      await shot("deleted");
       await query.press("Enter");
       await settled(page, "4개 중 3", "추가된 줄 5", `${label} added`);
-      await shot(page, name, "added");
+      await shot("added");
       await query.fill("zzz");
       await page.locator(".repo-diff-find .find-bar-count").filter({ hasText: "검색 결과 없음" }).waitFor();
-      await shot(page, name, "no-match");
+      await shot("no-match");
       await query.fill("x".repeat(300));
-      await shot(page, name, "long");
+      await shot("long");
     } else {
       await query.fill("amount");
       let at = await settled(page, "1 of 4", "Unchanged line 4", `${label} first`);
       assert.deepEqual([at.ringed, at.painted], [["context 4"], ["amount"]], `${label}: the first hit is the unchanged line`);
-      await shot(page, name, "context");
+      await shot("context");
       await query.press("Enter");
       at = await settled(page, "2 of 4", "Removed line 4", `${label} removed`);
       assert.deepEqual(at.ringed, ["change-deletion 4"], `${label}: the second is the removed line`);
-      await shot(page, name, "deleted");
+      await shot("deleted");
       await query.press("Enter");
       at = await settled(page, "3 of 4", "Added line 5", `${label} added`);
       assert.deepEqual(at.ringed, ["change-addition 5"], `${label}: the third is an added line`);
-      await shot(page, name, "added");
+      await shot("added");
       await query.press("Enter");
       await settled(page, "4 of 4", "Added line 7", `${label} last`);
       await query.press("Enter");
@@ -175,13 +172,13 @@ async function check(browser: Browser, origin: string, width: 390 | 1440, theme:
       await settled(page, "4 of 4", "Added line 7", `${label} wraps back`);
       await query.press("Tab");
       assert.equal(await previous.evaluate((button) => button === document.activeElement && button.matches(":focus-visible")), true, `${label}: Tab reaches Previous, focus-visible`);
-      await shot(page, name, "focus");
+      await shot("focus");
       if (phone) await next.tap();
       else {
         await next.hover();
-        await shot(page, name, "hover-next");
+        await shot("hover-next");
         await page.mouse.down();
-        await shot(page, name, "pressed-next");
+        await shot("pressed-next");
         await page.mouse.up();
       }
       await settled(page, "1 of 4", "Unchanged line 4", `${label} Next`);
@@ -198,12 +195,12 @@ async function check(browser: Browser, origin: string, width: 390 | 1440, theme:
         await settled(page, "No matches", "", `${label} ${absent}`);
         assert.equal(await next.isDisabled(), true, `${label}: nothing to step to for ${absent}`);
       }
-      await shot(page, name, "no-match");
+      await shot("no-match");
       await query.fill("x".repeat(300));
       await settled(page, "No matches", "", `${label} long`);
       const fits = await page.evaluate(() => ({ page: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth, bar: document.querySelector(".repo-diff-find")!.getBoundingClientRect().right }));
       assert.ok(fits.page <= fits.viewport && fits.bar <= fits.viewport + 0.5, `${label}: a long query scrolls in its field: ${JSON.stringify(fits)}`);
-      await shot(page, name, "long");
+      await shot("long");
       if (!phone) {
         await query.fill("amount");
         await settled(page, "1 of 4", "Unchanged line 4", `${label} split first`);
@@ -212,10 +209,10 @@ async function check(browser: Browser, origin: string, width: 390 | 1440, theme:
         await page.waitForFunction(() => document.querySelector(".repo-diff diffs-container")?.shadowRoot?.querySelector("pre")?.getAttribute("data-diff-type") === "split");
         at = await settled(page, "2 of 4", "Removed line 4", `${label} split`);
         assert.equal(await page.evaluate(() => document.querySelector(".repo-diff diffs-container")!.shadowRoot!.querySelector("[data-find-active]")!.closest("code")!.hasAttribute("data-deletions")), true, `${label}: split rings the old side`);
-        await shot(page, name, "split-deleted");
+        await shot("split-deleted");
         await query.press("Enter");
         await settled(page, "3 of 4", "Added line 5", `${label} split added`);
-        await shot(page, name, "split-added");
+        await shot("split-added");
         await page.getByRole("button", { name: "Unified", exact: true }).click();
         await settled(page, "3 of 4", "Added line 5", `${label} unified again`);
       }
@@ -236,13 +233,10 @@ async function check(browser: Browser, origin: string, width: 390 | 1440, theme:
         await page.keyboard.press("ControlOrMeta+f");
         assert.equal(await query.count(), 0, `${label}: Ctrl/Cmd+F opens nothing without a patch`);
       }
-      await shot(page, name, "disabled");
+      await shot("disabled");
     }
-    assert.deepEqual(errors, [], `${label}: no errors`);
-    console.log(`PASS ${label}: find counts, steps, wraps, rings and paints the match, explains its scope${language === "en" ? ", takes text literally, closes before the viewer and stays off without a patch" : ""}`);
-  } finally {
-    await context.close();
-  }
+  });
+  console.log(`PASS ${label}: find counts, steps, wraps, rings and paints the match, explains its scope${language === "en" ? ", takes text literally, closes before the viewer and stays off without a patch" : ""}`);
 }
 
 /**
@@ -252,73 +246,56 @@ async function check(browser: Browser, origin: string, width: 390 | 1440, theme:
  * in for Safari here: the platform and its touch points are the ones iPadOS reports, and the size is what
  * Safari would read; its zoom itself is not exercised.
  */
-async function checkIpad(browser: Browser, origin: string, width: 1180 | 820, uiFontSize: number | null): Promise<void> {
+async function checkIpad(session: DemoBrowserSession, width: 1180 | 820, uiFontSize: number | null): Promise<void> {
   const label = `iPad ${width}px${uiFontSize === null ? "" : ` at a ${uiFontSize}px interface`}`;
-  const context = await browser.newContext({ viewport: { width, height: width === 1180 ? 820 : 1180 }, deviceScaleFactor: 2, hasTouch: true });
-  try {
-    await context.addInitScript((uiFontSize) => {
-      Object.defineProperty(Navigator.prototype, "platform", { configurable: true, get: () => "MacIntel" });
-      Object.defineProperty(Navigator.prototype, "maxTouchPoints", { configurable: true, get: () => 5 });
-      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", ...(uiFontSize === null ? {} : { uiFontSize }) }));
-    }, uiFontSize);
-    const page = await context.newPage();
-    page.setDefaultTimeout(20_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => { if (message.type() === "error") errors.push(`console: ${message.text()}`); });
-    await page.clock.install();
-    await page.goto(origin);
+  const rest = uiFontSize === null ? "14px" : `${uiFontSize}px`;
+  const armed = uiFontSize === null ? "16px" : `${uiFontSize}px`;
+  await session.openPage({
+    width,
+    height: width === 1180 ? 820 : 1180,
+    language: "en",
+    theme: "dark",
+    settings: uiFontSize === null ? {} : { uiFontSize },
+    preserveSettings: true,
+    contextOptions: { deviceScaleFactor: 2, hasTouch: true },
+    timeoutMs: 20_000,
+    consoleErrors: true,
+    beforeGoto: async (page, context) => {
+      await context.addInitScript(() => {
+        Object.defineProperty(Navigator.prototype, "platform", { configurable: true, get: () => "MacIntel" });
+        Object.defineProperty(Navigator.prototype, "maxTouchPoints", { configurable: true, get: () => 5 });
+      });
+      await page.clock.install();
+    },
+    checkErrors: label,
+  }, async ({ page }) => {
     await pastDemoTurn(page);
     await openDiff(page, false, "src/money.ts");
     await rows(page);
     const query = page.locator(".repo-diff-find input");
     const size = () => query.evaluate((input) => getComputedStyle(input).fontSize);
-    const rest = uiFontSize === null ? "14px" : `${uiFontSize}px`;
     assert.equal(await page.evaluate(() => getComputedStyle(document.body).fontSize), rest, `${label}: the interface's body size`);
-    const armed = uiFontSize === null ? "16px" : `${uiFontSize}px`;
     await page.locator(".repo-diff-group .repo-diff-action").first().tap();
     await query.waitFor();
     assert.equal(await query.evaluate((input) => input === document.activeElement), true, `${label}: Find gives the query the focus`);
     assert.equal(await size(), armed, `${label}: the query Find focuses`);
-    await shot(page, `ipad-${width}${uiFontSize === null ? "" : `-${uiFontSize}px`}`, "focused");
+    await capture(session, page, `ipad-${width}${uiFontSize === null ? "" : `-${uiFontSize}px`}`, "focused");
     await query.evaluate((input: HTMLElement) => input.blur());
     assert.equal(await size(), rest, `${label}: the interface size once the focus leaves`);
     await query.tap();
     assert.equal(await query.evaluate((input) => input === document.activeElement), true, `${label}: a tap gives the query the focus`);
     assert.equal(await size(), armed, `${label}: the query a tap focuses`);
-    assert.deepEqual(errors, [], `${label}: no errors`);
-    console.log(`PASS ${label}: the focused Find in diff query is ${armed}, ${rest} at rest`);
-  } finally {
-    await context.close();
-  }
+  });
+  console.log(`PASS ${label}: the focused Find in diff query is ${armed}, ${rest} at rest`);
 }
 
-const app = mkdtempSync(join(tmpdir(), "herdr-diff-find-demo-"));
-let server: ReturnType<typeof Bun.serve> | undefined;
-let browser: Browser | undefined;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => '<script src="./demo-transport.js"></script>\n    <script type="module"'));
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const path = new URL(request.url).pathname;
-    const prefix = "/herdr-web-ui/demo/app/";
-    if (!path.startsWith(prefix) && !path.startsWith("/icons/")) return new Response("not found", { status: 404 });
-    let file = decodeURIComponent(path.startsWith("/icons/") ? path.slice(1) : path.slice(prefix.length));
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(app, file));
-    return await body.exists() ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true });
-  const origin = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
+await withDemoBrowser({
+  tempPrefix: "herdr-diff-find-demo-",
+  serveOptions: { extraRoots: ["/icons/"] },
+}, async (session) => {
   for (const [width, theme, language] of [[1440, "dark", "en"], [1440, "light", "en"], [390, "dark", "en"], [390, "light", "en"], [390, "light", "ko"], [390, "dark", "ko"]] as const) {
-    await check(browser, origin, width, theme, language);
+    await check(session, width, theme, language);
   }
-  for (const [width, uiFontSize] of [[1180, null], [820, null], [1180, 20]] as const) await checkIpad(browser, origin, width, uiFontSize);
+  for (const [width, uiFontSize] of [[1180, null], [820, null], [1180, 20]] as const) await checkIpad(session, width, uiFontSize);
   console.log("diff find: demo OK (count, steps, wrap, ring and paint, scope hint, literal text, Escape order, no patch, no requests, Korean, the iPad's field size)");
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

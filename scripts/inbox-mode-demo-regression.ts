@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
-import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
 import { SECOND_TAP_MS } from "../src/lib/useSidebarLayout.ts";
 import type { Machine } from "../shared/machines.ts";
 import type { AgentStatus } from "../shared/protocol.ts";
 import { SHEET_HISTORY_KEY } from "../src/lib/historyKeys.ts";
 import { KO } from "../src/lib/i18n.ko.ts";
-import { serveDemo } from "./demo-server.ts";
+import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import type { TerminalTimerTestWindow } from "../src/lib/paneTerminalShared.ts";
 
 declare global {
@@ -219,8 +218,7 @@ const BLOCKED_TITLE = "Guard the export button";
 const WORKING_TITLE = "Idempotent payments";
 const ABSENT = [".inbox-filters", ".inbox-chip", ".inbox-place", ".inbox-title", ".inbox-dot", ".tab-strip", ".context-tabs", ".view-switch", ".status-bar", "#drawer-toggle", "#workspace-drawer", ".sidebar-toggle", ".pane-split.is-split"];
 const PHONE = { width: 390, height: 844 };
-const app = mkdtempSync(join(tmpdir(), "ovis-inbox-mode-"));
-const evidence = process.env["UI_EVIDENCE_DIR"];
+const evidence = ensureEvidenceDir();
 /**
  * The part of the script that runs, so each part fits the browser lane's limit for one script (600 s): `themes` (this
  * file, both themes), `panes` (scripts/inbox-mode-panes-demo-regression.ts) and `rail`
@@ -417,47 +415,48 @@ async function paneHiddenUnderList(page: Page, what: string): Promise<void> {
 async function shot(page: Page, name: string): Promise<void> {
   if (!evidence) return;
   await appFaces(page);
-  await page.screenshot({ path: join(evidence, name), animations: "disabled" });
+  await saveEvidence(page, evidence, name, { animations: "disabled" });
 }
 
 async function withPage(browser: Browser, base: string, settings: Settings, path: string, what: string, run: (page: Page) => Promise<void>, viewport: { width: number; height: number } = PHONE, touch: boolean = viewport.width < 769, locale = "en-US"): Promise<void> {
-  const context = await browser.newContext({ viewport, isMobile: touch, hasTouch: touch, locale });
-  try {
-    await context.addInitScript((seed) => {
-      // the blank page the tab began on, which Back out of the app returns to, has no storage to seed
-      if (location.protocol === "about:") return;
-      if (sessionStorage.getItem("inbox-mode-regression:seeded")) return;
-      sessionStorage.setItem("inbox-mode-regression:seeded", "1");
-      const { phoneInbox, ...settings } = seed;
-      localStorage.setItem("ovis:settings", JSON.stringify(settings));
-      if (phoneInbox === true) localStorage.setItem("ovis:phone-inbox", JSON.stringify(true));
-    }, settings);
-    const page = await context.newPage();
-    page.on("pageerror", (error) => errors.push(`${what}: ${error.message}`));
+  await withBrowserPage(browser, {
+    viewport,
+    phone: false,
+    contextOptions: { isMobile: touch, hasTouch: touch, locale },
+    url: undefined,
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript((seed) => {
+        // the blank page the tab began on, which Back out of the app returns to, has no storage to seed
+        if (location.protocol === "about:") return;
+        if (sessionStorage.getItem("inbox-mode-regression:seeded")) return;
+        sessionStorage.setItem("inbox-mode-regression:seeded", "1");
+        const { phoneInbox, ...rest } = seed;
+        localStorage.setItem("ovis:settings", JSON.stringify(rest));
+        if (phoneInbox === true) localStorage.setItem("ovis:phone-inbox", JSON.stringify(true));
+      }, settings);
+    },
+  }, async ({ page, errors: pageErrors }) => {
     try {
       await page.goto(base + path);
       await run(page);
     } catch (error) {
       failures.push(what);
       console.log(`FAIL ${what}: ${error instanceof Error ? error.message : String(error)}`);
-      if (evidence) await page.screenshot({ path: join(evidence, `inbox-mode-failure-${failures.length}.png`) }).catch(() => undefined);
+      await saveEvidence(page, evidence, `inbox-mode-failure-${failures.length}.png`).catch(() => undefined);
+    } finally {
+      for (const message of pageErrors) errors.push(`${what}: ${message}`);
     }
-  } finally {
-    await context.close();
-  }
+  });
 }
 
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(join(app, "inbox-fixture.js"), `(${installInboxFixture.toString()})();`);
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, '<script src="./demo-transport.js"></script>\n    <script src="./inbox-fixture.js"></script>\n    <script type="module"'));
-  const server = serveDemo(app, { prefix: "/" });
-  const base = `http://127.0.0.1:${server.port}`;
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      if (evidence) mkdirSync(evidence, { recursive: true });
+await withDemoBrowser({
+  tempPrefix: "ovis-inbox-mode-",
+  prefix: "/",
+  prepareApp: (app) => {
+    writeFileSync(join(app, "inbox-fixture.js"), `(${installInboxFixture.toString()})();`);
+  },
+  transformIndex: (html) => html.replace(/<script type="module"/, '<script src="./inbox-fixture.js"></script>\n    <script type="module"'),
+}, async ({ browser, origin: base }) => {
       for (const theme of part === "themes" ? ["light", "dark"] : []) {
         const off: Settings = { language: "en", theme };
         const on: Settings = { language: "en", theme, phoneInbox: true };
@@ -2911,6 +2910,4 @@ try {
         console.log(`FAIL page errors after the themes: ${errors.join("; ")}`);
       }
       assert.deepEqual(failures, [], "every block passes");
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
-} finally { rmSync(app, { recursive: true, force: true }); }
+});

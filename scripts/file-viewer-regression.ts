@@ -1,20 +1,19 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, errors as playwrightErrors, type BrowserContext, type Locator, type Page } from "playwright-core";
-import { createServer } from "../server/index.ts";
+import { errors as playwrightErrors, type BrowserContext, type Locator, type Page } from "playwright-core";
 import { forgetPageMedia, PAGE_MEDIA_LIFETIME_MS, pageFileHooks, pageMediaResponse } from "../server/file-view.ts";
-import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { herdrRpc, workspaceClose } from "../server/herdr/client.ts";
+import type { Machine } from "../shared/protocol.ts";
+import { waitUntil, type BrowserPageOptions, type BrowserPageSession } from "./browser-page.ts";
+import { routeDrained } from "./drained-route.ts";
+import { runMoreItem } from "./header-more.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { sheetEntryLeft, sheetsSettled } from "./sheets-settled.ts";
+process.env["OVIS_MACHINE_EVENTS_WS"] = "0";
 
-/**
- * Opens Settings from the keyboard with no pointer resting where it draws a row. A mouse left by an earlier click on a
- * spot Settings comes to cover would open that row's sentence (SettingsControls' useRowSentence), which takes the next
- * Escape for itself, as it should, and a check that Escape closes Settings would wait on it.
- */
 /**
  * The browser scripts of a lane share one herdr test session, so another script's agent that turns blocked raises
  * an alert droplet on this script's pages too, at any moment and above an open dialog: it once took the click meant
@@ -30,6 +29,11 @@ async function drawsNoDroplet(context: BrowserContext): Promise<void> {
   });
 }
 
+/**
+ * Opens Settings from the keyboard with no pointer resting where it draws a row. A mouse left by an earlier click on a
+ * spot Settings comes to cover would open that row's sentence (SettingsControls' useRowSentence), which takes the next
+ * Escape for itself, as it should, and a check that Escape closes Settings would wait on it.
+ */
 async function openSettingsByKeys(page: Page): Promise<void> {
   await page.mouse.move(0, 0);
   await page.keyboard.press("ControlOrMeta+Shift+Comma");
@@ -43,17 +47,36 @@ async function fileAction(scope: Locator | Page, name: string): Promise<Locator>
   await item.waitFor();
   return item;
 }
-import { sheetEntryLeft, sheetsSettled } from "./sheets-settled.ts";
-import { runMoreItem } from "./header-more.ts";
-import type { Machine } from "../shared/protocol.ts";
-import { chromePath } from "./chrome-path.ts";
-import { routeDrained } from "./drained-route.ts";
-process.env["OVIS_MACHINE_EVENTS_WS"] = "0";
 
-const openFiles = async (page: import("playwright-core").Page) => {
+const openFiles = async (page: Page): Promise<void> => {
   const headerButton = page.locator(".header-files-button");
   if (await headerButton.isVisible()) await headerButton.click();
   else await runMoreItem(page, "Browse files");
+};
+
+const closeFile = async (target: Page | Locator, state: "hidden" | "detached" = "hidden"): Promise<void> => {
+  await target.getByRole("button", { name: "Close file", exact: true }).click();
+  await ("goto" in target ? target.locator(".file-viewer") : target).waitFor({ state });
+};
+
+const tabWithin = async (page: Page, container: string, slice?: number): Promise<string[]> => {
+  const focused: string[] = [];
+  for (let press = 0; press < 3; press++) {
+    await page.keyboard.press("Tab");
+    focused.push(await page.evaluate(({ container, slice }) => {
+      const active = document.activeElement;
+      if (!active?.closest(container)) return slice ? `outside: ${active?.outerHTML.slice(0, 80)}` : "outside";
+      return slice ? active.outerHTML.slice(0, slice) : active.outerHTML;
+    }, { container, slice }));
+  }
+  return focused;
+};
+
+const newTrackedPage = async (context: BrowserContext, errors: string[]): Promise<Page> => {
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  page.on("pageerror", (error) => errors.push(error.message));
+  return page;
 };
 
 const transcriptLink = (page: Page, link: Locator): Locator =>
@@ -119,11 +142,40 @@ async function withoutWorker(context: BrowserContext): Promise<BrowserContext> {
   return context;
 }
 
-const root = mkdtempSync(join(tmpdir(), "ovis-file-back-"));
+/**
+ * A history state without the marks of a dialog's own entry (lib/sheetHistory.ts). This page is
+ * worked by touch, where a dialog holds an entry while it is up: the entry it opened over reads
+ * the same as the dialog's own once these are left out.
+ */
+const unmarked = (state: unknown): unknown => {
+  if (state === null || typeof state !== "object") return state;
+  const { "ovis:sheet": _sheet, "ovis:sheet-under": _under, ...rest } = state as Record<string, unknown>;
+  return rest;
+};
+
+await withLiveBrowser({
+  tempPrefix: "ovis-file-back-",
+  cleanupLabel: "file-viewer-regression",
+  server: (root) => ({
+    codexHome: join(root, "codex-home"),
+    tailnetPcs: { readStatus: async () => null },
+    sshCandidates: { sshDir: join(root, "no-ssh"), readStatus: async () => null },
+  }),
+}, async ({ root, origin, evidence, createWorkspace, openPage, shot }) => {
+const openFilePage = <T>(options: BrowserPageOptions, run: (session: BrowserPageSession) => Promise<T>): Promise<T> =>
+  openPage({
+    ...options,
+    beforeGoto: async (page, context) => {
+      await withoutWorker(context);
+      await drawsNoDroplet(context);
+      await options.beforeGoto?.(page, context);
+    },
+  }, run);
 const reportServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(
   '<!doctype html><h1>Same-host report</h1><a href="#details">Report details</a><section id="details">Details</section>',
   { headers: { "content-type": "text/html; charset=utf-8" } },
 ) });
+try {
 const reportUrl = `http://127.0.0.1:${reportServer.port}/report`;
 const codexHome = join(root, "codex-home");
 const thread = "01a0c7a1-56d9-7e20-9f08-f7a2d973bc11";
@@ -244,60 +296,43 @@ writeFileSync(join(root, "other.md"), "# Other notes\n\nLinked from the preview.
 writeFileSync(join(root, "chart #? % 한글.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><rect width="240" height="80" fill="teal"/></svg>');
 writeFileSync(join(root, "preview.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><rect width="240" height="80" fill="teal"/></svg>');
 writeFileSync(join(root, "broken.png"), "not PNG bytes");
-let workspace: string | undefined;
-let otherWorkspace: string | undefined;
-let sideWorkspace: string | undefined;
-let server: ReturnType<typeof createServer> | undefined;
-let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 
-/**
- * A history state without the marks of a dialog's own entry (lib/sheetHistory.ts). This page is
- * worked by touch, where a dialog holds an entry while it is up: the entry it opened over reads
- * the same as the dialog's own once these are left out.
- */
-const unmarked = (state: unknown): unknown => {
-  if (state === null || typeof state !== "object") return state;
-  const { "ovis:sheet": _sheet, "ovis:sheet-under": _under, ...rest } = state as Record<string, unknown>;
-  return rest;
+const startStandIn = async (paneId: string, threadId: string, sessionPath: string, label: string): Promise<void> => {
+  await herdrRpc("pane.send_text", { pane_id: paneId, text: `${standIn} resume ${threadId}\n` });
+  await waitUntil(async () => {
+    const info = await herdrRpc<{ process_info?: { foreground_processes?: { argv?: string[] }[] } }>("pane.process_info", { pane_id: paneId });
+    return info.process_info?.foreground_processes?.some((proc) => proc.argv?.includes(standIn)) ?? false;
+  }, label);
+  await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "codex", state: "idle", agent_session_path: sessionPath });
 };
 
-try {
-  const init = Bun.spawn(["git", "init", "-q", "-b", "main", root], { stdout: "pipe", stderr: "pipe" });
-  assert.equal(await init.exited, 0, await new Response(init.stderr).text());
-  writeFileSync(join(root, ".gitignore"), "*\n!notes.txt\n!preview.webm\n");
-  const created = await workspaceCreate({ cwd: root, label: "ovis-test-file-back" });
-  workspace = created.workspace.workspace_id;
-  const pane = created.root_pane.pane_id;
-  await herdrRpc("pane.send_text", { pane_id: pane, text: `${standIn} resume ${thread}\n` });
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const info = await herdrRpc<{ process_info?: { foreground_processes?: { argv?: string[] }[] } }>("pane.process_info", { pane_id: pane });
-    if (info.process_info?.foreground_processes?.some((process) => process.argv?.includes(standIn))) break;
-    if (attempt === 99) throw new Error("test Codex process did not start");
-    await Bun.sleep(50);
-  }
-  await herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "codex", state: "idle", agent_session_path: transcript });
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), codexHome, tailnetPcs: { readStatus: async () => null }, sshCandidates: { sshDir: join(root, "no-ssh"), readStatus: async () => null } });
-  const origin = `http://127.0.0.1:${server.port}`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const context = await withoutWorker(await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }));
-  await drawsNoDroplet(context);
-  const page = await context.newPage();
-  await page.addInitScript(() => {
-    // the app's own document only: a sandboxed HTML page the viewer frames has no storage to seed
-    if (window.top !== window) return;
-    if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", chatFontSize: 17, chatFontFamily: "Georgia", fileOpen: "panel", webLinks: "panel" }));
-    const record = window as unknown as { longTasks: number[] };
-    record.longTasks = [];
-    new PerformanceObserver((list) => { for (const entry of list.getEntries()) record.longTasks.push(entry.duration); }).observe({ type: "longtask" });
-  });
+const init = Bun.spawn(["git", "init", "-q", "-b", "main", root], { stdout: "pipe", stderr: "pipe" });
+assert.equal(await init.exited, 0, await new Response(init.stderr).text());
+writeFileSync(join(root, ".gitignore"), "*\n!notes.txt\n!preview.webm\n");
+const created = await createWorkspace({ cwd: root, label: "ovis-test-file-back" });
+const pane = created.root_pane.pane_id;
+await startStandIn(pane, thread, transcript, "test Codex process did not start");
+
+await openFilePage({
+  viewport: { width: 390, height: 844 },
+  contextOptions: { isMobile: true, hasTouch: true },
+  timeoutMs: 10_000,
+  url: `${origin}/api/health`,
+  beforeGoto: async (page) => {
+    await page.addInitScript(() => {
+      // the app's own document only: a sandboxed HTML page the viewer frames has no storage to seed
+      if (window.top !== window) return;
+      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", chatFontSize: 17, chatFontFamily: "Georgia", fileOpen: "panel", webLinks: "panel" }));
+      const record = window as unknown as { longTasks: number[] };
+      record.longTasks = [];
+      new PerformanceObserver((list) => { for (const entry of list.getEntries()) record.longTasks.push(entry.duration); }).observe({ type: "longtask" });
+    });
+  },
+}, async ({ context, page, errors }) => {
   // a freeze these guard lasts many seconds (the slow Markdown file highlighted on the page's own
   // thread held it past a 10s click); a loaded CI runner stretches the app's ordinary work to just
   // over 1s (1065ms seen on CI), which is no freeze
   const frozen = async () => (await page.evaluate(() => (window as unknown as { longTasks?: number[] }).longTasks ?? [])).filter((duration) => duration >= 2_000);
-  page.setDefaultTimeout(10_000);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(`${origin}/api/health`);
   await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
   await page.locator(".conn-live").waitFor();
   assert.equal(await page.evaluate(() => {
@@ -360,15 +395,14 @@ try {
       }, { nth: 3 + index, source });
       assert.equal(selections.actual, selections.expected, `${mode}: selection matches native pre/code`);
     }
-    if (process.env.UI_EVIDENCE_DIR) {
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
+    if (evidence) {
       const clip = await page.evaluate(() => {
         const block = document.querySelectorAll(".markdown-code")[3]!;
         block.scrollIntoView({ block: "nearest" });
         const { x, y, width, height } = block.getBoundingClientRect();
         return { x, y, width, height };
       });
-      await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `code-fidelity-${mode}.png`), clip });
+      await shot(page, `code-fidelity-${mode}.png`, { clip });
     }
     console.log(`PASS ${mode}: trailing and interior blank lines match source and native selection`);
   };
@@ -399,10 +433,7 @@ try {
   assert.ok(Math.abs(headerRow.title - headerRow.close) < 4 && Math.abs(headerRow.actions - headerRow.close) < 4,
     `a phone's file header keeps the name, the actions and Close on one row (${JSON.stringify(headerRow)})`);
   assert.equal(headerRow.metaShown, false, "a phone's file header leaves the size and folder out");
-  if (process.env.UI_EVIDENCE_DIR) {
-    mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
-    await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "mobile-video-open.png") });
-  }
+  await shot(page, "mobile-video-open.png");
   // The Android system Back button uses this same browser history traversal.
   await page.goBack();
   await preview.waitFor({ state: "hidden" });
@@ -411,13 +442,12 @@ try {
   assert.equal(await page.evaluate(() => (window as unknown as { testDocument: string }).testDocument), "same-document");
   assert.equal(await page.evaluate(() => history.state.testMarker), "preserved");
   await videoLink.waitFor();
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "mobile-back-to-chat.png") });
+  await shot(page, "mobile-back-to-chat.png");
   console.log("PASS mobile Back closes a playable video and preserves the chat document and draft");
 
   await page.goForward();
   await preview.waitFor();
-  await preview.getByRole("button", { name: "Close file", exact: true }).click();
-  await preview.waitFor({ state: "hidden" });
+  await closeFile(preview);
   await videoLink.click();
   await preview.waitFor();
   assert.equal(await page.evaluate(() => history.length), baseline + 1);
@@ -446,12 +476,12 @@ try {
   assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), "Open in a new tab", "More's menu takes the focus on its first item");
   await page.keyboard.press("ArrowDown");
   assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), "Open raw file", "Down moves to the next item");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "mobile-markdown-more-320.png") });
+  await shot(page, "mobile-markdown-more-320.png");
   await page.keyboard.press("Escape");
   await narrowGuide.getByRole("menu").waitFor({ state: "detached" });
   assert.equal(await narrowGuide.count(), 1, "Escape closes the More menu, not the file");
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "More", "and gives the focus back to More");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "mobile-markdown-320.png") });
+  await shot(page, "mobile-markdown-320.png");
   // the menu's own entry goes first: a Back pressed before that would leave it, with the file still up
   await sheetEntryLeft(page);
   await page.goBack();
@@ -474,15 +504,8 @@ try {
       const rect = button.getBoundingClientRect();
       return Boolean(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.closest(".settings-dialog"));
     }), true, `Settings is above the preview at ${width}px`);
-    if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `settings-over-preview-${width}.png`) });
-    const focused: string[] = [];
-    for (let press = 0; press < 3; press++) {
-      await page.keyboard.press("Tab");
-      focused.push(await page.evaluate(() => {
-        const active = document.activeElement;
-        return active?.closest(".settings-dialog") ? active.outerHTML.slice(0, 120) : `outside: ${active?.outerHTML.slice(0, 80)}`;
-      }));
-    }
+    await shot(page, `settings-over-preview-${width}.png`);
+    const focused = await tabWithin(page, ".settings-dialog", 120);
     assert.ok(focused.every((entry) => !entry.startsWith("outside")), `Tab stays inside Settings at ${width}px: ${focused.join(" | ")}`);
     assert.ok(new Set(focused).size >= 2 && focused[0] !== focused[1], `Tab moves through Settings at ${width}px: ${focused.join(" | ")}`);
     const sentence = page.locator(".settings-help");
@@ -497,8 +520,7 @@ try {
     await page.waitForFunction(() => history.state?.["ovis:settings"] === undefined);
     await preview.waitFor();
     assert.deepEqual(await page.evaluate(() => history.state["ovis:file-preview"]), previewEntry, "Escape closes only Settings and preserves the preview entry");
-    await preview.getByRole("button", { name: "Close file", exact: true }).click();
-    await preview.waitFor({ state: "hidden" });
+    await closeFile(preview);
     assert.equal(await page.evaluate(() => history.state?.["ovis:file-preview"]), undefined, "one click on Close file consumes the preview entry");
     assert.equal(await composer.inputValue(), "Keep my mobile draft");
 
@@ -510,8 +532,7 @@ try {
     await page.goBack();
     await settings.waitFor({ state: "hidden" });
     await preview.waitFor();
-    await preview.getByRole("button", { name: "Close file", exact: true }).click();
-    await preview.waitFor({ state: "hidden" });
+    await closeFile(preview);
     assert.equal(await page.evaluate(() => (window as unknown as { testDocument: string }).testDocument), "same-document");
     console.log(`PASS Settings opens above the preview at ${width}px; Escape and Back preserve it, then X closes the file once`);
   }
@@ -533,14 +554,7 @@ try {
   await settingsOverPreview.waitFor({ state: "hidden" });
   assert.equal(await page.locator(".file-viewer").count(), 1, "the preview stays beneath Add PC");
   await page.waitForFunction(() => Boolean(document.activeElement?.closest("dialog.machine-dialog")));
-  const addPcFocus: string[] = [];
-  for (let press = 0; press < 3; press++) {
-    await page.keyboard.press("Tab");
-    addPcFocus.push(await page.evaluate(() => {
-      const active = document.activeElement;
-      return active?.closest("dialog.machine-dialog") ? active.outerHTML.slice(0, 120) : `outside: ${active?.outerHTML.slice(0, 80)}`;
-    }));
-  }
+  const addPcFocus = await tabWithin(page, "dialog.machine-dialog", 120);
   assert.ok(addPcFocus.every((entry) => !entry.startsWith("outside")), `Tab stays inside Add PC over a preview: ${addPcFocus.join(" | ")}`);
   assert.ok(new Set(addPcFocus).size >= 2, `Tab moves through Add PC over a preview: ${addPcFocus.join(" | ")}`);
   const previewUnderAddPc = await page.evaluate(() => history.state["ovis:file-preview"]);
@@ -548,8 +562,7 @@ try {
   await addPc.waitFor({ state: "hidden" });
   assert.equal(await page.locator(".file-viewer").count(), 1, "Escape over Add PC leaves the preview beneath it");
   assert.deepEqual(await page.evaluate(() => history.state["ovis:file-preview"]), previewUnderAddPc, "Escape over Add PC preserves the preview entry");
-  await preview.getByRole("button", { name: "Close file", exact: true }).click();
-  await preview.waitFor({ state: "hidden" });
+  await closeFile(preview);
   console.log("PASS Add PC opened from Settings over a preview keeps Tab inside Add PC, and its Escape closes Add PC alone");
 
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -565,7 +578,7 @@ try {
     const rect = input.getBoundingClientRect();
     return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === input;
   }), true, "the command palette is above Settings");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "palette-over-settings-1280.png") });
+  await shot(page, "palette-over-settings-1280.png");
   await page.keyboard.press("Escape");
   await palette.waitFor({ state: "hidden" });
   await settingsAlone.waitFor();
@@ -589,7 +602,7 @@ try {
     const rect = input!.getBoundingClientRect();
     return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === input && document.activeElement === input;
   }, await paletteSearch.elementHandle(), { timeout: 5000 }).catch(() => undefined);
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "palette-over-settings-over-preview-1280.png") });
+  await shot(page, "palette-over-settings-over-preview-1280.png");
   assert.deepEqual(await paletteSearch.evaluate(topmost), { above: true, focused: true }, "the command palette is above Settings and the preview, and has focus");
   await page.keyboard.press("Escape");
   await palette.waitFor({ state: "hidden" });
@@ -598,8 +611,7 @@ try {
   await page.keyboard.press("Escape");
   await settingsAlone.waitFor({ state: "hidden" });
   await preview.waitFor();
-  await preview.getByRole("button", { name: "Close file", exact: true }).click();
-  await preview.waitFor({ state: "hidden" });
+  await closeFile(preview);
   console.log("PASS the command palette opens above Settings over a preview; Escape closes the palette, then Settings, then X the file");
 
   const notesLink = page.getByRole("button", { name: "notes", exact: true });
@@ -616,8 +628,7 @@ try {
   await activateInTranscript(page, notesLink);
   await textPopup.getByText("File preview history regression", { exact: true }).waitFor();
   assert.equal(await panel.count(), 0, "text starts in the popup at 1280px by default");
-  await textPopup.getByRole("button", { name: "Close file", exact: true }).click();
-  await textPopup.waitFor({ state: "detached" });
+  await closeFile(textPopup, "detached");
   await setFileOpen("panel");
   console.log("PASS by default a text file opens in the popup on a wide window");
   const beforePlacement = await page.evaluate(() => history.state);
@@ -629,9 +640,8 @@ try {
   await preview.getByRole("button", { name: "Show beside the pane", exact: true }).click();
   await panel.locator("video").waitFor();
   assert.equal(await page.evaluate(() => history.length), videoHistoryLength, "moving a video adds no entry");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "video-moved-to-panel-1280.png") });
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await shot(page, "video-moved-to-panel-1280.png");
+  await closeFile(panel, "detached");
   assert.deepEqual(await page.evaluate(() => history.state), beforePlacement, "one Close consumes the moved video's entry");
   await notesLink.press("Enter");
   await panel.getByText("File preview history regression", { exact: true }).waitFor();
@@ -642,7 +652,7 @@ try {
   await page.reload();
   await textPopup.getByText("File preview history regression", { exact: true }).waitFor();
   assert.equal(await panel.count(), 0, "reload keeps the explicit popup choice");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "text-moved-to-popup-1280.png") });
+  await shot(page, "text-moved-to-popup-1280.png");
   await page.goBack();
   await textPopup.waitFor({ state: "detached" });
   assert.deepEqual(await page.evaluate(() => history.state), beforePlacement, "one Back consumes the moved text entry");
@@ -651,8 +661,7 @@ try {
   await textPopup.getByRole("button", { name: "Show beside the pane", exact: true }).click();
   await panel.getByText("File preview history regression", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => history.length), textHistoryLength, "reload, Forward and moves add no entry");
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   console.log("PASS video defaults to popup, text defaults to panel, both move, reload and Forward keep the choice, and Close/Back consume one entry");
 
   const panelWidth = () => panel.evaluate((element) => element.getBoundingClientRect().width);
@@ -662,7 +671,7 @@ try {
   const paneBox = await page.locator(".app-body > .pane-column").boundingBox();
   const panelBox = await panel.boundingBox();
   assert.ok(paneBox && panelBox && paneBox.x + paneBox.width <= panelBox.x + 1, `the pane ends where the panel starts: ${JSON.stringify({ paneBox, panelBox })}`);
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "file-panel-docked-1280.png") });
+  await shot(page, "file-panel-docked-1280.png");
   // a click on the pane lands in it (Playwright refuses a click a layer would take), and the panel stays
   await composer.click();
   assert.equal(await composer.evaluate((input) => document.activeElement === input), true, "the pane beside the panel takes a click");
@@ -694,8 +703,7 @@ try {
   await panel.locator(".file-panel-resizer").dblclick();
   await page.waitForFunction(() => localStorage.getItem("ovis:file-panel-width") === null);
   await page.waitForFunction((want) => Math.abs((document.querySelector("aside.file-panel")?.getBoundingClientRect().width ?? 0) - want) <= 1, before);
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   assert.equal(await page.evaluate(() => history.state?.["ovis:file-preview"]), undefined, "Close file consumes the preview entry");
   console.log("PASS from 980px a file is a panel beside the pane: no scrim, the pane takes clicks, its edge drags and keeps its width, Escape inside and Close file close it");
   // a page the reader navigates inside its frame (a click on its table of contents; a script setting
@@ -724,14 +732,12 @@ try {
   await filesDialog.getByRole("button", { name: /preview\.webm/ }).click();
   await page.locator(".modal.file-viewer video").waitFor();
   assert.equal(await filesDialog.count(), 1, "a media popup stacks over Files");
-  await preview.getByRole("button", { name: "Close file", exact: true }).click();
-  await preview.waitFor({ state: "detached" });
+  await closeFile(preview, "detached");
   await filesDialog.waitFor();
   await filesDialog.getByRole("button", { name: /notes\.txt/ }).click();
   await filesDialog.waitFor({ state: "detached" });
   await panel.getByText("File preview history regression", { exact: true }).waitFor();
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   assert.equal(await page.evaluate(() => history.state?.["ovis:file-preview"]), undefined, "Close file consumes the entry of a file opened from Files");
   console.log("PASS from 980px a file opened from the Files dialog shows in the panel and the dialog closes");
 
@@ -741,8 +747,7 @@ try {
     await link.evaluate((button: HTMLButtonElement) => { button.focus(); button.click(); });
     await panel.getByText(content, { exact: true }).waitFor();
     assert.equal(await page.locator(".modal.file-viewer").count(), 0, "real text metadata corrects an unknown-extension popup guess");
-    await panel.getByRole("button", { name: "Close file", exact: true }).click();
-    await panel.waitFor({ state: "detached" });
+    await closeFile(panel, "detached");
     assert.equal(await link.evaluate((button) => document.activeElement === button), true, `Close file returns the focus to the ${label} link that opened the file`);
   }
   await page.getByRole("button", { name: "dotted folder", exact: true }).click();
@@ -755,8 +760,7 @@ try {
   await page.reload();
   await insidePopup.getByText("Chosen inside the popup", { exact: true }).waitFor();
   assert.equal(await panel.count(), 0, "choosing text inside a popup keeps the popup across reload");
-  await insidePopup.getByRole("button", { name: "Close file", exact: true }).click();
-  await insidePopup.waitFor({ state: "detached" });
+  await closeFile(insidePopup, "detached");
   console.log("PASS late metadata corrects extensionless text and a dotted directory; choosing a file inside keeps the presentation");
 
   await notesLink.press("Enter");
@@ -794,10 +798,9 @@ try {
     });
     assert.equal(Number(await separator.getAttribute("aria-valuemin")), Math.min(320, Math.floor(width - geometry.sidebar - 320)));
     assert.ok(Number(await separator.getAttribute("aria-valuenow")) <= Number(await separator.getAttribute("aria-valuemax")), "fractional layout widths never exceed the integer ARIA maximum");
-    if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `file-panel-maxima-${width}.png`) });
+    await shot(page, `file-panel-maxima-${width}.png`);
   }
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   await page.evaluate(() => {
     localStorage.removeItem("ovis:sidebar-width");
     localStorage.removeItem("ovis:file-panel-width");
@@ -806,8 +809,8 @@ try {
   await videoLink.waitFor();
   console.log("PASS remembered width maxima at 1280px and 980px preserve a 320px pane, keep the panel onscreen, and match the resizer limits");
 
-  const other = await workspaceCreate({ cwd: root, label: "ovis-test-file-back-other" });
-  otherWorkspace = other.workspace.workspace_id;
+  const other = await createWorkspace({ cwd: root, label: "ovis-test-file-back-other" });
+  const otherWorkspace = other.workspace.workspace_id;
   const otherPane = other.root_pane.pane_id;
   const selectedPane = () => page.evaluate(() => new URLSearchParams(location.search).get("pane"));
   const rowOf = (paneId: string) => page.locator(`.workspace-select[data-pane=${JSON.stringify(paneId)}]`);
@@ -845,16 +848,14 @@ try {
   await page.locator(".modal.file-viewer video").waitFor();
   assert.equal(await mediaDiff.count(), 1, "wide media popup keeps the diff beneath it");
   assert.equal(await panel.count(), 0, "wide media handoff does not dock");
-  await preview.getByRole("button", { name: "Close file", exact: true }).click();
-  await preview.waitFor({ state: "detached" });
+  await closeFile(preview, "detached");
   await mediaDiff.getByRole("button", { name: "Open file", exact: true }).click();
   await page.locator(".modal.file-viewer video").waitFor();
   await preview.getByRole("button", { name: "Show beside the pane", exact: true }).click();
   await panel.locator("video").waitFor();
   await mediaDiff.waitFor({ state: "detached" });
   await filesDialog.waitFor({ state: "detached" });
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   assert.deepEqual(unmarked(await page.evaluate(() => history.state)), unmarked(beforeMediaDiff), "moving a stacked popup to the panel hands off the diff entry; one Close returns to its opener");
   await openFiles(page);
   await filesDialog.getByRole("button", { name: "Changes", exact: true }).click();
@@ -865,8 +866,7 @@ try {
   await preview.getByRole("button", { name: "Show beside the pane", exact: true }).evaluate((button: HTMLElement) => { button.click(); button.click(); });
   await panel.locator("video").waitFor();
   await mediaDiff.waitFor({ state: "detached" });
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   assert.deepEqual(await page.evaluate(() => ({ state: history.state, pane: new URLSearchParams(location.search).get("pane") })).then(({ state, pane }) => ({ state: unmarked(state), pane })), { state: unmarked(beforeMediaDiff), pane }, "two clicks collapse once: one Close returns to the diff's opener, on the same pane");
   await openFiles(page);
   await filesDialog.getByRole("button", { name: "Changes", exact: true }).click();
@@ -919,8 +919,7 @@ try {
   await onPane(pane);
   await panel.getByText("File preview history regression", { exact: true }).waitFor();
   assert.equal(await fileEntry(), pane, "a switch back from the sidebar opens the file on an entry of its own");
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   assert.equal(await selectedPane(), pane, "closing the reopened file steps back onto the move's entry, on the same pane");
   assert.equal(await fileEntry(), null, "Close leaves no file entry");
   await rowOf(otherPane).click();
@@ -938,17 +937,10 @@ try {
   assert.equal(await fileEntry(), null, "back on the pane's own entry, which holds no file");
   console.log("PASS Reopen files on return: Back and a sidebar switch show the file again; one closed on its tab stays closed");
 
-  const sideCreated = await workspaceCreate({ cwd: side, label: "ovis-test-file-back-side" });
-  sideWorkspace = sideCreated.workspace.workspace_id;
+  const sideCreated = await createWorkspace({ cwd: side, label: "ovis-test-file-back-side" });
+  const sideWorkspace = sideCreated.workspace.workspace_id;
   const sidePane = sideCreated.root_pane.pane_id;
-  await herdrRpc("pane.send_text", { pane_id: sidePane, text: `${standIn} resume ${sideThread}\n` });
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const info = await herdrRpc<{ process_info?: { foreground_processes?: { argv?: string[] }[] } }>("pane.process_info", { pane_id: sidePane });
-    if (info.process_info?.foreground_processes?.some((process) => process.argv?.includes(standIn))) break;
-    if (attempt === 99) throw new Error("side test Codex process did not start");
-    await Bun.sleep(50);
-  }
-  await herdrRpc("pane.report_agent", { pane_id: sidePane, source: "manual", agent: "codex", state: "idle", agent_session_path: sideTranscript });
+  await startStandIn(sidePane, sideThread, sideTranscript, "side test Codex process did not start");
   await setReopen(true);
   await rowOf(sidePane).waitFor();
   const sameStart = await entryIndex();
@@ -969,14 +961,12 @@ try {
   await panel.getByText("Side pane notes", { exact: true }).waitFor();
   assert.equal(await panel.evaluate((element) => (element as HTMLElement & { firstPaneViewer?: boolean }).firstPaneViewer === true), false, "the side pane's file of the same path opens in a viewer of its own");
   assert.equal(await panel.getByText("File preview history regression", { exact: true }).count(), 0, "the side pane's file shows none of the first pane's content");
-  await panel.getByRole("button", { name: "Close file", exact: true }).click();
-  await panel.waitFor({ state: "detached" });
+  await closeFile(panel, "detached");
   await page.evaluate((steps) => { history.go(steps); }, sameStart - await entryIndex());
   await page.waitForFunction((index) => (window as unknown as { navigation: { currentEntry: { index: number } } }).navigation.currentEntry.index === index, sameStart);
   await onPane(pane);
   await setReopen(false);
   await workspaceClose(sideWorkspace);
-  sideWorkspace = undefined;
   await rowOf(sidePane).waitFor({ state: "detached" });
   console.log("PASS two panes with a file of the same path: coming back to one shows its own file");
 
@@ -999,7 +989,6 @@ try {
   await onPane(pane);
 
   await workspaceClose(otherWorkspace);
-  otherWorkspace = undefined;
   await rowOf(otherPane).waitFor({ state: "detached" });
   assert.equal(await selectedPane(), pane, "closing the other workspace leaves the selection on the pane");
   await goTo(otherFileIndex);
@@ -1028,8 +1017,7 @@ try {
       const modal = page.getByRole("dialog", { name: "notes.txt", exact: true });
       await modal.getByText("File preview history regression", { exact: true }).waitFor();
       assert.equal(await diff.count(), 1, "below 980px the modal file keeps the diff beneath it");
-      await modal.getByRole("button", { name: "Close file", exact: true }).click();
-      await modal.waitFor({ state: "detached" });
+      await closeFile(modal, "detached");
       await diff.waitFor();
       await diff.getByRole("button", { name: "Close diff", exact: true }).click();
       await diff.waitFor({ state: "detached" });
@@ -1048,7 +1036,7 @@ try {
       const rect = button.getBoundingClientRect();
       return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
     }), true, "Close file is hit-testable in the interactive panel");
-    if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `file-panel-diff-to-file-${width}.png`) });
+    await shot(page, `file-panel-diff-to-file-${width}.png`);
     await close.click();
     await panel.waitFor({ state: "detached" });
     assert.equal(await diff.count(), 0, "one Close file does not uncover the diff");
@@ -1076,8 +1064,7 @@ try {
   // reloaded and gone back: the chat's follow to its end can take the link from under a pointer
   await videoLink.dispatchEvent("click");
   await preview.waitFor();
-  await preview.getByRole("button", { name: "Close file", exact: true }).click();
-  await preview.waitFor({ state: "hidden" });
+  await closeFile(preview);
   await page.goBack();
   assert.equal(page.url(), `${origin}/api/health`, "no ghost modal entry or back trap after explicit close");
   assert.deepEqual(errors, []);
@@ -1087,22 +1074,19 @@ try {
   await page.locator(".file-viewer-text").waitFor();
   assert.match(await page.locator(".file-viewer-text").innerText(), /File preview history regression/);
   console.log("PASS Chat file URI label opens file content through touch");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
   await page.getByRole("button", { name: "folder", exact: true }).tap();
   await page.locator(".file-viewer .dir-browser").waitFor();
   await page.locator(".file-viewer .dir-browser").getByRole("button", { name: /notes.txt/ }).tap();
   await page.locator(".file-viewer-text").waitFor();
   assert.match(await page.locator(".file-viewer-text").innerText(), /File preview history regression/);
   console.log("PASS Chat folder URI opens directory browser through touch");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
   await page.getByRole("button", { name: new URL(`file://${join(root, "notes.txt")}`).href, exact: true }).tap();
   await page.locator(".file-viewer-text").waitFor();
   assert.match(await page.locator(".file-viewer-text").innerText(), /File preview history regression/);
   console.log("PASS Chat plain file URI opens content through touch");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   const guide = page.getByRole("dialog", { name: "guide.md", exact: true });
   await page.getByRole("button", { name: "guide", exact: true }).click();
@@ -1155,7 +1139,7 @@ try {
   }));
   assert.ok(gutter.every((line) => line.content === "counter(line)" && line.width > 0), `numbers drawn: ${JSON.stringify(gutter)}`);
   assert.doesNotMatch(await guide.locator(".file-viewer-text").innerText(), /^1/);
-  if (process.env.UI_EVIDENCE_DIR) await guide.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "code-line-numbers.png") });
+  await shot(guide, "code-line-numbers.png");
   console.log("PASS Code shows the Markdown source, one numbered line each");
   const raw = guide.getByRole("link", { name: "Open raw file", exact: true, includeHidden: true });
   assert.equal(await raw.getAttribute("target"), "_blank");
@@ -1201,8 +1185,7 @@ try {
   await linked.waitFor();
   assert.doesNotMatch(await linked.locator(".file-viewer-meta").getAttribute("title") ?? "", /\/docs\//);
   console.log("PASS A link in a Markdown preview opens the file it names");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   const virtualRows = () => page.evaluate(() => document.querySelector("diffs-container")?.shadowRoot?.querySelectorAll("[data-line]").length ?? 0);
   const coloredRows = () => page.evaluate(() => document.querySelector("diffs-container")?.shadowRoot?.querySelectorAll("[data-line] span[style*='--herdr-code-token']").length ?? 0);
@@ -1219,8 +1202,7 @@ try {
   assert.equal(await big.locator(".file-viewer-text").count(), 0, "not an element per line");
   assert.deepEqual(await frozen(), [], "no task held the page for two seconds");
   console.log("PASS A text file past the source budget shows its first 8 MB as a window of rows, says so in its header and has no Copy");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   await page.evaluate(() => {
     const settings = JSON.parse(localStorage.getItem("ovis:settings") ?? "{}") as Record<string, unknown>;
@@ -1238,8 +1220,7 @@ try {
   console.log("PASS Code past the colors bound opens whole as plain rows, and the header says why");
   assert.equal(await page.evaluate(() => document.querySelector("diffs-container")!.shadowRoot!.querySelector("pre")!.getAttribute("data-overflow")), "wrap");
   console.log("PASS Settings → Wrap long lines wraps the code");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   // code past an element per line but within the colors bound: colored in the virtualizer's worker, served by this server under its CSP
   await page.getByRole("button", { name: "mid code", exact: true }).click();
@@ -1249,8 +1230,7 @@ try {
   await midCode.getByRole("button", { name: "Copy file", exact: true }).waitFor();
   assert.deepEqual(errors, []);
   console.log("PASS Code of 3 000 lines is colored in the virtualizer's worker under the server's CSP");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   for (const label of ["source column", "source range"]) {
     await page.getByRole("button", { name: label, exact: true }).click();
@@ -1269,8 +1249,7 @@ try {
       return target.top >= viewport.top && target.bottom <= viewport.bottom && body.scrollTop > 0;
     });
     assert.ok(visible, "requested first line is scrolled into the viewer");
-    await target.getByRole("button", { name: "Close file", exact: true }).click();
-    await target.waitFor({ state: "hidden" });
+    await closeFile(target);
   }
   await page.getByRole("button", { name: "Markdown line", exact: true }).click();
   const anchored = page.getByRole("dialog", { name: "guide.md", exact: true });
@@ -1285,8 +1264,7 @@ try {
   await anchored.getByRole("button", { name: "Show source", exact: true }).click();
   await anchored.locator(".file-viewer-markdown").getByRole("heading", { name: "Guide", exact: true }).waitFor();
   assert.equal(await anchored.locator(".hl-line.is-marked").count(), 0);
-  await anchored.getByRole("button", { name: "Close file", exact: true }).click();
-  await anchored.waitFor({ state: "hidden" });
+  await closeFile(anchored);
   for (const [label, name, line] of [["past end", "notes.txt", "999"], ["past preview", "big.txt", "999999"]] as const) {
     await page.getByRole("button", { name: label, exact: true }).click();
     const target = page.getByRole("dialog", { name, exact: true });
@@ -1296,16 +1274,14 @@ try {
     assert.ok((await notice.getAttribute("title"))?.includes(line), "notice names the unavailable requested line");
     assert.equal(await target.locator(".hl-line.is-marked").count(), 0, "no misleading jump");
     assert.equal(await page.evaluate(() => document.querySelector("diffs-container")?.shadowRoot?.querySelectorAll("[data-line][data-selected-line]").length ?? 0), 0, "no misleading mark");
-    await target.getByRole("button", { name: "Close file", exact: true }).click();
-    await target.waitFor({ state: "hidden" });
+    await closeFile(target);
   }
   await page.getByRole("button", { name: "capped line", exact: true }).click();
   const capped = page.getByRole("dialog", { name: "lines.txt", exact: true });
   await page.waitForFunction(() => document.querySelector("diffs-container")?.shadowRoot?.querySelector('[data-line="5"][data-selected-line]') != null);
   assert.equal(await capped.locator(".file-viewer-notice").getAttribute("title"), "Showing the first 200,000 lines of this file. Download it to read the rest.");
   assert.equal(await capped.getByRole("button", { name: "Copy file", exact: true }).count(), 0, "a cut file has no Copy");
-  await capped.getByRole("button", { name: "Close file", exact: true }).click();
-  await capped.waitFor({ state: "hidden" });
+  await closeFile(capped);
   console.log("PASS Line references mark and scroll the first source line, survive Markdown reader tabs, and explain unavailable lines");
 
   await page.getByRole("button", { name: "deep quotes", exact: true }).click();
@@ -1320,8 +1296,7 @@ try {
   assert.equal(quoteDepth, 33, "the quote nests to the parser's limit");
   assert.equal(await deep.getByRole("alert").count(), 0, "the preview renders, not its fallback");
   console.log("PASS A Markdown file of 20 000 nested quotes renders, and the app stays");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   await page.getByRole("button", { name: "empty", exact: true }).click();
   const empty = page.getByRole("dialog", { name: "empty.txt", exact: true });
@@ -1329,99 +1304,98 @@ try {
   assert.equal(await empty.getByRole("alert").count(), 0);
   assert.equal(await empty.locator(".file-viewer-notice").count(), 0, "an empty file is not cut short");
   console.log("PASS An empty file opens as an empty file, not as an error");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   for (const width of [390, 1440]) {
     for (const theme of ["dark", "light"]) {
-      const context = await withoutWorker(await browser.newContext({ viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390 }));
-      await drawsNoDroplet(context);
-      await context.addInitScript((theme) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme })), theme);
-      const page = await context.newPage();
-      page.setDefaultTimeout(10_000);
-      await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}&file=${encodeURIComponent(markdownPath)}`);
-      const markdown = page.locator(".file-viewer-markdown");
-      await markdown.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
-      await markdown.getByRole("cell", { name: "Ready", exact: true }).waitFor();
-      await markdown.locator(".markdown-mermaid svg").waitFor();
-      await markdown.getByRole("button", { name: "Enlarge diagram", exact: true }).waitFor();
-      assert.equal((await markdown.innerText()).includes("<p"), false, "HTML tags are not shown as text");
-      assert.equal(await markdown.locator('.markdown-center img[alt="Logo"]').getAttribute("width"), "64");
-      assert.equal(await markdown.locator(".markdown-center").first().evaluate((node) => getComputedStyle(node).textAlign), "center");
-      await markdown.getByRole("link", { name: "website", exact: true }).waitFor();
-      await page.waitForFunction(() => {
-        const image = document.querySelector<HTMLImageElement>(".file-viewer-markdown img");
-        return image?.complete && image.naturalWidth === 240;
+      await openFilePage({
+        viewport: { width, height: 900 },
+        contextOptions: { isMobile: width === 390, hasTouch: width === 390 },
+        settings: { language: "en", theme },
+        timeoutMs: 10_000,
+        url: `${origin}/?pane=${encodeURIComponent(pane)}&file=${encodeURIComponent(markdownPath)}`,
+      }, async ({ context: mdContext, page: mdPage }) => {
+        const markdown = mdPage.locator(".file-viewer-markdown");
+        await markdown.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
+        await markdown.getByRole("cell", { name: "Ready", exact: true }).waitFor();
+        await markdown.locator(".markdown-mermaid svg").waitFor();
+        await markdown.getByRole("button", { name: "Enlarge diagram", exact: true }).waitFor();
+        assert.equal((await markdown.innerText()).includes("<p"), false, "HTML tags are not shown as text");
+        assert.equal(await markdown.locator('.markdown-center img[alt="Logo"]').getAttribute("width"), "64");
+        assert.equal(await markdown.locator(".markdown-center").first().evaluate((node) => getComputedStyle(node).textAlign), "center");
+        await markdown.getByRole("link", { name: "website", exact: true }).waitFor();
+        await mdPage.waitForFunction(() => {
+          const image = document.querySelector<HTMLImageElement>(".file-viewer-markdown img");
+          return image?.complete && image.naturalWidth === 240;
+        });
+        await sheetsSettled(mdPage);
+        await shot(mdPage, `markdown-inline-${width}-${theme}.png`);
+        const popupReady = mdContext.waitForEvent("page");
+        await (await fileAction(mdPage.locator(".file-viewer"), "Open in a new tab")).click();
+        const popup = await popupReady;
+        popup.setDefaultTimeout(10_000);
+        await popup.setViewportSize({ width, height: 900 });
+        await popup.locator(".file-reader").waitFor();
+        assert.ok(new URL(popup.url()).searchParams.get("read")?.endsWith("preview #1 & 한글.MD"), popup.url());
+        const rendered = popup.locator(".file-viewer-markdown");
+        await rendered.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
+        await rendered.getByRole("cell", { name: "Ready", exact: true }).waitFor();
+        const sourceToggle = popup.getByRole("button", { name: "Show source", exact: true });
+        await sourceToggle.click();
+        await popup.locator(".file-viewer-text[data-line-numbers] .hl-line").first().waitFor();
+        assert.equal(await popup.locator(".file-viewer-text code").textContent(), markdownSource);
+        await popup.getByRole("button", { name: "Copy file", exact: true }).waitFor();
+        await sourceToggle.click();
+        await popup.waitForFunction(() => {
+          const image = document.querySelector<HTMLImageElement>(".file-viewer-markdown img");
+          return image?.complete && image.naturalWidth === 240;
+        });
+        await rendered.locator(".markdown-mermaid svg").waitFor();
+        const raw = await popup.getByRole("link", { name: "Open raw file", exact: true, includeHidden: true }).getAttribute("href");
+        assert.ok(raw);
+        assert.equal(await (await mdContext.request.get(`${origin}${raw}`)).text(), markdownSource);
+        const download = await popup.getByRole("link", { name: "Download", exact: true, includeHidden: true }).getAttribute("href");
+        assert.ok(download);
+        const saved = await mdContext.request.get(`${origin}${download}`);
+        assert.match(saved.headers()["content-disposition"] ?? "", /attachment/);
+        assert.equal(await saved.text(), markdownSource);
+        await popup.reload();
+        await rendered.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
+        await rendered.locator(".markdown-mermaid svg").waitFor();
+        await popup.waitForFunction(() => {
+          const image = document.querySelector<HTMLImageElement>(".file-viewer-markdown img");
+          return image?.complete && image.naturalWidth === 240;
+        });
+        await sheetsSettled(popup);
+        assert.equal(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await shot(popup, `markdown-tab-${width}-${theme}.png`);
+        assert.equal(await popup.locator(".agents-sidebar, .terminal-host, .modal-scrim").count(), 0, "no app around the document");
+        assert.equal(await popup.getByRole("button", { name: "Close file", exact: true }).count(), 0, "nothing to close: the tab is the document");
+        assert.equal(await popup.getByRole("link", { name: "Open in a new tab", exact: true }).count(), 0);
+        assert.match(await popup.title(), /^preview #1 & 한글\.MD · /);
+        await rendered.getByRole("button", { name: /the other notes/ }).click();
+        await rendered.getByRole("heading", { name: "Other notes", exact: true }).waitFor();
+        assert.ok(new URL(popup.url()).searchParams.get("read")?.endsWith("/other.md"), popup.url());
+        await popup.goBack();
+        await rendered.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
+        await popup.close();
+        await mdPage.goto(`${origin}/?pane=${encodeURIComponent(pane)}&file=${encodeURIComponent(join(root, "target.ts") + ":60:8")}`);
+        const marked = mdPage.locator(".file-viewer-text .hl-line.is-marked");
+        await marked.waitFor();
+        await sheetsSettled(mdPage);
+        await mdPage.evaluate(() => document.fonts.ready.then(() => undefined));
+        assert.equal(await marked.getAttribute("data-line"), "60");
+        assert.equal(await mdPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await shot(mdPage, `source-line-${width}-${theme}.png`);
+        console.log(`PASS Markdown inline/new tab/reload/raw/download: ${width}px ${theme}`);
       });
-      await sheetsSettled(page);
-      if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `markdown-inline-${width}-${theme}.png`) });
-      const popupReady = context.waitForEvent("page");
-      await (await fileAction(page.locator(".file-viewer"), "Open in a new tab")).click();
-      const popup = await popupReady;
-      popup.setDefaultTimeout(10_000);
-      await popup.setViewportSize({ width, height: 900 });
-      await popup.locator(".file-reader").waitFor();
-      assert.ok(new URL(popup.url()).searchParams.get("read")?.endsWith("preview #1 & 한글.MD"), popup.url());
-      const rendered = popup.locator(".file-viewer-markdown");
-      await rendered.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
-      await rendered.getByRole("cell", { name: "Ready", exact: true }).waitFor();
-      const sourceToggle = popup.getByRole("button", { name: "Show source", exact: true });
-      await sourceToggle.click();
-      await popup.locator(".file-viewer-text[data-line-numbers] .hl-line").first().waitFor();
-      assert.equal(await popup.locator(".file-viewer-text code").textContent(), markdownSource);
-      await popup.getByRole("button", { name: "Copy file", exact: true }).waitFor();
-      await sourceToggle.click();
-      await popup.waitForFunction(() => {
-        const image = document.querySelector<HTMLImageElement>(".file-viewer-markdown img");
-        return image?.complete && image.naturalWidth === 240;
-      });
-      await rendered.locator(".markdown-mermaid svg").waitFor();
-      const raw = await popup.getByRole("link", { name: "Open raw file", exact: true, includeHidden: true }).getAttribute("href");
-      assert.ok(raw);
-      assert.equal(await (await context.request.get(`${origin}${raw}`)).text(), markdownSource);
-      const download = await popup.getByRole("link", { name: "Download", exact: true, includeHidden: true }).getAttribute("href");
-      assert.ok(download);
-      const saved = await context.request.get(`${origin}${download}`);
-      assert.match(saved.headers()["content-disposition"] ?? "", /attachment/);
-      assert.equal(await saved.text(), markdownSource);
-      await popup.reload();
-      await rendered.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
-      await rendered.locator(".markdown-mermaid svg").waitFor();
-      await popup.waitForFunction(() => {
-        const image = document.querySelector<HTMLImageElement>(".file-viewer-markdown img");
-        return image?.complete && image.naturalWidth === 240;
-      });
-      await sheetsSettled(popup);
-      assert.equal(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-      if (process.env.UI_EVIDENCE_DIR) await popup.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `markdown-tab-${width}-${theme}.png`) });
-      assert.equal(await popup.locator(".agents-sidebar, .terminal-host, .modal-scrim").count(), 0, "no app around the document");
-      assert.equal(await popup.getByRole("button", { name: "Close file", exact: true }).count(), 0, "nothing to close: the tab is the document");
-      assert.equal(await popup.getByRole("link", { name: "Open in a new tab", exact: true }).count(), 0);
-      assert.match(await popup.title(), /^preview #1 & 한글\.MD · /);
-      await rendered.getByRole("button", { name: /the other notes/ }).click();
-      await rendered.getByRole("heading", { name: "Other notes", exact: true }).waitFor();
-      assert.ok(new URL(popup.url()).searchParams.get("read")?.endsWith("/other.md"), popup.url());
-      await popup.goBack();
-      await rendered.getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
-      await popup.close();
-      await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}&file=${encodeURIComponent(join(root, "target.ts") + ":60:8")}`);
-      const marked = page.locator(".file-viewer-text .hl-line.is-marked");
-      await marked.waitFor();
-      await sheetsSettled(page);
-      await page.evaluate(() => document.fonts.ready.then(() => undefined));
-      assert.equal(await marked.getAttribute("data-line"), "60");
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-      if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `source-line-${width}-${theme}.png`) });
-      await context.close();
-      console.log(`PASS Markdown inline/new tab/reload/raw/download: ${width}px ${theme}`);
     }
   }
   for (const width of [1280, 601, 600, 390]) {
-    const readerContext = await withoutWorker(await browser.newContext({ viewport: { width, height: 800 } }));
-    await drawsNoDroplet(readerContext);
-    try {
-      const readerPage = await readerContext.newPage();
-      await readerPage.goto(`${origin}/?read=${encodeURIComponent(join(root, "long.md"))}`);
+    await openFilePage({
+      viewport: { width, height: 800 },
+      url: `${origin}/?read=${encodeURIComponent(join(root, "long.md"))}`,
+    }, async ({ page: readerPage }) => {
       const readerBody = readerPage.locator(".file-reader-body");
       await readerBody.locator(".file-viewer-markdown p").first().waitFor();
       const readerPreview = readerBody.locator('.file-viewer-markdown[data-drawn="complete"]');
@@ -1464,77 +1438,81 @@ try {
       assert.ok(await wheeled() > 0, `${width}px: the wheel scrolls the document body`);
       assert.equal(await readerPage.evaluate(() => window.scrollY), 0, `${width}px: wheel scroll belongs to the document body, not the page`);
       console.log(`PASS standalone Markdown reader scroll ownership and keys${width === 1280 ? ", print" : ""}: ${width}px`);
-    } finally {
-      await readerContext.close();
-    }
+    });
   }
   const roster: { machines: Machine[] } = await (await context.request.get(`${origin}/api/machines`)).json();
   const local = roster.machines.find((machine) => machine.id === "local");
   assert.ok(local?.snapshot);
   const remote: Machine = { ...local, id: "remote-fixture", name: "Remote fixture", snapshot: { ...local.snapshot, panes: [], workspaces: [], tabs: [], layouts: [], agents: [] } };
   for (const target of ["remote-fixture", "local", "missing-fixture"]) {
-    const ownerContext = await withoutWorker(await browser.newContext());
-    await drawsNoDroplet(ownerContext);
     const fileRequests: string[] = [];
-    await ownerContext.addInitScript(({ stored, pane }) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-      sessionStorage.setItem("ovis:selection", JSON.stringify({ machine_id: stored, pane_id: pane }));
-    }, { stored: target === "local" ? "remote-fixture" : "local", pane });
-    const unrouteOwner = await routeDrained(ownerContext, "**/api/**", async (route) => {
-      const request = new URL(route.request().url());
-      if (request.pathname === "/api/machines/events") { await route.abort(); return; }
-      if (request.pathname === "/api/machines") { await route.fulfill({ json: { machines: [...roster.machines, remote] } }); return; }
-      if (request.pathname === "/api/machines/remote-fixture/session") { await route.fulfill({ json: { snapshot: remote.snapshot } }); return; }
-      if (request.pathname.includes("/fs/")) {
-        if (!request.pathname.endsWith("/fs/favicon")) fileRequests.push(request.pathname);
-        if (request.pathname.startsWith("/api/machines/remote-fixture/")) {
-          request.pathname = request.pathname.replace("/api/machines/remote-fixture/", "/api/");
-          await route.fulfill({ response: await route.fetch({ url: request.href }) });
-          return;
+    let unrouteOwner: (() => Promise<void>) | undefined;
+    await openFilePage({
+      viewport: { width: 1280, height: 720 },
+      timeoutMs: 10_000,
+      url: `${origin}/?machine=${target}&file=${encodeURIComponent(markdownPath)}`,
+      beforeGoto: async (_ownerPage, ownerContext) => {
+        await ownerContext.addInitScript(({ stored, pane }) => {
+          localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
+          sessionStorage.setItem("ovis:selection", JSON.stringify({ machine_id: stored, pane_id: pane }));
+        }, { stored: target === "local" ? "remote-fixture" : "local", pane });
+        unrouteOwner = await routeDrained(ownerContext, "**/api/**", async (route) => {
+          const request = new URL(route.request().url());
+          if (request.pathname === "/api/machines/events") { await route.abort(); return; }
+          if (request.pathname === "/api/machines") { await route.fulfill({ json: { machines: [...roster.machines, remote] } }); return; }
+          if (request.pathname === "/api/machines/remote-fixture/session") { await route.fulfill({ json: { snapshot: remote.snapshot } }); return; }
+          if (request.pathname.includes("/fs/")) {
+            if (!request.pathname.endsWith("/fs/favicon")) fileRequests.push(request.pathname);
+            if (request.pathname.startsWith("/api/machines/remote-fixture/")) {
+              request.pathname = request.pathname.replace("/api/machines/remote-fixture/", "/api/");
+              await route.fulfill({ response: await route.fetch({ url: request.href }) });
+              return;
+            }
+          }
+          await route.continue();
+        });
+      },
+    }, async ({ context: ownerContext, page: ownerPage }) => {
+      try {
+        if (target === "missing-fixture") {
+          await ownerPage.getByText("That link's PC is not set up here", { exact: true }).waitFor();
+          assert.equal(await ownerPage.locator(".file-viewer").count(), 0);
+          assert.equal(fileRequests.length, 0, "an unknown PC never reads the local file");
+          const readerPage = await ownerContext.newPage();
+          await readerPage.goto(`${origin}/?read=${encodeURIComponent(markdownPath)}&machine=${target}`);
+          await readerPage.locator(".file-reader .file-viewer-note[role=alert]").waitFor();
+          assert.deepEqual(await readerPage.locator(".file-reader .file-viewer-note").allTextContents(), ["That PC is not reachable right now."]);
+          assert.equal(fileRequests.some((path) => path.startsWith("/api/fs/")), false, "the reader never reads the local file for another PC");
+          const rawLink = await readerPage.getByRole("link", { name: "Open raw file", exact: true }).getAttribute("href");
+          assert.ok(rawLink, "the offline reader keeps its raw-file recovery route");
+          const rawUrl = new URL(rawLink, origin);
+          assert.equal(rawUrl.pathname, "/api/machines/missing-fixture/fs/file", "recovery stays on the file's PC");
+          assert.equal(rawUrl.searchParams.get("path"), markdownPath, "recovery keeps the requested file");
+          await readerPage.close();
+        } else {
+          await ownerPage.locator(".file-viewer-markdown").getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
+          const prefix = target === "local" ? "/api/fs/" : "/api/machines/remote-fixture/fs/";
+          assert.ok(fileRequests.length >= 2 && fileRequests.every((path) => path.startsWith(prefix)), fileRequests.join(", "));
+          await ownerPage.waitForFunction((path) => new URLSearchParams(location.search).get("file") === path, markdownPath);
+          const link = await ownerPage.getByRole("link", { name: "Open in a new tab", exact: true, includeHidden: true }).getAttribute("href");
+          assert.ok(link);
+          assert.equal(new URL(link, origin).searchParams.get("machine") ?? "local", target);
+          fileRequests.length = 0;
+          const readerPage = await ownerContext.newPage();
+          await readerPage.goto(new URL(link, origin).href);
+          await readerPage.locator(".file-reader .file-viewer-markdown").getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
+          assert.ok(fileRequests.length >= 2 && fileRequests.every((path) => path.startsWith(prefix)), fileRequests.join(", "));
+          await readerPage.close();
+          await ownerPage.reload();
+          await ownerPage.locator(".file-viewer-markdown").getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
         }
+      } finally {
+        // Images and project icons can still be fetching after the document's text is ready.
+        // Finish their fetch/fulfill handlers before closing the context disposes its responses.
+        await unrouteOwner?.();
       }
-      await route.continue();
+      console.log(`PASS file-only link PC ownership, stored selection and pane independence: ${target}`);
     });
-    const ownerPage = await ownerContext.newPage();
-    ownerPage.setDefaultTimeout(10_000);
-    await ownerPage.goto(`${origin}/?machine=${target}&file=${encodeURIComponent(markdownPath)}`);
-    if (target === "missing-fixture") {
-      await ownerPage.getByText("That link's PC is not set up here", { exact: true }).waitFor();
-      assert.equal(await ownerPage.locator(".file-viewer").count(), 0);
-      assert.equal(fileRequests.length, 0, "an unknown PC never reads the local file");
-      const readerPage = await ownerContext.newPage();
-      await readerPage.goto(`${origin}/?read=${encodeURIComponent(markdownPath)}&machine=${target}`);
-      await readerPage.locator(".file-reader .file-viewer-note[role=alert]").waitFor();
-      assert.deepEqual(await readerPage.locator(".file-reader .file-viewer-note").allTextContents(), ["That PC is not reachable right now."]);
-      assert.equal(fileRequests.some((path) => path.startsWith("/api/fs/")), false, "the reader never reads the local file for another PC");
-      const rawLink = await readerPage.getByRole("link", { name: "Open raw file", exact: true }).getAttribute("href");
-      assert.ok(rawLink, "the offline reader keeps its raw-file recovery route");
-      const rawUrl = new URL(rawLink, origin);
-      assert.equal(rawUrl.pathname, "/api/machines/missing-fixture/fs/file", "recovery stays on the file's PC");
-      assert.equal(rawUrl.searchParams.get("path"), markdownPath, "recovery keeps the requested file");
-      await readerPage.close();
-    } else {
-      await ownerPage.locator(".file-viewer-markdown").getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
-      const prefix = target === "local" ? "/api/fs/" : "/api/machines/remote-fixture/fs/";
-      assert.ok(fileRequests.length >= 2 && fileRequests.every((path) => path.startsWith(prefix)), fileRequests.join(", "));
-      await ownerPage.waitForFunction((path) => new URLSearchParams(location.search).get("file") === path, markdownPath);
-      const link = await ownerPage.getByRole("link", { name: "Open in a new tab", exact: true, includeHidden: true }).getAttribute("href");
-      assert.ok(link);
-      assert.equal(new URL(link, origin).searchParams.get("machine") ?? "local", target);
-      fileRequests.length = 0;
-      const readerPage = await ownerContext.newPage();
-      await readerPage.goto(new URL(link, origin).href);
-      await readerPage.locator(".file-reader .file-viewer-markdown").getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
-      assert.ok(fileRequests.length >= 2 && fileRequests.every((path) => path.startsWith(prefix)), fileRequests.join(", "));
-      await readerPage.close();
-      await ownerPage.reload();
-      await ownerPage.locator(".file-viewer-markdown").getByRole("heading", { name: "Markdown preview", exact: true }).waitFor();
-    }
-    // Images and project icons can still be fetching after the document's text is ready.
-    // Finish their fetch/fulfill handlers before closing the context disposes its responses.
-    await unrouteOwner();
-    await ownerContext.close();
-    console.log(`PASS file-only link PC ownership, stored selection and pane independence: ${target}`);
   }
   await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}&view=chat`);
   await page.locator(".markdown-code").first().waitFor();
@@ -1563,8 +1541,7 @@ try {
   assert.equal(await slow.locator(".file-viewer-text code span:not(.hl-line)").count(), 0, "the source is plain");
   assert.deepEqual(await frozen(), [], "no task held the page for two seconds");
   console.log("PASS A Markdown file the highlighter is slow on previews, its source stays plain, and the page never freezes");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   await page.getByRole("button", { name: "long notes", exact: true }).click();
   const long = page.getByRole("dialog", { name: "long.md", exact: true });
@@ -1588,8 +1565,7 @@ try {
   await page.waitForFunction(() => (document.querySelector("diffs-container")?.shadowRoot?.querySelectorAll("[data-line]").length ?? 0) > 0);
   assert.equal(await manyLines.locator(".file-viewer-text").count(), 0, "no element per line");
   assert.ok((await virtualRows()) < 500, "a bounded window of rows");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
   await page.getByRole("button", { name: "long list", exact: true }).click();
   const longList = page.getByRole("dialog", { name: "list.md", exact: true });
   await page.waitForFunction(() => (document.querySelector(".file-viewer-notice")?.getAttribute("title") ?? "").includes("Too long to preview"), undefined, { timeout: 15_000 });
@@ -1597,8 +1573,7 @@ try {
   assert.equal(await longList.locator(".file-viewer-markdown").count(), 0, "the Preview is not drawn");
   assert.deepEqual(await frozen(), [], "no task held the page for two seconds");
   console.log("PASS A file of too many lines shows its first 200 000 as rows, a Markdown file of too many elements as its source, and the page never freezes");
-  await page.getByRole("button", { name: "Close file", exact: true }).click();
-  await page.locator(".file-viewer").waitFor({ state: "hidden" });
+  await closeFile(page);
 
   const shotPath = join(root, "shots", "t00000.png");
   await page.locator(".work-block-head").last().click();
@@ -1606,14 +1581,13 @@ try {
   const output = page.locator(".chat-tool-output pre").last();
   assert.equal(await output.innerText(), `${shotPath} (1600, 1000) -> (1255, 960)\nsaved shots/report.html\ndisplay image 1: [image/png]`, "the output reads as it was written");
   assert.equal(await output.getByRole("button", { name: "image/png" }).count(), 0, "a MIME type is not a file");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "tool-output-links.png") });
+  await shot(page, "tool-output-links.png");
   await output.getByRole("button", { name: shotPath, exact: true }).tap();
-  const shot = page.getByRole("dialog", { name: "t00000.png", exact: true });
-  await shot.locator("img.file-viewer-media").waitFor();
-  assert.equal(await shot.locator("img.file-viewer-media").evaluate((image: HTMLImageElement) => image.naturalWidth), 1);
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "tool-output-image-open.png") });
-  await shot.getByRole("button", { name: "Close file", exact: true }).click();
-  await shot.waitFor({ state: "hidden" });
+  const shotDialog = page.getByRole("dialog", { name: "t00000.png", exact: true });
+  await shotDialog.locator("img.file-viewer-media").waitFor();
+  assert.equal(await shotDialog.locator("img.file-viewer-media").evaluate((image: HTMLImageElement) => image.naturalWidth), 1);
+  await shot(page, "tool-output-image-open.png");
+  await closeFile(shotDialog);
   console.log("PASS A file path in a tool's output opens the picture through touch");
   await page.locator(".work-row-detail .chat-tool-io pre").getByRole("button", { name: "shots/report.html", exact: true }).first().tap();
   const report = page.getByRole("dialog", { name: "report.html", exact: true });
@@ -1632,7 +1606,7 @@ try {
   assert.equal(await report.getByRole("button", { name: "Show source", exact: true }).count(), 0, "HTML uses only Page | Source");
   assert.equal(await report.getByRole("button", { name: "Page", exact: true }).getAttribute("aria-pressed"), "true");
   assert.equal(await report.getByRole("link", { name: "Open in a new tab", includeHidden: true }).getAttribute("href").then((href) => href?.includes("render=1")), true, "the page opens as the page");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "tool-output-html-page.png") });
+  await shot(page, "tool-output-html-page.png");
   await report.getByRole("button", { name: "Source", exact: true }).click();
   await report.locator(".file-viewer-text[data-line-numbers] .hl-line").first().waitFor();
   await report.locator(".file-viewer-text .hl-string").first().waitFor();
@@ -1641,7 +1615,7 @@ try {
   assert.equal(await report.getByRole("link", { name: "Download", exact: true, includeHidden: true }).getAttribute("download"), "report.html");
   assert.match(await report.locator(".file-viewer-text").innerText(), /<h1 id="ran">static<\/h1>/);
   assert.equal(await report.getByRole("link", { name: "Open in a new tab", includeHidden: true }).getAttribute("href").then((href) => href?.includes("render=1")), false, "the source opens as the source");
-  if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "tool-output-html-source.png") });
+  await shot(page, "tool-output-html-source.png");
   await report.getByRole("button", { name: "Page", exact: true }).click();
   await frame.getByText("script ran", { exact: true }).waitFor();
   await page.evaluate(() => {
@@ -1652,8 +1626,7 @@ try {
   await report.locator(".file-viewer-text[data-line-numbers]").waitFor();
   assert.equal(await report.getByRole("button", { name: "Source", exact: true }).getAttribute("aria-pressed"), "true");
   assert.match(await page.evaluate(() => window.getSelection()?.toString() ?? ""), /<h1 id="ran">static<\/h1>/);
-  await report.getByRole("button", { name: "Close file", exact: true }).click();
-  await report.waitFor({ state: "hidden" });
+  await closeFile(report);
   console.log("PASS An HTML file a command names opens as its page, sandboxed with no network or storage, and as its source");
   const contents = page.getByRole("dialog", { name: "toc.html", exact: true });
   for (const close of ["Close file", "scrim"]) {
@@ -1673,9 +1646,8 @@ try {
   console.log("PASS A page the reader navigated inside its frame still closes on Close file and the scrim, consuming the preview's entry");
   const log = page.locator(".markdown-code").last();
   await log.getByRole("button", { name: shotPath, exact: true }).tap();
-  await shot.locator("img.file-viewer-media").waitFor();
-  await shot.getByRole("button", { name: "Close file", exact: true }).click();
-  await shot.waitFor({ state: "hidden" });
+  await shotDialog.locator("img.file-viewer-media").waitFor();
+  await closeFile(shotDialog);
   assert.equal(await log.locator(".hl-code").innerText(), `${shotPath} (1600, 1000) -> (1255, 960)`, "a copy of the block is still its text");
   assert.deepEqual(errors, []);
   console.log("PASS A file path in a plain code block opens the file, and the block's text is unchanged");
@@ -1703,8 +1675,7 @@ try {
     if (live.size === 0) allClosed?.();
   };
   try {
-    await refused.getByRole("button", { name: "Close file", exact: true }).click();
-    await refused.waitFor({ state: "hidden" });
+    await closeFile(refused);
     const mediaLink = page.getByRole("button", { name: "page media", exact: true });
     const mediaPage = page.getByRole("dialog", { name: "page-media.html", exact: true });
     const recording = mediaPage.frameLocator(".file-viewer-page").locator("#take");
@@ -1726,7 +1697,7 @@ try {
         element.src = address.href;
       }
     }), query);
-    const openPage = async () => {
+    const openMediaPage = async () => {
       await mediaLink.tap();
       await mediaPage.getByRole("button", { name: "Run scripts", exact: true }).click();
       const address = await recording.getAttribute("src") ?? "";
@@ -1734,11 +1705,7 @@ try {
       assert.equal(await loads(), "loaded");
       return address;
     };
-    const closePage = async () => {
-      await mediaPage.getByRole("button", { name: "Close file", exact: true }).click();
-      await mediaPage.waitFor({ state: "hidden" });
-    };
-    const first = await openPage();
+    const first = await openMediaPage();
     const played = await recording.evaluate((element: HTMLAudioElement) => new Promise<number>((done, fail) => {
       const start = element.currentTime;
       const moved = () => {
@@ -1761,13 +1728,13 @@ try {
     // lapsed: past its lifetime the address is dropped, and the page's next ask is refused
     assert.equal(pageMediaResponse(first.slice(first.lastIndexOf("/") + 1), null, null, Date.now() + PAGE_MEDIA_LIFETIME_MS + 1), null);
     assert.equal(await loads("lapsed"), "error", "a lapsed address is refused");
-    await closePage();
+    await closeFile(mediaPage);
     // revoked: a new render gives a new address, which plays until its client signs out
-    const second = await openPage();
+    const second = await openMediaPage();
     assert.notEqual(second, first, "a new render gives a new address");
     forgetPageMedia({ client: "127.0.0.1" });
     assert.equal(await loads("revoked"), "error", "a revoked address is refused");
-    await closePage();
+    await closeFile(mediaPage);
     if (live.size > 0) await new Promise<void>((done, fail) => {
       allClosed = done;
       AbortSignal.timeout(15_000).addEventListener("abort", () => fail(new Error(`${live.size} page media descriptors still open after the viewer closed`)));
@@ -1779,10 +1746,8 @@ try {
     delete pageFileHooks.opened;
     delete pageFileHooks.closed;
   }
-  const imagePage = await context.newPage();
-  imagePage.setDefaultTimeout(10_000);
   const imageErrors: string[] = [];
-  imagePage.on("pageerror", (error) => imageErrors.push(error.message));
+  const imagePage = await newTrackedPage(context, imageErrors);
   await imagePage.addInitScript(() => {
     new MutationObserver(() => {
       for (const image of document.querySelectorAll<HTMLImageElement>('img.markdown-image[alt="Chat broken inline"]')) image.loading = "eager";
@@ -1799,8 +1764,7 @@ try {
   const brokenFile = imagePage.getByRole("dialog", { name: "broken.png", exact: true });
   await brokenFile.waitFor();
   assert.equal(await imagePage.getByRole("dialog", { name: "Image viewer", exact: true }).count(), 0);
-  await brokenFile.getByRole("button", { name: "Close file", exact: true }).click();
-  await brokenFile.waitFor({ state: "detached" });
+  await closeFile(brokenFile, "detached");
   console.log("PASS a failed inline Markdown image has one file action and never opens the image viewer");
   const markdownThumb = imagePage.getByRole("button", { name: "Chat relative", exact: true });
   await markdownThumb.click();
@@ -1828,10 +1792,8 @@ try {
   await imagePage.close();
   console.log("PASS Chat Markdown image opens by touch, Enter and Space with its filename; Back, Close and Escape restore the thumbnail");
 
-  const reportPage = await context.newPage();
-  reportPage.setDefaultTimeout(10_000);
   const reportErrors: string[] = [];
-  reportPage.on("pageerror", (error) => reportErrors.push(error.message));
+  const reportPage = await newTrackedPage(context, reportErrors);
   await reportPage.goto(`${origin}/?pane=${encodeURIComponent(pane)}&view=chat`);
   await reportPage.locator(".conn-live").waitFor();
   const webReportLink = reportPage.getByRole("link", { name: "web report", exact: true });
@@ -1870,11 +1832,7 @@ try {
       return { correct: Boolean(hit?.closest(".settings-dialog")), hit: hit?.outerHTML.slice(0, 300), scrim: button.closest(".modal-scrim")?.outerHTML.slice(0, 100), rect: rect.toJSON() };
     });
     assert.equal(settingsHit.correct, true, `Settings is above the web report: ${JSON.stringify(settingsHit)}`);
-    const focused: string[] = [];
-    for (let press = 0; press < 3; press++) {
-      await reportPage.keyboard.press("Tab");
-      focused.push(await reportPage.evaluate(() => document.activeElement?.closest(".settings-dialog") ? document.activeElement.outerHTML : "outside"));
-    }
+    const focused = await tabWithin(reportPage, ".settings-dialog");
     assert.ok(focused.every((entry) => entry !== "outside") && new Set(focused).size >= 2, "Tab moves within Settings, not the web report");
     if (close === "Escape") await reportPage.keyboard.press("Escape");
     else await reportPage.goBack();
@@ -1937,9 +1895,7 @@ try {
     { name: "docked web (from the narrow popup) → file popup → dock", fileOpen: "popup", steps: ["narrow", "web", "wide", "file", "dock"], open: "file", backs: ["none", "previous"], base: null, why: "narrow windows had no report before" },
   ];
   for (const row of transitions) {
-    const page = await context.newPage();
-    page.setDefaultTimeout(10_000);
-    page.on("pageerror", (error) => reportErrors.push(error.message));
+    const page = await newTrackedPage(context, reportErrors);
     await page.addInitScript((fileOpen) => {
       if (window.top !== window) return;
       const settings = JSON.parse(localStorage.getItem("ovis:settings") ?? "{}") as Record<string, unknown>;
@@ -2011,17 +1967,8 @@ try {
   }
   assert.deepEqual(reportErrors, []);
   console.log("PASS App mobile chat report link opens in-app; Close skips frame history and Back returns to the conversation");
+});
 } finally {
-  await browser?.close();
   reportServer.stop(true);
-  server?.stop();
-  // each one closes even when another's close fails: a stand-in ends only when its pane closes
-  const closed = await Promise.allSettled([otherWorkspace, sideWorkspace, workspace].flatMap((id) => id ? [workspaceClose(id)] : []));
-  rmSync(root, { recursive: true, force: true });
-  const failed = closed.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
-  // not thrown: a throw here would replace the failure that brought the run to this cleanup
-  if (failed.length > 0) {
-    console.error(new AggregateError(failed, "workspace cleanup failed"));
-    process.exitCode = 1;
-  }
 }
+});

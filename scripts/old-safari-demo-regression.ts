@@ -7,19 +7,13 @@
  * Content-Security-Policy, and a temporary directory removed at the end.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, devices, type Browser } from "playwright-core";
+import { devices } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { shownRows } from "./shown-rows.ts";
-import { buildDemoApp } from "./demo-build.ts";
-
-const PREFIX = "/herdr-web-ui/demo/app/";
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-const app = mkdtempSync(join(tmpdir(), "herdr-old-safari-"));
 
 /**
  * What each browser lacks of the built-ins the app calls. iOS 16 (the last on an iPhone 8) lacks
@@ -37,77 +31,58 @@ const PANES = [
   { name: "chat", pane: panes.omp, drawn: ".pane-frame.is-current .chat-turn" },
   { name: "terminal", pane: panes.shell, drawn: shownRows(".pane-frame.is-current") },
 ];
+const OLD_BROWSER_JS = `{
+  const owners = { Promise, AbortSignal, "Crypto.prototype": Crypto.prototype };
+  for (const path of window.oldBrowserLacks.gone) {
+    const dot = path.lastIndexOf(".");
+    delete owners[path.slice(0, dot)][path.slice(dot + 1)];
+  }
+  if (!window.oldBrowserLacks.lookbehind) {
+    const lookbehind = /(?:^|[^\\\\])(?:\\\\\\\\)*\\(\\?<[=!]/;
+    const parse = (args) => {
+      if (typeof args[0] === "string" && lookbehind.test(args[0])) throw new SyntaxError("Invalid regular expression: invalid group specifier name");
+      return args;
+    };
+    window.RegExp = new Proxy(RegExp, {
+      construct: (target, args, newTarget) => Reflect.construct(target, parse(args), newTarget),
+      apply: (target, self, args) => Reflect.apply(target, self, parse(args)),
+    });
+  }
+}\n`;
+
 const failures: string[] = [];
 
-let browser: Browser | null = null;
-let server: ReturnType<typeof Bun.serve> | null = null;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
+await withDemoBrowser({
+  tempPrefix: "herdr-old-safari-",
   // the built-ins go after the demo's transport, which needs randomUUID as it loads, and before the
   // app: a file of the page's own, as the Content-Security-Policy allows no inline script
-  writeFileSync(join(app, "old-browser.js"), `{
-    const owners = { Promise, AbortSignal, "Crypto.prototype": Crypto.prototype };
-    for (const path of window.oldBrowserLacks.gone) {
-      const dot = path.lastIndexOf(".");
-      delete owners[path.slice(0, dot)][path.slice(dot + 1)];
-    }
-    if (!window.oldBrowserLacks.lookbehind) {
-      const lookbehind = /(?:^|[^\\\\])(?:\\\\\\\\)*\\(\\?<[=!]/;
-      const parse = (args) => {
-        if (typeof args[0] === "string" && lookbehind.test(args[0])) throw new SyntaxError("Invalid regular expression: invalid group specifier name");
-        return args;
-      };
-      window.RegExp = new Proxy(RegExp, {
-        construct: (target, args, newTarget) => Reflect.construct(target, parse(args), newTarget),
-        apply: (target, self, args) => Reflect.apply(target, self, parse(args)),
-      });
-    }
-  }\n`);
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    <script src="./old-browser.js"></script>\n    <script type="module"`));
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const csp = { "content-security-policy": CONTENT_SECURITY_POLICY };
-    const path = new URL(request.url).pathname;
-    if (!path.startsWith(PREFIX)) return new Response("not found", { status: 404, headers: csp });
-    let file: string;
-    try { file = decodeURIComponent(path.slice(PREFIX.length)); }
-    catch { return new Response("bad path", { status: 400, headers: csp }); }
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400, headers: csp });
-    const body = Bun.file(join(app, file));
-    return (await body.exists()) ? new Response(body, { headers: { ...csp, "content-type": body.type } }) : new Response("not found", { status: 404, headers: csp });
-  } });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-
+  prepareApp: (app) => writeFileSync(join(app, "old-browser.js"), OLD_BROWSER_JS),
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `<script src="./old-browser.js"></script>\n    <script type="module"`),
+  serveOptions: { headers: { "content-security-policy": CONTENT_SECURITY_POLICY } },
+}, async ({ baseUrl, openPage, shot }) => {
   for (const old of BROWSERS) for (const item of PANES) {
     const label = `${old.name} ${item.name}`;
-    const context = await browser.newContext({ ...devices["iPhone 14"], locale: "en-US", serviceWorkers: "block" });
-    try {
-      await context.addInitScript((lacks) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-        (window as unknown as { oldBrowserLacks: typeof lacks }).oldBrowserLacks = lacks;
-      }, { gone: old.gone, lookbehind: old.lookbehind });
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`http://127.0.0.1:${server.port}${PREFIX}?pane=${encodeURIComponent(item.pane)}`);
+    await openPage({
+      url: `${baseUrl}?pane=${encodeURIComponent(item.pane)}`,
+      viewport: null,
+      language: "en",
+      contextOptions: { ...devices["iPhone 14"], locale: "en-US", serviceWorkers: "block" },
+      beforeGoto: async (_page, context) => {
+        await context.addInitScript((lacks) => {
+          (window as unknown as { oldBrowserLacks: typeof lacks }).oldBrowserLacks = lacks;
+        }, { gone: old.gone, lookbehind: old.lookbehind });
+      },
+    }, async ({ page, errors }) => {
       const outcome = await page.waitForFunction((drawn) => {
         if (/can.t be shown/.test(document.body.innerText)) return "a part of the page can't be shown";
         return document.querySelector(drawn) ? "drawn" : null;
       }, item.drawn, { timeout: 15_000 }).then((handle) => handle.jsonValue(),
         async () => `nothing drawn in 15 s; the page reads ${JSON.stringify((await page.evaluate(() => document.body.innerText)).slice(0, 300))}, errors ${JSON.stringify(errors)}`);
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, `old-safari-${old.name}-${item.name}.png`) });
-      }
+      await shot(page, `old-safari-${old.name}-${item.name}.png`);
       if (outcome !== "drawn") failures.push(`${label}: ${outcome}`);
       else if (errors.length > 0) failures.push(`${label}: uncaught errors ${JSON.stringify(errors)}`);
       else console.log(`old safari: the ${item.name} pane draws without what ${old.name} lacks (${[...old.gone, ...(old.lookbehind ? [] : ["lookbehind"])].join(", ")})`);
-    } finally { await context.close(); }
+    });
   }
   assert.deepEqual(failures, [], "panes on older browsers");
-} finally {
-  await browser?.close();
-  await server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

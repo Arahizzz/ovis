@@ -1,23 +1,37 @@
 /** With UI_EVIDENCE_DIR, each state is captured under setup-dialog/. */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import type { Locator, Page } from "playwright-core";
+import { saveEvidence, waitForAnimations, type BrowserPageOptions } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
-const app = mkdtempSync(join(tmpdir(), "ovis-setup-dialog-"));
-const evidence = process.env["UI_EVIDENCE_DIR"] ? join(process.env["UI_EVIDENCE_DIR"], "setup-dialog") : null;
-if (evidence) mkdirSync(evidence, { recursive: true });
 const DIALOG = "Set up Ovis";
 const WELCOME = JSON.stringify({ status: "open", state: { step: "welcome" } });
-const settled = (page: Page) => page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)).map((animation) => animation.finished.catch(() => undefined))).then(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
+const settled = async (page: Page) => {
+  await waitForAnimations(page);
+  await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+};
 const focusedName = (page: Page) => page.evaluate(() => {
   const active = document.activeElement as HTMLElement | null;
   return active === null ? "" : (active.getAttribute("aria-label") ?? active.innerText ?? "").replace(/\s+/g, " ").trim();
 });
+const SIZES = [
+  { width: 1920, height: 1080 },
+  { width: 1280, height: 720 },
+  { width: 390, height: 844, phone: true },
+] as const;
+
+async function advanceToPhoneStep(page: Page): Promise<{ dialog: Locator; side: Locator }> {
+  const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
+  for (const heading of ["Pick an agent", "Pick a look"]) {
+    await dialog.getByRole("heading", { name: heading, exact: true }).waitFor();
+    await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
+  }
+  await dialog.getByRole("heading", { name: "Stay in touch", exact: true }).waitFor();
+  return { dialog, side: dialog.locator(".setup-side-phone") };
+}
 
 
 /**
@@ -44,59 +58,63 @@ const PUSH_STAND_IN = `<script>(() => {
   Object.defineProperty(navigator.serviceWorker, "getRegistration", { value: async () => registration, configurable: true });
 })();</script>`;
 
-let server: ReturnType<typeof Bun.serve> | undefined;
-let browser: Browser | undefined;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${PUSH_STAND_IN}\n    <script type="module"`));
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const path = new URL(request.url).pathname;
-    if (path.startsWith("/icons/")) { const icon = Bun.file(join(app, path)); return (await icon.exists()) ? new Response(icon) : new Response("not found", { status: 404 }); }
-    if (!path.startsWith("/herdr-web-ui/demo/app/")) return new Response("not found", { status: 404 });
-    let file: string;
-    try { file = decodeURIComponent(path.slice("/herdr-web-ui/demo/app/".length)); }
-    catch { return new Response("bad path", { status: 400 }); }
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(app, file));
-    return (await body.exists()) ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  const root = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const sizes = [
-    { width: 1920, height: 1080 },
-    { width: 1280, height: 720 },
-    { width: 390, height: 844, phone: true },
-  ] as const;
-  for (const size of sizes) {
+await withDemoBrowser({
+  tempPrefix: "ovis-setup-dialog-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${PUSH_STAND_IN}\n    <script type="module"`),
+  serveOptions: { extraRoots: ["/icons/"] },
+}, async ({ baseUrl: root, evidence, openPage }) => {
+  const evidenceDir = evidence ? join(evidence, "setup-dialog") : null;
+  if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
+  const openGuide = <T>(
+    options: Omit<BrowserPageOptions, "settings" | "theme"> & { theme?: "dark" | "light"; query?: string; extraInit?: (page: Page, context: import("playwright-core").BrowserContext) => Promise<void> },
+    run: (session: { context: import("playwright-core").BrowserContext; page: Page; errors: string[] }) => Promise<T>,
+  ) => {
+    const { theme = "dark", query = "", extraInit, ...rest } = options;
+    return openPage({
+      url: `${root}${query}`,
+      theme,
+      ...rest,
+      beforeGoto: async (page, context) => {
+        await context.addInitScript(([value, guide]) => {
+          if (sessionStorage.getItem("seeded") === null) {
+            localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
+            localStorage.setItem("ovis:setup-guide", guide);
+            sessionStorage.setItem("seeded", "1");
+          }
+        }, [theme, WELCOME] as const);
+        if (extraInit) await extraInit(page, context);
+      },
+    }, run);
+  };
+
+  for (const size of SIZES) {
     for (const theme of ["dark", "light"] as const) {
       const at = `${size.width}x${size.height}-${theme}`;
       const phone = "phone" in size;
-      const context = await browser.newContext(phone
-        ? { viewport: { width: size.width, height: size.height }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, locale: "en-US", colorScheme: theme }
-        : { viewport: { width: size.width, height: size.height }, locale: "en-US", colorScheme: theme });
-      await context.addInitScript(([value, guide]) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-        if (sessionStorage.getItem("seeded") === null) { localStorage.setItem("ovis:setup-guide", guide); sessionStorage.setItem("seeded", "1"); }
-      }, [theme, WELCOME] as const);
-      // notifications allowed, and every one shown is recorded instead of reaching the desktop
-      await context.addInitScript(() => {
-        const shown: string[] = [];
-        (window as unknown as { shownAlerts: string[] }).shownAlerts = shown;
-        // not yet asked: the guide asks only on Turn on alerts, and each ask is counted
-        const asked = { count: 0 };
-        (window as unknown as { permissionAsks: typeof asked }).permissionAsks = asked;
-        class RecordedNotification { static permission: NotificationPermission = "default"; static requestPermission = () => { asked.count += 1; RecordedNotification.permission = "granted"; return Promise.resolve("granted" as NotificationPermission); }; constructor(title: string) { shown.push(title); } addEventListener() {} close() {} }
-        Object.defineProperty(window, "Notification", { value: RecordedNotification, configurable: true });
-        if (typeof ServiceWorkerRegistration !== "undefined") ServiceWorkerRegistration.prototype.showNotification = function (title: string) { shown.push(title); return Promise.resolve(); };
-      });
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      const shot = async (name: string) => { if (evidence) { await settled(page); await page.screenshot({ path: join(evidence, `${name}-${at}.png`) }); } };
-      try {
-        await page.goto(root);
+      await openGuide({
+        width: size.width,
+        height: size.height,
+        phone,
+        theme,
+        checkErrors: at,
+        extraInit: async (_page, context) => {
+          await context.addInitScript(([value]) => {
+            localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
+          }, [theme] as const);
+          // notifications allowed, and every one shown is recorded instead of reaching the desktop
+          await context.addInitScript(() => {
+            const shown: string[] = [];
+            (window as unknown as { shownAlerts: string[] }).shownAlerts = shown;
+            // not yet asked: the guide asks only on Turn on alerts, and each ask is counted
+            const asked = { count: 0 };
+            (window as unknown as { permissionAsks: typeof asked }).permissionAsks = asked;
+            class RecordedNotification { static permission: NotificationPermission = "default"; static requestPermission = () => { asked.count += 1; RecordedNotification.permission = "granted"; return Promise.resolve("granted" as NotificationPermission); }; constructor(title: string) { shown.push(title); } addEventListener() {} close() {} }
+            Object.defineProperty(window, "Notification", { value: RecordedNotification, configurable: true });
+            if (typeof ServiceWorkerRegistration !== "undefined") ServiceWorkerRegistration.prototype.showNotification = function (title: string) { shown.push(title); return Promise.resolve(); };
+          });
+        },
+      }, async ({ context, page }) => {
+        const shot = async (name: string) => { if (evidenceDir) { await settled(page); await saveEvidence(page, evidenceDir, `${name}-${at}.png`); } };
         const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
         await dialog.waitFor();
         await settled(page);
@@ -333,49 +351,44 @@ try {
           assert.equal(await page.getByRole("dialog", { name: DIALOG, exact: true }).count(), 0, `no guide after a reload once closed ${at}`);
           console.log(`PASS the guide is a dialog that fits ${at}, Done's Start is its one primary, and Escape closes it for good`);
         }
-        assert.deepEqual(errors, [], `no page errors ${at}`);
-      } finally {
-        await context.close();
-      }
+      });
     }
   }
 
   // The usage-counts notice in the guide is the consent counts wait for (components/TelemetryControls.tsx): it is
   // recorded only once its line is wholly in view and nothing covers it, and the page's own copy is not drawn under
   // the guide. The demo sends no counts, so this page's /api/telemetry is a recorder that says they are on and unseen.
-  {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 420 }, locale: "en-US", colorScheme: "dark" });
-    await context.addInitScript((guide) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-      if (sessionStorage.getItem("seeded") === null) { localStorage.setItem("ovis:setup-guide", guide); sessionStorage.setItem("seeded", "1"); }
-      const counts = { gets: 0, seen: [] as unknown[], on: true, snapshotsAfterOff: 0, failNext: 1, failed: 0 };
-      (window as unknown as { counts: typeof counts }).counts = counts;
-      const status = (seen: boolean) => new Response(JSON.stringify({ enabled: counts.on, blocked_by_env: false, notice_seen: seen, next: null,
-        active: { event: "active", day: "2026-11-15", install_id: "demo", version: "0.0.0", os: "linux", arch: "x64", install_method: "source", harnesses: [], usage: {}, runtime: "herdr" } }), { headers: { "content-type": "application/json" } });
-      const native = window.fetch.bind(window);
-      let inner: typeof window.fetch = native;
-      const recorder = ((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
-        if (!url.pathname.startsWith("/api/")) return native(input, init);
-        if (url.pathname !== "/api/telemetry") return inner(input, init);
-        if ((init?.method ?? "GET").toUpperCase() === "GET") { counts.gets += 1; return Promise.resolve(status(counts.seen.length > 0)); }
-        const body = JSON.parse(String(init?.body ?? "{}")) as { notice_seen?: boolean; enabled?: boolean; settings?: unknown };
-        if (body.enabled === false) counts.on = false;
-        else if (!counts.on && body.settings !== undefined) counts.snapshotsAfterOff += 1;
-        if (body.notice_seen === true && counts.failNext > 0) { counts.failNext -= 1; counts.failed += 1; return Promise.resolve(new Response("{}", { status: 500 })); }
-        if (body.notice_seen === true) counts.seen.push(body);
-        return Promise.resolve(status(counts.seen.length > 0));
-      }) as typeof window.fetch;
-      Object.defineProperty(window, "fetch", { configurable: true, get: () => recorder, set: (next: typeof window.fetch) => { inner = next; } });
-    }, WELCOME);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+  await openGuide({
+    width: 1280,
+    height: 420,
+    checkErrors: "usage-counts case",
+    extraInit: async (_page, context) => {
+      await context.addInitScript(() => {
+        const counts = { gets: 0, seen: [] as unknown[], on: true, snapshotsAfterOff: 0, failNext: 1, failed: 0 };
+        (window as unknown as { counts: typeof counts }).counts = counts;
+        const status = (seen: boolean) => new Response(JSON.stringify({ enabled: counts.on, blocked_by_env: false, notice_seen: seen, next: null,
+          active: { event: "active", day: "2026-11-15", install_id: "demo", version: "0.0.0", os: "linux", arch: "x64", install_method: "source", harnesses: [], usage: {}, runtime: "herdr" } }), { headers: { "content-type": "application/json" } });
+        const native = window.fetch.bind(window);
+        let inner: typeof window.fetch = native;
+        const recorder = ((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
+          if (!url.pathname.startsWith("/api/")) return native(input, init);
+          if (url.pathname !== "/api/telemetry") return inner(input, init);
+          if ((init?.method ?? "GET").toUpperCase() === "GET") { counts.gets += 1; return Promise.resolve(status(counts.seen.length > 0)); }
+          const body = JSON.parse(String(init?.body ?? "{}")) as { notice_seen?: boolean; enabled?: boolean; settings?: unknown };
+          if (body.enabled === false) counts.on = false;
+          else if (!counts.on && body.settings !== undefined) counts.snapshotsAfterOff += 1;
+          if (body.notice_seen === true && counts.failNext > 0) { counts.failNext -= 1; counts.failed += 1; return Promise.resolve(new Response("{}", { status: 500 })); }
+          if (body.notice_seen === true) counts.seen.push(body);
+          return Promise.resolve(status(counts.seen.length > 0));
+        }) as typeof window.fetch;
+        Object.defineProperty(window, "fetch", { configurable: true, get: () => recorder, set: (next: typeof window.fetch) => { inner = next; } });
+      });
+    },
+  }, async ({ page }) => {
     const seen = () => page.evaluate(() => (window as unknown as { counts: { seen: unknown[] } }).counts.seen.length);
     const frames = (count: number) => page.evaluate((n) => new Promise<void>((done) => { const step = (left: number) => left === 0 ? done() : requestAnimationFrame(() => step(left - 1)); step(n); }), count);
-    try {
-      await page.goto(root);
-      const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
+    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
       const line = dialog.locator(".setup-note-usage");
       const heading = dialog.getByRole("heading", { name: "Pick an agent", exact: true });
       await heading.focus();
@@ -440,33 +453,16 @@ try {
       await frames(4);
       assert.equal(await page.locator(".update-notice.is-telemetry").count(), 0, "the page's line stays gone after Turn off in the guide");
       assert.equal(await page.evaluate(() => (window as unknown as { counts: { snapshotsAfterOff: number } }).counts.snapshotsAfterOff), 0, "no settings snapshot while counts are off");
-      assert.deepEqual(errors, [], "no page errors in the usage-counts case");
       console.log("PASS the guide's usage-counts line is recorded only in view and uncovered, once, stays with Turn off on the next step, and the page's copy is not drawn under it");
-    } finally {
-      await context.close();
-    }
-  }
+  });
 
   for (const size of [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }] as const) {
     const at = `${size.width}x${size.height}`;
-    const open = async (query: string) => {
-      const context = await browser!.newContext({ viewport: size, locale: "en-US", colorScheme: "dark" });
-      await context.addInitScript(([guide]) => {
-        if (sessionStorage.getItem("seeded") !== null) return;
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-        localStorage.setItem("ovis:setup-guide", guide);
-        sessionStorage.setItem("seeded", "1");
-      }, [WELCOME] as const);
-      const page = await context.newPage();
-      await page.goto(`${root}?demo_devices=empty&demo_via=device${query}`);
-      const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
-      for (const heading of ["Pick an agent", "Pick a look"]) {
-        await dialog.getByRole("heading", { name: heading, exact: true }).waitFor();
-        await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
-      }
-      await dialog.getByRole("heading", { name: "Stay in touch", exact: true }).waitFor();
-      return { context, page, side: dialog.locator(".setup-side-phone") };
-    };
+    const inPhoneStep = (query: string, run: (page: Page, side: Locator) => Promise<void>) =>
+      openGuide({ ...size, query: `?demo_devices=empty&demo_via=device${query}` }, async ({ page }) => {
+        const { side } = await advanceToPhoneStep(page);
+        await run(page, side);
+      });
     const fits = async (page: Page, state: string) => {
       await settled(page);
       const body = await page.locator(".setup-dialog .setup-body").evaluate((node) => ({ scroll: node.scrollHeight, client: node.clientHeight }));
@@ -474,9 +470,8 @@ try {
       const card = (await page.locator(".setup-dialog").boundingBox())!;
       assert.ok(Math.round(card.width) === 1200 && card.height <= 675.5, `${at}: the dialog stays within its 1200x675 frame (${state})`);
     };
-    const tab = (side: ReturnType<Page["locator"]>, name: RegExp) => side.getByRole("tab", { name }).click();
-    {
-      const { context, page, side } = await open("");
+    const tab = (side: Locator, name: RegExp) => side.getByRole("tab", { name }).click();
+    await inPhoneStep("", async (page, side) => {
       assert.equal(await side.locator(".setup-path-head").nth(2).textContent(), "3Scan with your phone", `${at}: step 3 names what to do`);
       await fits(page, "start");
       await side.getByRole("button", { name: "Turn on" }).click();
@@ -497,35 +492,24 @@ try {
         await side.locator(".setup-qr-panel:visible").waitFor();
         await fits(page, store);
       }
-      await context.close();
-    }
+    });
     for (const [query, state] of [["&demo_tailscale=command", "Tailscale's command"], ["&demo_tailscale=missing", "Tailscale not installed"]] as const) {
-      const { context, page, side } = await open(query);
-      await tab(side, /Tailscale/);
-      await side.locator(".setup-method-area .setup-method-step:visible, .setup-method-area .setup-note:visible").first().waitFor();
-      await fits(page, state);
-      await context.close();
+      await inPhoneStep(query, async (page, side) => {
+        await tab(side, /Tailscale/);
+        await side.locator(".setup-method-area .setup-method-step:visible, .setup-method-area .setup-note:visible").first().waitFor();
+        await fits(page, state);
+      });
     }
-    {
-      const { context, page, side } = await open("&demo_relay_fail=1");
+    await inPhoneStep("&demo_relay_fail=1", async (page, side) => {
       await side.getByRole("button", { name: "Turn on" }).click();
       await side.getByRole("alert").first().waitFor();
       await fits(page, "a connection that did not turn on");
-      await context.close();
-    }
+    });
     console.log(`PASS the phone and alerts step's body does not scroll in any state (${at})`);
   }
-  // Opening the guide reads nothing, sends nothing and turns nothing on: open then Set up later leaves no usage read, no
-  // shared-settings write, and this browser's settings byte for byte as they were. Only Continue on the agent step (the
-  // user's own press) reads the plan usage
-  {
-    const context = await browser!.newContext({ viewport: { width: 1920, height: 1080 }, locale: "en-US", colorScheme: "dark" });
-    await context.addInitScript(([guide]) => {
-      if (sessionStorage.getItem("seeded") === null) {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-        localStorage.setItem("ovis:setup-guide", guide);
-        sessionStorage.setItem("seeded", "1");
-      }
+
+  const recordFetch = async (_page: Page, context: import("playwright-core").BrowserContext, stubUsageOff = false) => {
+    await context.addInitScript((stubOff) => {
       const sent: string[] = [];
       (window as unknown as { sent: string[] }).sent = sent;
       let inner = window.fetch.bind(window);
@@ -534,15 +518,19 @@ try {
         const method = (init?.method ?? "GET").toUpperCase();
         if (url.pathname.startsWith("/api/")) sent.push(`${method} ${url.pathname}`);
         // plan usage turned off on another device: the server's shared settings say so, this browser's copy does not
-        if (url.pathname === "/api/preferences" && method === "GET" && sessionStorage.getItem("usage-off-elsewhere") !== null) {
+        if (stubOff && url.pathname === "/api/preferences" && method === "GET" && sessionStorage.getItem("usage-off-elsewhere") !== null) {
           return Promise.resolve(Response.json({ revision: 1000, settings: { showUsage: false }, muted_panes: [] }));
         }
         return inner(input, init);
       }) as typeof window.fetch;
       Object.defineProperty(window, "fetch", { configurable: true, get: () => recorder, set: (next: typeof window.fetch) => { inner = next; } });
-    }, [WELCOME] as const);
-    const page = await context.newPage();
-    await page.goto(`${root}?demo_via=local`);
+    }, stubUsageOff);
+  };
+
+  // Opening the guide reads nothing, sends nothing and turns nothing on: open then Set up later leaves no usage read, no
+  // shared-settings write, and this browser's settings byte for byte as they were. Only Continue on the agent step (the
+  // user's own press) reads the plan usage
+  await openGuide({ width: 1920, height: 1080, query: "?demo_via=local", extraInit: (p, c) => recordFetch(p, c, true) }, async ({ page }) => {
     const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
     await dialog.getByRole("heading", { name: "Pick an agent", exact: true }).waitFor();
     await dialog.locator(".setup-found .setup-tile").first().waitFor();
@@ -594,38 +582,13 @@ try {
     assert.ok(catalogAt >= 0, `the guide read the agent catalog: ${offElsewhere.join(", ")}`);
     const byGuide = offElsewhere.slice(catalogAt);
     assert.equal(byGuide.includes("GET /api/usage"), false, `usage turned off while this browser was closed is not read again by the guide: ${offElsewhere.join(", ")}`);
-    await context.close();
     console.log("PASS opening the guide and Set up later read no usage, write no shared setting and leave the settings as they were; Continue reads the usage, until usage is turned off");
-  }
+  });
 
   // Anywhere's QR code, then Tailscale (a new pairing code: the PC keeps one), then Anywhere again: the relay asks for a
   // fresh offer carrying the PC's current code, never shows the old one.
-  {
-    const context = await browser!.newContext({ viewport: { width: 1920, height: 1080 }, locale: "en-US", colorScheme: "dark" });
-    await context.addInitScript(([guide]) => {
-      if (sessionStorage.getItem("seeded") === null) {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-        localStorage.setItem("ovis:setup-guide", guide);
-        sessionStorage.setItem("seeded", "1");
-      }
-      const sent: string[] = [];
-      (window as unknown as { sent: string[] }).sent = sent;
-      let inner = window.fetch.bind(window);
-      const recorder = ((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
-        if (url.pathname.startsWith("/api/")) sent.push(`${(init?.method ?? "GET").toUpperCase()} ${url.pathname}`);
-        return inner(input, init);
-      }) as typeof window.fetch;
-      Object.defineProperty(window, "fetch", { configurable: true, get: () => recorder, set: (next: typeof window.fetch) => { inner = next; } });
-    }, [WELCOME] as const);
-    const page = await context.newPage();
-    await page.goto(`${root}?demo_devices=empty&demo_via=device`);
-    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
-    for (const heading of ["Pick an agent", "Pick a look"]) {
-      await dialog.getByRole("heading", { name: heading, exact: true }).waitFor();
-      await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
-    }
-    const side = dialog.locator(".setup-side-phone");
+  await openGuide({ width: 1920, height: 1080, query: "?demo_devices=empty&demo_via=device", extraInit: recordFetch }, async ({ page }) => {
+    const { dialog, side } = await advanceToPhoneStep(page);
     const offers = () => page.evaluate(() => (window as unknown as { sent: string[] }).sent.filter((request) => request === "POST /api/relay/offer").length);
     await side.getByRole("button", { name: "Turn on", exact: true }).click();
     await side.locator(".setup-relay-tight .qr").waitFor();
@@ -648,28 +611,13 @@ try {
     await openSettingsPage(page, "Agents");
     await page.locator(".settings-dialog").getByRole("group", { name: "Plan limits" }).getByRole("button", { name: "Off", exact: true }).click();
     await page.waitForFunction(() => localStorage.getItem("ovis:setup-usage-armed") === null);
-    await context.close();
     console.log("PASS back to Anywhere after Tailscale asks for a fresh relay offer; turning plan usage off forgets the remembered Continue");
-  }
+  });
 
   // While the relay starts (Turn on pressed, its answer not in), the other ways wait: picking one could let the start
   // close the device gate and spend that way's pairing code (#3962 CodeRabbit)
-  {
-    const context = await browser!.newContext({ viewport: { width: 1920, height: 1080 }, locale: "en-US", colorScheme: "dark" });
-    await context.addInitScript(([guide]) => {
-      if (sessionStorage.getItem("seeded") !== null) return;
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-      localStorage.setItem("ovis:setup-guide", guide);
-      sessionStorage.setItem("seeded", "1");
-    }, [WELCOME] as const);
-    const page = await context.newPage();
-    await page.goto(`${root}?demo_devices=empty&demo_via=device&demo_relay_hold=1`);
-    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
-    for (const heading of ["Pick an agent", "Pick a look"]) {
-      await dialog.getByRole("heading", { name: heading, exact: true }).waitFor();
-      await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
-    }
-    const side = dialog.locator(".setup-side-phone");
+  await openGuide({ width: 1920, height: 1080, query: "?demo_devices=empty&demo_via=device&demo_relay_hold=1" }, async ({ page }) => {
+    const { dialog, side } = await advanceToPhoneStep(page);
     const tailscale = side.getByRole("tab", { name: /Tailscale/ });
     await side.getByRole("button", { name: "Turn on", exact: true }).click();
     await page.waitForFunction(() => document.querySelector("#setup-path-tab-tailscale")?.getAttribute("aria-disabled") === "true");
@@ -688,31 +636,15 @@ try {
     await page.waitForFunction(() => document.querySelector("#setup-path-tab-tailscale")?.getAttribute("aria-disabled") === null);
     await tailscale.click();
     assert.equal(await tailscale.getAttribute("aria-selected"), "true", "the ways are free again once the relay is on");
-    await context.close();
     console.log("PASS while the relay starts, the other ways wait, and are free once it is on (1920x1080)");
-  }
+  });
 
-  {
-    const context = await browser!.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, locale: "en-US", colorScheme: "dark" });
-    await context.addInitScript(([guide]) => {
-      if (sessionStorage.getItem("seeded") !== null) return;
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-      localStorage.setItem("ovis:setup-guide", guide);
-      sessionStorage.setItem("seeded", "1");
-    }, [WELCOME] as const);
-    const page = await context.newPage();
-    await page.goto(`${root}?demo_devices=empty&demo_via=local`);
-    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
-    for (const heading of ["Pick an agent", "Pick a look"]) {
-      await dialog.getByRole("heading", { name: heading, exact: true }).waitFor();
-      await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
-    }
+  await openGuide({ phone: true, query: "?demo_devices=empty&demo_via=local" }, async ({ page }) => {
+    const { dialog, side } = await advanceToPhoneStep(page);
     const title = dialog.getByRole("heading", { name: "Stay in touch", exact: true });
-    await title.waitFor();
     await settled(page);
     const top = (await title.boundingBox())!;
     assert.ok(top.y >= 0 && top.y + top.height <= 844, `390: the phone step opens at its top: ${JSON.stringify(top)}`);
-    const side = dialog.locator(".setup-side-phone");
     await side.getByRole("tab", { name: /Tailscale/ }).click();
     await side.locator(".setup-qr-panel:visible .qr").waitFor();
     const inView = await page.waitForFunction(() => {
@@ -725,28 +657,17 @@ try {
     assert.ok(inView, `390: Tailscale's QR code comes into view on its press: ${JSON.stringify(qr)}`);
     await side.getByRole("tab", { name: /Same Wi-Fi/ }).click();
     await side.locator(".setup-method-area .setup-note:visible, .setup-qr-panel:visible").first().waitFor();
-    await context.close();
     console.log("PASS on a phone the phone step opens at its top, and Tailscale and Same Wi-Fi work for a browser on the PC (390x844)");
-  }
+  });
 
   // A pairing code runs out: the QR code goes back to the plain address, and New code asks for another on a press
-  {
-    const context = await browser!.newContext({ viewport: { width: 1920, height: 1080 }, locale: "en-US", colorScheme: "dark" });
-    await context.addInitScript(([guide]) => {
-      if (sessionStorage.getItem("seeded") !== null) return;
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-      localStorage.setItem("ovis:setup-guide", guide);
-      sessionStorage.setItem("seeded", "1");
-    }, [WELCOME] as const);
-    const page = await context.newPage();
-    await page.clock.install();
-    await page.goto(`${root}?demo_devices=empty&demo_via=device`);
-    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
-    for (const heading of ["Pick an agent", "Pick a look"]) {
-      await dialog.getByRole("heading", { name: heading, exact: true }).waitFor();
-      await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
-    }
-    const side = dialog.locator(".setup-side-phone");
+  await openGuide({
+    width: 1920,
+    height: 1080,
+    query: "?demo_devices=empty&demo_via=device",
+    extraInit: async (page) => { await page.clock.install(); },
+  }, async ({ page }) => {
+    const { side } = await advanceToPhoneStep(page);
     await side.getByRole("tab", { name: /Tailscale/ }).click();
     const coded = side.getByRole("img", { name: /^QR code that pairs a phone with code/ });
     await coded.waitFor();
@@ -771,12 +692,6 @@ try {
     assert.equal(await coded.count(), 0, "a way left and shown again keeps no code another way may have replaced");
     await side.getByRole("button", { name: "New code", exact: true }).click();
     await coded.waitFor();
-    await context.close();
     console.log("PASS a pairing code that runs out, or a way left for another, is renewed only by New code (1920x1080)");
-  }
-
-} finally {
-  await browser?.close();
-  await server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+  });
+});

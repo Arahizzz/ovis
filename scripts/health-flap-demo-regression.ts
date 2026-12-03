@@ -8,10 +8,11 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
+import { withBrowserPage } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
 import { serveDemo as serveDemoFiles } from "./demo-server.ts";
 
 type Outcome = "ok" | "error" | "network";
@@ -196,6 +197,24 @@ export async function openDemo(browser: Browser, url: string, query: Record<stri
   return { context, page, errors };
 }
 
+const withDemo = <T>(
+  browser: Browser,
+  url: string,
+  query: Record<string, string>,
+  run: (page: Page) => Promise<T>,
+): Promise<T> => withBrowserPage(browser, {
+  width: 1440,
+  height: 900,
+  settings: SETTINGS,
+  timeoutMs: 10_000,
+  beforeGoto: async (page) => { await page.clock.install(); },
+  url: `${url}?${new URLSearchParams(query)}`,
+  checkErrors: true,
+}, async ({ page }) => {
+  await page.locator(".conn-live").waitFor({ state: "attached" });
+  return run(page);
+});
+
 const firstRead = async (page: Page): Promise<number> => {
   await page.waitForFunction(() => window.healthFlap.pending.length > 0);
   return await page.evaluate(() => Math.min(...window.healthFlap.pending.map((read) => read.id)));
@@ -215,9 +234,8 @@ const sameCapabilities = (before: Header, after: Header, step: string): void => 
 };
 
 async function transientRecovery(browser: Browser, url: string): Promise<Record<string, unknown>> {
-  const { context, page, errors } = await openDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) });
-  const steps: Record<string, unknown>[] = [];
-  try {
+  return withDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) }, async (page) => {
+    const steps: Record<string, unknown>[] = [];
     await release(page, await firstRead(page), "ok");
     const healthy = await established(page, "healthy");
     assert.equal(healthy.lens, "chat", "a shell pane on a PC without attach opens in the chat");
@@ -257,131 +275,109 @@ async function transientRecovery(browser: Browser, url: string): Promise<Record<
     assert.match(back.chip ?? "", /herdr 0\.9\.5 · protocol 22/, "an answer names its herdr again");
     steps.push({ state: "recovered-after-unavailable", ...back });
     assert.deepEqual(back.pills, ["Status unknown", "", "Status unknown", "herdr unavailable", ""], "the header never said offline on a lone failure");
-    assert.deepEqual(errors, []);
     return { scenario: "transient-health-recovery", pass: true, steps };
-  } finally { await context.close(); }
+  });
 }
 
 async function scopeAndCapability(browser: Browser, url: string): Promise<Record<string, unknown>> {
   const cases: Record<string, unknown>[] = [];
-  {
-    const { context, page, errors } = await openDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) });
+  await withDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) }, async (page) => {
+    await release(page, await firstRead(page), "ok");
+    const healthy = await established(page, "overlap");
+    const older = await nextRead(page);
+    const newer = await nextRead(page);
+    assert.ok(newer > older);
+    await release(page, newer, "ok");
+    await release(page, older, "error");
+    const marker = await nextRead(page);
+    await release(page, marker, "ok", { ...WINDOWS, version: "0.9.6" });
+    await page.waitForFunction(() => document.querySelector(".header-meta .conn")?.getAttribute("title")?.includes("herdr 0.9.6") === true);
+    await settled(page);
+    const after = await readHeader(page);
+    assert.deepEqual(after.pills, [], "the older failure never reached the header");
+    sameCapabilities(healthy, after, "overlap");
+    await release(page, await nextRead(page), "error");
+    const lone = await headerAfter(page, "stale", "failure after overlap");
+    assert.equal(lone.offline, null, "the dropped failure did not count toward unavailable");
+    cases.push({ case: "older-failure-after-newer-success", reads: { older, newer, marker }, after, lone });
+  });
+  await withDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) }, async (page) => {
+    const held = await firstRead(page);
+    const newer = await nextRead(page);
+    assert.ok(newer > held);
+    await release(page, newer, "error");
+    const cold = await headerAfter(page, "stale", "newer read failed first");
+    assert.equal(cold.soon, false, "nothing is known yet");
+    await release(page, held, "ok");
+    const late = await established(page, "late answer after a newer failure");
+    assert.equal(late.lens, "chat", "the late answer's terminal_attach: false gives the chat lens");
+    assert.equal(late.offline, null);
+    assert.equal(late.stale?.text, "Status unknown", "the newer failure still stands");
+    assert.match(late.stale?.title ?? "", /herdr 0\.9\.5 · protocol 22/, "the late answer is the last herdr seen");
+    cases.push({ case: "older-success-after-newer-failure", reads: { held, newer }, cold, late });
+  });
+  await withDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) }, async (page) => {
+    await release(page, await firstRead(page), "ok");
+    const healthy = await established(page, "reverse failures");
+    const older = await nextRead(page);
+    const newer = await nextRead(page);
+    assert.ok(newer > older);
+    await release(page, newer, "error");
+    const first = await headerAfter(page, "stale", "newer read failed first");
+    assert.equal(first.offline, null, "one failure is unknown");
+    await release(page, older, "network");
+    const second = await headerAfter(page, "offline", "older read failed second");
+    assert.equal(second.offline?.text, "herdr unavailable", "the older failure is the second in the run");
+    sameCapabilities(healthy, second, "reverse failures");
+    cases.push({ case: "failures-in-reverse-order", reads: { older, newer }, first, second });
+  });
+  await withDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) }, async (page) => {
+    await release(page, await firstRead(page), "ok");
+    const healthy = await established(page, "late success");
+    const before = await nextRead(page);
+    const late = await nextRead(page);
+    const after = await nextRead(page);
+    await release(page, before, "error");
+    await headerAfter(page, "stale", "failure before the late answer");
+    await release(page, after, "error");
+    const unavailable = await headerAfter(page, "offline", "failure after the late answer");
+    await release(page, late, "ok", { ...WINDOWS, version: "0.9.6" });
     try {
-      await release(page, await firstRead(page), "ok");
-      const healthy = await established(page, "overlap");
-      const older = await nextRead(page);
-      const newer = await nextRead(page);
-      assert.ok(newer > older);
-      await release(page, newer, "ok");
-      await release(page, older, "error");
-      const marker = await nextRead(page);
-      await release(page, marker, "ok", { ...WINDOWS, version: "0.9.6" });
-      await page.waitForFunction(() => document.querySelector(".header-meta .conn")?.getAttribute("title")?.includes("herdr 0.9.6") === true);
-      await settled(page);
-      const after = await readHeader(page);
-      assert.deepEqual(after.pills, [], "the older failure never reached the header");
-      sameCapabilities(healthy, after, "overlap");
-      await release(page, await nextRead(page), "error");
-      const lone = await headerAfter(page, "stale", "failure after overlap");
-      assert.equal(lone.offline, null, "the dropped failure did not count toward unavailable");
-      cases.push({ case: "older-failure-after-newer-success", reads: { older, newer, marker }, after, lone });
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await openDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) });
-    try {
-      const held = await firstRead(page);
-      const newer = await nextRead(page);
-      assert.ok(newer > held);
-      await release(page, newer, "error");
-      const cold = await headerAfter(page, "stale", "newer read failed first");
-      assert.equal(cold.soon, false, "nothing is known yet");
-      await release(page, held, "ok");
-      const late = await established(page, "late answer after a newer failure");
-      assert.equal(late.lens, "chat", "the late answer's terminal_attach: false gives the chat lens");
-      assert.equal(late.offline, null);
-      assert.equal(late.stale?.text, "Status unknown", "the newer failure still stands");
-      assert.match(late.stale?.title ?? "", /herdr 0\.9\.5 · protocol 22/, "the late answer is the last herdr seen");
-      cases.push({ case: "older-success-after-newer-failure", reads: { held, newer }, cold, late });
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await openDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) });
-    try {
-      await release(page, await firstRead(page), "ok");
-      const healthy = await established(page, "reverse failures");
-      const older = await nextRead(page);
-      const newer = await nextRead(page);
-      assert.ok(newer > older);
-      await release(page, newer, "error");
-      const first = await headerAfter(page, "stale", "newer read failed first");
-      assert.equal(first.offline, null, "one failure is unknown");
-      await release(page, older, "network");
-      const second = await headerAfter(page, "offline", "older read failed second");
-      assert.equal(second.offline?.text, "herdr unavailable", "the older failure is the second in the run");
-      sameCapabilities(healthy, second, "reverse failures");
-      cases.push({ case: "failures-in-reverse-order", reads: { older, newer }, first, second });
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await openDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) });
-    try {
-      await release(page, await firstRead(page), "ok");
-      const healthy = await established(page, "late success");
-      const before = await nextRead(page);
-      const late = await nextRead(page);
-      const after = await nextRead(page);
-      await release(page, before, "error");
-      await headerAfter(page, "stale", "failure before the late answer");
-      await release(page, after, "error");
-      const unavailable = await headerAfter(page, "offline", "failure after the late answer");
-      await release(page, late, "ok", { ...WINDOWS, version: "0.9.6" });
-      try {
-        await page.waitForFunction(() => document.querySelector(".header-meta .pill-offline") === null
-          && document.querySelector(".header-meta .pill-stale")?.getAttribute("title")?.includes("herdr 0.9.6") === true, undefined, { timeout: 10_000 });
-      } catch (error) {
-        throw new Error(`late success: the header never said unknown naming the late answer: ${JSON.stringify(await readHeader(page))}`, { cause: error });
-      }
-      await settled(page);
-      const reconciled = await readHeader(page);
-      assert.equal(reconciled.stale?.text, "Status unknown", "only the failure after the late answer stands");
-      sameCapabilities(healthy, reconciled, "late success");
-      cases.push({ case: "late-success-between-failures", reads: { before, late, after }, unavailable, reconciled });
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await openDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) });
-    try {
-      const before = await readHeader(page);
-      assert.equal(before.stale, null, "nothing is claimed before the first read completes");
-      assert.equal(before.offline, null, "nothing is claimed before the first read completes");
-      await release(page, await firstRead(page), "error");
-      const cold = await headerAfter(page, "stale", "cold failure");
-      assert.equal(cold.offline, null, "a first failure with nothing before it is unknown");
-      assert.doesNotMatch(cold.stale?.title ?? "", /herdr \d/, "no herdr identity is claimed");
-      assert.doesNotMatch(cold.chip ?? "", /herdr \d/, "the chip names no herdr");
-      assert.equal(cold.soon, false, "with nothing known, the PC is taken as attach-capable, as before");
-      await release(page, await nextRead(page), "error");
-      const twice = await headerAfter(page, "offline", "second cold failure");
-      assert.equal(twice.offline?.text, "herdr unavailable");
-      assert.equal(twice.lens, cold.lens, "the lens holds through failures");
-      assert.equal(twice.claims, cold.claims, "no attach from a failed read");
-      await release(page, await nextRead(page), "ok");
-      const first = await established(page, "first success after cold failures");
-      await page.locator(".header-meta .pill-offline").waitFor({ state: "detached" });
-      assert.equal(first.lens, "chat", "the first real answer brings the PC's capabilities");
-      cases.push({ case: "cold-start", cold, twice, first });
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
+      await page.waitForFunction(() => document.querySelector(".header-meta .pill-offline") === null
+        && document.querySelector(".header-meta .pill-stale")?.getAttribute("title")?.includes("herdr 0.9.6") === true, undefined, { timeout: 10_000 });
+    } catch (error) {
+      throw new Error(`late success: the header never said unknown naming the late answer: ${JSON.stringify(await readHeader(page))}`, { cause: error });
+    }
+    await settled(page);
+    const reconciled = await readHeader(page);
+    assert.equal(reconciled.stale?.text, "Status unknown", "only the failure after the late answer stands");
+    sameCapabilities(healthy, reconciled, "late success");
+    cases.push({ case: "late-success-between-failures", reads: { before, late, after }, unavailable, reconciled });
+  });
+  await withDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(WINDOWS) }, async (page) => {
+    const before = await readHeader(page);
+    assert.equal(before.stale, null, "nothing is claimed before the first read completes");
+    assert.equal(before.offline, null, "nothing is claimed before the first read completes");
+    await release(page, await firstRead(page), "error");
+    const cold = await headerAfter(page, "stale", "cold failure");
+    assert.equal(cold.offline, null, "a first failure with nothing before it is unknown");
+    assert.doesNotMatch(cold.stale?.title ?? "", /herdr \d/, "no herdr identity is claimed");
+    assert.doesNotMatch(cold.chip ?? "", /herdr \d/, "the chip names no herdr");
+    assert.equal(cold.soon, false, "with nothing known, the PC is taken as attach-capable, as before");
+    await release(page, await nextRead(page), "error");
+    const twice = await headerAfter(page, "offline", "second cold failure");
+    assert.equal(twice.offline?.text, "herdr unavailable");
+    assert.equal(twice.lens, cold.lens, "the lens holds through failures");
+    assert.equal(twice.claims, cold.claims, "no attach from a failed read");
+    await release(page, await nextRead(page), "ok");
+    const first = await established(page, "first success after cold failures");
+    await page.locator(".header-meta .pill-offline").waitFor({ state: "detached" });
+    assert.equal(first.lens, "chat", "the first real answer brings the PC's capabilities");
+    cases.push({ case: "cold-start", cold, twice, first });
+  });
   for (const [name, identity, soon] of [["mirror", MIRROR, false], ["older-fields", OLDER, false], ["windows-no-mirror", WINDOWS, true]] as const) {
     for (const observe of [false, true]) {
-      const { context, page, errors } = await openDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(identity), ...(observe ? { observe: "1" } : {}) });
-      try {
+      await withDemo(browser, url, { pane: panes.shell, herdr: JSON.stringify(identity), ...(observe ? { observe: "1" } : {}) }, async (page) => {
         await release(page, await firstRead(page), "ok");
         await page.waitForFunction((version) => document.querySelector(".header-meta .conn")?.getAttribute("title")?.includes(`herdr ${version}`) === true, identity.version);
         await settled(page);
@@ -395,55 +391,49 @@ async function scopeAndCapability(browser: Browser, url: string): Promise<Record
         const unavailable = await headerAfter(page, "offline", `${name} second failure`);
         sameCapabilities(healthy, unavailable, `${name}${observe ? " observe" : ""} second failure`);
         cases.push({ case: `${name}${observe ? "-observe" : ""}`, healthy, unknown, unavailable });
-        assert.deepEqual(errors, []);
-      } finally { await context.close(); }
+      });
     }
   }
-  {
-    const { context, page, errors } = await openDemo(browser, url, { machine: "remote", pane: panes.api, remotes: "1", herdr: JSON.stringify(WINDOWS) });
-    try {
-      await page.waitForFunction(() => document.querySelector(".header-meta .conn")?.getAttribute("title")?.includes("herdr 0.9.4") === true);
-      await release(page, await firstRead(page), "ok");
-      await release(page, await nextRead(page), "error");
-      const palette = page.getByRole("dialog", { name: "Command palette", exact: true });
-      const pick = async (machine: string): Promise<void> => {
-        await page.keyboard.press("ControlOrMeta+Shift+K");
-        await palette.locator(`.palette-pane[data-machine="${machine}"]`).first().click();
-        await palette.waitFor({ state: "detached" });
-      };
-      await pick("local");
-      const local = await headerAfter(page, "stale", "local PC after its failure");
-      assert.equal(local.offline, null);
-      await pick("remote");
-      await page.waitForFunction(() => document.querySelector(".header-meta .conn")?.getAttribute("title")?.includes("herdr 0.9.4") === true);
-      const remote = await headerAfter(page, "none", "remote PC");
-      assert.equal(remote.stale, null, "a local failure does not mark the remote PC unknown");
-      assert.equal(remote.offline, null, "the remote PC's herdr is connected");
-      assert.match(remote.chip ?? "", /herdr 0\.9\.4/, "the remote PC's own herdr");
-      assert.equal(remote.soon, false, "the remote PC keeps its own attach");
-      await page.evaluate(() => window.setRemoteGone(true));
-      const offline = await headerAfter(page, "offline", "offline PC");
-      assert.equal(offline.offline?.text, "herdr offline", "a PC its bridge reports disconnected keeps the offline pill");
-      assert.equal(offline.stale, null);
-      cases.push({ case: "pc-scopes", local, remote, offline });
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
+  await withDemo(browser, url, { machine: "remote", pane: panes.api, remotes: "1", herdr: JSON.stringify(WINDOWS) }, async (page) => {
+    await page.waitForFunction(() => document.querySelector(".header-meta .conn")?.getAttribute("title")?.includes("herdr 0.9.4") === true);
+    await release(page, await firstRead(page), "ok");
+    await release(page, await nextRead(page), "error");
+    const palette = page.getByRole("dialog", { name: "Command palette", exact: true });
+    const pick = async (machine: string): Promise<void> => {
+      await page.keyboard.press("ControlOrMeta+Shift+K");
+      await palette.locator(`.palette-pane[data-machine="${machine}"]`).first().click();
+      await palette.waitFor({ state: "detached" });
+    };
+    await pick("local");
+    const local = await headerAfter(page, "stale", "local PC after its failure");
+    assert.equal(local.offline, null);
+    await pick("remote");
+    await page.waitForFunction(() => document.querySelector(".header-meta .conn")?.getAttribute("title")?.includes("herdr 0.9.4") === true);
+    const remote = await headerAfter(page, "none", "remote PC");
+    assert.equal(remote.stale, null, "a local failure does not mark the remote PC unknown");
+    assert.equal(remote.offline, null, "the remote PC's herdr is connected");
+    assert.match(remote.chip ?? "", /herdr 0\.9\.4/, "the remote PC's own herdr");
+    assert.equal(remote.soon, false, "the remote PC keeps its own attach");
+    await page.evaluate(() => window.setRemoteGone(true));
+    const offline = await headerAfter(page, "offline", "offline PC");
+    assert.equal(offline.offline?.text, "herdr offline", "a PC its bridge reports disconnected keeps the offline pill");
+    assert.equal(offline.stale, null);
+    cases.push({ case: "pc-scopes", local, remote, offline });
+  });
   return { scenario: "health-scope-and-capability", pass: true, cases };
 }
 
 if (import.meta.main) {
   const results = process.env["HEALTH_FLAP_RESULTS"];
   if (results) mkdirSync(results, { recursive: true });
-  const demo = await serveDemo();
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      for (const scenario of [transientRecovery, scopeAndCapability]) {
-        const result = await scenario(browser, demo.url);
-        if (results) writeFileSync(join(results, `${result["scenario"] as string}.json`), JSON.stringify(result, null, 2));
-        console.log(`PASS ${result["scenario"] as string}`);
-      }
-    } finally { await browser.close(); }
-  } finally { await demo.stop(); }
+  await withDemoBrowser({
+    tempPrefix: "herdr-health-flap-demo-",
+    transformIndex: (html) => html.replace(/<script type="module"/, () => `<script>(${installHealthFlap.toString()})()</script>\n<script type="module"`),
+  }, async ({ browser, baseUrl }) => {
+    for (const scenario of [transientRecovery, scopeAndCapability]) {
+      const result = await scenario(browser, baseUrl);
+      if (results) writeFileSync(join(results, `${result["scenario"] as string}.json`), JSON.stringify(result, null, 2));
+      console.log(`PASS ${result["scenario"] as string}`);
+    }
+  });
 }

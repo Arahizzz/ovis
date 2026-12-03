@@ -1,6 +1,5 @@
 /** Chat offers no Rewind: the real client over owned demo fixtures, as Claude Code, grok, Antigravity and Codex; no live herdr session. */
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import { appFaces } from "./app-faces.ts";
 import panes from "../site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
@@ -22,20 +21,19 @@ const patch = `<script>(() => {
   Response.prototype.json = async function() { return fix(await json.call(this)); };
 })();</script>`;
 
-await withDemoBrowser({ tempPrefix: "ovis-chat-no-rewind-demo-", beforeTransport: patch }, async ({ browser, baseUrl, evidence }) => {
+await withDemoBrowser({ tempPrefix: "ovis-chat-no-rewind-demo-", beforeTransport: patch }, async ({ baseUrl, openPage, shot }) => {
   for (const agent of ["claude", "grok", "agy", "codex"]) for (const width of [1280, 390]) {
     const phone = width === 390;
-    const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, isMobile: phone, hasTouch: phone, colorScheme: "dark", locale: "en-US" });
-    try {
-      await context.addInitScript((agent) => {
-        window.chatAgent = agent;
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", darkTheme: "codex", defaultView: "chat", alertsOn: false }));
-      }, agent);
-      const page = await context.newPage();
-      page.setDefaultTimeout(10000);
-      const errors: string[] = [];
-      page.on("pageerror", error => errors.push(error.message));
-      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.hermes)}&view=chat`);
+    await openPage({
+      width,
+      theme: "dark",
+      language: "en",
+      settings: { darkTheme: "codex", defaultView: "chat", alertsOn: false },
+      timeoutMs: 10000,
+      beforeGoto: async (_page, context) => { await context.addInitScript((a) => { window.chatAgent = a; }, agent); },
+      url: `${baseUrl}?pane=${encodeURIComponent(panes.hermes)}&view=chat`,
+      checkErrors: true,
+    }, async ({ page }) => {
       const frame = page.locator(`.pane-frame[data-layout-pane="${panes.hermes}"]`);
       const user = frame.locator(".chat-turn-user").first();
       const reply = frame.locator(".chat-turn-agent").first();
@@ -44,17 +42,16 @@ await withDemoBrowser({ tempPrefix: "ovis-chat-no-rewind-demo-", beforeTransport
       await appFaces(page);
       if (!phone) await user.hover();
       await user.getByRole("button", { name: "Copy message", exact: true }).waitFor();
-      if (evidence) await page.screenshot({ path: join(evidence, `chat-no-rewind-${agent}-${width}-user.png`) });
+      await shot(page, `chat-no-rewind-${agent}-${width}-user.png`);
       if (!phone) await reply.hover();
       await reply.getByRole("button", { name: /^Copy/ }).first().waitFor();
-      if (evidence) await page.screenshot({ path: join(evidence, `chat-no-rewind-${agent}-${width}-reply.png`) });
+      await shot(page, `chat-no-rewind-${agent}-${width}-reply.png`);
       const rewind = await frame.locator("[role=log]").evaluateAll((nodes) => nodes.flatMap((node) =>
         [...node.querySelectorAll("button, [role=button], [role=menuitem], a")].map((control) =>
           [control.textContent, control.getAttribute("aria-label"), control.getAttribute("title"), control.className].join(" "))
           .filter((text) => /rewind/i.test(text))));
       assert.deepEqual(rewind, [], `${agent} at ${width}: Chat offers no Rewind`);
-      assert.deepEqual(errors, []);
-      console.log(`PASS ${agent}-${width}: no Rewind in a message's actions`);
-    } finally { await context.close(); }
+    });
+    console.log(`PASS ${agent}-${width}: no Rewind in a message's actions`);
   }
 });

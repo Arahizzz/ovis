@@ -5,15 +5,10 @@
  * viewport stays, the visual one shrinks) keeps the search sheet and Settings below the island too.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Browser, type Locator, type Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { openMoreGroup } from "./header-more.ts";
-import { serveDemo } from "./demo-server.ts";
 
 type Insets = { top: number; right: number; bottom: number; left: number };
 type Screen = { label: string; width: number; height: number; insets: Insets };
@@ -22,35 +17,40 @@ const UPRIGHT: Screen = { label: "upright", width: 390, height: 844, insets: { t
 const SHORT: Screen = { label: "short", width: 390, height: 500, insets: { top: 59, right: 0, bottom: 0, left: 0 } };
 const LANDSCAPE: Screen = { label: "landscape", width: 844, height: 390, insets: { top: 0, right: 59, bottom: 21, left: 59 } };
 
-const evidence = process.env["UI_EVIDENCE_DIR"];
-if (evidence) mkdirSync(evidence, { recursive: true });
-
-async function open(browser: Browser, origin: string, screen: Screen, run: (page: Page) => Promise<void>, keyboard = false, pane = panes.api): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: screen.width, height: screen.height }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, locale: "en-US" });
-  try {
-    await context.addInitScript(() => { localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })); localStorage.setItem("ovis:phone-tabs", JSON.stringify("header")); });
-    // an iPhone's keyboard: the visual viewport shrinks under a layout viewport that stays (lib/viewport.ts)
-    if (keyboard) await context.addInitScript(() => {
-      const viewport = window.visualViewport!;
-      let height: number | null = null;
-      Object.defineProperty(viewport, "height", { get: () => height ?? window.innerHeight });
-      (window as Window & { raiseKeyboard?: (value: number) => void }).raiseKeyboard = (value) => {
-        height = value;
-        viewport.dispatchEvent(new Event("resize"));
-      };
-    });
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    const { top, right, bottom, left } = screen.insets;
-    // Chromium has no phone insets of its own: CDP emulates them
-    const cdp = await context.newCDPSession(page);
-    await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { top, topMax: top, right, rightMax: right, bottom, bottomMax: bottom, left, leftMax: left } } as never);
-    await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
-    await page.locator(".conn-live").waitFor();
+async function open(
+  { baseUrl, openPage }: DemoBrowserSession,
+  screen: Screen,
+  run: (page: Page) => Promise<void>,
+  keyboard = false,
+  pane = panes.api,
+): Promise<void> {
+  await openPage({
+    viewport: { width: screen.width, height: screen.height },
+    contextOptions: { isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
+    language: "en",
+    storage: { "ovis:phone-tabs": JSON.stringify("header") },
+    url: `${baseUrl}?pane=${encodeURIComponent(pane)}`,
+    waitForLive: true,
+    checkErrors: screen.label,
+    beforeGoto: async (page, context) => {
+      // an iPhone's keyboard: the visual viewport shrinks under a layout viewport that stays (lib/viewport.ts)
+      if (keyboard) await context.addInitScript(() => {
+        const viewport = window.visualViewport!;
+        let height: number | null = null;
+        Object.defineProperty(viewport, "height", { get: () => height ?? window.innerHeight });
+        (window as Window & { raiseKeyboard?: (value: number) => void }).raiseKeyboard = (value) => {
+          height = value;
+          viewport.dispatchEvent(new Event("resize"));
+        };
+      });
+      const { top, right, bottom, left } = screen.insets;
+      // Chromium has no phone insets of its own: CDP emulates them
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { top, topMax: top, right, rightMax: right, bottom, bottomMax: bottom, left, leftMax: left } } as never);
+    },
+  }, async ({ page }) => {
     await run(page);
-    assert.deepEqual(errors, [], `${screen.label}: no page errors`);
-  } finally { await context.close(); }
+  });
 }
 
 async function outside(page: Page, surface: string, insets: Insets): Promise<string[]> {
@@ -109,10 +109,6 @@ async function reachable(control: Locator, insets: Insets, what: string): Promis
   if (!box.whole || !box.inside) failures.push(`${what}: not drawn whole inside the safe area (${JSON.stringify(box)})`);
 }
 
-async function keep(page: Page, name: string): Promise<void> {
-  if (evidence) await page.screenshot({ path: join(evidence, `phone-safe-area-${name}.png`) });
-}
-
 async function headerMore(page: Page, item?: string): Promise<void> {
   await page.locator(".header-more-button").click();
   if (!item) return;
@@ -127,121 +123,108 @@ async function close(page: Page, surface: string): Promise<void> {
   await page.locator(surface).waitFor({ state: "detached" });
 }
 
-const app = mkdtempSync(join(tmpdir(), "ovis-safe-area-demo-"));
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  writeFileSync(index, html.replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n<script type="module"`));
-  const server = serveDemo(app, { prefix: "/" });
-  const origin = `http://127.0.0.1:${server.port}`;
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try {
-    await open(browser, origin, UPRIGHT, async (page) => {
-      const label = UPRIGHT.label;
-      await headerMore(page, "Search panes and actions");
-      clear(await outside(page, ".palette-scrim", UPRIGHT.insets), `${label}: the search sheet clears the Dynamic Island`);
-      await reachable(page.getByRole("button", { name: "Close command palette" }), UPRIGHT.insets, `${label}: the search sheet's close`);
-      await keep(page, "upright-search");
-      await close(page, ".palette-scrim");
+await withDemoBrowser({ tempPrefix: "ovis-safe-area-demo-", prefix: "/" }, async (session) => {
+  const keep = (page: Page, name: string) => session.shot(page, `phone-safe-area-${name}.png`);
 
-      await headerMore(page);
-      clear(await outside(page, ".row-sheet", UPRIGHT.insets), `${label}: the header's More sheet clears the insets`);
-      await reachable(page.locator(".row-sheet-cancel"), UPRIGHT.insets, `${label}: the More sheet's Cancel`);
-      await reachable(page.locator(".row-sheet .row-sheet-item").last(), UPRIGHT.insets, `${label}: the More sheet's last action`);
-      await close(page, ".row-sheet");
+  await open(session, UPRIGHT, async (page) => {
+    const label = UPRIGHT.label;
+    await headerMore(page, "Search panes and actions");
+    clear(await outside(page, ".palette-scrim", UPRIGHT.insets), `${label}: the search sheet clears the Dynamic Island`);
+    await reachable(page.getByRole("button", { name: "Close command palette" }), UPRIGHT.insets, `${label}: the search sheet's close`);
+    await keep(page, "upright-search");
+    await close(page, ".palette-scrim");
 
-      await page.locator(".app-header .header-tabs-sheet").click();
-      clear(await outside(page, ".row-sheet", UPRIGHT.insets), `${label}: the title's tab sheet clears the insets`);
-      await reachable(page.locator(".row-sheet-cancel"), UPRIGHT.insets, `${label}: the tab sheet's Cancel`);
-      await close(page, ".row-sheet");
+    await headerMore(page);
+    clear(await outside(page, ".row-sheet", UPRIGHT.insets), `${label}: the header's More sheet clears the insets`);
+    await reachable(page.locator(".row-sheet-cancel"), UPRIGHT.insets, `${label}: the More sheet's Cancel`);
+    await reachable(page.locator(".row-sheet .row-sheet-item").last(), UPRIGHT.insets, `${label}: the More sheet's last action`);
+    await close(page, ".row-sheet");
 
-      await headerMore(page, "Close tab");
-      clear(await outside(page, "[role=alertdialog]", UPRIGHT.insets), `${label}: a confirmation clears the insets`);
-      await reachable(page.getByRole("alertdialog").getByRole("button", { name: "Close tab" }), UPRIGHT.insets, `${label}: the confirmation's Close tab`);
-      await close(page, "[role=alertdialog]");
+    await page.locator(".app-header .header-tabs-sheet").click();
+    clear(await outside(page, ".row-sheet", UPRIGHT.insets), `${label}: the title's tab sheet clears the insets`);
+    await reachable(page.locator(".row-sheet-cancel"), UPRIGHT.insets, `${label}: the tab sheet's Cancel`);
+    await close(page, ".row-sheet");
 
-      await page.locator(".drawer-toggle").click();
-      await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
-      clear(await outside(page, ".settings-dialog", UPRIGHT.insets), `${label}: Settings clears the insets`);
-      await reachable(page.getByRole("button", { name: "Close settings" }), UPRIGHT.insets, `${label}: Settings' close`);
-      await keep(page, "upright-settings");
-    });
+    await headerMore(page, "Close tab");
+    clear(await outside(page, "[role=alertdialog]", UPRIGHT.insets), `${label}: a confirmation clears the insets`);
+    await reachable(page.getByRole("alertdialog").getByRole("button", { name: "Close tab" }), UPRIGHT.insets, `${label}: the confirmation's Close tab`);
+    await close(page, "[role=alertdialog]");
 
-    await open(browser, origin, SHORT, async (page) => {
-      for (const [name, surface, show] of [
-        ["search", ".command-palette", () => headerMore(page, "Search panes and actions")],
-        ["More", ".row-sheet", () => headerMore(page)],
-        ["Settings", ".settings-dialog", async () => {
-          await page.locator(".drawer-toggle").click();
-          await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
-        }],
-      ] as const) {
-        await show();
-        clear(await outside(page, surface, SHORT.insets), `${SHORT.label}: the ${name} sheet clears the island`);
-        await reachable(page.locator(surface).getByRole("button", { name: /^(Close command palette|Close settings|Cancel)$/ }).last(), SHORT.insets, `${SHORT.label}: the ${name} sheet's close`);
-        const top = await page.locator(surface).evaluate((node) => node.getBoundingClientRect().top);
-        if (top < SHORT.insets.top) failures.push(`${SHORT.label}: the ${name} sheet starts under the island (${top} < ${SHORT.insets.top})`);
-        if (name === "search") await keep(page, "short-search");
-        await close(page, surface);
-      }
-    });
+    await page.locator(".drawer-toggle").click();
+    await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
+    clear(await outside(page, ".settings-dialog", UPRIGHT.insets), `${label}: Settings clears the insets`);
+    await reachable(page.getByRole("button", { name: "Close settings" }), UPRIGHT.insets, `${label}: Settings' close`);
+    await keep(page, "upright-settings");
+  });
 
-    await open(browser, origin, UPRIGHT, async (page) => {
-      const label = "iPhone keyboard";
-      const raise = async (field: Locator): Promise<void> => {
-        await field.focus();
-        await page.evaluate(() => (window as Window & { raiseKeyboard?: (value: number) => void }).raiseKeyboard?.(500));
-        await page.waitForFunction(() => document.documentElement.hasAttribute("data-keyboard"));
-      };
-      for (const [name, surface, field, show] of [
-        ["search", ".command-palette", () => page.locator(".palette-search .input"), () => headerMore(page, "Search panes and actions")],
-        ["Settings", ".settings-dialog", () => page.locator(".settings-search-input"), async () => {
-          await page.locator(".drawer-toggle").click();
-          await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
-        }],
-      ] as const) {
-        await show();
-        await page.locator(surface).waitFor();
-        await raise(field());
-        const insets = { ...UPRIGHT.insets, bottom: 0 };
-        clear(await outside(page, surface, insets), `${label}: the ${name} sheet clears the island`);
-        await reachable(page.locator(surface).getByRole("button", { name: /^(Close command palette|Close settings)$/ }), insets, `${label}: the ${name} sheet's close`);
-        const top = await page.locator(surface).evaluate((node) => node.getBoundingClientRect().top);
-        if (top < UPRIGHT.insets.top) failures.push(`${label}: the ${name} sheet starts under the island (${top} < ${UPRIGHT.insets.top})`);
-        if (name === "search") await keep(page, "keyboard-search");
-        await page.evaluate(() => (window as Window & { raiseKeyboard?: (value: number) => void }).raiseKeyboard?.(window.innerHeight));
-        await close(page, surface);
-      }
-    }, true);
+  await open(session, SHORT, async (page) => {
+    for (const [name, surface, show] of [
+      ["search", ".command-palette", () => headerMore(page, "Search panes and actions")],
+      ["More", ".row-sheet", () => headerMore(page)],
+      ["Settings", ".settings-dialog", async () => {
+        await page.locator(".drawer-toggle").click();
+        await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
+      }],
+    ] as const) {
+      await show();
+      clear(await outside(page, surface, SHORT.insets), `${SHORT.label}: the ${name} sheet clears the island`);
+      await reachable(page.locator(surface).getByRole("button", { name: /^(Close command palette|Close settings|Cancel)$/ }).last(), SHORT.insets, `${SHORT.label}: the ${name} sheet's close`);
+      const top = await page.locator(surface).evaluate((node) => node.getBoundingClientRect().top);
+      if (top < SHORT.insets.top) failures.push(`${SHORT.label}: the ${name} sheet starts under the island (${top} < ${SHORT.insets.top})`);
+      if (name === "search") await keep(page, "short-search");
+      await close(page, surface);
+    }
+  });
 
-    // the web pane's agent waits on its question for good: closing its tab always asks first. The api pane's turn ends
-    // 4.5 s after load (site/demo/transport.ts), and an idle tab among others closes without a confirmation
-    await open(browser, origin, LANDSCAPE, async (page) => {
-      const label = LANDSCAPE.label;
-      await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
-      clear(await outside(page, ".settings-dialog", LANDSCAPE.insets), `${label}: Settings clears the notch on either side and the home indicator`);
-      await reachable(page.getByRole("button", { name: "Close settings" }), LANDSCAPE.insets, `${label}: Settings' close`);
-      await reachable(page.locator(".settings-dialog .settings-tab").last(), LANDSCAPE.insets, `${label}: Settings' last page`);
-      await keep(page, "landscape-settings");
-      await close(page, ".settings-dialog");
+  await open(session, UPRIGHT, async (page) => {
+    const label = "iPhone keyboard";
+    const raise = async (field: Locator): Promise<void> => {
+      await field.focus();
+      await page.evaluate(() => (window as Window & { raiseKeyboard?: (value: number) => void }).raiseKeyboard?.(500));
+      await page.waitForFunction(() => document.documentElement.hasAttribute("data-keyboard"));
+    };
+    for (const [name, surface, field, show] of [
+      ["search", ".command-palette", () => page.locator(".palette-search .input"), () => headerMore(page, "Search panes and actions")],
+      ["Settings", ".settings-dialog", () => page.locator(".settings-search-input"), async () => {
+        await page.locator(".drawer-toggle").click();
+        await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
+      }],
+    ] as const) {
+      await show();
+      await page.locator(surface).waitFor();
+      await raise(field());
+      const insets = { ...UPRIGHT.insets, bottom: 0 };
+      clear(await outside(page, surface, insets), `${label}: the ${name} sheet clears the island`);
+      await reachable(page.locator(surface).getByRole("button", { name: /^(Close command palette|Close settings)$/ }), insets, `${label}: the ${name} sheet's close`);
+      const top = await page.locator(surface).evaluate((node) => node.getBoundingClientRect().top);
+      if (top < UPRIGHT.insets.top) failures.push(`${label}: the ${name} sheet starts under the island (${top} < ${UPRIGHT.insets.top})`);
+      if (name === "search") await keep(page, "keyboard-search");
+      await page.evaluate(() => (window as Window & { raiseKeyboard?: (value: number) => void }).raiseKeyboard?.(window.innerHeight));
+      await close(page, surface);
+    }
+  }, true);
 
-      await page.locator(".tab-strip-menu").first().click();
-      clear(await outside(page, ".row-menu", LANDSCAPE.insets), `${label}: a tab's menu ends above the home indicator`);
-      await reachable(page.locator(".row-menu [role=menuitem]").last(), LANDSCAPE.insets, `${label}: the tab menu's last item`);
-      await keep(page, "landscape-tab-menu");
-      await page.locator(".row-menu").getByText("Close tab", { exact: true }).click();
-      clear(await outside(page, "[role=alertdialog]", LANDSCAPE.insets), `${label}: a confirmation clears the insets`);
-      await reachable(page.getByRole("alertdialog").getByRole("button", { name: "Close tab" }), LANDSCAPE.insets, `${label}: the confirmation's Close tab`);
-      await close(page, "[role=alertdialog]");
-    }, false, panes.web);
-  } finally {
-    await browser.close();
-    await server.stop(true);
-  }
-  assert.deepEqual(failures, [], "every open surface keeps clear of the safe-area insets");
-  console.log("PASS a phone's sheets, dialogs and menus keep clear of the safe-area insets, upright, short and landscape");
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+  // the web pane's agent waits on its question for good: closing its tab always asks first. The api pane's turn ends
+  // 4.5 s after load (site/demo/transport.ts), and an idle tab among others closes without a confirmation
+  await open(session, LANDSCAPE, async (page) => {
+    const label = LANDSCAPE.label;
+    await page.locator(".sidebar").getByRole("button", { name: /^Settings/ }).first().click();
+    clear(await outside(page, ".settings-dialog", LANDSCAPE.insets), `${label}: Settings clears the notch on either side and the home indicator`);
+    await reachable(page.getByRole("button", { name: "Close settings" }), LANDSCAPE.insets, `${label}: Settings' close`);
+    await reachable(page.locator(".settings-dialog .settings-tab").last(), LANDSCAPE.insets, `${label}: Settings' last page`);
+    await keep(page, "landscape-settings");
+    await close(page, ".settings-dialog");
+
+    await page.locator(".tab-strip-menu").first().click();
+    clear(await outside(page, ".row-menu", LANDSCAPE.insets), `${label}: a tab's menu ends above the home indicator`);
+    await reachable(page.locator(".row-menu [role=menuitem]").last(), LANDSCAPE.insets, `${label}: the tab menu's last item`);
+    await keep(page, "landscape-tab-menu");
+    await page.locator(".row-menu").getByText("Close tab", { exact: true }).click();
+    clear(await outside(page, "[role=alertdialog]", LANDSCAPE.insets), `${label}: a confirmation clears the insets`);
+    await reachable(page.getByRole("alertdialog").getByRole("button", { name: "Close tab" }), LANDSCAPE.insets, `${label}: the confirmation's Close tab`);
+    await close(page, "[role=alertdialog]");
+  }, false, panes.web);
+});
+
+assert.deepEqual(failures, [], "every open surface keeps clear of the safe-area insets");
+console.log("PASS a phone's sheets, dialogs and menus keep clear of the safe-area insets, upright, short and landscape");

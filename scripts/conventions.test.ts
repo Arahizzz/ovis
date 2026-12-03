@@ -212,7 +212,7 @@ describe("fixed sleeps", () => {
  */
 const KILLS_BY_NAME = /\b(pkill|killall|pgrep)\b/g;
 /** They run these commands only inside a container they start. */
-const IN_A_CONTAINER = ["scripts/fresh-install-docker.ts", "scripts/join/join.contract.test.ts"];
+const IN_A_CONTAINER: string[] = [];
 
 /** One argument of the command, quoted or bare, or what ends the command (`]`, `)`, `;`, `||`, a redirection …). */
 const ARGUMENT = /`(?:[^`\\]|\\.)*`|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\|\||&&|[)\];|<>]|(?:\$\{[^}]*\}|[^\s"'`,[\]();|&<>])+(?:\([^()]*\))?/g;
@@ -439,29 +439,7 @@ describe("the tools typecheck", () => {
 
 describe("the demo app's file server", () => {
   const OWN_SERVER: Record<string, string> = {
-    "scripts/boot-loading-demo-regression.ts": "sends the page's CSP header",
-    "scripts/chat-tool-paths-demo-regression.ts": "answers /pane/conversation and /pane/commands",
-    "scripts/cliproxy-settings-regression.ts": "passes /api to a real server",
-    "scripts/design-gate-qa.ts": "serves the root icons and manifest beside the app",
-    "scripts/diff-find-demo-regression.ts": "serves /icons/ beside the app",
-    "scripts/diff-line-notes-demo-regression.ts": "serves /icons/ beside the app",
-    "scripts/droplet-demo-regression.ts": "rewrites the CSS safe-area inset",
-    "scripts/film/capture.ts": "serves the built site, not the demo app",
-    "scripts/film/render.ts": "serves the film's stage page and footage",
-    "scripts/install-state-demo-regression.ts": "answers manifest.webmanifest with its own body",
-    "scripts/old-safari-demo-regression.ts": "sends the page's CSP header",
     "scripts/pages-static.ts": "serves the built Pages site as GitHub Pages does",
-    "scripts/pane-mute-demo-run.ts": "answers /fixture/preferences",
-    "scripts/phone-glass-header-demo-regression.ts": "rewrites the CSS safe-area inset",
-    "scripts/prompt-card-timing-demo-regression.ts": "also serves paths outside /app/",
-    "scripts/repo-diff-browser-qa.ts": "serves /icons/ beside the app",
-    "scripts/settings-pages-demo-regression.ts": "serves two builds side by side",
-    "scripts/settings-palette-search-demo-regression.ts": "serves two builds side by side",
-    "scripts/settings-rows-demo-regression.ts": "serves two builds side by side",
-    "scripts/setup-dialog-demo-regression.ts": "serves /icons/ beside the app",
-    "scripts/setup-row-demo-regression.ts": "serves /icons/ beside the app",
-    "scripts/theme-first-paint-demo-regression.ts": "sends the page's CSP header and refuses /api",
-    "scripts/usage-account-management-regression.ts": "passes /api to a real server",
   };
   const servesFiles = (code: string): boolean =>
     /\bBun\.serve\s*\(/.test(code) && /\bdecodeURIComponent\s*\(/.test(code) && /\bBun\.file\s*\(/.test(code);

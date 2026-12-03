@@ -3,15 +3,14 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, devices, type Browser, type BrowserContext, type Page } from "playwright-core";
+import { devices, type Browser, type BrowserContext, type Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import type { Machine } from "../shared/machines.ts";
 import { paneStorageId } from "../shared/machines.ts";
 import { preferencesConflict, type SharedPreferences } from "../shared/preferences.ts";
 import type { ServerMessage } from "../shared/protocol.ts";
 import { handlePreferencesRequest, PreferenceStore } from "../server/preferences.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { contextMenuKey } from "./context-menu-key.ts";
 import { sheetRisen } from "./settings-page.ts";
 import { KO } from "../src/lib/i18n.ko.ts";
@@ -133,7 +132,6 @@ const P = panes.omp;
 const CONTROL = panes.web;
 const OPENED = panes.api;
 const LONG_LABEL = "Rewrite the whole configuration loader so that every environment variable is validated before the service boots";
-const app = mkdtempSync(join(tmpdir(), "herdr-pane-mute-demo-"));
 const stateRoot = mkdtempSync(join(tmpdir(), "herdr-pane-mute-state-"));
 let stores = 0;
 const fixture = { store: new PreferenceStore(join(stateRoot, "fresh-0")), old: false, error: false, watch: false, puts: [] as Record<string, unknown>[] };
@@ -157,10 +155,8 @@ function storeHolds(what: string, found: (document: SharedPreferences) => boolea
   });
 }
 
-const evidence = process.env["UI_EVIDENCE_DIR"];
-if (evidence) mkdirSync(evidence, { recursive: true });
 const manifest: { file: string; width: number; height: number; scale: number; theme: string; language: string; state: string; sha256: string; capturedAt: string }[] = [];
-async function capture(page: Page, theme: string, language: string, state: string): Promise<void> {
+async function capture(page: Page, evidence: string | null, theme: string, language: string, state: string): Promise<void> {
   if (!evidence) return;
   const viewport = page.viewportSize()!;
   const file = `pane-mute-${viewport.width}-${theme}${language === "ko" ? "-ko" : ""}-${state}.png`;
@@ -267,72 +263,70 @@ async function quiet(page: Page, label: string): Promise<void> {
 }
 
 export async function runPaneMute(): Promise<void> { try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  writeFileSync(join(app, "mute-fixture.js"), `(${installMuteFixture.toString()})();`);
-  writeFileSync(index, html.replace(/<script type="module"/, '<script src="./demo-transport.js"></script>\n    <script src="./mute-fixture.js"></script>\n    <script type="module"'));
-
-  // the preferences stream stays open across the whole run: a heartbeat every 15 s, as the server's stream has, keeps it inside the idle limit
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, async fetch(request) {
-    const path = new URL(request.url).pathname;
-    if (path === "/fixture/preferences") {
-      if (request.method === "PUT") {
-        const text = await request.text();
-        fixture.puts.push(JSON.parse(text));
-        if (fixture.watch) return Response.json({ error: { code: "read_only", message: "this device can only watch" } }, { status: 403 });
-        if (fixture.error) return Response.json({ error: { code: "preferences_unwritable", message: "EACCES: permission denied, open '/state/preferences.json.7.tmp'" } }, { status: 500 });
-        let body = text;
-        if (fixture.old) {
-          const { expected_revision: _expected, ...legacy } = JSON.parse(text);
-          body = JSON.stringify(strip({ revision: 0, ...legacy }));
+  await withDemoBrowser({
+    tempPrefix: "herdr-pane-mute-demo-",
+    prepareApp: (app) => writeFileSync(join(app, "mute-fixture.js"), `(${installMuteFixture.toString()})();`),
+    transformIndex: (html) => html.replace(/<script type="module"/, '<script src="./mute-fixture.js"></script>\n    <script type="module"'),
+    serveOptions: {
+      extraRoots: ["/icons/"],
+      handle: async (request, requestUrl) => {
+        const path = requestUrl.pathname;
+        if (path === "/fixture/preferences") {
+          if (request.method === "PUT") {
+            const text = await request.text();
+            fixture.puts.push(JSON.parse(text));
+            if (fixture.watch) return Response.json({ error: { code: "read_only", message: "this device can only watch" } }, { status: 403 });
+            if (fixture.error) return Response.json({ error: { code: "preferences_unwritable", message: "EACCES: permission denied, open '/state/preferences.json.7.tmp'" } }, { status: 500 });
+            let body = text;
+            if (fixture.old) {
+              const { expected_revision: _expected, ...legacy } = JSON.parse(text);
+              body = JSON.stringify(strip({ revision: 0, ...legacy }));
+            }
+            const answer = await handlePreferencesRequest(new Request(request.url, { method: "PUT", body }), fixture.store);
+            if (answer.status === 409) return Response.json(preferencesConflict(strip(fixture.store.get())), { status: 409, headers: { "cache-control": "no-store" } });
+            return answer.status === 200 ? Response.json(strip(await answer.json() as SharedPreferences), { headers: { "cache-control": "no-store" } }) : answer;
+          }
+          return Response.json(strip(fixture.store.get()), { headers: { "cache-control": "no-store" } });
         }
-        const answer = await handlePreferencesRequest(new Request(request.url, { method: "PUT", body }), fixture.store);
-        if (answer.status === 409) return Response.json(preferencesConflict(strip(fixture.store.get())), { status: 409, headers: { "cache-control": "no-store" } });
-        return answer.status === 200 ? Response.json(strip(await answer.json() as SharedPreferences), { headers: { "cache-control": "no-store" } }) : answer;
+        if (path === "/fixture/preferences/events") {
+          const store = fixture.store;
+          let stop = () => {};
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const encoder = new TextEncoder();
+              const send = (document: SharedPreferences) => { try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(strip(document))}\n\n`)); } catch { stop(); } };
+              send(store.get());
+              const unsubscribe = store.subscribe(send);
+              // heartbeat inside Bun.serve's default 10 s idle timeout keeps the SSE stream open across the run
+              const heartbeat = setInterval(() => { try { controller.enqueue(encoder.encode(": heartbeat\n\n")); } catch { stop(); } }, 5_000);
+              stop = () => { clearInterval(heartbeat); unsubscribe(); try { controller.close(); } catch {} };
+              request.signal.addEventListener("abort", stop, { once: true });
+            },
+            cancel() { stop(); },
+          });
+          return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
+        }
+        return null;
+      },
+    },
+  }, async ({ browser, baseUrl, evidence }) => {
+    url = baseUrl;
+    const key = paneStorageId("local", P);
+    const checks: string[] = [];
+    const withTab = async (phone: boolean, settings: Record<string, unknown>, query: string, run: (page: Page) => Promise<void>) => {
+      const context = await newContext(browser, phone, settings);
+      try {
+        const page = await openTab(context, query);
+        await run(page);
+        assert.deepEqual(errorsOf(page), []);
+      } finally {
+        await context.close();
       }
-      return Response.json(strip(fixture.store.get()), { headers: { "cache-control": "no-store" } });
-    }
-    if (path === "/fixture/preferences/events") {
-      const store = fixture.store;
-      let stop = () => {};
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          const encoder = new TextEncoder();
-          const send = (document: SharedPreferences) => { try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(strip(document))}\n\n`)); } catch { stop(); } };
-          send(store.get());
-          const unsubscribe = store.subscribe(send);
-          const heartbeat = setInterval(() => { try { controller.enqueue(encoder.encode(": heartbeat\n\n")); } catch { stop(); } }, 15_000);
-          stop = () => { clearInterval(heartbeat); unsubscribe(); try { controller.close(); } catch {} };
-          request.signal.addEventListener("abort", stop, { once: true });
-        },
-        cancel() { stop(); },
-      });
-      return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
-    }
-    if (!path.startsWith("/herdr-web-ui/demo/app/") && !path.startsWith("/icons/")) return new Response("not found", { status: 404 });
-    let file: string;
-    try { file = decodeURIComponent(path.startsWith("/icons/") ? path.slice(1) : path.slice("/herdr-web-ui/demo/app/".length)); }
-    catch { return new Response("bad path", { status: 400 }); }
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(app, file));
-    return (await body.exists()) ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  url = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      const key = paneStorageId("local", P);
-      const checks: string[] = [];
+    };
 
       // the behaviour sections stay together and in this order: the finish and barrier counters run on from one to the next
       openStore("pre-feature");
-      {
-        const context = await newContext(browser, false, {});
-        const page = await openTab(context);
+      await withTab(false, {}, "", async (page) => {
         assert.deepEqual(await getPreferences(page), { revision: 3, settings: {}, pins: [], muted_panes: [] }, "GET of a pre-feature document carries the empty list");
         assert.deepEqual(await page.evaluate(() => window.muteFixture.documents[0]), { revision: 3, settings: {}, pins: [], muted_panes: [] }, "the stream's opening document carries the empty list");
         await openMenu(page, false, "local", P);
@@ -344,14 +338,10 @@ export async function runPaneMute(): Promise<void> { try {
         assert.deepEqual(savedRest, { revision: 4, settings: {}, pins: [], muted_panes: [key] }, "the first mute is saved over the pre-feature document");
         await page.waitForFunction((revision) => window.muteFixture.documents.some((document) => document.revision === revision), saved.revision);
         await row(page, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
-        assert.deepEqual(errorsOf(page), []);
-        await context.close();
         checks.push("pre-feature document: GET and the opening stream say muted_panes: [], and the first mute is saved and broadcast");
-      }
+      });
       openStore("fresh");
-      {
-        const context = await newContext(browser, false, {});
-        const page = await openTab(context);
+      await withTab(false, {}, "", async (page) => {
         assert.deepEqual(await getPreferences(page), { revision: 0, settings: {}, muted_panes: [] }, "GET of a fresh store carries the empty list");
         // by keys alone: the context-menu key opens the row menu, ArrowDown reaches Mute alerts, Enter flips it
         await row(page, "local", P).locator(".agent-select").focus();
@@ -366,9 +356,8 @@ export async function runPaneMute(): Promise<void> { try {
         const { state_id: savedId, ...savedRest } = saved;
         assert.match(savedId ?? "", /^[0-9a-f]{32}$/, "the first save names the state folder");
         assert.deepEqual(savedRest, { revision: 1, settings: {}, pins: [], muted_panes: [key] }, "the first mute is saved over the fresh store");
-        await context.close();
         checks.push("fresh store: GET says muted_panes: [], and the first mute, made by keys alone, is saved as revision 1");
-      }
+      });
 
       openStore("fresh");
       const context = await newContext(browser, false, {});
@@ -401,7 +390,7 @@ export async function runPaneMute(): Promise<void> { try {
       await droplet(a).waitFor({ state: "visible" });
       assert.match(await droplet(a).getAttribute("aria-label") ?? "", /Plan the config file/);
       assert.equal(await a.locator(".droplet").getAttribute("data-kind"), "blocked");
-      await capture(a, "dark", "en", "alert-blocked");
+      await capture(a, evidence, "dark", "en", "alert-blocked");
       await a.waitForFunction(() => window.muteFixture.spies.oscillators >= 2);
       await a.locator(".droplet").waitFor({ state: "detached" });
       await statusFrame(a, "pc-2", P, "done");
@@ -473,28 +462,22 @@ export async function runPaneMute(): Promise<void> { try {
       openStore("fresh");
       fixture.store.set({ settings: {}, pins: [] });
       fixture.old = true;
-      {
-        const context = await newContext(browser, false, {});
-        const page = await openTab(context);
+      await withTab(false, {}, "", async (page) => {
         assert.equal("muted_panes" in (await getPreferences(page)), false, "the older server's document has no list");
         await openMenu(page, false, "local", P);
         assert.equal(await muteItem(page).count(), 0, "no Mute alerts on an older server");
         await page.locator('.row-menu [role="menuitem"]', { hasText: "Pin agent" }).click();
         await storeHolds("the pin", (document) => (document.pins?.length ?? 0) > 0);
         assert.ok(fixture.puts.length > 0 && fixture.puts.every((body) => !("muted_panes" in body)), `no fabricated list was sent: ${JSON.stringify(fixture.puts)}`);
-        assert.deepEqual(errorsOf(page), []);
-        await context.close();
         checks.push("older server without muted_panes: the row menu offers no mute and no list is uploaded");
-      }
+      });
       fixture.old = false;
 
       // ---- a watching device: the state, not the switch ----
       openStore("fresh");
       fixture.store.set({ settings: {}, muted_panes: [key] });
       fixture.watch = true;
-      {
-        const context = await newContext(browser, false, {});
-        const page = await openTab(context, "&mute-fixture=watch");
+      await withTab(false, {}, "&mute-fixture=watch", async (page) => {
         await row(page, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
         await openMenu(page, false, "local", P);
         assert.equal(await muteItem(page).getAttribute("aria-checked"), "true", "a watching device sees the shared state");
@@ -505,18 +488,14 @@ export async function runPaneMute(): Promise<void> { try {
         assert.deepEqual(fixture.puts, [], "a watching device sends no change");
         assert.equal(fixture.store.get().revision, 1);
         await closeMenu(page);
-        assert.deepEqual(errorsOf(page), []);
-        await context.close();
         checks.push("watch device: Unmute alerts is shown checked and disabled, and no PUT goes out");
-      }
+      });
       fixture.watch = false;
 
       // ---- a Korean phone: the row's sheet by touch and by keys, and the roster's own lines ----
       openStore("fresh");
-      {
+      await withTab(true, { language: "ko", theme: "light" }, "", async (page) => {
         const ko = (name: string): string => { assert.ok(KO[name], `"${name}" has a Korean entry`); return KO[name]!; };
-        const context = await newContext(browser, true, { language: "ko", theme: "light" });
-        const page = await openTab(context);
         const sheetItem = () => page.locator('.row-sheet-item[data-item="mute"]');
         await openMenu(page, true, "local", P);
         assert.equal(await sheetItem().getAttribute("aria-pressed"), "false", "the phone's row sheet offers Mute alerts, not pressed");
@@ -558,19 +537,15 @@ export async function runPaneMute(): Promise<void> { try {
         await page.evaluate(() => window.muteFixture.roster({ loading: false, empty: true }));
         await empty.filter({ hasText: ko("No agents running") }).waitFor();
         assert.equal(await empty.textContent(), ko("No agents running"));
-        assert.deepEqual(errorsOf(page), []);
-        await context.close();
         checks.push("Korean phone: the row sheet's Mute alerts by touch and by arrow keys, pressed once muted, in Korean; a long muted title cut before its bell; the roster's last row reachable; its loading and empty lines in Korean");
-      }
+      });
 
       if (evidence) {
         writeFileSync(join(evidence, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
         checks.push(`${manifest.length} captures written to ${evidence}`);
       }
       for (const check of checks) console.log(`PASS ${check}`);
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
+  });
 } finally {
-  rmSync(app, { recursive: true, force: true });
   rmSync(stateRoot, { recursive: true, force: true });
 } }

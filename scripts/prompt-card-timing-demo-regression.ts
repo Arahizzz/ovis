@@ -4,17 +4,12 @@
  * PROMPT_READ_MS, as the server's does. Loopback only; no herdr session is opened.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
 const PROMPT_READ_MS = 150;
 const PROMPT_POLL_MS = 2000;
-const app = mkdtempSync(join(tmpdir(), "herdr-prompt-card-timing-"));
 
 // every painted frame of the web pane: whether its composer and its card are drawn (sampled in a
 // task posted from rAF, after the rendering step); the socket kept so the script can drop it; the
@@ -67,28 +62,19 @@ const cardAfterStatus = async (page: Page, status: "blocked" | "working"): Promi
   return page.evaluate(([from, card, at]) => Math.round((window as unknown as { paints: { at: number; composer: boolean; card: boolean }[] }).paints.slice(from as number).find((paint) => paint.composer && paint.card === card)!.at - (at as number)), [start.from, shown, start.at] as const);
 };
 
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${HOOKS}\n    <script type="module"`));
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    let file = decodeURIComponent(new URL(request.url).pathname.replace(/^\/app\//, ""));
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(app, file));
-    return (await body.exists()) ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-    await context.addInitScript(() => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "chat" }));
-      localStorage.setItem("ovis:pane-lifetime:local", "demo-local");
-    });
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`http://127.0.0.1:${server.port}/app/?pane=${encodeURIComponent(panes.web)}`);
+await withDemoBrowser({
+  tempPrefix: "herdr-prompt-card-timing-",
+  prefix: "/app/",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${HOOKS}\n    <script type="module"`),
+  serveOptions: { extraRoots: ["/icons/"] },
+}, async ({ baseUrl, openPage }) => {
+  await openPage({
+    url: `${baseUrl}?pane=${encodeURIComponent(panes.web)}`,
+    width: 1280,
+    height: 800,
+    settings: { language: "en", defaultView: "chat" },
+    storage: { "ovis:pane-lifetime:local": "demo-local" },
+  }, async ({ page, errors }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     await page.locator(".prompt-card").waitFor();
 
@@ -139,11 +125,5 @@ try {
     assert.ok(shownAfterBlocked < PROMPT_POLL_MS / 2, `the card was shown ${shownAfterBlocked} ms after herdr said blocked: it waited for the next poll`);
     assert.ok(goneAfterWorking < PROMPT_POLL_MS / 2, `the card answered in the terminal went ${goneAfterWorking} ms after herdr said working: it waited for the next poll`);
     console.log("PASS the approval card stays drawn back from the Terminal lens and across a socket reconnect, is not drawn again once answered in the terminal, and follows herdr's blocked status at once");
-    await context.close();
-  } finally {
-    await browser.close();
-    server.stop(true);
-  }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+  });
+});

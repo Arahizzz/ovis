@@ -1,13 +1,11 @@
 /** Usage: bun scripts/sidebar-heads-demo-regression.ts [--only=<words in a check's name>] */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, errors, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { errors, type Browser, type Page } from "playwright-core";
 import { SUPPORTED_ENTRIES } from "../src/lib/themes.ts";
-import { serveDemo } from "./demo-server.ts";
+import { launchBrowser, withBrowserPage } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
 // the demo's one PC as two, each with the demo's own roster: only this disposable fixture rewrites it (as
 // scripts/sidebar-spacing-demo-regression.ts does)
@@ -66,8 +64,6 @@ interface Scene {
  *  pointer coarse instead. */
 const HYBRID = "--blink-settings=primaryPointerType=4,availablePointerTypes=6,primaryHoverType=2,availableHoverTypes=3";
 
-const app = mkdtempSync(join(tmpdir(), "ovis-sidebar-heads-"));
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length);
 
 const heads = (page: Page) => page.evaluate(() => {
@@ -186,23 +182,32 @@ async function expectFades(page: Page, list: string, at: number | null, want: { 
   }
 }
 
-try {
-  await buildDemoApp(app);
-  writeFileSync(join(app, "two-pcs.js"), TWO_PCS);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, '<script src="./demo-transport.js"></script><script src="./two-pcs.js"></script><script type="module"'));
-  const server = serveDemo(app, { prefix: "/" });
+await withDemoBrowser({
+  tempPrefix: "ovis-sidebar-heads-",
+  prefix: "/",
+  prepareApp: (app) => writeFileSync(join(app, "two-pcs.js"), TWO_PCS),
+  transformIndex: (html) => html.replace(/<script type="module"/, () => '<script src="./two-pcs.js"></script><script type="module"'),
+}, async ({ browser, baseUrl, shot }) => {
+  let hybridBrowser: Browser | null = null;
   try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    let hybridBrowser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
-    try {
-      const check = async (name: string, scene: Scene, run: (page: Page, label: string) => Promise<void>) => {
-        if (only !== undefined && !name.includes(only)) return;
-        const phone = scene.width <= 768;
-        const label = `${name} ${scene.width}/${scene.mode}${scene.twoPcs ? "/two-pcs" : ""}${scene.grouped ? "/agents-first" : ""}${scene.forcedColors ? "/forced-colors" : ""}${scene.hybrid ? "/hybrid" : ""}`;
-        if (scene.hybrid) hybridBrowser ??= await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", HYBRID] });
-        const context = await (scene.hybrid ? hybridBrowser! : browser).newContext({ viewport: { width: scene.width, height: scene.height ?? 844 }, colorScheme: scene.mode, hasTouch: phone && !scene.hybrid, isMobile: phone && !scene.hybrid, deviceScaleFactor: 1, forcedColors: scene.forcedColors ? "active" : "none", locale: "en-US" });
-        try {
+    const check = async (name: string, scene: Scene, run: (page: Page, label: string) => Promise<void>) => {
+      if (only !== undefined && !name.includes(only)) return;
+      const phone = scene.width <= 768;
+      const label = `${name} ${scene.width}/${scene.mode}${scene.twoPcs ? "/two-pcs" : ""}${scene.grouped ? "/agents-first" : ""}${scene.forcedColors ? "/forced-colors" : ""}${scene.hybrid ? "/hybrid" : ""}`;
+      if (scene.hybrid) hybridBrowser ??= await launchBrowser(["--no-sandbox", HYBRID]);
+      await withBrowserPage(scene.hybrid ? hybridBrowser! : browser, {
+        phone: phone && !scene.hybrid,
+        width: scene.width,
+        height: scene.height ?? 844,
+        theme: scene.mode,
+        settings: false,
+        timeoutMs: 10_000,
+        url: baseUrl,
+        contextOptions: {
+          deviceScaleFactor: 1,
+          forcedColors: scene.forcedColors ? "active" : "none",
+        },
+        beforeGoto: async (_page, context) => {
           await context.addInitScript((scene) => {
             if (localStorage.getItem("heads-fixture:ready") === "1") return;
             localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: scene.mode, palette: "codex", defaultView: "chat" }));
@@ -213,29 +218,23 @@ try {
             for (const [key, value] of Object.entries(scene.storage ?? {})) localStorage.setItem(key, value);
             localStorage.setItem("heads-fixture:ready", "1");
           }, scene);
-          const page = await context.newPage();
-          page.setDefaultTimeout(10_000);
-          const errors: string[] = [];
-          page.on("pageerror", (error) => errors.push(error.message));
-          await page.goto(`http://127.0.0.1:${server.port}/`);
-          await page.locator(".agents-sidebar .agent-item").first().waitFor({ state: "attached" });
-          if (phone) {
-            await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-            // CDP touch dispatch has no actionability wait: wait for the drawer's slide to reach the screen
-            await page.waitForFunction(() => (document.querySelector(".sidebar.is-open")?.getBoundingClientRect().left ?? -1) >= -0.5);
-          }
-          if (scene.twoPcs) await page.waitForFunction((offline) => document.querySelectorAll(".machine-list .machine-group .machine-workspaces").length === 2 && document.querySelectorAll(".machine-list .machine-group.is-offline").length === offline, scene.workOffline ? 1 : 0);
-          await page.evaluate(() => document.fonts.ready);
-          await run(page, label);
-          assert.deepEqual(errors, [], `${label}: no browser errors`);
-          console.log(`PASS ${label}`);
-        } finally { await context.close(); }
-      };
-      const shot = async (page: Page, name: string, scene: Scene) => {
-        if (!evidence) return;
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, `heads-${scene.width}-${scene.mode}-${name}.png`), animations: "disabled" });
-      };
+        },
+        checkErrors: `${label}: no browser errors`,
+      }, async ({ page }) => {
+        await page.locator(".agents-sidebar .agent-item").first().waitFor({ state: "attached" });
+        if (phone) {
+          await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+          // CDP touch dispatch has no actionability wait: wait for the drawer's slide to reach the screen
+          await page.waitForFunction(() => (document.querySelector(".sidebar.is-open")?.getBoundingClientRect().left ?? -1) >= -0.5);
+        }
+        if (scene.twoPcs) await page.waitForFunction((offline) => document.querySelectorAll(".machine-list .machine-group .machine-workspaces").length === 2 && document.querySelectorAll(".machine-list .machine-group.is-offline").length === offline, scene.workOffline ? 1 : 0);
+        await page.evaluate(() => document.fonts.ready);
+        await run(page, label);
+        console.log(`PASS ${label}`);
+      });
+    };
+    const snap = (page: Page, name: string, scene: Scene) =>
+      shot(page, `heads-${scene.width}-${scene.mode}-${name}.png`, { animations: "disabled" });
 
       for (const width of [1280, 390]) for (const mode of ["light", "dark"] as const) {
         for (const grouped of [false, true]) {
@@ -248,7 +247,7 @@ try {
             assert.equal(open.pcsHead, 0, `${label}: the PCs have no head, no caret and no count`);
             assert.equal(open.agentsCaret, true, `${label}: the open Agents head shows its caret at rest`);
             assert.equal(open.agentsCount, null, `${label}: the open Agents head says no count`);
-            if (!grouped) await shot(page, "open", scene);
+            if (!grouped) await snap(page, "open", scene);
             await agentsToggle.click();
             const folded = await heads(page);
             assert.ok(folded.agentsFolded, `${label}: the Agents head folds`);
@@ -290,7 +289,7 @@ try {
             const focused = await pcHeader(page, "Laptop");
             assert.equal(focused.count, null, `${label}: the focus in a header takes its count away`);
             assert.ok(focused.toggle && focused.add, `${label}: the focus in a header shows its fold and +`);
-            await shot(page, "pc-header-focus", { width, mode });
+            await snap(page, "pc-header-focus", { width, mode });
             await page.keyboard.press("Shift+Tab");
             assert.equal((await pcHeader(page, "Laptop")).count, String(await agentRowsOn(page, "local")), `${label}: the count comes back when the focus leaves`);
           }
@@ -321,7 +320,7 @@ try {
           const folded = await rows();
           assert.ok(Math.abs(folded.laptop.bottom - folded.laptop.top - folded.laptop.header) <= 1, `${label}: a folded PC is one row (${folded.laptop.bottom - folded.laptop.top}px for a ${folded.laptop.header}px header)`);
           assert.ok(Math.abs(folded.work.top - folded.laptop.bottom) <= 1, `${label}: no gap between folded PCs (${folded.work.top - folded.laptop.bottom}px)`);
-          await shot(page, "pcs-folded", { width, mode });
+          await snap(page, "pcs-folded", { width, mode });
         });
         await check("each list fades only at an edge with rows past it", { width, mode, twoPcs: true, height: 640 }, async (page, label) => {
           const agentsToggle = page.locator(".agent-section-toggle");
@@ -333,7 +332,7 @@ try {
             assert.ok(start.max > 40, `${label}: ${list} holds more rows than it shows (${start.max}px to scroll)`);
             await expectFades(page, list, 0, { top: false, bottom: true }, `${label}: ${list} at its top fades its foot alone`);
             await expectFades(page, list, 0.5, { top: true, bottom: true }, `${label}: ${list} in its middle fades both edges`);
-            if (list === ".agent-list-contents") await shot(page, "fades-middle", { width, mode });
+            if (list === ".agent-list-contents") await snap(page, "fades-middle", { width, mode });
             await expectFades(page, list, 1, { top: true, bottom: false }, `${label}: ${list} at its end fades its head alone`);
           }
           await page.locator(".machine-list").evaluate((element) => { element.scrollTop = 0; });
@@ -442,6 +441,7 @@ try {
           assert.equal(await page.locator(list).evaluate((element) => getComputedStyle(element).maskImage), "none", `${label}: ${list} has no mask`);
         }
       });
-    } finally { await browser.close(); await hybridBrowser?.close(); }
-  } finally { server.stop(true); }
-} finally { rmSync(app, { recursive: true, force: true }); }
+  } finally {
+    await hybridBrowser?.close();
+  }
+});

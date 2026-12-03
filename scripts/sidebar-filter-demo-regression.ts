@@ -7,19 +7,15 @@
  * Usage: UI_EVIDENCE_DIR=<dir> bun scripts/sidebar-filter-demo-regression.ts   (SIDEBAR_FILTER_CASE=en|ko runs one half)
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
+import type { BrowserContext, Locator, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { sheetRisen } from "./settings-page.ts";
 
 // No live session is read, and nothing leaves the loopback server below.
-const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-filter-"));
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const LONG_LABEL = "release-candidate-verification-pipeline-with-an-unbroken-name-that-keeps-going";
 const LONG_TITLE = "Investigate_the_intermittent_timeout_in_the_nightly_settlement_reconciliation_job";
 const patch = `(() => {
@@ -235,26 +231,39 @@ async function turnEnded(page: Page): Promise<void> {
     document.querySelector(`.agents-sidebar .agent-item[data-machine="${machine}"][data-pane="${api}"] [data-status="done"]`) !== null), panes.api);
 }
 
-async function newPage(browser: Browser, scene: Scene, search: string, stored: Record<string, string> = {}): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
-  const context = await browser.newContext(scene.phone
-    ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, locale: scene.language === "ko" ? "ko-KR" : "en-US", colorScheme: scene.theme }
-    : { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, locale: "en-US", colorScheme: scene.theme });
-  await context.addInitScript(({ settings, stored }) => {
-    localStorage.setItem("ovis:settings", JSON.stringify(settings));
-    for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
-    // the Filter field is off until chosen (Settings → Sidebar filter); this check is of the field itself
-  }, { settings: { language: scene.language, theme: scene.theme, defaultView: "chat" }, stored: { "ovis:sidebar-filter-shown": "true", ...stored } });
-  const page = await context.newPage();
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(`${url}?${search}`);
+async function readySidebar(page: Page, scene: Scene): Promise<void> {
   await page.locator(".conn-live").waitFor({ state: "attached" });
   if (scene.phone) await openDrawer(page, scene.language);
   await agentRows(page).first().waitFor({ state: "attached" });
   await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-group").length >= 2);
   await turnEnded(page);
   await page.evaluate(() => document.fonts.ready);
-  return { context, page, errors };
+}
+
+async function withScenePage<T>(
+  session: DemoBrowserSession,
+  scene: Scene,
+  search: string,
+  run: (page: Page, context: BrowserContext) => Promise<T>,
+  stored: Record<string, string> = {},
+  checkErrors: boolean | string = true,
+): Promise<T> {
+  return await session.openPage({
+    phone: scene.phone,
+    width: scene.phone ? 390 : 1440,
+    height: scene.phone ? 844 : 900,
+    theme: scene.theme,
+    language: scene.language,
+    settings: { defaultView: "chat" },
+    // the Filter field is off until chosen (Settings → Sidebar filter); this check is of the field itself
+    storage: { "ovis:sidebar-filter-shown": "true", ...stored },
+    url: `${session.origin}/?${search}`,
+    contextOptions: { deviceScaleFactor: scene.phone ? 3 : 1 },
+    checkErrors,
+  }, async ({ page, context }) => {
+    await readySidebar(page, scene);
+    return await run(page, context);
+  });
 }
 
 function pngSize(file: string): { width: number; height: number } {
@@ -264,21 +273,19 @@ function pngSize(file: string): { width: number; height: number } {
 
 const DROPLET_HIDDEN = ".droplet { visibility: hidden !important; }";
 
-async function capture(page: Page, scene: Scene, state: string): Promise<void> {
-  if (!evidence) return;
-  mkdirSync(evidence, { recursive: true });
+async function capture(session: DemoBrowserSession, page: Page, scene: Scene, state: string): Promise<void> {
+  if (!session.evidence) return;
   const file = `sidebar-filter-${scene.phone ? 390 : 1440}-${scene.theme}${scene.language === "ko" ? "-ko" : ""}-${state}.png`;
-  const path = join(evidence, file);
+  const path = join(session.evidence, file);
   await page.evaluate(() => document.fonts.ready);
-  await page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => animation.effect?.getComputedTiming().endTime !== Infinity).map((animation) => animation.finished.catch(() => undefined))));
+  await waitForAnimations(page);
   // a touch device's emulated pointer is drawn into the screenshot where the last tap left it: it leaves the page first
   // (a held button keeps its :active state), and the shot waits for the frame that draws it gone
   if (scene.phone) {
     await page.mouse.move(-50, -50);
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.screenshot({ path, style: DROPLET_HIDDEN });
-  }
-  else await page.locator(".sidebar").screenshot({ path, style: DROPLET_HIDDEN });
+    await session.shot(page, file, { style: DROPLET_HIDDEN });
+  } else await session.shot(page.locator(".sidebar"), file, { style: DROPLET_HIDDEN });
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(readFileSync(path));
   manifest.push({ file, ...pngSize(path), theme: scene.theme, language: scene.language, viewport: scene.phone ? 390 : 1440, state, sha256: hasher.digest("hex"), capturedAt: new Date().toISOString() });
@@ -392,10 +399,9 @@ function assertMeasured(m: Record<string, any>, phone: boolean, name: string): v
 
 const measurements: Record<string, unknown> = {};
 
-function report(name: string, body: unknown): void {
+function report(evidence: string | null, name: string, body: unknown): void {
   if (name.startsWith("measurements-")) measurements[name.slice("measurements-".length)] = body;
   if (!evidence) return;
-  mkdirSync(evidence, { recursive: true });
   writeFileSync(join(evidence, `sidebar-filter-${name}.json`), JSON.stringify(body, null, 2));
 }
 
@@ -414,57 +420,59 @@ const repoKeyOf = (page: Page, workspaceId: string) => page.evaluate((id) => {
   return roster[0]!.snapshot.workspaces.find((workspace) => workspace.workspace_id === id)?.worktree?.repo_key ?? null;
 }, workspaceId);
 
+const findRepoKey = (session: DemoBrowserSession, scene: Scene, workspaceId: string) =>
+  withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, (page) => repoKeyOf(page, workspaceId));
+
 /**
  * A phone is a touch screen: its shot hides the pointer by moving it away, and a held pointer moved over a list
  * that scrolls is a pan, which a touch screen never turns into a tap; so the pressed look is the browser's own
  * :active, forced on the clear for the shot, and the clear is then tapped.
  */
-async function pressClear(page: Page, scene: Scene): Promise<void> {
+async function pressClear(session: DemoBrowserSession, page: Page, scene: Scene): Promise<void> {
   const box = (await clearButton(page).boundingBox())!;
   if (!scene.phone) {
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
-    await capture(page, scene, "pressed-clear");
+    await capture(session, page, scene, "pressed-clear");
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.up();
     return;
   }
-  const session = await page.context().newCDPSession(page);
+  const sessionCdp = await page.context().newCDPSession(page);
   try {
-    await session.send("DOM.enable");
-    await session.send("CSS.enable");
-    const { root } = await session.send("DOM.getDocument");
-    const { nodeId } = await session.send("DOM.querySelector", { nodeId: root.nodeId, selector: ".sidebar-filter-clear" });
-    await session.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["active"] });
-    await capture(page, scene, "pressed-clear");
-    await session.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
-  } finally { await session.detach(); }
+    await sessionCdp.send("DOM.enable");
+    await sessionCdp.send("CSS.enable");
+    const { root } = await sessionCdp.send("DOM.getDocument");
+    const { nodeId } = await sessionCdp.send("DOM.querySelector", { nodeId: root.nodeId, selector: ".sidebar-filter-clear" });
+    await sessionCdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["active"] });
+    await capture(session, page, scene, "pressed-clear");
+    await sessionCdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
+  } finally { await sessionCdp.detach(); }
   await clearButton(page).tap();
 }
 
-async function happyPath(browser: Browser, scene: Scene): Promise<void> {
+async function happyPath(session: DemoBrowserSession, scene: Scene): Promise<void> {
   const name = `${scene.phone ? "phone" : "desktop"} ${scene.theme}`;
   const pins = JSON.stringify([`local:workspace:w1H`, `build:${panes.omp}`]);
-  const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`, { "ovis:sidebar-agent-pins": pins });
-  try {
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, async (page) => {
     const before = await rosterView(page);
     const storageBefore = await storageView(page);
     assert.equal(before.groups.map((group) => group.name).join(","), "Laptop,Build PC", `${name}: two connected PCs`);
     assert.ok(before.groups[0]!.workspaces.some((row) => row.id === "w1H" && row.pinned), `${name}: the flaky worktree is pinned on the laptop`);
     assert.ok(before.agents.some((row) => row.machine === "build" && row.pane === panes.omp && row.pinned), `${name}: the build PC's omp agent is pinned`);
     assert.equal(before.selectedPane, WEB, `${name}: the web pane is selected`);
-    await capture(page, scene, "rest");
-    report(`measurements-rest-${scene.phone ? 390 : 1440}-${scene.theme}`, await measure(page));
+    await capture(session, page, scene, "rest");
+    report(session.evidence, `measurements-rest-${scene.phone ? 390 : 1440}-${scene.theme}`, await measure(page));
     if (!scene.phone) {
       await workspaceRows(page).first().hover();
-      await capture(page, scene, "hover-row");
+      await capture(session, page, scene, "hover-row");
     }
     const input = filterInput(page);
     assert.equal(await input.inputValue(), "", `${name}: the filter starts empty`);
     assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("sidebar-filter-input") ?? false), false, `${name}: opening the list does not focus the filter`);
     await input.click();
-    await capture(page, scene, "focus-visible");
+    await capture(session, page, scene, "focus-visible");
     await input.pressSequentially("flky");
     await waitWorkspaceIds(page, 'ids.join(",") === "w1H,w1C,w1D,w1C,w1H" && agents.length === 3');
     const during = await rosterView(page);
@@ -481,23 +489,23 @@ async function happyPath(browser: Browser, scene: Scene): Promise<void> {
     assert.ok(during.agentsExpanded && during.agents.every((row) => row.visible), `${name}: every kept agent row is visible: ${JSON.stringify(during.agents)}`);
     if (scene.phone) assert.equal(before.agentsExpanded, false, `${name}: a phone's Agents list starts folded`);
     assert.equal(await pickerArrowDrawn(page), false, `${name}: the browser's suggestions arrow is not drawn beside the clear`);
-    await capture(page, scene, "typing");
+    await capture(session, page, scene, "typing");
     const measured = await measure(page);
     assertMeasured(measured, scene.phone, name);
-    report(`measurements-typing-${scene.phone ? 390 : 1440}-${scene.theme}`, measured);
-    if (!scene.phone) { await clearButton(page).hover(); await capture(page, scene, "hover-clear"); }
+    report(session.evidence, `measurements-typing-${scene.phone ? 390 : 1440}-${scene.theme}`, measured);
+    if (!scene.phone) { await clearButton(page).hover(); await capture(session, page, scene, "hover-clear"); }
     await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("sidebar-filter-clear")), true, `${name}: Tab reaches the clear`);
-    await capture(page, scene, "focus-visible-clear");
+    await capture(session, page, scene, "focus-visible-clear");
     const clearBox = await clearButton(page).boundingBox();
     assert.ok(clearBox && (!scene.phone || (clearBox.width >= 44 && clearBox.height >= 44)), `${name}: the clear is a finger's size on a phone: ${JSON.stringify(clearBox)}`);
-    await pressClear(page, scene);
+    await pressClear(session, page, scene);
     await waitWorkspaceIds(page, `ids.length === ${before.groups.reduce((sum, group) => sum + group.workspaces.length, 0)}`);
     const after = await rosterView(page);
     assert.deepEqual(after, { ...before, activeIsFilter: true }, `${name}: clearing brings every row, fold and pin back as it was`);
     assert.equal(await input.inputValue(), "", `${name}: the clear empties the field`);
     assert.ok(after.activeIsFilter, `${name}: the clear hands the focus back to the field`);
-    await capture(page, scene, "empty-query");
+    await capture(session, page, scene, "empty-query");
     await input.pressSequentially("opstl");
     await waitWorkspaceIds(page, 'ids.length < 11 && ids.includes("w1J")');
     await page.keyboard.press("Escape");
@@ -516,20 +524,16 @@ async function happyPath(browser: Browser, scene: Scene): Promise<void> {
     assert.ok(!transport.text.includes("flky") && !transport.text.includes("opstl"), `${name}: the query never leaves the page`);
     assert.equal(transport.focus, 0, `${name}: nothing called pane.focus`);
     assert.equal(transport.moves, 0, `${name}: nothing moved a workspace`);
-    assert.deepEqual(errors, [], `${name}: no uncaught browser errors`);
-    report(`temporary-roster-filter-${scene.phone ? 390 : 1440}-${scene.theme}`, { scene, before, during, after, storageUnchanged: true, transport: { focus: transport.focus, moves: transport.moves, carriesQuery: false } });
+    report(session.evidence, `temporary-roster-filter-${scene.phone ? 390 : 1440}-${scene.theme}`, { scene, before, during, after, storageUnchanged: true, transport: { focus: transport.focus, moves: transport.moves, carriesQuery: false } });
     console.log(`PASS ${name}: a fuzzy query keeps matching rows, their ancestors and the selection on both PCs, in order with pins; clear and Escape bring the roster back`);
-  } finally { await context.close(); }
+  }, { "ovis:sidebar-agent-pins": pins }, `${name}: no uncaught browser errors`);
 }
 
-async function selectedNonMatch(browser: Browser, scene: Scene): Promise<void> {
+async function selectedNonMatch(session: DemoBrowserSession, scene: Scene): Promise<void> {
   const name = `${scene.phone ? "phone" : "desktop"} ${scene.theme}${scene.language === "ko" ? " ko" : ""}`;
-  const probe = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`);
-  const repoKey = await repoKeyOf(probe.page, "w1C");
-  await probe.context.close();
+  const repoKey = await findRepoKey(session, scene, "w1C");
   assert.ok(repoKey, `${name}: the demo's checkout-api is a repository`);
-  const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`, { [`ovis:worktree-group-collapsed:local:${repoKey}`]: "1" });
-  try {
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, async (page) => {
     const before = await rosterView(page);
     const storageBefore = await storageView(page);
     const head = before.groups[0]!.workspaces.find((row) => row.id === "w1C")!;
@@ -548,17 +552,17 @@ async function selectedNonMatch(browser: Browser, scene: Scene): Promise<void> {
     assert.equal(during.selectedPane, WEB, `${name}: the selection is unchanged`);
     assert.ok(during.activeIsFilter, `${name}: the focus stays in the field`);
     assert.ok(during.groups[0]!.workspaces[0]!.folded, `${name}: the fold itself is not written open`);
-    await capture(page, scene, "zero-matches");
+    await capture(session, page, scene, "zero-matches");
     const measured = await measure(page);
     assertMeasured(measured, scene.phone, name);
-    report(`measurements-zero-matches-${scene.phone ? 390 : 1440}-${scene.theme}${scene.language === "ko" ? "-ko" : ""}`, measured);
+    report(session.evidence, `measurements-zero-matches-${scene.phone ? 390 : 1440}-${scene.theme}${scene.language === "ko" ? "-ko" : ""}`, measured);
     await clearButton(page).click();
     await input.pressSequentially("flaky");
     await waitWorkspaceIds(page, 'ids.join(",") === "w1C,w1D,w1H,w1C,w1H"');
     const revealed = await rosterView(page);
     assert.equal(revealed.groups[0]!.workspaces.find((row) => row.id === "w1C")!.folded, false, `${name}: a match in a folded group opens it for the filter's time`);
     assert.deepEqual(revealed.groups[0]!.workspaces.filter((row) => row.selected).map((row) => [row.id, row.context, row.note]), [["w1D", true, scene.language === "ko" ? "선택됨" : "Selected"]], `${name}: among matches the selected non-match is said in words`);
-    if (scene.language === "ko") await capture(page, scene, "retained-selection");
+    if (scene.language === "ko") await capture(session, page, scene, "retained-selection");
     assert.deepEqual(await storageView(page), storageBefore, `${name}: the fold and everything else in storage stay as they were`);
     if (scene.phone) {
       await closeDrawer(page);
@@ -575,28 +579,20 @@ async function selectedNonMatch(browser: Browser, scene: Scene): Promise<void> {
     const stored = await storageView(page);
     assert.ok(!JSON.stringify(stored).includes("zzqx"), `${name}: the query is in no storage`);
     await page.reload();
-    await page.locator(".conn-live").waitFor({ state: "attached" });
-    if (scene.phone) await openDrawer(page, scene.language);
-    await agentRows(page).first().waitFor({ state: "attached" });
-    await page.waitForFunction(() => document.querySelectorAll(".machine-list .machine-group").length >= 2);
-    await turnEnded(page);
+    await readySidebar(page, scene);
     assert.equal(await filterInput(page).inputValue(), "", `${name}: a reload starts with an empty filter`);
     assert.equal(await page.locator(".sidebar-filter-empty").count(), 0, `${name}: nothing says no match after a reload`);
     assert.deepEqual(await rosterView(page), before, `${name}: the roster is back after a reload`);
-    assert.deepEqual(errors, [], `${name}: no uncaught browser errors`);
-    report(`selected-nonmatch-${scene.phone ? 390 : 1440}-${scene.theme}${scene.language === "ko" ? "-ko" : ""}`, { scene, repoKey, before, during, revealed, storageUnchanged: true, queryInTransport: false, queryInStorage: false, reloadEmpty: true });
+    report(session.evidence, `selected-nonmatch-${scene.phone ? 390 : 1440}-${scene.theme}${scene.language === "ko" ? "-ko" : ""}`, { scene, repoKey, before, during, revealed, storageUnchanged: true, queryInTransport: false, queryInStorage: false, reloadEmpty: true });
     console.log(`PASS ${name}: a query with no match keeps the selected row and its head, said in words, and the query dies with the drawer and the page`);
-  } finally { await context.close(); }
+  }, { [`ovis:worktree-group-collapsed:local:${repoKey}`]: "1" }, `${name}: no uncaught browser errors`);
 }
 
-async function openWorktreeUnderFilter(browser: Browser, scene: Scene): Promise<void> {
+async function openWorktreeUnderFilter(session: DemoBrowserSession, scene: Scene): Promise<void> {
   const name = `${scene.phone ? "phone" : "desktop"} ${scene.theme}`;
-  const probe = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`);
-  const repoKey = await repoKeyOf(probe.page, "w1C");
-  await probe.context.close();
+  const repoKey = await findRepoKey(session, scene, "w1C");
   const foldKey = `ovis:worktree-group-collapsed:local:${repoKey}`;
-  const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`, { [foldKey]: "1" });
-  try {
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, async (page) => {
     const input = filterInput(page);
     await input.click();
     await input.pressSequentially("checkout-api");
@@ -619,26 +615,24 @@ async function openWorktreeUnderFilter(browser: Browser, scene: Scene): Promise<
     if (await input.inputValue() !== "") await clearButton(page).click();
     await waitRoster(page, "the group folded again as saved", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === true);
     assert.equal((await storageView(page)).local[foldKey], "1", `${name}: cleared, the saved fold is still there`);
-    assert.deepEqual(errors, [], `${name}: no uncaught browser errors`);
     console.log(`PASS ${name}: a checkout opened from its dialog under the filter leaves the saved fold, which is back when the filter is cleared`);
-  } finally { await context.close(); }
+  }, { [foldKey]: "1" }, `${name}: no uncaught browser errors`);
 }
 
-async function liveOfflineRoster(browser: Browser, scene: Scene): Promise<void> {
+async function liveOfflineRoster(session: DemoBrowserSession, scene: Scene): Promise<void> {
   const name = `${scene.phone ? "phone" : "desktop"} ${scene.theme}`;
   const pins = JSON.stringify([`local:workspace:w1K`, `build:${panes.omp}`]);
-  const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}&long=1&loading=1&error=1`, { "ovis:sidebar-agent-pins": pins });
-  try {
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}&long=1&loading=1&error=1`, async (page) => {
     const before = await rosterView(page);
     const storageBefore = await storageView(page);
     assert.deepEqual(before.groups.map((group) => group.name), ["Laptop", "Build PC", "Old PC", "Rack PC"], `${name}: two connected PCs, one loading, one in error`);
     await page.locator(".machine-list .workspace-group", { hasText: LONG_LABEL }).first().scrollIntoViewIfNeeded();
-    await capture(page, scene, "long-labels");
+    await capture(session, page, scene, "long-labels");
     await machineGroup(page, "Old PC").evaluate((group) => group.scrollIntoView({ block: "start" }));
-    await capture(page, scene, "loading-pc");
+    await capture(session, page, scene, "loading-pc");
     await machineGroup(page, "Rack PC").evaluate((group) => group.scrollIntoView({ block: "start" }));
-    await capture(page, scene, "error-pc");
-    report(`measurements-error-pc-${scene.phone ? 390 : 1440}-${scene.theme}`, await measure(page));
+    await capture(session, page, scene, "error-pc");
+    report(session.evidence, `measurements-error-pc-${scene.phone ? 390 : 1440}-${scene.theme}`, await measure(page));
     await page.evaluate(() => { const list = document.querySelector<HTMLElement>(".machine-list"); if (list) list.scrollTop = 0; });
     const input = filterInput(page);
     await input.click();
@@ -648,9 +642,9 @@ async function liveOfflineRoster(browser: Browser, scene: Scene): Promise<void> 
     assert.deepEqual(filtered.groups.map((group) => [group.name, group.context]), [["Laptop", false], ["Build PC", false], ["Old PC", true], ["Rack PC", true]], `${name}: the PCs that have not answered stay as context`);
     assert.ok(filtered.agents[0]!.machine === "build" && filtered.agents[0]!.pane === panes.omp && filtered.agents[0]!.pinned, `${name}: the pinned build agent keeps its card, first`);
     assert.deepEqual(filtered.agents.map((row) => `${row.machine}:${row.pane}`), [`build:${panes.omp}`, `local:${WEB}`, `local:${panes.omp}`, `local:${panes.cli}`, `local:${panes.hermes}`, `build:${panes.cli}`, `build:${panes.hermes}`], `${name}: the selected agent and the agents of the matched repositories, in order`);
-    await capture(page, scene, "retained-selection");
+    await capture(session, page, scene, "retained-selection");
     await page.locator(".machine-group", { has: page.locator(".machine-name", { hasText: "Rack PC" }) }).scrollIntoViewIfNeeded();
-    await capture(page, scene, "pending-pcs-filtered");
+    await capture(session, page, scene, "pending-pcs-filtered");
     await page.evaluate(() => { const list = document.querySelector<HTMLElement>(".machine-list"); if (list) list.scrollTop = 0; });
     await fixture(page, `relabelPane("build", ${JSON.stringify(panes.api)}, "Toolsmith review")`);
     await waitWorkspaceIds(page, 'agents.includes("build:' + panes.api + '")');
@@ -674,8 +668,8 @@ async function liveOfflineRoster(browser: Browser, scene: Scene): Promise<void> 
     assert.ok(offline.agents.filter((row) => row.machine === "build").every((row) => row.offline), `${name}: its agent rows are drawn offline`);
     assert.equal(await buildGroup.locator(".machine-state-word").textContent(), "Disconnected", `${name}: the state word says Disconnected`);
     assert.ok(await buildGroup.locator(".machine-offline[inert]").count() >= 1, `${name}: its workspace rows are inert`);
-    await capture(page, scene, "offline-pc");
-    report(`measurements-offline-pc-${scene.phone ? 390 : 1440}-${scene.theme}`, await measure(page));
+    await capture(session, page, scene, "offline-pc");
+    report(session.evidence, `measurements-offline-pc-${scene.phone ? 390 : 1440}-${scene.theme}`, await measure(page));
     await clearButton(page).click();
     await input.pressSequentially("home/demo");
     await page.locator(".sidebar-filter-empty").waitFor();
@@ -693,19 +687,18 @@ async function liveOfflineRoster(browser: Browser, scene: Scene): Promise<void> 
     await page.locator(".sidebar-filter-clear").waitFor();
     await page.evaluate(() => { const list = document.querySelector<HTMLElement>(".machine-list"); if (list) list.scrollTop = list.scrollHeight; });
     if (!scene.phone) await page.mouse.move(1400, 880);
-    await capture(page, scene, "list-end");
+    await capture(session, page, scene, "list-end");
     if (await page.locator(".agent-section-toggle[aria-expanded=\"false\"]").count() > 0) await page.locator(".agent-section-toggle").click();
     await page.locator(".agent-list-contents:not([hidden]) .agent-item").first().waitFor();
     await page.evaluate(() => { const list = document.querySelector<HTMLElement>(".agent-list-contents"); if (list) list.scrollTop = list.scrollHeight; });
-    await capture(page, scene, "agents-end");
+    await capture(session, page, scene, "agents-end");
     const fieldBox = await input.boundingBox();
     await input.fill(LONG_LABEL + LONG_TITLE);
     assert.deepEqual(await input.boundingBox(), fieldBox, `${name}: a long query does not resize the field`);
-    await capture(page, scene, "long-query");
-    assert.deepEqual(errors, [], `${name}: no uncaught browser errors`);
-    report(`live-offline-roster-${scene.phone ? 390 : 1440}-${scene.theme}`, { scene, before, filtered, relabelled, removed, offline, storageUnchanged: true, transport: { focus: transport.focus, moves: transport.moves, carriesQuery: false } });
+    await capture(session, page, scene, "long-query");
+    report(session.evidence, `live-offline-roster-${scene.phone ? 390 : 1440}-${scene.theme}`, { scene, before, filtered, relabelled, removed, offline, storageUnchanged: true, transport: { focus: transport.focus, moves: transport.moves, carriesQuery: false } });
     console.log(`PASS ${name}: live label changes, a removed row and a PC gone offline show through the filter; folds and pins stay; a path never matches`);
-  } finally { await context.close(); }
+  }, { "ovis:sidebar-agent-pins": pins }, `${name}: no uncaught browser errors`);
 }
 
 const machineGroup = (page: Page, pc: string): Locator => page.locator(".machine-list .machine-group", { has: page.locator(".machine-name", { hasText: pc }) });
@@ -721,188 +714,159 @@ async function waitRoster(page: Page, what: string, predicate: (view: Awaited<Re
   }
 }
 
-async function foldTransitions(browser: Browser, scene: Scene): Promise<void> {
+async function foldTransitions(session: DemoBrowserSession, scene: Scene): Promise<void> {
   const name = `${scene.phone ? "phone" : "desktop"} ${scene.theme}`;
   const results: Record<string, unknown> = {};
-  {
-    const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`);
-    try {
-      const input = filterInput(page);
-      await page.waitForFunction(() => document.querySelectorAll('.machine-list .machine-group .workspace-group[data-branch="docs/changelog"]').length >= 2);
-      await input.fill("docs/changelog");
-      const first = await waitRoster(page, "docs/changelog on both PCs", (view) => (groupRows(view, "Build PC") ?? []).includes("w1L") && (groupRows(view, "Laptop") ?? []).includes("w1L"));
-      await input.fill("zzqx");
-      const none = await waitRoster(page, "only the selected PC", (view) => view.groups.map((group) => group.name).join(",") === "Laptop" && view.empty !== null);
-      await input.fill("docs/changelog");
-      const again = await waitRoster(page, "docs/changelog on both PCs again", (view) => (groupRows(view, "Build PC") ?? []).includes("w1L") && (groupRows(view, "Laptop") ?? []).includes("w1L"));
-      assert.deepEqual(groupRows(again, "Build PC"), groupRows(first, "Build PC"), `${name}: a PC hidden by one query is found by its branch in the next`);
-      results["branchAfterNoMatch"] = { first, none, again };
-      await clearButton(page).click();
-      const storageBefore = await storageView(page);
-      await machineGroup(page, "Laptop").getByRole("button", { name: "Collapse worktrees of checkout-api", exact: true }).click();
-      const foldedRest = await waitRoster(page, "checkout-api folded", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === true);
-      assert.ok(!(groupRows(foldedRest, "Laptop") ?? []).includes("w1H"), `${name}: the folded group hides its other worktree`);
-      const storageFolded = await storageView(page);
-      await input.fill("checkout-api");
-      const parentMatch = await waitRoster(page, "flaky-retry-test under the matched head", (view) => (groupRows(view, "Laptop") ?? []).includes("w1H") && (groupRows(view, "Build PC") ?? []).includes("w1H"));
-      assert.equal(parentMatch.groups[0]!.workspaces.find((row) => row.id === "w1C")!.folded, false, `${name}: a matching parent opens its fold`);
-      await machineGroup(page, "Laptop").getByRole("button", { name: "Collapse worktrees of checkout-api", exact: true }).click();
-      const heldFold = await waitRoster(page, "checkout-api folded by its caret", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === true);
-      assert.ok(!(groupRows(heldFold, "Laptop") ?? []).includes("w1H"), `${name}: the caret folds the group while filtering`);
-      assert.deepEqual(await storageView(page), storageFolded, `${name}: folding under the filter writes nothing`);
-      await clearButton(page).click();
-      const cleared = await waitRoster(page, "the saved fold back", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === true && view.groups.length === 2);
-      assert.deepEqual(groupRows(cleared, "Laptop"), groupRows(foldedRest, "Laptop"), `${name}: clearing brings the saved fold back`);
-      await machineGroup(page, "Laptop").getByRole("button", { name: "Expand worktrees of checkout-api", exact: true }).click();
-      await waitRoster(page, "checkout-api open", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === false);
-      assert.deepEqual(await storageView(page), storageBefore, `${name}: the unfiltered caret writes and clears its fold as before`);
-      results["parentMatch"] = { foldedRest, parentMatch, heldFold, cleared };
-      assert.deepEqual(errors, [], `${name}: no uncaught browser errors`);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`, { "ovis:pc-collapsed:local": "1" });
-    try {
-      const folds = async () => Object.fromEntries(Object.entries((await storageView(page)).local).filter(([key]) => key.includes("collapsed")));
-      const foldsBefore = await folds();
-      assert.equal(foldsBefore["ovis:pc-collapsed:local"], "1", `${name}: the laptop's fold is saved`);
-      const rest = await rosterView(page);
-      assert.ok(rest.groups[0]!.folded && rest.groups[0]!.workspaces.length === 0, `${name}: the laptop starts folded`);
-      const input = filterInput(page);
-      await input.fill("zzqx");
-      const selection = await waitRoster(page, "the selected context under the folded laptop", (view) => view.empty !== null && (groupRows(view, "Laptop") ?? []).join(",") === "w1C,w1D");
-      assert.equal(selection.groups[0]!.folded, false, `${name}: a folded PC opens for the selection it holds`);
-      assert.ok(await page.locator(".workspace-group.is-selected").evaluate((row) => row.getClientRects().length > 0), `${name}: the selected workspace is drawn`);
-      await input.fill("flaky");
-      const matched = await waitRoster(page, "flaky under the laptop", (view) => (groupRows(view, "Laptop") ?? []).includes("w1H"));
-      await machineGroup(page, "Laptop").locator(".machine-toggle").click();
-      const caretFolded = await waitRoster(page, "the laptop folded by its caret", (view) => view.groups[0]!.folded && view.groups[0]!.workspaces.length === 0);
-      await machineGroup(page, "Laptop").locator(".machine-toggle").click();
-      const caretOpened = await waitRoster(page, "the laptop opened by its caret", (view) => !view.groups[0]!.folded && (groupRows(view, "Laptop") ?? []).includes("w1H"));
-      await page.locator(".agent-section-toggle").click();
-      const agentsFolded = await waitRoster(page, "the Agents list folded", (view) => !view.agentsExpanded && view.agents.every((row) => !row.visible));
-      await page.locator(".agent-section-toggle").click();
-      await waitRoster(page, "the Agents list open", (view) => view.agentsExpanded && view.agents.every((row) => row.visible));
-      assert.deepEqual(await folds(), foldsBefore, `${name}: no caret under the filter wrote a fold`);
-      await clearButton(page).click();
-      const cleared = await waitRoster(page, "the saved PC fold back", (view) => view.groups.length === 2 && view.groups[0]!.folded);
-      assert.deepEqual(cleared, { ...rest, activeIsFilter: true }, `${name}: clearing brings every saved fold back`);
-      results["foldedSelectedPc"] = { rest, selection, matched, caretFolded, caretOpened, agentsFolded, cleared };
-      assert.deepEqual(errors, [], `${name}: no uncaught browser errors`);
-    } finally { await context.close(); }
-  }
-  {
-    const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`, { "ovis:pc-collapsed:build": "1" });
-    try {
-      const rest = await rosterView(page);
-      assert.ok(rest.groups[1]!.folded && rest.groups[1]!.workspaces.length === 0, `${name}: the build PC starts folded`);
-      await filterInput(page).fill("docs/changelog");
-      const found = await waitRoster(page, "docs/changelog on the folded build PC", (view) => (groupRows(view, "Build PC") ?? []).includes("w1L"));
-      assert.equal(found.groups[1]!.folded, false, `${name}: a branch match opens a PC folded since the page loaded`);
-      await clearButton(page).click();
-      const cleared = await waitRoster(page, "the build PC folded again", (view) => view.groups.length === 2 && view.groups[1]!.folded);
-      assert.equal((await storageView(page)).local["ovis:pc-collapsed:build"], "1", `${name}: its saved fold is untouched`);
-      results["branchOnFoldedPc"] = { rest, found, cleared };
-      assert.deepEqual(errors, [], `${name}: no uncaught browser errors`);
-    } finally { await context.close(); }
-  }
-  report(`fold-transitions-${scene.phone ? 390 : 1440}-${scene.theme}`, { scene, ...results, storageUnchanged: true });
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, async (page) => {
+    const input = filterInput(page);
+    await page.waitForFunction(() => document.querySelectorAll('.machine-list .machine-group .workspace-group[data-branch="docs/changelog"]').length >= 2);
+    await input.fill("docs/changelog");
+    const first = await waitRoster(page, "docs/changelog on both PCs", (view) => (groupRows(view, "Build PC") ?? []).includes("w1L") && (groupRows(view, "Laptop") ?? []).includes("w1L"));
+    await input.fill("zzqx");
+    const none = await waitRoster(page, "only the selected PC", (view) => view.groups.map((group) => group.name).join(",") === "Laptop" && view.empty !== null);
+    await input.fill("docs/changelog");
+    const again = await waitRoster(page, "docs/changelog on both PCs again", (view) => (groupRows(view, "Build PC") ?? []).includes("w1L") && (groupRows(view, "Laptop") ?? []).includes("w1L"));
+    assert.deepEqual(groupRows(again, "Build PC"), groupRows(first, "Build PC"), `${name}: a PC hidden by one query is found by its branch in the next`);
+    results["branchAfterNoMatch"] = { first, none, again };
+    await clearButton(page).click();
+    const storageBefore = await storageView(page);
+    await machineGroup(page, "Laptop").getByRole("button", { name: "Collapse worktrees of checkout-api", exact: true }).click();
+    const foldedRest = await waitRoster(page, "checkout-api folded", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === true);
+    assert.ok(!(groupRows(foldedRest, "Laptop") ?? []).includes("w1H"), `${name}: the folded group hides its other worktree`);
+    const storageFolded = await storageView(page);
+    await input.fill("checkout-api");
+    const parentMatch = await waitRoster(page, "flaky-retry-test under the matched head", (view) => (groupRows(view, "Laptop") ?? []).includes("w1H") && (groupRows(view, "Build PC") ?? []).includes("w1H"));
+    assert.equal(parentMatch.groups[0]!.workspaces.find((row) => row.id === "w1C")!.folded, false, `${name}: a matching parent opens its fold`);
+    await machineGroup(page, "Laptop").getByRole("button", { name: "Collapse worktrees of checkout-api", exact: true }).click();
+    const heldFold = await waitRoster(page, "checkout-api folded by its caret", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === true);
+    assert.ok(!(groupRows(heldFold, "Laptop") ?? []).includes("w1H"), `${name}: the caret folds the group while filtering`);
+    assert.deepEqual(await storageView(page), storageFolded, `${name}: folding under the filter writes nothing`);
+    await clearButton(page).click();
+    const cleared = await waitRoster(page, "the saved fold back", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === true && view.groups.length === 2);
+    assert.deepEqual(groupRows(cleared, "Laptop"), groupRows(foldedRest, "Laptop"), `${name}: clearing brings the saved fold back`);
+    await machineGroup(page, "Laptop").getByRole("button", { name: "Expand worktrees of checkout-api", exact: true }).click();
+    await waitRoster(page, "checkout-api open", (view) => view.groups[0]!.workspaces.find((row) => row.id === "w1C")?.folded === false);
+    assert.deepEqual(await storageView(page), storageBefore, `${name}: the unfiltered caret writes and clears its fold as before`);
+    results["parentMatch"] = { foldedRest, parentMatch, heldFold, cleared };
+  }, {}, `${name}: no uncaught browser errors`);
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, async (page) => {
+    const folds = async () => Object.fromEntries(Object.entries((await storageView(page)).local).filter(([key]) => key.includes("collapsed")));
+    const foldsBefore = await folds();
+    assert.equal(foldsBefore["ovis:pc-collapsed:local"], "1", `${name}: the laptop's fold is saved`);
+    const rest = await rosterView(page);
+    assert.ok(rest.groups[0]!.folded && rest.groups[0]!.workspaces.length === 0, `${name}: the laptop starts folded`);
+    const input = filterInput(page);
+    await input.fill("zzqx");
+    const selection = await waitRoster(page, "the selected context under the folded laptop", (view) => view.empty !== null && (groupRows(view, "Laptop") ?? []).join(",") === "w1C,w1D");
+    assert.equal(selection.groups[0]!.folded, false, `${name}: a folded PC opens for the selection it holds`);
+    assert.ok(await page.locator(".workspace-group.is-selected").evaluate((row) => row.getClientRects().length > 0), `${name}: the selected workspace is drawn`);
+    await input.fill("flaky");
+    const matched = await waitRoster(page, "flaky under the laptop", (view) => (groupRows(view, "Laptop") ?? []).includes("w1H"));
+    await machineGroup(page, "Laptop").locator(".machine-toggle").click();
+    const caretFolded = await waitRoster(page, "the laptop folded by its caret", (view) => view.groups[0]!.folded && view.groups[0]!.workspaces.length === 0);
+    await machineGroup(page, "Laptop").locator(".machine-toggle").click();
+    const caretOpened = await waitRoster(page, "the laptop opened by its caret", (view) => !view.groups[0]!.folded && (groupRows(view, "Laptop") ?? []).includes("w1H"));
+    await page.locator(".agent-section-toggle").click();
+    const agentsFolded = await waitRoster(page, "the Agents list folded", (view) => !view.agentsExpanded && view.agents.every((row) => !row.visible));
+    await page.locator(".agent-section-toggle").click();
+    await waitRoster(page, "the Agents list open", (view) => view.agentsExpanded && view.agents.every((row) => row.visible));
+    assert.deepEqual(await folds(), foldsBefore, `${name}: no caret under the filter wrote a fold`);
+    await clearButton(page).click();
+    const cleared = await waitRoster(page, "the saved PC fold back", (view) => view.groups.length === 2 && view.groups[0]!.folded);
+    assert.deepEqual(cleared, { ...rest, activeIsFilter: true }, `${name}: clearing brings every saved fold back`);
+    results["foldedSelectedPc"] = { rest, selection, matched, caretFolded, caretOpened, agentsFolded, cleared };
+  }, { "ovis:pc-collapsed:local": "1" }, `${name}: no uncaught browser errors`);
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, async (page) => {
+    const rest = await rosterView(page);
+    assert.ok(rest.groups[1]!.folded && rest.groups[1]!.workspaces.length === 0, `${name}: the build PC starts folded`);
+    await filterInput(page).fill("docs/changelog");
+    const found = await waitRoster(page, "docs/changelog on the folded build PC", (view) => (groupRows(view, "Build PC") ?? []).includes("w1L"));
+    assert.equal(found.groups[1]!.folded, false, `${name}: a branch match opens a PC folded since the page loaded`);
+    await clearButton(page).click();
+    const cleared = await waitRoster(page, "the build PC folded again", (view) => view.groups.length === 2 && view.groups[1]!.folded);
+    assert.equal((await storageView(page)).local["ovis:pc-collapsed:build"], "1", `${name}: its saved fold is untouched`);
+    results["branchOnFoldedPc"] = { rest, found, cleared };
+  }, { "ovis:pc-collapsed:build": "1" }, `${name}: no uncaught browser errors`);
+  report(session.evidence, `fold-transitions-${scene.phone ? 390 : 1440}-${scene.theme}`, { scene, ...results, storageUnchanged: true });
   console.log(`PASS ${name}: a branch match comes back after a no-match query; parent matches and the selection open folds; carets under the filter fold what is drawn and never the saved fold`);
 }
 
-async function observeOnly(browser: Browser, scene: Scene): Promise<void> {
-  const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}&watch=1`);
-  try {
+async function observeOnly(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}&watch=1`, async (page) => {
     const input = filterInput(page);
     await input.click();
     await input.pressSequentially("flaky");
     await waitWorkspaceIds(page, 'ids.join(",") === "w1C,w1D,w1H,w1C,w1H"');
-    await capture(page, scene, "observe-only");
-    assert.deepEqual(errors, []);
+    await capture(session, page, scene, "observe-only");
     console.log(`PASS ${scene.phone ? "phone" : "desktop"} ${scene.theme}: the filter works for a device that only watches`);
-  } finally { await context.close(); }
+  });
 }
 
-async function composition(browser: Browser, scene: Scene): Promise<void> {
-  const { context, page, errors } = await newPage(browser, scene, `pane=${encodeURIComponent(WEB)}`);
-  try {
+async function composition(session: DemoBrowserSession, scene: Scene): Promise<void> {
+  await withScenePage(session, scene, `pane=${encodeURIComponent(WEB)}`, async (page, context) => {
     const input = filterInput(page);
     await input.click();
-    const session = await context.newCDPSession(page);
+    const cdp = await context.newCDPSession(page);
     try {
-      await session.send("Input.imeSetComposition", { text: "플", selectionStart: 1, selectionEnd: 1 });
+      await cdp.send("Input.imeSetComposition", { text: "플", selectionStart: 1, selectionEnd: 1 });
       await page.waitForFunction(() => (document.querySelector<HTMLInputElement>(".sidebar-filter-input")?.value ?? "") === "플");
-      await capture(page, scene, "composition");
-      await session.send("Input.insertText", { text: "플" });
-    } finally { await session.detach(); }
-    assert.deepEqual(errors, []);
+      await capture(session, page, scene, "composition");
+      await cdp.send("Input.insertText", { text: "플" });
+    } finally { await cdp.detach(); }
     console.log(`PASS ${scene.phone ? "phone" : "desktop"} ${scene.theme}${scene.language === "ko" ? " ko" : ""}: a composition in the field is drawn as typed`);
-  } finally { await context.close(); }
+  });
 }
 
-async function koreanShots(browser: Browser): Promise<void> {
+async function koreanShots(session: DemoBrowserSession): Promise<void> {
   const scene: Scene = { phone: true, theme: "dark", language: "ko" };
   for (const theme of ["dark", "light"] as const) {
     const current = { ...scene, theme };
-    const { context, page, errors } = await newPage(browser, current, `pane=${encodeURIComponent(WEB)}&long=1`);
-    try {
-      await capture(page, current, "rest");
-      report(`measurements-rest-390-${theme}-ko`, await measure(page));
+    await withScenePage(session, current, `pane=${encodeURIComponent(WEB)}&long=1`, async (page) => {
+      await capture(session, page, current, "rest");
+      report(session.evidence, `measurements-rest-390-${theme}-ko`, await measure(page));
       const input = filterInput(page);
       assert.equal(await input.getAttribute("placeholder"), "워크스페이스와 에이전트 필터", "the field says what it filters in Korean");
       await input.click();
       await input.pressSequentially("flag");
       await waitWorkspaceIds(page, 'ids.includes("w1K") && ids.length < 11');
-      report(`korean-typing-390-${theme}`, await rosterView(page));
-      await capture(page, current, "typing");
+      report(session.evidence, `korean-typing-390-${theme}`, await rosterView(page));
+      await capture(session, page, current, "typing");
       await page.keyboard.press("Tab");
-      await capture(page, current, "focus-visible-clear");
+      await capture(session, page, current, "focus-visible-clear");
       assert.equal(await clearButton(page).getAttribute("aria-label"), "필터 지우기", "the clear is named in Korean");
-      await pressClear(page, current);
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-    await selectedNonMatch(browser, current);
-    {
-      const pending = await newPage(browser, current, `pane=${encodeURIComponent(WEB)}&loading=1&error=1`);
-      try {
-        await filterInput(pending.page).click();
-        await filterInput(pending.page).pressSequentially("zzqx");
-        await pending.page.locator(".sidebar-filter-empty").waitFor();
-        assert.equal((await rosterView(pending.page)).empty, "응답한 PC에는 일치하는 워크스페이스나 에이전트가\u00a0없습니다\n다른 단어로 찾거나 필터를 지우세요.", "the answered-PCs line in Korean");
-        await capture(pending.page, current, "pending-pcs-filtered");
-        assert.deepEqual(pending.errors, []);
-      } finally { await pending.context.close(); }
-    }
+      await pressClear(session, page, current);
+    });
+    await selectedNonMatch(session, current);
+    await withScenePage(session, current, `pane=${encodeURIComponent(WEB)}&loading=1&error=1`, async (page) => {
+      await filterInput(page).click();
+      await filterInput(page).pressSequentially("zzqx");
+      await page.locator(".sidebar-filter-empty").waitFor();
+      assert.equal((await rosterView(page)).empty, "응답한 PC에는 일치하는 워크스페이스나 에이전트가\u00a0없습니다\n다른 단어로 찾거나 필터를 지우세요.", "the answered-PCs line in Korean");
+      await capture(session, page, current, "pending-pcs-filtered");
+    });
   }
 }
 
-let url = "";
-try {
-  await buildDemoApp(app);
-  writeFileSync(join(app, "sidebar-filter.js"), patch);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, '<script src="./demo-transport.js"></script><script src="./sidebar-filter.js"></script><script type="module"'));
-  const server = serveDemo(app, { prefix: "/" });
-  url = `http://127.0.0.1:${server.port}/`;
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      const only = process.env["SIDEBAR_FILTER_CASE"];
-      if (!only || only === "en") for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
-        const scene: Scene = { phone, theme, language: "en" };
-        await happyPath(browser, scene);
-        await selectedNonMatch(browser, scene);
-        await liveOfflineRoster(browser, scene);
-        await foldTransitions(browser, scene);
-        await openWorktreeUnderFilter(browser, scene);
-        await observeOnly(browser, scene);
-        await composition(browser, scene);
-      }
-      if (!only || only === "ko") await koreanShots(browser);
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
-  if (evidence) writeFileSync(join(evidence, "manifest.json"), JSON.stringify(manifest, null, 2));
-  if (evidence) writeFileSync(join(evidence, "measurements.json"), JSON.stringify(measurements, null, 2));
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+await withDemoBrowser({
+  tempPrefix: "herdr-sidebar-filter-",
+  prefix: "/",
+  prepareApp: (app) => writeFileSync(join(app, "sidebar-filter.js"), patch),
+  transformIndex: (html) => html.replace(/<script type="module"/, () => '<script src="./sidebar-filter.js"></script><script type="module"'),
+}, async (session) => {
+  const only = process.env["SIDEBAR_FILTER_CASE"];
+  if (!only || only === "en") for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
+    const scene: Scene = { phone, theme, language: "en" };
+    await happyPath(session, scene);
+    await selectedNonMatch(session, scene);
+    await liveOfflineRoster(session, scene);
+    await foldTransitions(session, scene);
+    await openWorktreeUnderFilter(session, scene);
+    await observeOnly(session, scene);
+    await composition(session, scene);
+  }
+  if (!only || only === "ko") await koreanShots(session);
+  if (session.evidence) {
+    writeFileSync(join(session.evidence, "manifest.json"), JSON.stringify(manifest, null, 2));
+    writeFileSync(join(session.evidence, "measurements.json"), JSON.stringify(measurements, null, 2));
+  }
+});

@@ -1,20 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { composerFitDemo, draft, drawn, LONG_MODEL, measure, upload, type Case, type Draw } from "./composer-fit-harness.ts";
+import { draft, drawn, LONG_MODEL, measure, upload, withComposerFitDemo, type Case, type Draw } from "./composer-fit-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
-import { chromePath } from "./chrome-path.ts";
 
 const repo = join(import.meta.dir, "..");
-const app = mkdtempSync(join(tmpdir(), "herdr-composer-fit-demo-"));
-try {
-  const { server, withCard } = await composerFitDemo(app);
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
+await withComposerFitDemo(async ({ browser, withCard }) => {
       await withCard(browser, 390, { agent: "claude", model: "claude-opus-5-5", status: "working" }, async (page) => {
         await page.evaluate(() => { (window as any).fitHoldSend = true; });
         await draft(page);
@@ -369,12 +360,4 @@ try {
         assert.equal(await page.locator(".composer-status .composer-usage").count(), 0, "no plan without a provider that names one");
       });
       console.log("PASS desktop quota is read-only and session-first with weekly fallback; mobile keeps only the inert context ring; a pi pane follows its provider's plan");
-    } finally {
-      await browser.close();
-    }
-  } finally {
-    server.stop(true);
-  }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+});

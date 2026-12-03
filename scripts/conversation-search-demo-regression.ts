@@ -1,19 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { openMoreGroup } from "./header-more.ts";
-import { serveDemo } from "./demo-server.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "ovis-search-demo-"));
-const evidence = process.env.UI_EVIDENCE_DIR;
-if (evidence) mkdirSync(evidence, { recursive: true });
-
 const paneMenu = async (page: Page, width: number): Promise<void> => {
   if (width >= 640) {
     await page.locator(".pane-frame.is-current .chat-view").click({ button: "right", position: { x: 300, y: 200 } });
@@ -44,10 +35,7 @@ const pickOpensAnswer = async (page: Page): Promise<void> => {
   }, undefined, { timeout: 5_000 });
 };
 
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const older = `<script>(() => {
+const older = `<script>(() => {
     if (!location.search.includes("older=1")) return;
     const Demo = window.WebSocket;
     const Older = function (url, protocols) {
@@ -59,7 +47,7 @@ try {
     for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) Object.defineProperty(Older, name, { value: Demo[name] });
     window.WebSocket = Older;
   })();</script>`;
-  const changed = `<script>(() => {
+const changed = `<script>(() => {
     if (!location.search.includes("changed=1")) return;
     const demo = window.fetch;
     window.fetch = async (input, init) => {
@@ -69,18 +57,21 @@ try {
       return new Response(JSON.stringify({ ...body, matches: body.matches.map((match) => ({ ...match, turn: match.turn.slice(0, -1) })) }), { status: answer.status, headers: answer.headers });
     };
   })();</script>`;
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    ${older}\n    ${changed}\n    <script type="module"`));
-  const server = serveDemo(app);
-  const url = (query = "") => `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(panes.api)}${query}`;
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try {
-    for (const [width, height] of [[1280, 800], [390, 844]] as const) {
-      const context = await browser.newContext({ viewport: { width, height }, locale: "en-US", hasTouch: width < 640, isMobile: width < 640 });
-      await context.addInitScript(() => { localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })); localStorage.setItem("ovis:phone-tabs", JSON.stringify("header")); });
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url());
+
+await withDemoBrowser({
+  tempPrefix: "ovis-search-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${older}\n    ${changed}\n    <script type="module"`),
+}, async ({ baseUrl, openPage, shot }) => {
+  const url = (query = "") => `${baseUrl}?pane=${encodeURIComponent(panes.api)}${query}`;
+  for (const [width, height] of [[1280, 800], [390, 844]] as const) {
+    await openPage({
+      width,
+      height,
+      language: "en",
+      storage: { "ovis:phone-tabs": JSON.stringify("header") },
+      url: url(),
+      checkErrors: true,
+    }, async ({ page }) => {
       await page.locator(".conn-live").waitFor({ state: "attached" });
       await page.locator(".pane-frame.is-current .chat-turn").first().waitFor();
       // the demo ends this turn 4.5 s after load (site/demo/transport.ts) and adds its final answer to it: search the
@@ -88,7 +79,7 @@ try {
       await page.locator(".pane-frame.is-current .chat-turn").getByText("6 tests pass.", { exact: false }).first().waitFor();
 
       await paneMenu(page, width);
-      if (evidence) await page.screenshot({ path: join(evidence, `conversation-search-menu-${width}.png`) });
+      await shot(page, `conversation-search-menu-${width}.png`);
       await page.getByText("Search conversation", { exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "Search conversation" });
       await dialog.getByRole("searchbox").fill("replay");
@@ -98,7 +89,7 @@ try {
         "Nice. Now add a metric for replayed requests.",
         "…colliding. POST /payments replays the stored response for a repeated key, and answers 409 while the first request with that key is still in flight. A repeated key with a different body is…",
       ]);
-      if (evidence) await page.screenshot({ path: join(evidence, `conversation-search-dialog-${width}.png`) });
+      await shot(page, `conversation-search-dialog-${width}.png`);
       await pickOpensAnswer(page);
       console.log(`PASS ${width}: the pane's menu opens the search, and a pick opens the chat at its message`);
 
@@ -127,13 +118,6 @@ try {
       await page.keyboard.press("Escape");
       if (width >= 640) assert.ok(!(await paletteActions(page)).includes("Search conversation"));
       console.log(`PASS ${width}: a PC whose bridge does not search offers none`);
-      assert.deepEqual(errors, []);
-      await context.close();
-    }
-  } finally {
-    await browser.close();
-    server.stop(true);
+    });
   }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+});

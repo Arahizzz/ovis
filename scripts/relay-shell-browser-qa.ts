@@ -17,17 +17,14 @@
  * which decrypts what it gets as a browser would), and the page's PushManager hands over that
  * fake's subscription for its PC's scope.
  */
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { chromium } from "playwright-core";
-import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
+import type { BrowserContext, Locator, Page } from "playwright-core";
 import { startBunRelay } from "../relay/bun.ts";
 import type { BunRelay } from "../relay/bun.ts";
-import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { herdrRpc, workspaceClose } from "../server/herdr/client.ts";
 import { startFakePushService } from "../server/push.fake.ts";
 import type { FakePushService } from "../server/push.fake.ts";
 import { shellContentSecurityPolicy } from "../server/static.ts";
@@ -43,9 +40,10 @@ import { encodeFrame, FrameType } from "../shared/relay-mux.ts";
 import { decodeOffer, encodeOffer } from "../shared/relay-offer.ts";
 import type { RelayOffer } from "../shared/relay-offer.ts";
 import { ADMISSION_MS, ASSIGNMENT_MS, PC_ANSWER_MS } from "../src/lib/relay/channel.ts";
-import { chromePath } from "./chrome-path.ts";
+import { waitUntil, withBrowserPage } from "./browser-page.ts";
 import { assertCspClean, watchCsp } from "./csp-violations.ts";
 import type { CspWatch } from "./csp-violations.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { servePagesSite } from "./pages-static.ts";
 import { relayBrowserSocket, relayServerTree } from "./relay-browser-bridge.ts";
 import { closeMarked, whileOpen } from "./relay-qa-teardown.ts";
@@ -56,39 +54,35 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { answerServerChallenge, deriveServerId } from "../shared/relay-server-proof.ts";
 
 export async function defaultStep2BrowserQa({ createServer }: RelayServerTree): Promise<void> {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-default-step2-qa-"));
   const prior = process.env["OVIS_ACCOUNT_OPENS_ALL"];
   delete process.env["OVIS_ACCOUNT_OPENS_ALL"];
   try {
-    const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null,
-      sidecar: false, accountService: { url: "off" } });
-    try {
-      const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+    await withLiveBrowser({ tempPrefix: "ovis-default-step2-qa-", server: false }, async ({ root, openPage }) => {
+      const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "", tailscaleOwner: null,
+        sidecar: false, accountService: { url: "off" } });
       try {
-        const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-        await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
-        await page.goto(`http://127.0.0.1:${app.port}`);
-        await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
-        const lockState = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/account/lock" && response.request().method() === "GET");
-        const unbound = lockState();
-        await openSettingsPage(page, "Devices and PCs");
-        assert.ok((await unbound).status() >= 400);
-        assert.equal(await page.locator(".strict-mode").count(), 0);
-        assert.equal(await page.getByText("Strict mode needs this PC signed in to an Ovis account.", { exact: true }).count(), 0);
-        app.context.services.devices.bindByService("acct_browser_qa");
-        await page.reload();
-        await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
-        await openSettingsPage(page, "Devices and PCs");
-        // one row of More settings, its switch; what it ends is named once it is turned on
-        await openSettingsFolds(page);
-        await page.getByRole("switch", { name: "Strict mode (Linux)", exact: true }).waitFor();
-        console.log("default Step 2: only the bound PC offers to turn on strict mode");
-      } finally { await closeMarked(browser); }
-    } finally { await app.stop(); }
+        await openPage({ viewport: { width: 1440, height: 900 }, settings: { language: "en" }, url: `http://127.0.0.1:${app.port}` }, async ({ page }) => {
+          await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
+          const lockState = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/account/lock" && response.request().method() === "GET");
+          const unbound = lockState();
+          await openSettingsPage(page, "Devices and PCs");
+          assert.ok((await unbound).status() >= 400);
+          assert.equal(await page.locator(".strict-mode").count(), 0);
+          assert.equal(await page.getByText("Strict mode needs this PC signed in to an Ovis account.", { exact: true }).count(), 0);
+          app.context.services.devices.bindByService("acct_browser_qa");
+          await page.reload();
+          await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
+          await openSettingsPage(page, "Devices and PCs");
+          // one row of More settings, its switch; what it ends is named once it is turned on
+          await openSettingsFolds(page);
+          await page.getByRole("switch", { name: "Strict mode (Linux)", exact: true }).waitFor();
+          console.log("default Step 2: only the bound PC offers to turn on strict mode");
+        });
+      } finally { await app.stop(); }
+    });
   } finally {
     if (prior === undefined) delete process.env["OVIS_ACCOUNT_OPENS_ALL"];
     else process.env["OVIS_ACCOUNT_OPENS_ALL"] = prior;
-    rmSync(stateDir, { recursive: true, force: true });
   }
 }
 
@@ -107,10 +101,11 @@ export async function relayShellQa(tree: RelayServerTree): Promise<void> {
 async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
   const { createServer, RelayService } = tree;
   const repo = join(import.meta.dir, "..");
-  const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-  if (evidence) mkdirSync(evidence, { recursive: true });
+  await withLiveBrowser({ tempPrefix: "ovis-relay-shell-qa-", server: false }, async ({ root, browser, evidence, createWorkspace, shot: saveShot }) => {
   const keep = (name: string, text: string): void => { if (evidence) writeFileSync(join(evidence, name), text); };
-  const shot = async (page: Page, name: string): Promise<void> => { if (evidence) await page.screenshot({ path: join(evidence, `task-16-${name}.png`) }); };
+  const shot = (page: Page, name: string): Promise<void> => saveShot(page, `task-16-${name}.png`);
+  let dirSeq = 0;
+  const nextDir = (tag: string): string => { const dir = join(root, `${tag}-${++dirSeq}`); mkdirSync(dir); return dir; };
 
   const RELAY = "wss://relay.test";
   const OTHER_KEY = generateKeyPair().publicKey;
@@ -134,7 +129,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
   let relayPort = relay.port;
   const relayUrl = (url: string): string => { const target = new URL(url); return `ws://127.0.0.1:${relayPort}${target.pathname}${target.search}`; };
   let synced = deferred<void>();
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-relay-shell-qa-"));
+  const stateDir = nextDir("pc1");
   const herdrConfigPath = join(stateDir, "config.toml");
   writeFileSync(herdrConfigPath, "[ui]\ncopy_on_select = true\n");
   const dataSockets = new Set<WebSocket>();
@@ -184,7 +179,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     await bounded(synced.promise, "the PC reconnected to the restarted relay", 45_000);
   };
 
-  const shellDir = mkdtempSync(join(tmpdir(), "ovis-relay-shell-qa-site-"));
+  const shellDir = nextDir("site");
   const built = Bun.spawnSync([process.execPath, "--bun", join(repo, "node_modules/.bin/vite"), "build", "--mode", "shell", "--outDir", shellDir, "--emptyOutDir", "--logLevel", "warn"], { cwd: repo, stdout: "inherit", stderr: "inherit" });
   if (built.exitCode !== 0) throw new Error(`the shell build failed with exit code ${built.exitCode}`);
   const hostRequests: string[] = [];
@@ -297,7 +292,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     return { offer, serverId, stop: () => { for (const socket of sockets) socket.close(); } };
   }
 
-  const stateDir2 = mkdtempSync(join(tmpdir(), "ovis-relay-shell-qa-2-"));
+  const stateDir2 = nextDir("pc2");
   let synced2 = deferred<void>();
   const service2 = new RelayService({ stateDir: stateDir2, relay: RELAY, connect: (url) => {
     const socket = new WebSocket(relayUrl(url));
@@ -340,7 +335,6 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     }, subscriptions);
   };
 
-  let browser: Browser | undefined;
   const csp: CspWatch[] = [];
   const report: string[] = [];
   const started = Date.now();
@@ -389,24 +383,32 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
   }, serverId);
 
   interface Opened { context: BrowserContext; page: Page; bridge: Bridge }
-  const open = async (options: { width?: number; height?: number; theme?: "dark" | "light"; clock?: boolean; mode?: Bridge["mode"] } = {}): Promise<Opened> => {
-    if (!browser) throw new Error("no browser");
-    const mobile = (options.width ?? 390) < 600;
-    const context = await browser.newContext({ viewport: { width: options.width ?? 390, height: options.height ?? 844 }, colorScheme: options.theme ?? "dark", deviceScaleFactor: 2, isMobile: mobile, hasTouch: mobile });
+  const withShellPage = <T>(
+    options: { width?: number; height?: number; theme?: "dark" | "light"; clock?: boolean; mode?: Bridge["mode"] },
+    run: (opened: Opened) => Promise<T>,
+  ): Promise<T> => {
+    const width = options.width ?? 390;
+    const height = options.height ?? 844;
+    const mobile = width < 600;
+    const theme = options.theme ?? "dark";
     const bridge = new Bridge();
     bridge.mode = options.mode ?? "carry";
-    await bridgeRelay(context, bridge);
-    const page = await context.newPage();
-    page.setDefaultTimeout(20_000);
-    if (options.clock) {
-      const time = new Date("2026-10-30T00:00:00Z");
-      await page.clock.install({ time });
-      await page.clock.pauseAt(new Date(time.getTime() + 1000));
-    }
-    // a test that sets qa-language in the tab's sessionStorage reloads in that language
-    await page.addInitScript((theme) => localStorage.setItem("ovis:settings", JSON.stringify({ language: sessionStorage.getItem("qa-language") ?? "en", theme })), options.theme ?? "dark");
-    csp.push(await watchCsp(page));
-    return { context, page, bridge };
+    return withBrowserPage(browser, {
+      viewport: { width, height },
+      contextOptions: { colorScheme: theme, deviceScaleFactor: 2, isMobile: mobile, hasTouch: mobile },
+      timeoutMs: 20_000,
+      beforeGoto: async (page, context) => {
+        await bridgeRelay(context, bridge);
+        if (options.clock) {
+          const time = new Date("2026-10-30T00:00:00Z");
+          await page.clock.install({ time });
+          await page.clock.pauseAt(new Date(time.getTime() + 1000));
+        }
+        // a test that sets qa-language in the tab's sessionStorage reloads in that language
+        await page.addInitScript((t) => localStorage.setItem("ovis:settings", JSON.stringify({ language: sessionStorage.getItem("qa-language") ?? "en", theme: t })), theme);
+        csp.push(await watchCsp(page));
+      },
+    }, ({ context, page }) => run({ context, page, bridge }));
   };
   const state = (page: Page, name: string) => page.locator(`main[data-relay-state="${name}"]`);
   const inApp = async (page: Page): Promise<void> => {
@@ -434,13 +436,8 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     const fake = new FakeAccountService();
     const lines: string[] = [];
     const log9 = (line: string): void => { lines.push(line); note(`account: ${line}`); };
-    const shot9 = async (page: Page, name: string): Promise<void> => { if (evidence) await page.screenshot({ path: join(evidence, `task-9-${name}.png`) }); };
-    const until = async (check: () => boolean | Promise<boolean>, what: string, ms = 20_000): Promise<void> => {
-      for (const deadline = Date.now() + ms; !(await check());) {
-        if (Date.now() > deadline) throw new Error(`${what}: not within ${ms} ms`);
-        await Bun.sleep(50);
-      }
-    };
+    const shot9 = (page: Page, name: string): Promise<void> => saveShot(page, `task-9-${name}.png`);
+    const until = (check: () => boolean | Promise<boolean>, what: string, ms = 20_000): Promise<void> => waitUntil(check, what, ms);
     const accountSeen = new EventTarget();
     const accountRequest = (line: string, what: string): Promise<void> => bounded(new Promise<void>((resolve) => {
       const hear = (event: Event): void => {
@@ -466,7 +463,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
 
     const pcs9: { stop: () => Promise<void> }[] = [];
     const accountPc = async (name: string) => {
-      const dir = mkdtempSync(join(tmpdir(), "ovis-relay-account-qa-"));
+      const dir = nextDir("account");
       let ready = deferred<void>();
       const pcRelay = new RelayService({ stateDir: dir, relay: RELAY, connect: (url) => {
         const socket = new WebSocket(relayUrl(url));
@@ -477,7 +474,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       writeFileSync(pcHerdrConfig, "[ui]\ncopy_on_select = true\n");
       const pc = createServer({ port: 0, hostname: "127.0.0.1", stateDir: dir, token: "", tailscaleOwner: null, sidecar: false, relay: pcRelay, herdrConfigPath: pcHerdrConfig,
         accountService: { url: ACCOUNT_SERVICE, fetch: (request) => fake.fetch(request) } });
-      const stop = async (): Promise<void> => { await pcRelay.shutdown(); pc.stop(); rmSync(dir, { recursive: true, force: true }); };
+      const stop = async (): Promise<void> => { await pcRelay.shutdown(); pc.stop(); };
       pcs9.push({ stop });
       const at = `http://127.0.0.1:${pc.port}`;
       const local = (path: string, options: { body?: unknown; headers?: Record<string, string> } = {}) => fetch(`${at}${path}`, {
@@ -538,7 +535,6 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       assert.equal(await page.locator(`[role=dialog][data-add-pc-mode="${mode}"]`).getByRole("button", { name: "Pair", exact: true }).count(), 0, `${mode}: no second Pair button`);
     };
     const hosted = async (options: { width: number; height: number; theme: "dark" | "light" }) => {
-      if (!browser) throw new Error("no browser");
       const mobile = options.width < 600;
       // the worker would fetch past these routes; the shell runs without one
       const context = await browser.newContext({ viewport: { width: options.width, height: options.height }, colorScheme: options.theme, deviceScaleFactor: mobile ? 3 : 1, isMobile: mobile, hasTouch: mobile, serviceWorkers: "block" });
@@ -885,63 +881,65 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
 
   try {
     await startPcRelay();
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
     const identity = await serverOffer();
     const ID = identity.server_id;
     const scope = scopeOf(ID);
 
     // The terminal's own preference read must reach the PC, not the static shell host.
     {
-      const workspace = await workspaceCreate({ cwd: stateDir, label: "relay-transport-parity" });
-      const { context, page } = await open({ width: 1440, height: 900 });
+      const workspace = await createWorkspace({ cwd: stateDir, label: "relay-transport-parity" });
       try {
-        const preference = deferred<boolean>();
-        const nativeApi: string[] = [];
-        page.on("request", (request) => {
-          if (new URL(request.url()).origin === origin && new URL(request.url()).pathname === "/api/herdr-ui") nativeApi.push(request.url());
+        await withShellPage({ width: 1440, height: 900 }, async ({ context, page }) => {
+          try {
+            const preference = deferred<boolean>();
+            const nativeApi: string[] = [];
+            page.on("request", (request) => {
+              if (new URL(request.url()).origin === origin && new URL(request.url()).pathname === "/api/herdr-ui") nativeApi.push(request.url());
+            });
+            await page.exposeFunction("qaHerdrUi", (value: boolean) => preference.resolve(value));
+            await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+            await page.addInitScript(() => {
+              const json = Response.prototype.json;
+              Response.prototype.json = async function () {
+                const body: unknown = await json.call(this);
+                if (typeof body === "object" && body !== null && "copy_on_select" in body && typeof body.copy_on_select === "boolean") {
+                  const report = Reflect.get(window, "qaHerdrUi");
+                  await report(body.copy_on_select);
+                }
+                return body;
+              };
+            });
+            await herdrRpc("pane.send_text", { pane_id: workspace.root_pane.pane_id, text: "printf '\\033[2J\\033[HRELAY_COPY_ON_SELECT\\n'\n" });
+            const url = new URL(offerUrl(await serverOffer()));
+            url.searchParams.set("pane", workspace.root_pane.pane_id);
+            url.searchParams.set("view", "terminal");
+            await page.goto(url.href);
+            await page.getByRole("button", { name: "Pair", exact: true }).click();
+            await pairedStraightIn(page);
+            await inApp(page);
+            assert.equal(await bounded(preference.promise, "the app consumed the PC's /api/herdr-ui answer"), true);
+            assert.deepEqual(nativeApi, [], "/api/herdr-ui never went to the static shell host");
+            const terminal = page.locator(".terminal-stack[data-pane-content] .xterm-screen");
+            await terminal.waitFor();
+            const box = await terminal.boundingBox();
+            assert.ok(box);
+            await shot(page, "transport-parity");
+            await page.evaluate(() => navigator.clipboard.writeText(""));
+            await page.mouse.move(box.x + 2, box.y + 8);
+            await page.mouse.down();
+            await page.mouse.move(box.x + box.width - 8, box.y + box.height - 8, { steps: 8 });
+            await page.mouse.up();
+            await page.locator(".terminal-banner", { hasText: "copied to clipboard" }).waitFor();
+            assert.match(await page.evaluate(() => navigator.clipboard.readText()), /RELAY_COPY_ON_SELECT/);
+            const receipt = "transport parity: app consumed copy_on_select=true from the PC over the relay; zero shell-host /api/herdr-ui requests; terminal drag copied nonempty text";
+            keep("fix-transport-parity.txt", `${receipt}\n`);
+            note(receipt);
+          } finally {
+            const paired = await saved(page, ID);
+            if (paired?.device_id) devices.revoke(paired.device_id);
+          }
         });
-        await page.exposeFunction("qaHerdrUi", (value: boolean) => preference.resolve(value));
-        await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
-        await page.addInitScript(() => {
-          const json = Response.prototype.json;
-          Response.prototype.json = async function () {
-            const body: unknown = await json.call(this);
-            if (typeof body === "object" && body !== null && "copy_on_select" in body && typeof body.copy_on_select === "boolean") {
-              const report = Reflect.get(window, "qaHerdrUi");
-              await report(body.copy_on_select);
-            }
-            return body;
-          };
-        });
-        await herdrRpc("pane.send_text", { pane_id: workspace.root_pane.pane_id, text: "printf '\\033[2J\\033[HRELAY_COPY_ON_SELECT\\n'\n" });
-        const url = new URL(offerUrl(await serverOffer()));
-        url.searchParams.set("pane", workspace.root_pane.pane_id);
-        url.searchParams.set("view", "terminal");
-        await page.goto(url.href);
-        await page.getByRole("button", { name: "Pair", exact: true }).click();
-        await pairedStraightIn(page);
-        await inApp(page);
-        assert.equal(await bounded(preference.promise, "the app consumed the PC's /api/herdr-ui answer"), true);
-        assert.deepEqual(nativeApi, [], "/api/herdr-ui never went to the static shell host");
-        const terminal = page.locator(".terminal-stack[data-pane-content] .xterm-screen");
-        await terminal.waitFor();
-        const box = await terminal.boundingBox();
-        assert.ok(box);
-        await shot(page, "transport-parity");
-        await page.evaluate(() => navigator.clipboard.writeText(""));
-        await page.mouse.move(box.x + 2, box.y + 8);
-        await page.mouse.down();
-        await page.mouse.move(box.x + box.width - 8, box.y + box.height - 8, { steps: 8 });
-        await page.mouse.up();
-        await page.locator(".terminal-banner", { hasText: "copied to clipboard" }).waitFor();
-        assert.match(await page.evaluate(() => navigator.clipboard.readText()), /RELAY_COPY_ON_SELECT/);
-        const receipt = "transport parity: app consumed copy_on_select=true from the PC over the relay; zero shell-host /api/herdr-ui requests; terminal drag copied nonempty text";
-        keep("fix-transport-parity.txt", `${receipt}\n`);
-        note(receipt);
       } finally {
-        const paired = await saved(page, ID);
-        if (paired?.device_id) devices.revoke(paired.device_id);
-        await closeMarked(context);
         await workspaceClose(workspace.workspace.workspace_id);
       }
     }
@@ -951,85 +949,86 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     // shell host hears of nothing but the PC's id in the path. Only the page's fragment, which no
     // request carries, says what is open.
     {
-      const folder = mkdtempSync(join(tmpdir(), "ovis-relay-private-folder-"));
+      const folder = nextDir("private-folder");
       writeFileSync(join(folder, "private-notes.md"), "# Private notes\n\nSee [the other notes](other-notes.md).\n");
       writeFileSync(join(folder, "other-notes.md"), "# Other notes\n");
-      const workspace = await workspaceCreate({ cwd: folder, label: "Private Plans" });
+      const workspace = await createWorkspace({ cwd: folder, label: "Private Plans" });
       const pane = workspace.root_pane.pane_id;
-      const { context, page } = await open({ width: 1440, height: 900 });
       const from = hostRequests.length;
       try {
-        await pairFrom(page, await serverOffer());
-        await pairedStraightIn(page);
-        await inApp(page);
-        await page.locator(`.workspace-group[data-workspace=${JSON.stringify(workspace.workspace.workspace_id)}] .pane-select`).first().click();
-        await page.locator(".header-files-button").click();
-        await page.locator(".dir-browser-item.is-file", { hasText: "private-notes.md" }).click();
-        await page.getByRole("heading", { name: "Private notes", exact: true }).waitFor();
-        const raw = await page.getByRole("link", { name: "Open raw file", exact: true }).first().getAttribute("href");
-        assert.ok(raw);
-        const opened = context.waitForEvent("page");
-        await page.getByRole("link", { name: "Open in a new tab", exact: true }).first().click();
-        const reader = await opened;
-        await reader.locator(".file-reader").waitFor();
-        await reader.getByRole("heading", { name: "Private notes", exact: true }).waitFor();
-        await shot(reader, "file-reader");
-        await reader.getByRole("button", { name: /the other notes/ }).click();
-        await reader.getByRole("heading", { name: "Other notes", exact: true }).waitFor();
-        await reader.reload();
-        await reader.getByRole("heading", { name: "Other notes", exact: true }).waitFor();
-        const rawTab = await context.newPage();
-        await rawTab.goto(new URL(raw, scope).href);
-        await rawTab.locator(".file-reader").waitFor();
-        await rawTab.waitForFunction(() => document.title.startsWith("private-notes.md"));
-        await page.reload();
-        await inApp(page);
-        await page.getByRole("heading", { name: "Private notes", exact: true }).waitFor();
-        const addresses = [page.url(), reader.url(), rawTab.url()];
-        const seen = hostRequests.slice(from);
-        const named = [folder, "private-notes", "other-notes", "private-plans", "Private Plans", pane];
-        const leaked = seen.filter((line) => {
-          const url = new URL(line.split(" ")[1] ?? "/", origin);
-          const referer = /referer=(\S+)/.exec(line)?.[1];
-          if (referer && new URL(referer).search !== "") return true;
-          let decoded = line;
-          try { decoded = decodeURIComponent(line.replace(/\+/g, " ")); } catch { /* left as it came */ }
-          return named.some((part) => decoded.includes(part)) || ["read", "file", "machine", "ws", "pane", "cwd", "name"].some((key) => url.searchParams.has(key));
+        await withShellPage({ width: 1440, height: 900 }, async ({ context, page }) => {
+          try {
+            await pairFrom(page, await serverOffer());
+            await pairedStraightIn(page);
+            await inApp(page);
+            await page.locator(`.workspace-group[data-workspace=${JSON.stringify(workspace.workspace.workspace_id)}] .pane-select`).first().click();
+            await page.locator(".header-files-button").click();
+            await page.locator(".dir-browser-item.is-file", { hasText: "private-notes.md" }).click();
+            await page.getByRole("heading", { name: "Private notes", exact: true }).waitFor();
+            const raw = await page.getByRole("link", { name: "Open raw file", exact: true }).first().getAttribute("href");
+            assert.ok(raw);
+            const opened = context.waitForEvent("page");
+            await page.getByRole("link", { name: "Open in a new tab", exact: true }).first().click();
+            const reader = await opened;
+            await reader.locator(".file-reader").waitFor();
+            await reader.getByRole("heading", { name: "Private notes", exact: true }).waitFor();
+            await shot(reader, "file-reader");
+            await reader.getByRole("button", { name: /the other notes/ }).click();
+            await reader.getByRole("heading", { name: "Other notes", exact: true }).waitFor();
+            await reader.reload();
+            await reader.getByRole("heading", { name: "Other notes", exact: true }).waitFor();
+            const rawTab = await context.newPage();
+            await rawTab.goto(new URL(raw, scope).href);
+            await rawTab.locator(".file-reader").waitFor();
+            await rawTab.waitForFunction(() => document.title.startsWith("private-notes.md"));
+            await page.reload();
+            await inApp(page);
+            await page.getByRole("heading", { name: "Private notes", exact: true }).waitFor();
+            const addresses = [page.url(), reader.url(), rawTab.url()];
+            const seen = hostRequests.slice(from);
+            const named = [folder, "private-notes", "other-notes", "private-plans", "Private Plans", pane];
+            const leaked = seen.filter((line) => {
+              const url = new URL(line.split(" ")[1] ?? "/", origin);
+              const referer = /referer=(\S+)/.exec(line)?.[1];
+              if (referer && new URL(referer).search !== "") return true;
+              let decoded = line;
+              try { decoded = decodeURIComponent(line.replace(/\+/g, " ")); } catch { /* left as it came */ }
+              return named.some((part) => decoded.includes(part)) || ["read", "file", "machine", "ws", "pane", "cwd", "name"].some((key) => url.searchParams.has(key));
+            });
+            keep("task-16-file-paths.txt", `# requests the shell host received while a PC file was opened in the app, in its own tab, as a raw file, and reloaded (${seen.length})\n# folder: ${folder}\n# page addresses after: ${addresses.join("  ")}\n# leaked: ${leaked.length}\n${seen.join("\n")}\n`);
+            assert.deepEqual(leaked, [], "no request to the shell host names the PC's file, folder, workspace or pane");
+            for (const address of addresses) assert.equal(new URL(address).search, "", `the page's query names nothing: ${address}`);
+            note(`file paths: app viewer, its own tab, a followed link, a raw tab and reloads -> ${seen.length} shell-host requests, none naming the file, folder, workspace or pane; addresses keep it in the fragment`);
+          } finally {
+            const paired = await saved(page, ID);
+            if (paired?.device_id) devices.revoke(paired.device_id);
+          }
         });
-        keep("task-16-file-paths.txt", `# requests the shell host received while a PC file was opened in the app, in its own tab, as a raw file, and reloaded (${seen.length})\n# folder: ${folder}\n# page addresses after: ${addresses.join("  ")}\n# leaked: ${leaked.length}\n${seen.join("\n")}\n`);
-        assert.deepEqual(leaked, [], "no request to the shell host names the PC's file, folder, workspace or pane");
-        for (const address of addresses) assert.equal(new URL(address).search, "", `the page's query names nothing: ${address}`);
-        note(`file paths: app viewer, its own tab, a followed link, a raw tab and reloads -> ${seen.length} shell-host requests, none naming the file, folder, workspace or pane; addresses keep it in the fragment`);
       } finally {
-        const paired = await saved(page, ID);
-        if (paired?.device_id) devices.revoke(paired.device_id);
-        await closeMarked(context);
         await workspaceClose(workspace.workspace.workspace_id);
-        rmSync(folder, { recursive: true, force: true });
       }
     }
 
     for (const [device, width, height] of [["mobile", 390, 844], ["desktop", 1440, 900]] as const) {
       for (const theme of ["light", "dark"] as const) {
-        const { context, page } = await open({ width, height, theme });
-        const response = await page.goto(`${origin}/`);
-        assert.equal(response?.headers()["content-security-policy"], shellContentSecurityPolicy(Object.values(REGIONAL_APPS)), "the front page carries the shell policy");
-        assert.equal(await page.evaluate(() => document.documentElement.dataset["theme"]), theme);
-        await state(page, "empty").waitFor();
-        await page.getByRole("heading", { name: "Connect a PC" }).waitFor();
-        assert.equal(await page.getByRole("button", { name: "Back" }).count(), 0, "the front page offers no Back");
-        assert.deepEqual(await page.locator(".connect-start-tabs > button").evaluateAll((tabs) => tabs.map((tab) => tab.getAttribute("data-tab"))), ["relay", "tailscale", "ssh"], "the front page is Connect a PC's three tabs");
-        assert.deepEqual(await page.locator('[data-tab-panel="relay"] button').evaluateAll((buttons) => buttons.map((button) => button.getAttribute("data-action"))), ["add-code"], "a browser has no scanner, so its code; a relay with no accounts offers no sign-in");
-        assert.equal(await page.locator('[data-view="my-pcs"], .relay-add-saved-pc').count(), 0, "no list with nothing saved");
-        await shot(page, `empty-${device}-${theme}`);
-        await closeMarked(context);
+        await withShellPage({ width, height, theme }, async ({ page }) => {
+          const response = await page.goto(`${origin}/`);
+          assert.equal(response?.headers()["content-security-policy"], shellContentSecurityPolicy(Object.values(REGIONAL_APPS)), "the front page carries the shell policy");
+          assert.equal(await page.evaluate(() => document.documentElement.dataset["theme"]), theme);
+          await state(page, "empty").waitFor();
+          await page.getByRole("heading", { name: "Connect a PC" }).waitFor();
+          assert.equal(await page.getByRole("button", { name: "Back" }).count(), 0, "the front page offers no Back");
+          assert.deepEqual(await page.locator(".connect-start-tabs > button").evaluateAll((tabs) => tabs.map((tab) => tab.getAttribute("data-tab"))), ["relay", "tailscale", "ssh"], "the front page is Connect a PC's three tabs");
+          assert.deepEqual(await page.locator('[data-tab-panel="relay"] button').evaluateAll((buttons) => buttons.map((button) => button.getAttribute("data-action"))), ["add-code"], "a browser has no scanner, so its code; a relay with no accounts offers no sign-in");
+          assert.equal(await page.locator('[data-view="my-pcs"], .relay-add-saved-pc').count(), 0, "no list with nothing saved");
+          await shot(page, `empty-${device}-${theme}`);
+        });
       }
     }
     note("empty: front page without a saved PC (Connect a PC's tabs) at 390 and 1440, light and dark");
 
     // (b) a damaged offer: the damaged screen, and not one request beyond this origin, not one socket
-    {
-      const { context, page, bridge } = await open();
+    await withShellPage({}, async ({ page, bridge }) => {
       const requests: string[] = [];
       page.on("request", (request) => requests.push(`${request.method()} ${request.url()}`));
       const before = `${scope}#offer=abc`;
@@ -1045,11 +1044,9 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       keep("task-16-bad-offer-requests.txt", `# every request the page made while showing the damaged-offer screen (${requests.length}); relay sockets: ${bridge.sockets.length}\n# origin: ${origin}\n${requests.join("\n")}\n`);
       keep("task-16-fragment.txt", `# the address before boot and after it\nbefore: ${before}\nafter:  ${after}\n`);
       note(`bad-offer: ${requests.length} requests, all on ${origin}; 0 relay sockets; address after boot ${after}`);
-      await closeMarked(context);
-    }
+    });
 
-    {
-      const { context, page, bridge } = await open({ mode: "hold" });
+    await withShellPage({ mode: "hold" }, async ({ page, bridge }) => {
       await page.addInitScript(() => {
         const json = Response.prototype.json;
         Response.prototype.json = async function () {
@@ -1122,11 +1119,9 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       await page.goto(scope);
       await state(page, "empty").waitFor();
       note("revoked: devices.revoke on the PC -> auth_revoked -> app unmounted, key deleted, next visit asks for a QR code");
-      await closeMarked(context);
-    }
+    });
 
-    {
-      const { context, page, bridge } = await open({ clock: true, theme: "light" });
+    await withShellPage({ clock: true, theme: "light" }, async ({ page, bridge }) => {
       await pairFrom(page, await serverOffer());
       await pairedStraightIn(page);
       await inApp(page);
@@ -1150,11 +1145,9 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       await state(page, "connecting").waitFor();
       await inApp(page);
       note(`pc-offline: relay up, PC relay stopped -> assigned, silence, pc-offline at ${PC_ANSWER_MS} ms; PC relay started again -> Try again -> app`);
-      await closeMarked(context);
-    }
+    });
 
-    {
-      const { context, page, bridge } = await open({ clock: true, mode: "silent" });
+    await withShellPage({ clock: true, mode: "silent" }, async ({ page, bridge }) => {
       await pairFrom(page, await serverOffer());
       await bounded(bridge.next(), "the shell's relay socket");
       await page.clock.runFor(ASSIGNMENT_MS - 1);
@@ -1165,32 +1158,30 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       assert.equal(await page.locator(".relay-shell-detail").count(), 0, "a silent relay has no close code to show");
       await shot(page, "relay-silent");
       note(`relay-unreachable (silent): socket accepted, nothing assigned -> relay-unreachable at ${ASSIGNMENT_MS} ms, not pc-offline`);
-      await closeMarked(context);
-    }
+    });
     {
       // the offer first: a PC whose relay is gone gives none (409 relay_offline), and its code outlives the relay
       const offer = await serverOffer();
       await relay!.stop();
       relay = null;
-      const { context, page, bridge } = await open({ mode: "hold" });
-      await pairFrom(page, offer);
-      bridge.release.resolve();
-      await state(page, "relay-unreachable").waitFor();
-      await page.getByRole("heading", { name: "Could not reach this machine" }).waitFor();
-      assert.equal(bridge.sockets.length, 1);
-      await shot(page, "relay-unreachable");
-      await restartRelay();
-      await page.getByRole("button", { name: "Try again" }).click();
-      await state(page, "connecting").waitFor();
-      await pairedStraightIn(page);
-      await inApp(page);
-      assert.equal(bridge.sockets.length, 2, "Try again opened one more socket");
-      note("relay-unreachable (stopped): connection refused -> relay-unreachable; relay restarted, PC reconnected, Try again -> app");
-      await closeMarked(context);
+      await withShellPage({ mode: "hold" }, async ({ page, bridge }) => {
+        await pairFrom(page, offer);
+        bridge.release.resolve();
+        await state(page, "relay-unreachable").waitFor();
+        await page.getByRole("heading", { name: "Could not reach this machine" }).waitFor();
+        assert.equal(bridge.sockets.length, 1);
+        await shot(page, "relay-unreachable");
+        await restartRelay();
+        await page.getByRole("button", { name: "Try again" }).click();
+        await state(page, "connecting").waitFor();
+        await pairedStraightIn(page);
+        await inApp(page);
+        assert.equal(bridge.sockets.length, 2, "Try again opened one more socket");
+        note("relay-unreachable (stopped): connection refused -> relay-unreachable; relay restarted, PC reconnected, Try again -> app");
+      });
     }
 
-    {
-      const { context, page } = await open();
+    await withShellPage({}, async ({ page }) => {
       const fresh = await serverOffer();
       const expired = devices.startPairing(Date.now() - 11 * 60_000).code;
       const enrolled = devices.list(null).length;
@@ -1201,11 +1192,9 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       assert.equal(await page.getByRole("button", { name: "Try again" }).count(), 0, "no retry on a dead code");
       await shot(page, "code-expired");
       note("code-expired: startPairing(now - 11 min) -> PAIR refused with auth_failed -> code-expired, nothing enrolled");
-      await closeMarked(context);
-    }
+    });
 
-    {
-      const { context, page, bridge } = await open({ theme: "light" });
+    await withShellPage({ theme: "light" }, async ({ page, bridge }) => {
       await page.goto(scope);
       await state(page, "empty").waitFor();
       await seed(page, [{ server_id: ID, server_public_key: "not-the-offer's-key", name: "Desk PC" }]);
@@ -1229,13 +1218,11 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       await inApp(page);
       assert.equal(bridge.sockets.length, 1, "the new QR code pairs over one socket");
       note("identity-changed: stale key refused with 0 sockets; Forget this PC -> forgotten, key gone, 0 sockets; a new QR code -> paired -> app");
-      await closeMarked(context);
-    }
+    });
 
     // (g2) a forged link: this PC's id with another key (an attacker's link). Refused before any
     // socket, every time it is opened, and the key saved from the PC's own pairing is left alone
-    {
-      const { context, page, bridge } = await open({ theme: "light" });
+    await withShellPage({ theme: "light" }, async ({ page, bridge }) => {
       const forged: RelayOffer = { ...(await serverOffer()), server_public_key: exportPublicKey(generateKeyPair().publicKey) };
       const refused = async (attempt: string, from = 0): Promise<void> => {
         await state(page, "identity-changed").waitFor();
@@ -1269,42 +1256,40 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       await state(page, "forgotten").waitFor();
       assert.equal(await saved(page, ID), null, "Forget removed the forged saved key");
       note("forged link: PC id with another key -> identity-changed (own words), no Pair, no Forget, 0 sockets, nothing saved; pasted again -> the same; the PC's own saved key untouched; a forged saved key -> identity-changed, 0 sockets, Forget removes it");
-      await closeMarked(context);
-    }
+    });
 
     {
       const pc = await scriptedPc("refuse", "Old PC");
       try {
-        const { context, page } = await open();
-        await pairFrom(page, pc.offer);
-        await state(page, "needs-update").waitFor();
-        await page.getByRole("heading", { name: "Update needed" }).waitFor();
-        await shot(page, "needs-update");
-        note("needs-update: SESSION_ERROR unsupported_version after a real handshake -> needs-update");
-        await closeMarked(context);
+        await withShellPage({}, async ({ page }) => {
+          await pairFrom(page, pc.offer);
+          await state(page, "needs-update").waitFor();
+          await page.getByRole("heading", { name: "Update needed" }).waitFor();
+          await shot(page, "needs-update");
+          note("needs-update: SESSION_ERROR unsupported_version after a real handshake -> needs-update");
+        });
       } finally { pc.stop(); }
     }
 
     {
       const pc = await scriptedPc("stall", "Busy PC");
       try {
-        const { context, page, bridge } = await open({ clock: true });
-        await pairFrom(page, pc.offer);
-        const socket = await bounded(bridge.next(), "the shell's relay socket");
-        await bounded(socket.answeredPc, "the page took the scripted PC's handshake answer");
-        await page.clock.runFor(ADMISSION_MS - 1);
-        assert.equal(await state(page, "connecting").count(), 1, "still connecting 1 ms before the admission deadline");
-        await page.clock.runFor(1);
-        await state(page, "pc-unresponsive").waitFor();
-        await page.getByRole("heading", { name: "Could not reach this machine" }).waitFor();
-        await shot(page, "pc-unresponsive");
-        note(`pc-unresponsive: handshake answered, HELLO never -> pc-unresponsive at ${ADMISSION_MS} ms, not pc-offline`);
-        await closeMarked(context);
+        await withShellPage({ clock: true }, async ({ page, bridge }) => {
+          await pairFrom(page, pc.offer);
+          const socket = await bounded(bridge.next(), "the shell's relay socket");
+          await bounded(socket.answeredPc, "the page took the scripted PC's handshake answer");
+          await page.clock.runFor(ADMISSION_MS - 1);
+          assert.equal(await state(page, "connecting").count(), 1, "still connecting 1 ms before the admission deadline");
+          await page.clock.runFor(1);
+          await state(page, "pc-unresponsive").waitFor();
+          await page.getByRole("heading", { name: "Could not reach this machine" }).waitFor();
+          await shot(page, "pc-unresponsive");
+          note(`pc-unresponsive: handshake answered, HELLO never -> pc-unresponsive at ${ADMISSION_MS} ms, not pc-offline`);
+        });
       } finally { pc.stop(); }
     }
 
-    {
-      const { context, page } = await open({ width: 1440, height: 900 });
+    await withShellPage({ width: 1440, height: 900 }, async ({ page }) => {
       await page.goto(`${origin}/`);
       await state(page, "empty").waitFor();
       await seed(page, [{ server_id: ID, server_public_key: identity.server_public_key, name: "Desk PC" }, { server_id: OTHER_ID, server_public_key: exportPublicKey(OTHER_KEY), name: "Laptop" }]);
@@ -1320,11 +1305,9 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       await page.waitForURL(scopeOf(OTHER_ID));
       await state(page, "connecting").waitFor();
       note("list: two saved PCs listed; a row opens /s/<id>/, which starts connecting by itself");
-      await closeMarked(context);
-    }
+    });
 
-    {
-      const { context, page } = await open();
+    await withShellPage({}, async ({ page }) => {
       const response = await page.goto(scope);
       assert.equal(response?.headers()["content-security-policy"], shellContentSecurityPolicy(Object.values(REGIONAL_APPS)));
       await state(page, "empty").waitFor();
@@ -1348,8 +1331,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       });
       keep("task-16-scope.txt", `# a PC's page in the hosted shell: what the browser registered and read\n${JSON.stringify(facts, null, 2)}\n`);
       note(`scope: worker ${facts.script} at ${facts.scope}; manifest ${facts.manifestHref} with id/start_url/scope ./`);
-      await closeMarked(context);
-    }
+    });
 
     // (l) push alerts: two PCs paired in one shell origin, each subscribed in its own scope, each
     // PC's test push reaching only its own device's (fake) push service
@@ -1372,173 +1354,173 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       const fakeA = await startFakePushService();
       const fakeB = await startFakePushService();
       fakes.push(fakeA, fakeB);
-      const { context, page: pageA } = await open({ width: 1440, height: 900 });
-      await context.grantPermissions(["notifications"], { origin });
-      await fakePushManager(context, { [A]: fakeA.subscription, [B]: fakeB.subscription });
-      const requests: string[] = [];
-      context.on("request", (request) => requests.push(`${request.method()} ${request.url()}`));
-      const registered = (server: ReturnType<typeof pushOf>, fake: FakePushService, owner: string | null) =>
-        server.status({ endpoint: fake.subscription.endpoint, keys: fake.subscription.keys }, owner);
+      await withShellPage({ width: 1440, height: 900 }, async ({ context, page: pageA }) => {
+        await context.grantPermissions(["notifications"], { origin });
+        await fakePushManager(context, { [A]: fakeA.subscription, [B]: fakeB.subscription });
+        const requests: string[] = [];
+        context.on("request", (request) => requests.push(`${request.method()} ${request.url()}`));
+        const registered = (server: ReturnType<typeof pushOf>, fake: FakePushService, owner: string | null) =>
+          server.status({ endpoint: fake.subscription.endpoint, keys: fake.subscription.keys }, owner);
 
-      const subscribedTo = (server: ReturnType<typeof pushOf>, fake: FakePushService): Promise<void> => {
-        const done = deferred<void>();
-        const subscribe = server.subscribe.bind(server);
-        server.subscribe = (subscription, ...rest) => { subscribe(subscription, ...rest); if (subscription.endpoint === fake.subscription.endpoint) done.resolve(); };
-        return done.promise;
-      };
-      const subscribedA = subscribedTo(pushA, fakeA);
-      const subscribedB = subscribedTo(pushB, fakeB);
-      await pairFrom(pageA, offerA);
-      await pairedStraightIn(pageA);
-      await inApp(pageA);
-      const pageB = await context.newPage();
-      csp.push(await watchCsp(pageB));
-      await pairFrom(pageB, offerB);
-      await pairedStraightIn(pageB);
-      await inApp(pageB);
-      const deviceA = (await saved(pageA, A))!.device_id!;
-      const deviceB = (await saved(pageB, B))!.device_id!;
-      assert.ok(devices.list(null).some((device) => device.id === deviceA && device.via_relay), "PC A enrolled the phone via the relay");
-      assert.ok(app2.context.services.devices.list(null).some((device) => device.id === deviceB && device.via_relay), "PC B enrolled the phone via the relay");
-      await bounded(subscribedA, "PC A registered the phone's subscription over the relay");
-      await bounded(subscribedB, "PC B registered the phone's subscription over the relay");
-      assert.notEqual(registered(pushA, fakeA, deviceA), null, "PC A holds the phone's subscription for its relay device");
-      assert.notEqual(registered(pushB, fakeB, deviceB), null, "PC B holds the phone's subscription for its relay device");
-      assert.equal(registered(pushA, fakeB, deviceA), null, "PC A never got PC B's subscription");
-      assert.equal(registered(pushB, fakeA, deviceB), null, "PC B never got PC A's subscription");
-      const scopes = await pageA.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).map((registration) => new URL(registration.scope).pathname).sort());
-      assert.deepEqual(scopes, [`/s/${A}/`, `/s/${B}/`].sort(), "one worker per PC scope");
-      say(`push: two PCs paired in one shell origin ${origin}; workers ${scopes.join(", ")}`);
-      say(`push: PC A ${A} holds ${fakeA.subscription.endpoint} for relay device ${deviceA}; PC B ${B} holds ${fakeB.subscription.endpoint} for relay device ${deviceB}; neither holds the other's`);
+        const subscribedTo = (server: ReturnType<typeof pushOf>, fake: FakePushService): Promise<void> => {
+          const done = deferred<void>();
+          const subscribe = server.subscribe.bind(server);
+          server.subscribe = (subscription, ...rest) => { subscribe(subscription, ...rest); if (subscription.endpoint === fake.subscription.endpoint) done.resolve(); };
+          return done.promise;
+        };
+        const subscribedA = subscribedTo(pushA, fakeA);
+        const subscribedB = subscribedTo(pushB, fakeB);
+        await pairFrom(pageA, offerA);
+        await pairedStraightIn(pageA);
+        await inApp(pageA);
+        const pageB = await context.newPage();
+        csp.push(await watchCsp(pageB));
+        await pairFrom(pageB, offerB);
+        await pairedStraightIn(pageB);
+        await inApp(pageB);
+        const deviceA = (await saved(pageA, A))!.device_id!;
+        const deviceB = (await saved(pageB, B))!.device_id!;
+        assert.ok(devices.list(null).some((device) => device.id === deviceA && device.via_relay), "PC A enrolled the phone via the relay");
+        assert.ok(app2.context.services.devices.list(null).some((device) => device.id === deviceB && device.via_relay), "PC B enrolled the phone via the relay");
+        await bounded(subscribedA, "PC A registered the phone's subscription over the relay");
+        await bounded(subscribedB, "PC B registered the phone's subscription over the relay");
+        assert.notEqual(registered(pushA, fakeA, deviceA), null, "PC A holds the phone's subscription for its relay device");
+        assert.notEqual(registered(pushB, fakeB, deviceB), null, "PC B holds the phone's subscription for its relay device");
+        assert.equal(registered(pushA, fakeB, deviceA), null, "PC A never got PC B's subscription");
+        assert.equal(registered(pushB, fakeA, deviceB), null, "PC B never got PC A's subscription");
+        const scopes = await pageA.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).map((registration) => new URL(registration.scope).pathname).sort());
+        assert.deepEqual(scopes, [`/s/${A}/`, `/s/${B}/`].sort(), "one worker per PC scope");
+        say(`push: two PCs paired in one shell origin ${origin}; workers ${scopes.join(", ")}`);
+        say(`push: PC A ${A} holds ${fakeA.subscription.endpoint} for relay device ${deviceA}; PC B ${B} holds ${fakeB.subscription.endpoint} for relay device ${deviceB}; neither holds the other's`);
 
-      for (const [page, scope, fake, other, server, name] of [[pageA, scopeOf(A), fakeA, fakeB, pushA, "A"], [pageB, scopeOf(B), fakeB, fakeA, pushB, "B"]] as const) {
-        const before = other.received.length;
-        await page.goto(`${scope}?settings=alerts`);
-        await page.locator(".app").waitFor();
-        await page.getByRole("button", { name: "Send test", exact: true }).click();
-        const received = await fake.waitFor((push) => push.payload.body === "Alerts are on for this device", `PC ${name}'s test push`, 20_000);
-        await page.getByTestId("push-health-hint").getByText("Test notification sent.", { exact: false }).waitFor();
-        assert.ok(received.vapidValid, `PC ${name}'s push carries a valid VAPID signature`);
-        assert.equal(received.vapidKey, server.publicKey(), `PC ${name}'s push is signed with PC ${name}'s own VAPID key`);
-        assert.equal(other.received.length, before, `PC ${name}'s test push reached no other device`);
-        say(`push: PC ${name} Send test -> its fake push service decrypted (RFC 8291 aes128gcm) ${JSON.stringify(received.payload)}; urgency ${received.urgency}; VAPID valid, k = PC ${name}'s key ${received.vapidKey.slice(0, 16)}…`);
-      }
-      assert.equal(fakeA.received.length, 1);
-      assert.equal(fakeB.received.length, 1);
-      assert.notEqual(pushA.publicKey(), pushB.publicKey(), "each PC its own VAPID key");
-      const direct = requests.filter((line) => line.includes(`127.0.0.1:${app.port}`) || line.includes(`127.0.0.1:${app2.port}`));
-      assert.deepEqual(direct, [], "the page never reached either PC except through the relay");
-      say(`push: fake A received ${fakeA.received.length}, fake B received ${fakeB.received.length}; ${requests.length} page requests, none to either PC's own address (${base}, ${base2})`);
-      keep("task-18-push.txt", `# relay-shell-browser-qa (l): push alerts over the relay, two PCs in one shell origin\n${push.join("\n")}\n`);
+        for (const [page, scope, fake, other, server, name] of [[pageA, scopeOf(A), fakeA, fakeB, pushA, "A"], [pageB, scopeOf(B), fakeB, fakeA, pushB, "B"]] as const) {
+          const before = other.received.length;
+          await page.goto(`${scope}?settings=alerts`);
+          await page.locator(".app").waitFor();
+          await page.getByRole("button", { name: "Send test", exact: true }).click();
+          const received = await fake.waitFor((push) => push.payload.body === "Alerts are on for this device", `PC ${name}'s test push`, 20_000);
+          await page.getByTestId("push-health-hint").getByText("Test notification sent.", { exact: false }).waitFor();
+          assert.ok(received.vapidValid, `PC ${name}'s push carries a valid VAPID signature`);
+          assert.equal(received.vapidKey, server.publicKey(), `PC ${name}'s push is signed with PC ${name}'s own VAPID key`);
+          assert.equal(other.received.length, before, `PC ${name}'s test push reached no other device`);
+          say(`push: PC ${name} Send test -> its fake push service decrypted (RFC 8291 aes128gcm) ${JSON.stringify(received.payload)}; urgency ${received.urgency}; VAPID valid, k = PC ${name}'s key ${received.vapidKey.slice(0, 16)}…`);
+        }
+        assert.equal(fakeA.received.length, 1);
+        assert.equal(fakeB.received.length, 1);
+        assert.notEqual(pushA.publicKey(), pushB.publicKey(), "each PC its own VAPID key");
+        const direct = requests.filter((line) => line.includes(`127.0.0.1:${app.port}`) || line.includes(`127.0.0.1:${app2.port}`));
+        assert.deepEqual(direct, [], "the page never reached either PC except through the relay");
+        say(`push: fake A received ${fakeA.received.length}, fake B received ${fakeB.received.length}; ${requests.length} page requests, none to either PC's own address (${base}, ${base2})`);
+        keep("task-18-push.txt", `# relay-shell-browser-qa (l): push alerts over the relay, two PCs in one shell origin\n${push.join("\n")}\n`);
 
-      const pending: string[] = [];
-      const tell = (line: string): void => { pending.push(line); note(line); };
-      const worker = context.serviceWorkers().find((candidate) => candidate.url() === `${scopeOf(A)}sw.js`);
-      assert.ok(worker, "PC A's worker is running");
-      const fakeA2 = await startFakePushService();
-      const fakeA3 = await startFakePushService();
-      fakes.push(fakeA2, fakeA3);
-      await closeMarked(pageA);
-      await closeMarked(pageB);
-      assert.equal(context.pages().length, 0);
-      const registrations = new Map<string, number>();
-      const firstOf = new Map<string, ReturnType<typeof deferred<void>>>([[fakeA2.subscription.endpoint, deferred<void>()], [fakeA3.subscription.endpoint, deferred<void>()]]);
-      const removedOf = new Map<string, ReturnType<typeof deferred<void>>>([[fakeA.subscription.endpoint, deferred<void>()], [fakeA2.subscription.endpoint, deferred<void>()]]);
-      const statusOf = new Map<string, ReturnType<typeof deferred<void>>>([[fakeA2.subscription.endpoint, deferred<void>()]]);
-      const subscribe = pushA.subscribe.bind(pushA);
-      const unsubscribe = pushA.unsubscribe.bind(pushA);
-      const status = pushA.status.bind(pushA);
-      pushA.subscribe = (subscription, ...rest) => {
-        registrations.set(subscription.endpoint, (registrations.get(subscription.endpoint) ?? 0) + 1);
-        firstOf.get(subscription.endpoint)?.resolve();
-        subscribe(subscription, ...rest);
-      };
-      pushA.unsubscribe = (endpoint) => { removedOf.get(endpoint)?.resolve(); unsubscribe(endpoint); };
-      pushA.status = (subscription, owner) => { statusOf.get(subscription.endpoint)?.resolve(); return status(subscription, owner); };
-      const countOf = (fake: FakePushService): number => registrations.get(fake.subscription.endpoint) ?? 0;
-      const rotate = (fresh: FakePushService, old: FakePushService) => worker.evaluate(async ({ fresh, old }) => {
-        const as = (json: { endpoint: string }) => ({ endpoint: json.endpoint, options: { applicationServerKey: null }, toJSON: () => json });
-        const event = new ExtendableEvent("pushsubscriptionchange");
-        const waits: Promise<unknown>[] = [];
-        Object.defineProperties(event, {
-          newSubscription: { value: as(fresh) }, oldSubscription: { value: as({ endpoint: old }) },
-          waitUntil: { value: (work: Promise<unknown>) => { waits.push(work); } },
-        });
-        const windows = (await (self as unknown as ServiceWorkerGlobalScope).clients.matchAll({ type: "window", includeUncontrolled: true })).length;
-        self.dispatchEvent(event);
-        await Promise.all(waits);
-        const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open("ovis-relay", 2); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
-        const record = await new Promise<unknown>((resolve) => { const request = db.transaction("pending-push").objectStore("pending-push").getAll(); request.onsuccess = () => resolve(request.result); });
-        db.close();
-        return { windows, record };
-      }, { fresh: { endpoint: fresh.subscription.endpoint, expirationTime: null, keys: fresh.subscription.keys }, old: old.subscription.endpoint });
-      const browserHolds = (fake: FakePushService) => context.addInitScript(({ id, json }) => { localStorage.setItem(`qa-push-json:${id}`, JSON.stringify(json)); }, { id: A, json: fake.subscription });
-      const pendingCleared = (page: Page) => page.waitForFunction(async () => {
-        const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open("ovis-relay", 2); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
-        const count = await new Promise<number>((resolve) => { const request = db.transaction("pending-push").objectStore("pending-push").count(); request.onsuccess = () => resolve(request.result); });
-        db.close();
-        return count === 0;
-      }, undefined, { polling: 100, timeout: 20_000 });
+        const pending: string[] = [];
+        const tell = (line: string): void => { pending.push(line); note(line); };
+        const worker = context.serviceWorkers().find((candidate) => candidate.url() === `${scopeOf(A)}sw.js`);
+        assert.ok(worker, "PC A's worker is running");
+        const fakeA2 = await startFakePushService();
+        const fakeA3 = await startFakePushService();
+        fakes.push(fakeA2, fakeA3);
+        await closeMarked(pageA);
+        await closeMarked(pageB);
+        assert.equal(context.pages().length, 0);
+        const registrations = new Map<string, number>();
+        const firstOf = new Map<string, ReturnType<typeof deferred<void>>>([[fakeA2.subscription.endpoint, deferred<void>()], [fakeA3.subscription.endpoint, deferred<void>()]]);
+        const removedOf = new Map<string, ReturnType<typeof deferred<void>>>([[fakeA.subscription.endpoint, deferred<void>()], [fakeA2.subscription.endpoint, deferred<void>()]]);
+        const statusOf = new Map<string, ReturnType<typeof deferred<void>>>([[fakeA2.subscription.endpoint, deferred<void>()]]);
+        const subscribe = pushA.subscribe.bind(pushA);
+        const unsubscribe = pushA.unsubscribe.bind(pushA);
+        const status = pushA.status.bind(pushA);
+        pushA.subscribe = (subscription, ...rest) => {
+          registrations.set(subscription.endpoint, (registrations.get(subscription.endpoint) ?? 0) + 1);
+          firstOf.get(subscription.endpoint)?.resolve();
+          subscribe(subscription, ...rest);
+        };
+        pushA.unsubscribe = (endpoint) => { removedOf.get(endpoint)?.resolve(); unsubscribe(endpoint); };
+        pushA.status = (subscription, owner) => { statusOf.get(subscription.endpoint)?.resolve(); return status(subscription, owner); };
+        const countOf = (fake: FakePushService): number => registrations.get(fake.subscription.endpoint) ?? 0;
+        const rotate = (fresh: FakePushService, old: FakePushService) => worker.evaluate(async ({ fresh, old }) => {
+          const as = (json: { endpoint: string }) => ({ endpoint: json.endpoint, options: { applicationServerKey: null }, toJSON: () => json });
+          const event = new ExtendableEvent("pushsubscriptionchange");
+          const waits: Promise<unknown>[] = [];
+          Object.defineProperties(event, {
+            newSubscription: { value: as(fresh) }, oldSubscription: { value: as({ endpoint: old }) },
+            waitUntil: { value: (work: Promise<unknown>) => { waits.push(work); } },
+          });
+          const windows = (await (self as unknown as ServiceWorkerGlobalScope).clients.matchAll({ type: "window", includeUncontrolled: true })).length;
+          self.dispatchEvent(event);
+          await Promise.all(waits);
+          const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open("ovis-relay", 2); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+          const record = await new Promise<unknown>((resolve) => { const request = db.transaction("pending-push").objectStore("pending-push").getAll(); request.onsuccess = () => resolve(request.result); });
+          db.close();
+          return { windows, record };
+        }, { fresh: { endpoint: fresh.subscription.endpoint, expirationTime: null, keys: fresh.subscription.keys }, old: old.subscription.endpoint });
+        const browserHolds = (fake: FakePushService) => context.addInitScript(({ id, json }) => { localStorage.setItem(`qa-push-json:${id}`, JSON.stringify(json)); }, { id: A, json: fake.subscription });
+        const pendingCleared = (page: Page) => page.waitForFunction(async () => {
+          const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open("ovis-relay", 2); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+          const count = await new Promise<number>((resolve) => { const request = db.transaction("pending-push").objectStore("pending-push").count(); request.onsuccess = () => resolve(request.result); });
+          db.close();
+          return count === 0;
+        }, undefined, { polling: 100, timeout: 20_000 });
 
-      const first = await rotate(fakeA2, fakeA);
-      assert.equal(first.windows, 0, "no window client was open");
-      assert.deepEqual(first.record, [{ server_id: A, subscription: { endpoint: fakeA2.subscription.endpoint, expirationTime: null, keys: fakeA2.subscription.keys }, old_endpoint: fakeA.subscription.endpoint }]);
-      assert.equal(countOf(fakeA2), 0, "the worker could not and did not reach the PC");
-      tell(`pending (permission granted): pushsubscriptionchange in PC A's worker (${scopeOf(A)}sw.js) with ${first.windows} window clients -> IndexedDB ovis-relay/pending-push = ${JSON.stringify(first.record)}`);
-      await browserHolds(fakeA2);
-      const granted = await context.newPage();
-      csp.push(await watchCsp(granted));
-      await granted.goto(scopeOf(A));
-      await inApp(granted);
-      assert.equal(await granted.evaluate(() => Notification.permission), "granted", "notification permission stays granted for this start");
-      await bounded(firstOf.get(fakeA2.subscription.endpoint)!.promise, "the start registered the kept subscription");
-      await bounded(removedOf.get(fakeA.subscription.endpoint)!.promise, "the start dropped the old endpoint");
-      await bounded(statusOf.get(fakeA2.subscription.endpoint)!.promise, "the app's load-time registration finished and asked after the subscription");
-      await pendingCleared(granted);
-      assert.equal(countOf(fakeA2), 1, "one start, with alerts allowed, registered the kept subscription exactly once");
-      assert.notEqual(registered(pushA, fakeA2, deviceA), null, "PC A holds the new subscription for the relay device");
-      assert.equal(registered(pushA, fakeA, deviceA), null, "PC A dropped the old one");
-      assert.equal(registered(pushB, fakeA2, deviceB), null, "PC B never heard of PC A's new subscription");
-      assert.notEqual(registered(pushB, fakeB, deviceB), null, "PC B keeps its own subscription");
-      tell(`pending (permission granted): next start of ${scopeOf(A)} with Notification.permission "granted" and the browser holding ${fakeA2.subscription.endpoint} -> POST /api/push/subscribe once and DELETE ${fakeA.subscription.endpoint} over the relay, owner ${deviceA}; the app's load-time registration finished (POST /api/push/status reached PC A) with registrations of the kept subscription = ${countOf(fakeA2)}; record cleared; PC B untouched`);
-      await closeMarked(granted);
+        const first = await rotate(fakeA2, fakeA);
+        assert.equal(first.windows, 0, "no window client was open");
+        assert.deepEqual(first.record, [{ server_id: A, subscription: { endpoint: fakeA2.subscription.endpoint, expirationTime: null, keys: fakeA2.subscription.keys }, old_endpoint: fakeA.subscription.endpoint }]);
+        assert.equal(countOf(fakeA2), 0, "the worker could not and did not reach the PC");
+        tell(`pending (permission granted): pushsubscriptionchange in PC A's worker (${scopeOf(A)}sw.js) with ${first.windows} window clients -> IndexedDB ovis-relay/pending-push = ${JSON.stringify(first.record)}`);
+        await browserHolds(fakeA2);
+        const granted = await context.newPage();
+        csp.push(await watchCsp(granted));
+        await granted.goto(scopeOf(A));
+        await inApp(granted);
+        assert.equal(await granted.evaluate(() => Notification.permission), "granted", "notification permission stays granted for this start");
+        await bounded(firstOf.get(fakeA2.subscription.endpoint)!.promise, "the start registered the kept subscription");
+        await bounded(removedOf.get(fakeA.subscription.endpoint)!.promise, "the start dropped the old endpoint");
+        await bounded(statusOf.get(fakeA2.subscription.endpoint)!.promise, "the app's load-time registration finished and asked after the subscription");
+        await pendingCleared(granted);
+        assert.equal(countOf(fakeA2), 1, "one start, with alerts allowed, registered the kept subscription exactly once");
+        assert.notEqual(registered(pushA, fakeA2, deviceA), null, "PC A holds the new subscription for the relay device");
+        assert.equal(registered(pushA, fakeA, deviceA), null, "PC A dropped the old one");
+        assert.equal(registered(pushB, fakeA2, deviceB), null, "PC B never heard of PC A's new subscription");
+        assert.notEqual(registered(pushB, fakeB, deviceB), null, "PC B keeps its own subscription");
+        tell(`pending (permission granted): next start of ${scopeOf(A)} with Notification.permission "granted" and the browser holding ${fakeA2.subscription.endpoint} -> POST /api/push/subscribe once and DELETE ${fakeA.subscription.endpoint} over the relay, owner ${deviceA}; the app's load-time registration finished (POST /api/push/status reached PC A) with registrations of the kept subscription = ${countOf(fakeA2)}; record cleared; PC B untouched`);
+        await closeMarked(granted);
 
-      const second = await rotate(fakeA3, fakeA2);
-      assert.equal(second.windows, 0, "no window client was open");
-      assert.equal(countOf(fakeA3), 0);
-      tell(`pending (permission cleared): second rotation with ${second.windows} window clients -> record ${JSON.stringify(second.record)}`);
-      await browserHolds(fakeA3);
-      await context.clearPermissions();
-      const boot = await context.newPage();
-      csp.push(await watchCsp(boot));
-      await boot.goto(scopeOf(A));
-      await inApp(boot);
-      await bounded(firstOf.get(fakeA3.subscription.endpoint)!.promise, "the next start registered the kept subscription");
-      await bounded(removedOf.get(fakeA2.subscription.endpoint)!.promise, "the next start dropped the old endpoint");
-      await pendingCleared(boot);
-      assert.notEqual(registered(pushA, fakeA3, deviceA), null, "PC A holds the newest subscription for the relay device");
-      assert.equal(registered(pushA, fakeA2, deviceA), null, "PC A dropped the one before");
-      assert.equal(registered(pushB, fakeA3, deviceB), null, "PC B never heard of it");
-      tell(`pending (permission cleared): next start -> POST /api/push/subscribe ${fakeA3.subscription.endpoint} and DELETE ${fakeA2.subscription.endpoint} over the relay, owner ${deviceA}; record cleared`);
-      await boot.reload();
-      await inApp(boot);
-      await pcConnections(1, "the reloaded page's earlier connection closed");
-      assert.equal(service.status().sessions, 1, "the PC counts the reloaded relay session");
-      const answered = await pushA.sendTest(fakeA3.subscription.endpoint);
-      assert.ok(answered?.ok, "the new subscription receives PC A's pushes");
-      await fakeA3.waitFor((push) => push.payload.body === "Alerts are on for this device", "a push to the new subscription", 20_000);
-      assert.equal(countOf(fakeA3), 1, "registered exactly once across two starts");
-      assert.equal(countOf(fakeA2), 1, "the earlier one was not registered again");
-      tell(`pending (permission cleared): second start registered nothing more; registrations A2 = ${countOf(fakeA2)}, A3 = ${countOf(fakeA3)}; a push to A3 reached its fake (VAPID valid ${fakeA3.received[0]!.vapidValid})`);
-      keep("task-18-pending.txt", `# relay-shell-browser-qa (m): a subscription rotated with no window open, registered on the next start once\n${pending.join("\n")}\n`);
-      await closeMarked(context);
+        const second = await rotate(fakeA3, fakeA2);
+        assert.equal(second.windows, 0, "no window client was open");
+        assert.equal(countOf(fakeA3), 0);
+        tell(`pending (permission cleared): second rotation with ${second.windows} window clients -> record ${JSON.stringify(second.record)}`);
+        await browserHolds(fakeA3);
+        await context.clearPermissions();
+        const boot = await context.newPage();
+        csp.push(await watchCsp(boot));
+        await boot.goto(scopeOf(A));
+        await inApp(boot);
+        await bounded(firstOf.get(fakeA3.subscription.endpoint)!.promise, "the next start registered the kept subscription");
+        await bounded(removedOf.get(fakeA2.subscription.endpoint)!.promise, "the next start dropped the old endpoint");
+        await pendingCleared(boot);
+        assert.notEqual(registered(pushA, fakeA3, deviceA), null, "PC A holds the newest subscription for the relay device");
+        assert.equal(registered(pushA, fakeA2, deviceA), null, "PC A dropped the one before");
+        assert.equal(registered(pushB, fakeA3, deviceB), null, "PC B never heard of it");
+        tell(`pending (permission cleared): next start -> POST /api/push/subscribe ${fakeA3.subscription.endpoint} and DELETE ${fakeA2.subscription.endpoint} over the relay, owner ${deviceA}; record cleared`);
+        await boot.reload();
+        await inApp(boot);
+        await pcConnections(1, "the reloaded page's earlier connection closed");
+        assert.equal(service.status().sessions, 1, "the PC counts the reloaded relay session");
+        const answered = await pushA.sendTest(fakeA3.subscription.endpoint);
+        assert.ok(answered?.ok, "the new subscription receives PC A's pushes");
+        await fakeA3.waitFor((push) => push.payload.body === "Alerts are on for this device", "a push to the new subscription", 20_000);
+        assert.equal(countOf(fakeA3), 1, "registered exactly once across two starts");
+        assert.equal(countOf(fakeA2), 1, "the earlier one was not registered again");
+        tell(`pending (permission cleared): second start registered nothing more; registrations A2 = ${countOf(fakeA2)}, A3 = ${countOf(fakeA3)}; a push to A3 reached its fake (VAPID valid ${fakeA3.received[0]!.vapidValid})`);
+        keep("task-18-pending.txt", `# relay-shell-browser-qa (m): a subscription rotated with no window open, registered on the next start once\n${pending.join("\n")}\n`);
+      });
     }
 
     {
-      const shot19 = async (page: Page, name: string): Promise<void> => { if (evidence) await page.screenshot({ path: join(evidence, `task-19-${name}.png`) }); };
+      const shot19 = (page: Page, name: string): Promise<void> => saveShot(page, `task-19-${name}.png`);
       /** `floor`: the oldest client it says it supports in WELCOME (server/relay/client-floor.ts), this checkout's servers only */
       const skewPc = async (version: string, updates?: UpdateService, floor?: string) => {
-        const dir = mkdtempSync(join(tmpdir(), "ovis-relay-skew-qa-"));
+        const dir = nextDir("skew");
         const ready = deferred<void>();
         const pcRelay = new RelayService({ stateDir: dir, relay: RELAY, serverVersion: version, ...(floor ? { minSupportedClient: floor } : {}), connect: (url) => {
           const socket = new WebSocket(relayUrl(url));
@@ -1552,7 +1534,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
         await bounded(ready.promise, `the PC reporting ${version} synced with the relay`);
         const offer = decodeOffer((JSON.parse(await (await post("/offer")).text()) as { url: string }).url);
         if (!offer) throw new Error("the skew PC gave no offer");
-        return { offer: { ...offer, name: `PC ${version}` }, devices: pc.context.services.devices, stop: async () => { await pcRelay.shutdown(); pc.stop(); rmSync(dir, { recursive: true, force: true }); } };
+        return { offer: { ...offer, name: `PC ${version}` }, devices: pc.context.services.devices, stop: async () => { await pcRelay.shutdown(); pc.stop(); } };
       };
       const { below, newer } = relayShellQaVersions(shellVersion, MIN_SERVER_VERSION);
       const fakeUpdates = () => {
@@ -1574,78 +1556,77 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
         const updates = fakeUpdates();
         const pc = await skewPc(below, updates.service);
         try {
-          const { context, page } = await open();
-          await pairFrom(page, pc.offer);
-          await state(page, "pc-outdated").waitFor();
-          await page.getByRole("heading", { name: `Update Ovis on PC ${below}` }).waitFor();
-          assert.equal(await page.locator(".app").count(), 0, "no app for a PC below the minimum");
-          assert.equal(await page.locator(".relay-shell-command").count(), 0, "a managed PC shows no steps by hand");
-          assert.deepEqual(updates.requests, [], "nothing is installed before the tap");
-          await page.getByRole("button", { name: "Update now" }).click();
-          await bounded(updates.installed, "the PC's update service received the install");
-          assert.equal(updates.requests.length, 1, "one install of the release on offer, no check first");
-          const [asked] = updates.requests as { command?: string; expected_revision?: string; install_id?: string }[];
-          assert.deepEqual([asked?.command, asked?.expected_revision], ["install", "b".repeat(40)], "one install of the release on offer, no check first");
-          assert.match(asked?.install_id ?? "", INSTALL_ID, "the install carries the id its 202 gave");
-          await page.locator(".relay-shell-detail", { hasText: "Step 4 of 5: Building the app" }).waitFor();
-          await page.getByRole("status").filter({ hasText: "Step 4 of 5: Building the app" }).waitFor({ state: "attached" });
-          await shot19(page, "update");
-          note(`pc-outdated (managed): WELCOME ${below} < ${MIN_SERVER_VERSION} -> update screen; Update now -> POST /api/updates/install over the relay -> fake service recorded ${JSON.stringify(updates.requests)}; progress from GET /api/updates`);
-          await closeMarked(context);
+          await withShellPage({}, async ({ page }) => {
+            await pairFrom(page, pc.offer);
+            await state(page, "pc-outdated").waitFor();
+            await page.getByRole("heading", { name: `Update Ovis on PC ${below}` }).waitFor();
+            assert.equal(await page.locator(".app").count(), 0, "no app for a PC below the minimum");
+            assert.equal(await page.locator(".relay-shell-command").count(), 0, "a managed PC shows no steps by hand");
+            assert.deepEqual(updates.requests, [], "nothing is installed before the tap");
+            await page.getByRole("button", { name: "Update now" }).click();
+            await bounded(updates.installed, "the PC's update service received the install");
+            assert.equal(updates.requests.length, 1, "one install of the release on offer, no check first");
+            const [asked] = updates.requests as { command?: string; expected_revision?: string; install_id?: string }[];
+            assert.deepEqual([asked?.command, asked?.expected_revision], ["install", "b".repeat(40)], "one install of the release on offer, no check first");
+            assert.match(asked?.install_id ?? "", INSTALL_ID, "the install carries the id its 202 gave");
+            await page.locator(".relay-shell-detail", { hasText: "Step 4 of 5: Building the app" }).waitFor();
+            await page.getByRole("status").filter({ hasText: "Step 4 of 5: Building the app" }).waitFor({ state: "attached" });
+            await shot19(page, "update");
+            note(`pc-outdated (managed): WELCOME ${below} < ${MIN_SERVER_VERSION} -> update screen; Update now -> POST /api/updates/install over the relay -> fake service recorded ${JSON.stringify(updates.requests)}; progress from GET /api/updates`);
+          });
         } finally { await pc.stop(); }
       }
 
       {
         const pc = await skewPc(below);
         try {
-          const { context, page, bridge } = await open();
-          await pairFrom(page, pc.offer);
-          await state(page, "pc-outdated").waitFor();
-          await page.locator(".relay-shell-command").first().waitFor();
-          assert.equal(await page.getByRole("button", { name: "Update now" }).count(), 0, "no Update button for an unmanaged install");
-          assert.match(await page.locator(".relay-shell-command").first().innerText(), /curl -fsSL https:\/\/ovis\.sh\/install\.sh \| sh/);
-          assert.match(await page.locator(".relay-shell-command").nth(1).innerText(), /herdr plugin install devswha\/ovis/);
-          await shot19(page, "instructions");
-          note(`pc-outdated (unmanaged): WELCOME ${below}, GET /api/updates managed=false -> installer one-liner and plugin steps, no Update button`);
-          const enrolled = pc.devices.list(null).map((device) => device.id);
-          assert.equal(enrolled.length, 1, "the pairing enrolled one device");
-          await bounded(bridge.next(), "the pairing socket");
-          await page.getByRole("button", { name: "Try again" }).click();
-          await bounded(bridge.next(), "Try again opened a new relay socket");
-          await page.locator('main[data-relay-state="pc-outdated"] .relay-shell-command, main[data-relay-state="code-expired"]').first().waitFor();
-          assert.equal(await state(page, "code-expired").count(), 0, "Try again never re-sends the spent pairing code");
-          assert.equal(await state(page, "pc-outdated").count(), 1, "Try again lands on the instructions again while the PC is still old");
-          assert.deepEqual(pc.devices.list(null).map((device) => device.id), enrolled, "the same device, still enrolled, signed in again");
-          const retried = (await saved(page, pc.offer.server_id))?.device_id;
-          assert.equal(retried, enrolled[0], "the phone kept the device id it was given");
-          await shot19(page, "retry");
-          keep("task-19-retry.txt", `# unmanaged PC at ${below}: instructions -> Try again\nsockets: ${bridge.sockets.length}\nstate after retry: pc-outdated (code-expired count 0)\nenrolled devices before: ${JSON.stringify(enrolled)}\nenrolled devices after: ${JSON.stringify(pc.devices.list(null).map((device) => device.id))}\nphone's saved device_id: ${retried}\n`);
-          note(`pc-outdated retry: Try again -> AUTH with the saved key -> instructions again; device ${enrolled[0]} still enrolled, no code-expired`);
-          await closeMarked(context);
+          await withShellPage({}, async ({ page, bridge }) => {
+            await pairFrom(page, pc.offer);
+            await state(page, "pc-outdated").waitFor();
+            await page.locator(".relay-shell-command").first().waitFor();
+            assert.equal(await page.getByRole("button", { name: "Update now" }).count(), 0, "no Update button for an unmanaged install");
+            assert.match(await page.locator(".relay-shell-command").first().innerText(), /curl -fsSL https:\/\/ovis\.sh\/install\.sh \| sh/);
+            assert.match(await page.locator(".relay-shell-command").nth(1).innerText(), /herdr plugin install devswha\/ovis/);
+            await shot19(page, "instructions");
+            note(`pc-outdated (unmanaged): WELCOME ${below}, GET /api/updates managed=false -> installer one-liner and plugin steps, no Update button`);
+            const enrolled = pc.devices.list(null).map((device) => device.id);
+            assert.equal(enrolled.length, 1, "the pairing enrolled one device");
+            await bounded(bridge.next(), "the pairing socket");
+            await page.getByRole("button", { name: "Try again" }).click();
+            await bounded(bridge.next(), "Try again opened a new relay socket");
+            await page.locator('main[data-relay-state="pc-outdated"] .relay-shell-command, main[data-relay-state="code-expired"]').first().waitFor();
+            assert.equal(await state(page, "code-expired").count(), 0, "Try again never re-sends the spent pairing code");
+            assert.equal(await state(page, "pc-outdated").count(), 1, "Try again lands on the instructions again while the PC is still old");
+            assert.deepEqual(pc.devices.list(null).map((device) => device.id), enrolled, "the same device, still enrolled, signed in again");
+            const retried = (await saved(page, pc.offer.server_id))?.device_id;
+            assert.equal(retried, enrolled[0], "the phone kept the device id it was given");
+            await shot19(page, "retry");
+            keep("task-19-retry.txt", `# unmanaged PC at ${below}: instructions -> Try again\nsockets: ${bridge.sockets.length}\nstate after retry: pc-outdated (code-expired count 0)\nenrolled devices before: ${JSON.stringify(enrolled)}\nenrolled devices after: ${JSON.stringify(pc.devices.list(null).map((device) => device.id))}\nphone's saved device_id: ${retried}\n`);
+            note(`pc-outdated retry: Try again -> AUTH with the saved key -> instructions again; device ${enrolled[0]} still enrolled, no code-expired`);
+          });
         } finally { await pc.stop(); }
       }
 
       {
         const pc = await skewPc(newer);
         try {
-          const { context, page } = await open();
-          const loads: string[] = [];
-          page.on("load", () => loads.push(page.url()));
-          await pairFrom(page, pc.offer);
-          await pairedStraightIn(page);
-          await inApp(page);
-          lines.push(`server ${newer}: paired, then straight to the app across the reload`);
-          assert.equal(loads.length, 2, `the pairing load and exactly one reload (loads: ${JSON.stringify(loads)})`);
-          await page.reload();
-          await inApp(page);
-          assert.equal(loads.length, 3, `a later visit on the same stale shell connects without reloading again (loads: ${JSON.stringify(loads)})`);
-          lines.push(`server ${newer} (newer than shell ${shellVersion}): paired, reloaded once (service worker update), then the app; page loads ${loads.length} = pairing + one automatic reload + one manual reload; no loop`);
-          note(`server-newer: ${newer} > shell ${shellVersion} -> one reload -> app; a manual reload connects without another`);
-          await closeMarked(context);
+          await withShellPage({}, async ({ page }) => {
+            const loads: string[] = [];
+            page.on("load", () => loads.push(page.url()));
+            await pairFrom(page, pc.offer);
+            await pairedStraightIn(page);
+            await inApp(page);
+            lines.push(`server ${newer}: paired, then straight to the app across the reload`);
+            assert.equal(loads.length, 2, `the pairing load and exactly one reload (loads: ${JSON.stringify(loads)})`);
+            await page.reload();
+            await inApp(page);
+            assert.equal(loads.length, 3, `a later visit on the same stale shell connects without reloading again (loads: ${JSON.stringify(loads)})`);
+            lines.push(`server ${newer} (newer than shell ${shellVersion}): paired, reloaded once (service worker update), then the app; page loads ${loads.length} = pairing + one automatic reload + one manual reload; no loop`);
+            note(`server-newer: ${newer} > shell ${shellVersion} -> one reload -> app; a manual reload connects without another`);
+          });
         } finally { await pc.stop(); }
       }
-      {
-        const { context, page } = await open();
+      await withShellPage({}, async ({ page }) => {
         const loads: string[] = [];
         page.on("load", () => loads.push(page.url()));
         await pairFrom(page, await serverOffer("Same PC"));
@@ -1654,8 +1635,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
         assert.equal(loads.length, 1, `no reload for a server at the shell's own version (loads: ${JSON.stringify(loads)})`);
         lines.push(`server ${shellVersion} (the shell's own version): paired -> app, ${loads.length} page load, no reload, no update screen`);
         note(`same version: ${shellVersion} -> app directly`);
-        await closeMarked(context);
-      }
+      });
       if (resolve(tree.dir) === resolve(repo)) {
         // the phone app's own copy of the client: what the app sets at document start (lib/appShell.ts)
         const bundled = (context: BrowserContext) => context.addInitScript(() => {
@@ -1664,49 +1644,48 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
         {
           const pc = await skewPc(newer, undefined, newer);
           try {
-            const { context, page } = await open({ theme: "light" });
-            await bundled(context);
-            const loads: string[] = [];
-            page.on("load", () => loads.push(page.url()));
-            await pairFrom(page, pc.offer);
-            await state(page, "app-outdated").waitFor();
-            await page.getByRole("heading", { name: "Update the app" }).waitFor();
-            await page.getByText(`PC ${newer} needs a newer version of this app.`).waitFor();
-            const store = page.getByRole("link", { name: "Open the store" });
-            assert.equal(await store.getAttribute("href"), "https://play.google.com/store/apps/details?id=sh.ovis.app", "the store page of the app's platform");
-            assert.equal(await page.locator(".app").count(), 0, "no app for a PC that no longer supports this copy");
-            assert.equal(loads.length, 1, `the app's own copy never reloads for a newer PC (loads: ${JSON.stringify(loads)})`);
-            assert.equal(pc.devices.list(null).length, 1, "the pairing itself was made: the updated app opens the PC by it");
-            await shot19(page, "app-outdated-en");
-            await page.evaluate(() => sessionStorage.setItem("qa-language", "ko"));
-            await page.reload();
-            await state(page, "app-outdated").waitFor();
-            await page.getByRole("heading", { name: "앱을 업데이트하세요" }).waitFor();
-            await page.getByRole("link", { name: "스토어 열기" }).waitFor();
-            assert.equal(await page.locator(".app").count(), 0, "opened again, the PC is still held behind the update");
-            await shot19(page, "app-outdated-ko");
-            assert.equal(loads.length, 2, `only the reload this test made (loads: ${JSON.stringify(loads)})`);
-            await page.evaluate(() => sessionStorage.removeItem("qa-language"));
-            lines.push(`server ${newer} with floor ${newer}, the app's own copy at ${shellVersion}: paired, then Update the app (store link, Back), no app and no reload; again after a reload, in Korean`);
-            note(`app-outdated: WELCOME min_supported_client ${newer} > the app's own copy ${shellVersion} -> Update the app with the Google Play page; no app, no reload`);
+            await withShellPage({ theme: "light" }, async ({ context, page }) => {
+              await bundled(context);
+              const loads: string[] = [];
+              page.on("load", () => loads.push(page.url()));
+              await pairFrom(page, pc.offer);
+              await state(page, "app-outdated").waitFor();
+              await page.getByRole("heading", { name: "Update the app" }).waitFor();
+              await page.getByText(`PC ${newer} needs a newer version of this app.`).waitFor();
+              const store = page.getByRole("link", { name: "Open the store" });
+              assert.equal(await store.getAttribute("href"), "https://play.google.com/store/apps/details?id=sh.ovis.app", "the store page of the app's platform");
+              assert.equal(await page.locator(".app").count(), 0, "no app for a PC that no longer supports this copy");
+              assert.equal(loads.length, 1, `the app's own copy never reloads for a newer PC (loads: ${JSON.stringify(loads)})`);
+              assert.equal(pc.devices.list(null).length, 1, "the pairing itself was made: the updated app opens the PC by it");
+              await shot19(page, "app-outdated-en");
+              await page.evaluate(() => sessionStorage.setItem("qa-language", "ko"));
+              await page.reload();
+              await state(page, "app-outdated").waitFor();
+              await page.getByRole("heading", { name: "앱을 업데이트하세요" }).waitFor();
+              await page.getByRole("link", { name: "스토어 열기" }).waitFor();
+              assert.equal(await page.locator(".app").count(), 0, "opened again, the PC is still held behind the update");
+              await shot19(page, "app-outdated-ko");
+              assert.equal(loads.length, 2, `only the reload this test made (loads: ${JSON.stringify(loads)})`);
+              await page.evaluate(() => sessionStorage.removeItem("qa-language"));
+              lines.push(`server ${newer} with floor ${newer}, the app's own copy at ${shellVersion}: paired, then Update the app (store link, Back), no app and no reload; again after a reload, in Korean`);
+              note(`app-outdated: WELCOME min_supported_client ${newer} > the app's own copy ${shellVersion} -> Update the app with the Google Play page; no app, no reload`);
 
-            const other = await skewPc(newer);
-            try {
-              await page.getByRole("button", { name: "뒤로" }).click();
-              await state(page, "app-outdated").waitFor({ state: "detached" });
-              const before = loads.length;
-              await pairFrom(page, other.offer);
-              await pairedStraightIn(page);
-              await inApp(page);
-              assert.equal(loads.length, before + 1, `a newer PC that still supports this copy opens with no reload (loads: ${JSON.stringify(loads)})`);
-              lines.push(`server ${newer} with the default floor, the same app copy: paired -> app, no reload`);
-              note(`app copy, newer PC: ${newer} > ${shellVersion} with the floor below it -> the app opens in this copy, no reload`);
-            } finally { await other.stop(); }
-            await closeMarked(context);
+              const other = await skewPc(newer);
+              try {
+                await page.getByRole("button", { name: "뒤로" }).click();
+                await state(page, "app-outdated").waitFor({ state: "detached" });
+                const before = loads.length;
+                await pairFrom(page, other.offer);
+                await pairedStraightIn(page);
+                await inApp(page);
+                assert.equal(loads.length, before + 1, `a newer PC that still supports this copy opens with no reload (loads: ${JSON.stringify(loads)})`);
+                lines.push(`server ${newer} with the default floor, the same app copy: paired -> app, no reload`);
+                note(`app copy, newer PC: ${newer} > ${shellVersion} with the floor below it -> the app opens in this copy, no reload`);
+              } finally { await other.stop(); }
+            });
           } finally { await pc.stop(); }
         }
-        {
-          const { context, page } = await open();
+        await withShellPage({}, async ({ context, page }) => {
           const offer = await serverOffer("Same PC");
           await pairFrom(page, offer);
           await pairedStraightIn(page);
@@ -1725,10 +1704,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
           page.on("load", () => loads.push(page.url()));
           await page.goto(scopeOf(offer.server_id));
           await inApp(page);
-          for (const deadline = Date.now() + 20_000; loads.length < 2;) {
-            if (Date.now() > deadline) throw new Error(`the page a worker served did not load again from the app (loads: ${JSON.stringify(loads)})`);
-            await Bun.sleep(50);
-          }
+          await waitUntil(() => loads.length >= 2, `the page a worker served did not load again from the app (loads: ${JSON.stringify(loads)})`, 20_000);
           await inApp(page);
           const after = await page.evaluate(async () => ({
             registrations: (await navigator.serviceWorker.getRegistrations()).length,
@@ -1745,8 +1721,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
           assert.deepEqual(left, [], "no worker's cache is left");
           lines.push("the app's own copy over a hosted page's worker: unregistered, caches deleted, the page loaded once more without it; pairing and settings kept; none registered after");
           note("app copy: the hosted page's worker and caches removed on its first load, one more load from the app, the pairing kept, no worker registered again");
-          await closeMarked(context);
-        }
+        });
       } else note("the app's own copy: skipped against another server tree");
       keep("task-19-prev.txt", `${lines.join("\n")}\n`);
     }
@@ -1759,7 +1734,6 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     keep("task-16-states.txt", `# relay-shell-browser-qa: dist-shell at ${origin} (scripts/pages-static.ts), PC ${base} (createServer, relay ${RELAY} bridged to the Bun relay)\n${report.join("\n")}\n`);
     console.log(report.join("\n"));
   } finally {
-    if (browser) await closeMarked(browser);
     site.stop(true);
     await service.shutdown();
     await service2.shutdown();
@@ -1767,10 +1741,8 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     app2.stop();
     for (const fake of fakes) fake.stop();
     await relay?.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(stateDir2, { recursive: true, force: true });
-    rmSync(shellDir, { recursive: true, force: true });
   }
+  });
 }
 
 if (import.meta.main) await relayShellQa(await relayServerTree());

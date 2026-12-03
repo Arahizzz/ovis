@@ -1,18 +1,9 @@
 /** All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened. */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
-const playwrightCore = "playwright-core";
-const { chromium } = (await import(playwrightCore)) as typeof import("playwright-core");
-
-const app = mkdtempSync(join(tmpdir(), "herdr-chat-selection-turn-end-"));
 const PANE = panes.api;
 const WAIT = { timeout: 10_000 } as const;
 const ASK = "Plan the offline sync rework first, no code yet.";
@@ -69,12 +60,7 @@ async function endTurn(page: Page): Promise<void> {
   await frames(page);
 }
 
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  const gates = `<script>(() => {
+const GATES = `<script>(() => {
     const wait = window.setTimeout;
     let held = null;
     window.setTimeout = (fn, ms, ...rest) => {
@@ -82,8 +68,8 @@ try {
       return wait(fn, ms, ...rest);
     };
     window.endTurn = () => { const end = held; held = () => {}; if (end) end(); };
-  })();</script>`;
-  const plan = `<script>(() => {
+  })();</script>\n    `;
+const PLAN_PATCH = `<script>(() => {
     const demo = window.fetch;
     window.fetch = (input, init) => {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
@@ -100,145 +86,138 @@ try {
       });
     };
   })();</script>`;
-  writeFileSync(index, html.replace(/<script type="module"/, () => `${gates}\n    <script src="./demo-transport.js"></script>\n    ${plan}\n    <script type="module"`));
 
-  const server = serveDemo(app);
-  const url = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(PANE)}`;
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      const shapes = [
-        { name: "desktop-1280-press", width: 1280, height: 800, mobile: false, partway: false, words: LATER, last: false, still: false },
-        { name: "desktop-1280-drag", width: 1280, height: 800, mobile: false, partway: true, words: LATER, last: false, still: false },
-        { name: "phone-390", width: 390, height: 844, mobile: true, partway: false, words: LATER, last: false, still: false },
-        { name: "desktop-1280-fold", width: 1280, height: 800, mobile: false, partway: false, words: FOLDED_UNDER, last: true, still: false },
-        { name: "phone-390-fold", width: 390, height: 844, mobile: true, partway: false, words: FOLDED_UNDER, last: false, still: false },
-        // with reduced motion the block folds in one frame, as one slow frame of the slide does: the
-        // list measures a shrunk row a frame late, and moves the view itself when it does
-        { name: "desktop-1280-fold-reduced-motion", width: 1280, height: 800, mobile: false, partway: false, words: FOLDED_UNDER, last: true, still: true },
-      ] as const;
-      for (const shape of shapes) {
-        const label = shape.name;
-        const context = await browser.newContext({ viewport: { width: shape.width, height: shape.height }, locale: "en-US", reducedMotion: shape.still ? "reduce" : "no-preference", hasTouch: shape.mobile, isMobile: shape.mobile });
-        try {
-          await context.addInitScript(([id, last]) => {
-            localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex" }));
-            localStorage.setItem(`ovis:view:${id}`, "chat");
-            (window as unknown as { endingTurnLast: boolean }).endingTurnLast = last;
-          }, [PANE, shape.last] as const);
-          const page = await context.newPage();
-          const errors: string[] = [];
-          page.on("pageerror", (error) => errors.push(error.message));
-          page.setDefaultTimeout(WAIT.timeout);
-          await page.goto(url);
-          await page.getByText(shape.words, { exact: false }).waitFor(WAIT);
-          await page.locator(shape.last ? ".work-block.is-live" : ".chat-virtual-footer:has-text('Working')").waitFor(WAIT);
-          await frames(page);
-          const box = await wordsBox(page, shape.words);
-          const room = await page.evaluate(() => document.querySelector<HTMLElement>(".chat-transcript-virtual")!.style.minHeight);
+await withDemoBrowser({
+  tempPrefix: "herdr-chat-selection-turn-end-",
+  beforeTransport: GATES,
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${PLAN_PATCH}\n    <script type="module"`),
+}, async ({ baseUrl, openPage }) => {
+  const url = `${baseUrl}?pane=${encodeURIComponent(PANE)}`;
+  const shapes = [
+    { name: "desktop-1280-press", width: 1280, height: 800, mobile: false, partway: false, words: LATER, last: false, still: false },
+    { name: "desktop-1280-drag", width: 1280, height: 800, mobile: false, partway: true, words: LATER, last: false, still: false },
+    { name: "phone-390", width: 390, height: 844, mobile: true, partway: false, words: LATER, last: false, still: false },
+    { name: "desktop-1280-fold", width: 1280, height: 800, mobile: false, partway: false, words: FOLDED_UNDER, last: true, still: false },
+    { name: "phone-390-fold", width: 390, height: 844, mobile: true, partway: false, words: FOLDED_UNDER, last: false, still: false },
+    // with reduced motion the block folds in one frame, as one slow frame of the slide does: the
+    // list measures a shrunk row a frame late, and moves the view itself when it does
+    { name: "desktop-1280-fold-reduced-motion", width: 1280, height: 800, mobile: false, partway: false, words: FOLDED_UNDER, last: true, still: true },
+  ] as const;
 
-          await watch(page);
-          if (!shape.mobile) {
-            await page.mouse.move(box.x0, box.y0);
-            await page.mouse.down();
-            if (shape.partway) await page.mouse.move((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2, { steps: 8 });
-            await endTurn(page);
-            await page.mouse.move(box.x1, box.y1, { steps: 8 });
-            await page.mouse.up();
-          } else {
-            await page.evaluate(() => { const selection = getSelection()!; selection.removeAllRanges(); selection.addRange((window as unknown as { wordsRange: Range }).wordsRange); });
-            await frames(page);
-            await endTurn(page);
-          }
-          await page.waitForFunction(() => document.querySelector(".chat-view-virtual .animated-height.is-moving") === null, undefined, WAIT);
-          await frames(page);
-          await frames(page);
-          const tops = await stopWatch(page);
-          const shown = tops.map((top) => top.toFixed(2)).join(", ");
-          assert.ok(tops.length > 2 && tops.every(Number.isFinite), `${label}: the words were watched across the selection (${shown})`);
-          // within a pixel: the view scrolls in whole pixels, and a fold's transition moves a fraction of one
-          assert.ok(tops.every((top) => Math.abs(top - tops[0]!) < 1), `${label}: the words stay put while they are selected, every painted frame (tops ${shown})`);
-          assert.equal(await page.evaluate(() => getSelection()?.toString() ?? ""), shape.words, `${label}: the selection holds exactly the words selected`);
+  for (const shape of shapes) {
+    const label = shape.name;
+    await openPage({
+      width: shape.width,
+      height: shape.height,
+      phone: shape.mobile,
+      theme: "dark",
+      language: "en",
+      settings: { palette: "codex" },
+      storage: { [`ovis:view:${PANE}`]: "chat" },
+      contextOptions: { reducedMotion: shape.still ? "reduce" : "no-preference" },
+      timeoutMs: WAIT.timeout,
+      beforeGoto: async (_page, context) => {
+        await context.addInitScript((last) => { (window as unknown as { endingTurnLast: boolean }).endingTurnLast = last; }, shape.last);
+      },
+      url,
+      checkErrors: label,
+    }, async ({ page }) => {
+      await page.getByText(shape.words, { exact: false }).waitFor(WAIT);
+      await page.locator(shape.last ? ".work-block.is-live" : ".chat-virtual-footer:has-text('Working')").waitFor(WAIT);
+      await frames(page);
+      const box = await wordsBox(page, shape.words);
+      const room = await page.evaluate(() => document.querySelector<HTMLElement>(".chat-transcript-virtual")!.style.minHeight);
 
-          await page.evaluate(() => getSelection()?.removeAllRanges());
-          await frames(page);
-          const end = await page.evaluate(() => {
-            const node = document.querySelector<HTMLElement>(".chat-view-virtual")!;
-            return { gap: Math.round(node.scrollHeight - node.clientHeight - node.scrollTop), room: document.querySelector<HTMLElement>(".chat-transcript-virtual")!.style.minHeight };
-          });
-          assert.deepEqual(end, { gap: 0, room }, `${label}: back at the end once the selection is gone, with the list's own min-height`);
-          assert.deepEqual(errors, [], `${label}: no page errors`);
-          console.log(`PASS ${label}`);
-        } finally {
-          await context.close();
-        }
+      await watch(page);
+      if (!shape.mobile) {
+        await page.mouse.move(box.x0, box.y0);
+        await page.mouse.down();
+        if (shape.partway) await page.mouse.move((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2, { steps: 8 });
+        await endTurn(page);
+        await page.mouse.move(box.x1, box.y1, { steps: 8 });
+        await page.mouse.up();
+      } else {
+        await page.evaluate(() => { const selection = getSelection()!; selection.removeAllRanges(); selection.addRange((window as unknown as { wordsRange: Range }).wordsRange); });
+        await frames(page);
+        await endTurn(page);
       }
+      await page.waitForFunction(() => document.querySelector(".chat-view-virtual .animated-height.is-moving") === null, undefined, WAIT);
+      await frames(page);
+      await frames(page);
+      const tops = await stopWatch(page);
+      const shown = tops.map((top) => top.toFixed(2)).join(", ");
+      assert.ok(tops.length > 2 && tops.every(Number.isFinite), `${label}: the words were watched across the selection (${shown})`);
+      // within a pixel: the view scrolls in whole pixels, and a fold's transition moves a fraction of one
+      assert.ok(tops.every((top) => Math.abs(top - tops[0]!) < 1), `${label}: the words stay put while they are selected, every painted frame (tops ${shown})`);
+      assert.equal(await page.evaluate(() => getSelection()?.toString() ?? ""), shape.words, `${label}: the selection holds exactly the words selected`);
 
-      for (const [step, steps, grown, down] of [[30, 3, 0, 0], [1, 90, 0, 0], [1, 20, 150, 0], [1, 100, 300, 200], [151, 1, 300, 150]] as const) {
-        const label = `desktop-1280-reader-away-${step}px${grown ? `-grown-${grown}` : ""}${down ? `-down-${down}` : ""}`;
-        const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-        try {
-          await context.addInitScript((id) => {
-            localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex" }));
-            localStorage.setItem(`ovis:view:${id}`, "chat");
-          }, PANE);
-          const page = await context.newPage();
-          page.setDefaultTimeout(WAIT.timeout);
-          await page.goto(url);
-          await page.getByText(LATER, { exact: false }).waitFor(WAIT);
-          await frames(page);
-          await wordsBox(page, LATER);
-          await page.evaluate(() => { const selection = getSelection()!; selection.removeAllRanges(); selection.addRange((window as unknown as { wordsRange: Range }).wordsRange); });
-          await frames(page);
-          const gap = () => page.evaluate(() => { const node = document.querySelector<HTMLElement>(".chat-view-virtual")!; return Math.round(node.scrollHeight - node.clientHeight - node.scrollTop); });
-          assert.equal(await gap(), 0, `${label}: at the end before scrolling`);
-          if (grown) {
-            await page.evaluate((grown) => {
-              const footer = document.querySelector<HTMLElement>(".chat-virtual-footer")!;
-              footer.style.paddingBottom = `${Number.parseFloat(getComputedStyle(footer).paddingBottom) + grown}px`;
-            }, grown);
-            await frames(page);
-            assert.equal(await gap(), grown, `${label}: what grew below the selection is not followed under it`);
-          }
-          if (down) {
-            // the row above the words grows first: the hold puts the view back for it, so the chat has
-            // put the view somewhere since the selection began
-            const wordsTop = () => page.evaluate(() => (window as unknown as { wordsRange: Range }).wordsRange.getClientRects()[0]!.top);
-            const before = await wordsTop();
-            await page.evaluate(() => {
-              const rows = [...document.querySelectorAll<HTMLElement>("[data-chat-row]")].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-              rows.at(-2)!.style.paddingBottom = "40px";
-            });
-            await frames(page);
-            await frames(page);
-            assert.ok(Math.abs(await wordsTop() - before) < 1, `${label}: a row growing above the words moves them not, under the selection`);
-            await page.evaluate((down) => { document.querySelector<HTMLElement>(".chat-view-virtual")!.scrollTop += down; }, down);
-            await frames(page);
-            assert.equal(await gap(), grown - down, `${label}: scrolled down into what grew`);
-          }
-          for (let made = 0; made < steps; made++) {
-            await page.locator(".chat-view-virtual").evaluate((node, step) => {
-              node.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -step }));
-              node.scrollTop -= step;
-            }, step);
-            await frames(page);
-          }
-          assert.equal(await gap(), grown - down + step * steps, `${label}: the scroll stands under the selection`);
-          await page.evaluate(() => getSelection()?.removeAllRanges());
-          await frames(page);
-          await frames(page);
-          assert.equal(await gap(), grown - down + step * steps, `${label}: still away from the end once the selection is gone`);
-          console.log(`PASS ${label}`);
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-    }
-  } finally {
-    server.stop(true);
+      await page.evaluate(() => getSelection()?.removeAllRanges());
+      await frames(page);
+      const end = await page.evaluate(() => {
+        const node = document.querySelector<HTMLElement>(".chat-view-virtual")!;
+        return { gap: Math.round(node.scrollHeight - node.clientHeight - node.scrollTop), room: document.querySelector<HTMLElement>(".chat-transcript-virtual")!.style.minHeight };
+      });
+      assert.deepEqual(end, { gap: 0, room }, `${label}: back at the end once the selection is gone, with the list's own min-height`);
+    });
+    console.log(`PASS ${label}`);
   }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+
+  for (const [step, steps, grown, down] of [[30, 3, 0, 0], [1, 90, 0, 0], [1, 20, 150, 0], [1, 100, 300, 200], [151, 1, 300, 150]] as const) {
+    const label = `desktop-1280-reader-away-${step}px${grown ? `-grown-${grown}` : ""}${down ? `-down-${down}` : ""}`;
+    await openPage({
+      width: 1280,
+      height: 800,
+      theme: "dark",
+      language: "en",
+      settings: { palette: "codex" },
+      storage: { [`ovis:view:${PANE}`]: "chat" },
+      timeoutMs: WAIT.timeout,
+      url,
+    }, async ({ page }) => {
+      await page.getByText(LATER, { exact: false }).waitFor(WAIT);
+      await frames(page);
+      await wordsBox(page, LATER);
+      await page.evaluate(() => { const selection = getSelection()!; selection.removeAllRanges(); selection.addRange((window as unknown as { wordsRange: Range }).wordsRange); });
+      await frames(page);
+      const gap = () => page.evaluate(() => { const node = document.querySelector<HTMLElement>(".chat-view-virtual")!; return Math.round(node.scrollHeight - node.clientHeight - node.scrollTop); });
+      assert.equal(await gap(), 0, `${label}: at the end before scrolling`);
+      if (grown) {
+        await page.evaluate((grown) => {
+          const footer = document.querySelector<HTMLElement>(".chat-virtual-footer")!;
+          footer.style.paddingBottom = `${Number.parseFloat(getComputedStyle(footer).paddingBottom) + grown}px`;
+        }, grown);
+        await frames(page);
+        assert.equal(await gap(), grown, `${label}: what grew below the selection is not followed under it`);
+      }
+      if (down) {
+        // the row above the words grows first: the hold puts the view back for it, so the chat has
+        // put the view somewhere since the selection began
+        const wordsTop = () => page.evaluate(() => (window as unknown as { wordsRange: Range }).wordsRange.getClientRects()[0]!.top);
+        const before = await wordsTop();
+        await page.evaluate(() => {
+          const rows = [...document.querySelectorAll<HTMLElement>("[data-chat-row]")].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+          rows.at(-2)!.style.paddingBottom = "40px";
+        });
+        await frames(page);
+        await frames(page);
+        assert.ok(Math.abs(await wordsTop() - before) < 1, `${label}: a row growing above the words moves them not, under the selection`);
+        await page.evaluate((down) => { document.querySelector<HTMLElement>(".chat-view-virtual")!.scrollTop += down; }, down);
+        await frames(page);
+        assert.equal(await gap(), grown - down, `${label}: scrolled down into what grew`);
+      }
+      for (let made = 0; made < steps; made++) {
+        await page.locator(".chat-view-virtual").evaluate((node, step) => {
+          node.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -step }));
+          node.scrollTop -= step;
+        }, step);
+        await frames(page);
+      }
+      assert.equal(await gap(), grown - down + step * steps, `${label}: the scroll stands under the selection`);
+      await page.evaluate(() => getSelection()?.removeAllRanges());
+      await frames(page);
+      await frames(page);
+      assert.equal(await gap(), grown - down + step * steps, `${label}: still away from the end once the selection is gone`);
+      console.log(`PASS ${label}`);
+    });
+  }
+});

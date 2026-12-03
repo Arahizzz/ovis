@@ -7,23 +7,19 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type Locator, type Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import { DEMO_PUSH } from "../site/demo/fixtures.ts";
 import { JA } from "../src/lib/i18n.ja.ts";
 import { KO } from "../src/lib/i18n.ko.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { openSettingsPage, pressInSettings } from "./settings-page.ts";
-import { serveDemo } from "./demo-server.ts";
 
 type Theme = "light" | "dark";
 type Language = "en" | "ko";
 interface Shot { file: string; width: number; height: number; theme: Theme; language: Language; state: string; sha256: string; capturedAt: string }
 
-const EVIDENCE = process.env.UI_EVIDENCE_DIR;
 const manifest: Shot[] = [];
 const results: Record<string, unknown> = {};
 const PHONE = { width: 390, height: 844 };
@@ -109,13 +105,12 @@ declare global {
 
 const sha256 = (path: string): string => createHash("sha256").update(readFileSync(path)).digest("hex");
 
-async function capture(page: Page, width: number, theme: Theme, language: Language, state: string): Promise<void> {
-  if (!EVIDENCE) return;
+async function capture({ evidence, shot }: DemoBrowserSession, page: Page, width: number, theme: Theme, language: Language, state: string): Promise<void> {
+  if (!evidence) return;
   const file = `push-health-${width}-${theme}${language === "ko" ? "-ko" : ""}${state === "rest" ? "" : `-${state}`}.png`;
-  const path = join(EVIDENCE, file);
-  await page.screenshot({ path, animations: "disabled" });
+  await shot(page, file, { animations: "disabled" });
   const viewport = page.viewportSize()!;
-  manifest.push({ file, width: viewport.width, height: viewport.height, theme, language, state, sha256: sha256(path), capturedAt: new Date().toISOString() });
+  manifest.push({ file, width: viewport.width, height: viewport.height, theme, language, state, sha256: sha256(join(evidence, file)), capturedAt: new Date().toISOString() });
 }
 
 const count = (page: Page, key: string): Promise<number> => page.evaluate((k) => window.__push.counts[k] ?? 0, key);
@@ -124,23 +119,26 @@ const cameToFront = (page: Page): Promise<void> => page.evaluate(() => document.
 const noSidewaysScroll = (page: Page): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth && [...document.querySelectorAll<HTMLElement>(".settings-dialog, .pane-column")].every((el) => el.scrollWidth <= el.clientWidth + 0.5));
 const touchSized = (locator: Locator): Promise<boolean> => locator.evaluate((el) => { const box = el.getBoundingClientRect(); return box.width >= 44 && box.height >= 44; });
 
-async function run(browser: Browser, origin: string, width: number, theme: Theme, language: Language): Promise<void> {
+async function run(session: DemoBrowserSession, width: number, theme: Theme, language: Language): Promise<void> {
   const label = (text: string): string => language === "ko" ? KO[text] ?? text : text;
   const phone = width === PHONE.width;
   const viewport = phone ? PHONE : DESKTOP;
   const tag = `${width} ${theme} ${language}`;
-  const open = async (mode: string) => {
-    const context = await browser.newContext({ viewport, ...(phone ? { deviceScaleFactor: 3, isMobile: true, hasTouch: true } : {}), locale: language === "ko" ? "ko-KR" : "en-US", permissions: ["notifications"] });
-    await context.addInitScript(([settings, key, state]) => { localStorage.setItem("ovis:settings", settings); localStorage.setItem(key, state); }, [JSON.stringify({ language, theme, alertsOn: true }), QA_KEY, mode] as const);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(origin);
-    await page.locator(".conn-live").waitFor();
+  const open = (mode: string, fn: (page: Page) => Promise<void>) => session.openPage({
+    viewport,
+    phone,
+    theme,
+    language,
+    settings: { alertsOn: true },
+    storage: { [QA_KEY]: mode },
+    contextOptions: { permissions: ["notifications"] },
+    waitForLive: true,
+    checkErrors: tag,
+  }, async ({ page }) => {
     assert.equal(await page.evaluate(() => typeof window.__heldDemoTurn), "function", `${tag}: the demo's turn is held, so no capture races its end`);
     assert.equal(await page.evaluate(() => document.documentElement.dataset["theme"]), theme, `${tag}: the page is drawn in the ${theme} theme`);
-    return { context, page, errors };
-  };
+    await fn(page);
+  });
   const openAlerts = async (page: Page): Promise<Locator> => {
     const dialog = page.locator(".settings-dialog");
     if (await dialog.count() === 0) await page.keyboard.press("ControlOrMeta+Shift+Comma");
@@ -154,6 +152,7 @@ async function run(browser: Browser, origin: string, width: number, theme: Theme
     // the end of <body> (lib/sheets.ts) until it has slid out, and a capture waits for it to go
     await page.waitForFunction(() => ![...document.body.children].some((node) => node instanceof HTMLDivElement && node.inert && node.getAttribute("aria-hidden") === "true" && node.childElementCount === 0));
   };
+  const snap = (page: Page, state: string) => capture(session, page, width, theme, language, state);
   const notice = (page: Page): Locator => page.locator(NOTICE);
   const hint = (page: Page): Locator => page.locator(HINT);
   const GONE = label("The push service retired this device's subscription. Turn alerts on again to make a new one.");
@@ -161,202 +160,191 @@ async function run(browser: Browser, origin: string, width: number, theme: Theme
   const REPAIR = label("Turn alerts on again");
   const REPAIRING = label("Turning alerts on…");
 
-  {
-    const { context, page, errors } = await open("fresh");
-    try {
-      await waitForCount(page, "POST /api/push/status", 1);
-      assert.equal(await notice(page).count(), 0, `${tag}: a registered subscription with a clean record shows no notice`);
-      await page.evaluate(() => window.__push.holdSubscription("retired"));
-      await cameToFront(page);
-      await notice(page).waitFor();
-      assert.equal(await notice(page).getAttribute("data-problem"), "gone");
-      assert.equal(await notice(page).locator("span").textContent(), GONE);
-      assert.equal(await notice(page).count(), 1, `${tag}: one notice`);
-      assert.ok(await noSidewaysScroll(page), `${tag}: nothing scrolls sideways with the notice`);
-      const button = notice(page).getByRole("button", { name: REPAIR, exact: true });
-      if (phone) assert.ok(await touchSized(button), `${tag}: the notice's button is a finger-sized target`);
-      {
-        const close = (await notice(page).getByRole("button", { name: language === "ko" ? "닫기" : "Dismiss", exact: true }).boundingBox())!;
-        const repairBox = (await button.boundingBox())!;
-        const line = (await notice(page).boundingBox())!;
-        assert.ok(Math.abs((close.y + close.height / 2) - (repairBox.y + repairBox.height / 2)) < 2, `${tag}: Close sits on the button's line`);
-        assert.ok(close.x > repairBox.x + repairBox.width && line.x + line.width - (close.x + close.width) < 24, `${tag}: Close is the line's last control, at its right end`);
-      }
-      await capture(page, width, theme, language, "rest");
-      if (!phone) {
-        await button.hover();
-        await capture(page, width, theme, language, "hover");
-        await page.mouse.move(0, 0);
-      }
-      await button.focus();
-      if (!(await button.evaluate((el) => el.matches(":focus-visible")))) { await page.keyboard.press("Tab"); await page.keyboard.press("Shift+Tab"); }
-      assert.ok(await button.evaluate((el) => el.matches(":focus-visible") && document.activeElement === el), `${tag}: the button shows its focus ring from the keyboard`);
-      await capture(page, width, theme, language, "focus");
-      const box = (await button.boundingBox())!;
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await page.mouse.down();
-      await capture(page, width, theme, language, "pressed");
+  await open("fresh", async (page) => {
+    await waitForCount(page, "POST /api/push/status", 1);
+    assert.equal(await notice(page).count(), 0, `${tag}: a registered subscription with a clean record shows no notice`);
+    await page.evaluate(() => window.__push.holdSubscription("retired"));
+    await cameToFront(page);
+    await notice(page).waitFor();
+    assert.equal(await notice(page).getAttribute("data-problem"), "gone");
+    assert.equal(await notice(page).locator("span").textContent(), GONE);
+    assert.equal(await notice(page).count(), 1, `${tag}: one notice`);
+    assert.ok(await noSidewaysScroll(page), `${tag}: nothing scrolls sideways with the notice`);
+    const button = notice(page).getByRole("button", { name: REPAIR, exact: true });
+    if (phone) assert.ok(await touchSized(button), `${tag}: the notice's button is a finger-sized target`);
+    {
+      const close = (await notice(page).getByRole("button", { name: language === "ko" ? "닫기" : "Dismiss", exact: true }).boundingBox())!;
+      const repairBox = (await button.boundingBox())!;
+      const line = (await notice(page).boundingBox())!;
+      assert.ok(Math.abs((close.y + close.height / 2) - (repairBox.y + repairBox.height / 2)) < 2, `${tag}: Close sits on the button's line`);
+      assert.ok(close.x > repairBox.x + repairBox.width && line.x + line.width - (close.x + close.width) < 24, `${tag}: Close is the line's last control, at its right end`);
+    }
+    await snap(page, "rest");
+    if (!phone) {
+      await button.hover();
+      await snap(page, "hover");
       await page.mouse.move(0, 0);
-      await page.mouse.up();
-      assert.equal(await count(page, "POST /api/push/subscribe"), 1, `${tag}: a press let go elsewhere starts no repair`);
+    }
+    await button.focus();
+    if (!(await button.evaluate((el) => el.matches(":focus-visible")))) { await page.keyboard.press("Tab"); await page.keyboard.press("Shift+Tab"); }
+    assert.ok(await button.evaluate((el) => el.matches(":focus-visible") && document.activeElement === el), `${tag}: the button shows its focus ring from the keyboard`);
+    await snap(page, "focus");
+    const box = (await button.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await snap(page, "pressed");
+    await page.mouse.move(0, 0);
+    await page.mouse.up();
+    assert.equal(await count(page, "POST /api/push/subscribe"), 1, `${tag}: a press let go elsewhere starts no repair`);
 
-      await page.evaluate(() => window.__push.hold("POST /api/push/status"));
-      await cameToFront(page);
-      await waitForCount(page, "POST /api/push/status", 3);
-      await capture(page, width, theme, language, "loading");
-      assert.equal(await notice(page).count(), 1);
-      await page.evaluate(() => window.__push.release("POST /api/push/status"));
-      await page.evaluate(() => { window.__push.offline = true; });
-      await cameToFront(page);
-      await waitForCount(page, "POST /api/push/status", 4);
-      await page.locator(".conn-live").waitFor();
-      assert.equal(await notice(page).count(), 1, `${tag}: the notice stays while the PC is out of reach`);
-      await capture(page, width, theme, language, "offline");
-      await page.evaluate(() => { window.__push.offline = false; });
+    await page.evaluate(() => window.__push.hold("POST /api/push/status"));
+    await cameToFront(page);
+    await waitForCount(page, "POST /api/push/status", 3);
+    await snap(page, "loading");
+    assert.equal(await notice(page).count(), 1);
+    await page.evaluate(() => window.__push.release("POST /api/push/status"));
+    await page.evaluate(() => { window.__push.offline = true; });
+    await cameToFront(page);
+    await waitForCount(page, "POST /api/push/status", 4);
+    await page.locator(".conn-live").waitFor();
+    assert.equal(await notice(page).count(), 1, `${tag}: the notice stays while the PC is out of reach`);
+    await snap(page, "offline");
+    await page.evaluate(() => { window.__push.offline = false; });
 
-      const dialog = await openAlerts(page);
-      await hint(page).filter({ hasText: GONE }).waitFor();
-      assert.equal(await page.locator(".update-notice.is-alerts").count(), 1, `${tag}: Settings adds no second banner`);
-      const repair = dialog.getByRole("button", { name: REPAIR, exact: true });
-      if (phone) assert.ok(await touchSized(repair), `${tag}: the repair button in Settings is finger-sized`);
-      assert.ok(await noSidewaysScroll(page), `${tag}: Settings fits`);
-      await capture(page, width, theme, language, "settings");
-      await page.evaluate(() => { window.__push.hold("POST /api/push/subscribe"); window.__push.hold("POST /api/push/test"); });
-      let phase = "the repair press";
-      await (async () => {
-        await pressInSettings(repair);
-        phase = "the wait for the repairing state";
-        await dialog.getByRole("button", { name: REPAIRING, exact: true }).waitFor();
-      })().catch(async (error: Error) => {
-        const state = await page.evaluate(() => ({
-          counts: window.__push.counts,
-          buttons: [...document.querySelectorAll<HTMLButtonElement>(".settings-dialog button, .update-notice button")].map((button) => `${button.textContent?.trim()}${button.disabled ? " (disabled)" : ""}`),
-        })).catch(() => null);
-        throw new Error(`${error.message}; ${phase} failed, and the page showed ${JSON.stringify(state)}`, { cause: error });
-      });
-      assert.equal(await dialog.getByRole("button", { name: REPAIRING, exact: true }).isDisabled(), true);
-      assert.equal(await notice(page).getByRole("button", { name: REPAIRING, exact: true }).isDisabled(), true, `${tag}: the notice's button waits with Settings'`);
-      assert.equal(await dialog.getByRole("button", { name: label("Send test"), exact: true }).isDisabled(), true);
-      await capture(page, width, theme, language, "repairing");
-      await page.evaluate(() => window.__push.release("POST /api/push/subscribe"));
-      await waitForCount(page, "POST /api/push/test", 1);
-      assert.equal(await notice(page).count(), 1, `${tag}: still one notice until the push is proven`);
-      await page.evaluate(() => window.__push.release("POST /api/push/test"));
-      await hint(page).filter({ hasText: SENT }).waitFor();
-      await notice(page).waitFor({ state: "detached" });
-      assert.equal(await count(page, "POST /api/push/subscribe"), 3, `${tag}: the retired endpoint was handed over, refused, and a new one registered`);
-      assert.equal(await count(page, "POST /api/push/test"), 1, `${tag}: one confirmation push`);
-      assert.match((await page.evaluate(() => window.__push.endpoint())) ?? "", /device-2$/);
-      await capture(page, width, theme, language, "result");
-      if (phone) {
-        await page.locator(".settings-body:not([hidden])").evaluate((body) => { body.scrollTop = body.scrollHeight; });
-        await capture(page, width, theme, language, "settings-end");
-      }
-      results[`${tag} retired-device-repair`] = { notices: 1, subscribeCalls: 3, testCalls: 1, cleared: true };
+    const dialog = await openAlerts(page);
+    await hint(page).filter({ hasText: GONE }).waitFor();
+    assert.equal(await page.locator(".update-notice.is-alerts").count(), 1, `${tag}: Settings adds no second banner`);
+    const repair = dialog.getByRole("button", { name: REPAIR, exact: true });
+    if (phone) assert.ok(await touchSized(repair), `${tag}: the repair button in Settings is finger-sized`);
+    assert.ok(await noSidewaysScroll(page), `${tag}: Settings fits`);
+    await snap(page, "settings");
+    await page.evaluate(() => { window.__push.hold("POST /api/push/subscribe"); window.__push.hold("POST /api/push/test"); });
+    let phase = "the repair press";
+    await (async () => {
+      await pressInSettings(repair);
+      phase = "the wait for the repairing state";
+      await dialog.getByRole("button", { name: REPAIRING, exact: true }).waitFor();
+    })().catch(async (error: Error) => {
+      const state = await page.evaluate(() => ({
+        counts: window.__push.counts,
+        buttons: [...document.querySelectorAll<HTMLButtonElement>(".settings-dialog button, .update-notice button")].map((button) => `${button.textContent?.trim()}${button.disabled ? " (disabled)" : ""}`),
+      })).catch(() => null);
+      throw new Error(`${error.message}; ${phase} failed, and the page showed ${JSON.stringify(state)}`, { cause: error });
+    });
+    assert.equal(await dialog.getByRole("button", { name: REPAIRING, exact: true }).isDisabled(), true);
+    assert.equal(await notice(page).getByRole("button", { name: REPAIRING, exact: true }).isDisabled(), true, `${tag}: the notice's button waits with Settings'`);
+    assert.equal(await dialog.getByRole("button", { name: label("Send test"), exact: true }).isDisabled(), true);
+    await snap(page, "repairing");
+    await page.evaluate(() => window.__push.release("POST /api/push/subscribe"));
+    await waitForCount(page, "POST /api/push/test", 1);
+    assert.equal(await notice(page).count(), 1, `${tag}: still one notice until the push is proven`);
+    await page.evaluate(() => window.__push.release("POST /api/push/test"));
+    await hint(page).filter({ hasText: SENT }).waitFor();
+    await notice(page).waitFor({ state: "detached" });
+    assert.equal(await count(page, "POST /api/push/subscribe"), 3, `${tag}: the retired endpoint was handed over, refused, and a new one registered`);
+    assert.equal(await count(page, "POST /api/push/test"), 1, `${tag}: one confirmation push`);
+    assert.match((await page.evaluate(() => window.__push.endpoint())) ?? "", /device-2$/);
+    await snap(page, "result");
+    if (phone) {
+      await page.locator(".settings-body:not([hidden])").evaluate((body) => { body.scrollTop = body.scrollHeight; });
+      await snap(page, "settings-end");
+    }
+    results[`${tag} retired-device-repair`] = { notices: 1, subscribeCalls: 3, testCalls: 1, cleared: true };
 
-      // a watching device: it may receive alerts, but its test is refused (403 read_only); the line says it can only
-      // watch, Send test becomes unavailable, nothing is registered and no banner appears
-      await page.evaluate(() => window.__push.refuse("POST /api/push/test", 403, "read_only"));
-      const registered = await count(page, "POST /api/push/subscribe");
-      await dialog.getByRole("button", { name: label("Send test"), exact: true }).click();
-      await hint(page).filter({ hasText: label("This device can only watch.") }).waitFor();
-      assert.equal(await count(page, "POST /api/push/subscribe"), registered, `${tag}: a refused test changes no registration`);
-      assert.equal(await page.locator(".update-notice.is-alerts").count(), 0);
-      assert.equal(await dialog.getByRole("button", { name: label("Send test"), exact: true }).isDisabled(), true, `${tag}: a watching device cannot send a test`);
-      await capture(page, width, theme, language, "observe");
-      await page.evaluate(() => window.__push.answerAgain("POST /api/push/test"));
-      await closeSettings(page);
+    // a watching device: it may receive alerts, but its test is refused (403 read_only); the line says it can only
+    // watch, Send test becomes unavailable, nothing is registered and no banner appears
+    await page.evaluate(() => window.__push.refuse("POST /api/push/test", 403, "read_only"));
+    const registered = await count(page, "POST /api/push/subscribe");
+    await dialog.getByRole("button", { name: label("Send test"), exact: true }).click();
+    await hint(page).filter({ hasText: label("This device can only watch.") }).waitFor();
+    assert.equal(await count(page, "POST /api/push/subscribe"), registered, `${tag}: a refused test changes no registration`);
+    assert.equal(await page.locator(".update-notice.is-alerts").count(), 0);
+    assert.equal(await dialog.getByRole("button", { name: label("Send test"), exact: true }).isDisabled(), true, `${tag}: a watching device cannot send a test`);
+    await snap(page, "observe");
+    await page.evaluate(() => window.__push.answerAgain("POST /api/push/test"));
+    await closeSettings(page);
 
-      await page.evaluate(() => window.__push.holdSubscription("mismatch"));
-      await cameToFront(page);
-      await notice(page).waitFor();
-      assert.equal(await notice(page).getAttribute("data-problem"), "key-mismatch");
-      assert.ok(await noSidewaysScroll(page), `${tag}: the longest line fits`);
-      await capture(page, width, theme, language, "key-mismatch");
-      await openAlerts(page);
-      await hint(page).filter({ hasText: label("This device's push subscription was made for another server key. Turn alerts on again to make a new one.") }).waitFor();
-      await capture(page, width, theme, language, "key-mismatch-settings");
-      await closeSettings(page);
-      const before = await count(page, "POST /api/push/subscribe");
-      await notice(page).getByRole("button", { name: REPAIR, exact: true }).click();
-      await notice(page).waitFor({ state: "detached" });
-      assert.equal(await count(page, "POST /api/push/subscribe"), before + 1, `${tag}: a mismatched key is replaced with one registration`);
-      await capture(page, width, theme, language, "repaired");
+    await page.evaluate(() => window.__push.holdSubscription("mismatch"));
+    await cameToFront(page);
+    await notice(page).waitFor();
+    assert.equal(await notice(page).getAttribute("data-problem"), "key-mismatch");
+    assert.ok(await noSidewaysScroll(page), `${tag}: the longest line fits`);
+    await snap(page, "key-mismatch");
+    await openAlerts(page);
+    await hint(page).filter({ hasText: label("This device's push subscription was made for another server key. Turn alerts on again to make a new one.") }).waitFor();
+    await snap(page, "key-mismatch-settings");
+    await closeSettings(page);
+    const before = await count(page, "POST /api/push/subscribe");
+    await notice(page).getByRole("button", { name: REPAIR, exact: true }).click();
+    await notice(page).waitFor({ state: "detached" });
+    assert.equal(await count(page, "POST /api/push/subscribe"), before + 1, `${tag}: a mismatched key is replaced with one registration`);
+    await snap(page, "repaired");
 
-      await page.evaluate(() => window.__push.refuse("POST /api/push/status", 404, "subscription_not_found"));
-      await cameToFront(page);
-      await notice(page).and(page.locator('[data-problem="missing"]')).waitFor();
-      assert.equal(await notice(page).locator("span").textContent(), label("This device's push subscription is missing. Turn alerts on again."));
-      assert.ok(await noSidewaysScroll(page), `${tag}: the missing line fits`);
-      await capture(page, width, theme, language, "missing");
+    await page.evaluate(() => window.__push.refuse("POST /api/push/status", 404, "subscription_not_found"));
+    await cameToFront(page);
+    await notice(page).and(page.locator('[data-problem="missing"]')).waitFor();
+    assert.equal(await notice(page).locator("span").textContent(), label("This device's push subscription is missing. Turn alerts on again."));
+    assert.ok(await noSidewaysScroll(page), `${tag}: the missing line fits`);
+    await snap(page, "missing");
 
-      await page.evaluate(() => window.__push.respond("POST /api/push/status", { registered: true, last_success_at: "2026-10-20T08:12:00.000Z", last_failure_at: "2026-10-21T07:41:00.000Z", last_failure: "network" }));
-      await cameToFront(page);
-      await notice(page).waitFor({ state: "detached" });
-      const settings = await openAlerts(page);
-      await hint(page).filter({ hasText: label("The last alert did not reach this device; the next one is tried as usual. Send a test to check.") }).waitFor();
-      assert.equal(await settings.getByRole("button", { name: REPAIR, exact: true }).count(), 0, `${tag}: a transient failure offers no re-subscription`);
-      await capture(page, width, theme, language, "transient");
-      await page.evaluate(() => window.__push.answerAgain("POST /api/push/status"));
-      await closeSettings(page);
-      assert.deepEqual(errors, [], `${tag}: no page errors`);
-    } finally { await context.close(); }
-  }
+    await page.evaluate(() => window.__push.respond("POST /api/push/status", { registered: true, last_success_at: "2026-10-20T08:12:00.000Z", last_failure_at: "2026-10-21T07:41:00.000Z", last_failure: "network" }));
+    await cameToFront(page);
+    await notice(page).waitFor({ state: "detached" });
+    const settings = await openAlerts(page);
+    await hint(page).filter({ hasText: label("The last alert did not reach this device; the next one is tried as usual. Send a test to check.") }).waitFor();
+    assert.equal(await settings.getByRole("button", { name: REPAIR, exact: true }).count(), 0, `${tag}: a transient failure offers no re-subscription`);
+    await snap(page, "transient");
+    await page.evaluate(() => window.__push.answerAgain("POST /api/push/status"));
+    await closeSettings(page);
+  });
 
-  {
-    const { context, page, errors } = await open("refused");
-    try {
-      await notice(page).waitFor();
-      assert.equal(await notice(page).getAttribute("data-problem"), "rejected");
-      assert.equal(await notice(page).getByRole("button", { name: REPAIR, exact: true }).count(), 0, `${tag}: a refusal offers no re-subscription`);
-      await capture(page, width, theme, language, "refused");
-      await notice(page).getByRole("button", { name: label("Alerts"), exact: true }).click();
-      await page.locator(".settings-dialog").getByRole("tabpanel", { name: label("Alerts"), exact: true }).waitFor();
-      await hint(page).filter({ hasText: label("The push service refused the last alert to this device. Send a test to check whether it still does.") }).waitFor();
-      await capture(page, width, theme, language, "refused-settings");
-      await page.locator(".settings-dialog").getByRole("button", { name: label("Send test"), exact: true }).click();
-      await hint(page).filter({ hasText: SENT }).waitFor();
-      await notice(page).waitFor({ state: "detached" });
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
+  await open("refused", async (page) => {
+    await notice(page).waitFor();
+    assert.equal(await notice(page).getAttribute("data-problem"), "rejected");
+    assert.equal(await notice(page).getByRole("button", { name: REPAIR, exact: true }).count(), 0, `${tag}: a refusal offers no re-subscription`);
+    await snap(page, "refused");
+    await notice(page).getByRole("button", { name: label("Alerts"), exact: true }).click();
+    await page.locator(".settings-dialog").getByRole("tabpanel", { name: label("Alerts"), exact: true }).waitFor();
+    await hint(page).filter({ hasText: label("The push service refused the last alert to this device. Send a test to check whether it still does.") }).waitFor();
+    await snap(page, "refused-settings");
+    await page.locator(".settings-dialog").getByRole("button", { name: label("Send test"), exact: true }).click();
+    await hint(page).filter({ hasText: SENT }).waitFor();
+    await notice(page).waitFor({ state: "detached" });
+  });
 
-  {
-    const { context, page, errors } = await open("denied");
-    try {
-      await openAlerts(page);
-      await hint(page).filter({ hasText: label("Allow notifications in your browser settings, then try again.") }).waitFor();
-      assert.equal(await notice(page).count(), 0, `${tag}: a denied permission is no notice`);
-      assert.equal(await page.locator(".settings-dialog").getByRole("button", { name: REPAIR, exact: true }).count(), 0);
-      await capture(page, width, theme, language, "permission");
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
+  await open("denied", async (page) => {
+    await openAlerts(page);
+    await hint(page).filter({ hasText: label("Allow notifications in your browser settings, then try again.") }).waitFor();
+    assert.equal(await notice(page).count(), 0, `${tag}: a denied permission is no notice`);
+    assert.equal(await page.locator(".settings-dialog").getByRole("button", { name: REPAIR, exact: true }).count(), 0);
+    await snap(page, "permission");
+  });
 
-  {
-    const { context, page, errors } = await open("unsupported");
-    try {
-      await openAlerts(page);
-      await hint(page).filter({ hasText: label("Push alerts need HTTPS or localhost, and on iPhone the home-screen app.") }).waitFor();
-      assert.equal(await notice(page).count(), 0);
-      assert.equal(await count(page, "POST /api/push/status"), 0, `${tag}: no push, no question`);
-      await capture(page, width, theme, language, "unsupported");
-      assert.deepEqual(errors, []);
-    } finally { await context.close(); }
-  }
+  await open("unsupported", async (page) => {
+    await openAlerts(page);
+    await hint(page).filter({ hasText: label("Push alerts need HTTPS or localhost, and on iPhone the home-screen app.") }).waitFor();
+    assert.equal(await notice(page).count(), 0);
+    assert.equal(await count(page, "POST /api/push/status"), 0, `${tag}: no push, no question`);
+    await snap(page, "unsupported");
+  });
+
   console.log(`PASS push health ${tag}: one notice over the pane and in Settings, repaired once, cleared on the proven push; refusal, key mismatch, missing, transient, denied, unsupported, offline, loading and a watching device's refused test`);
 }
 
-async function checkFailedRepairAtLargeText(browser: Browser, origin: string, width: number): Promise<void> {
+async function checkFailedRepairAtLargeText({ openPage, shot }: DemoBrowserSession, width: number): Promise<void> {
   const wide = width > 640;
   const viewport = wide ? DESKTOP : { width, height: width === 320 ? 568 : 844 };
   const tag = `${width} failed repair at 20px`;
-  const context = await browser.newContext({ viewport, ...(wide ? {} : { deviceScaleFactor: 3, isMobile: true, hasTouch: true }), locale: "en-US", permissions: ["notifications"] });
-  await context.addInitScript(([settings, key]) => { localStorage.setItem("ovis:settings", settings); localStorage.setItem(key, "fresh"); }, [JSON.stringify({ language: "en", theme: "light", alertsOn: true, uiFontSize: 20 }), QA_KEY] as const);
-  try {
-    const page = await context.newPage();
-    await page.goto(origin);
-    await page.locator(".conn-live").waitFor();
+  await openPage({
+    viewport,
+    phone: !wide,
+    theme: "light",
+    language: "en",
+    settings: { alertsOn: true, uiFontSize: 20 },
+    storage: { [QA_KEY]: "fresh" },
+    contextOptions: { permissions: ["notifications"] },
+    waitForLive: true,
+  }, async ({ page }) => {
     await waitForCount(page, "POST /api/push/status", 1);
     await page.evaluate(async () => {
       const registration = await navigator.serviceWorker.getRegistration();
@@ -373,7 +361,7 @@ async function checkFailedRepairAtLargeText(browser: Browser, origin: string, wi
     const reason = await box(notice.locator("span"));
     const action = await box(notice.getByRole("button", { name: "Turn alerts on again", exact: true }));
     const close = await box(notice.getByRole("button", { name: "Dismiss", exact: true }));
-    if (EVIDENCE) await page.screenshot({ path: join(EVIDENCE, `push-health-${width}-light-failed-repair-20px.png`) });
+    await shot(page, `push-health-${width}-light-failed-repair-20px.png`);
     if (wide) {
       const middle = (b: { y: number; height: number }) => b.y + b.height / 2;
       assert.ok(Math.abs(middle(action) - middle(close)) < 2 && action.x >= reason.x + reason.width - 1, `${tag}: the repair button and Close stay on one row beside the reason`);
@@ -387,18 +375,22 @@ async function checkFailedRepairAtLargeText(browser: Browser, origin: string, wi
     assert.ok(line.y + line.height <= viewport.height / 2 + 1, `${tag}: the notice keeps to the top half of the screen (${Math.round(line.height)}px tall)`);
     assert.ok(await notice.evaluate((node) => node.scrollHeight <= node.clientHeight + 1 || getComputedStyle(node).overflowY === "auto"), `${tag}: an overflowing reason scrolls inside the notice`);
     console.log(`PASS ${tag}: the reason reads at width, the button under it, Close at the top right, the notice within the screen`);
-  } finally { await context.close(); }
+  });
 }
 
-async function checkLineAtLargeText(browser: Browser, origin: string, width: number): Promise<void> {
+async function checkLineAtLargeText({ openPage, shot }: DemoBrowserSession, width: number): Promise<void> {
   const viewport = { width, height: width === 320 ? 568 : 844 };
   const tag = `${width} ja line at 20px`;
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "ja-JP", permissions: ["notifications"] });
-  await context.addInitScript(([settings, key]) => { localStorage.setItem("ovis:settings", settings); localStorage.setItem(key, "fresh"); }, [JSON.stringify({ language: "ja", theme: "light", alertsOn: true, uiFontSize: 20 }), QA_KEY] as const);
-  try {
-    const page = await context.newPage();
-    await page.goto(origin);
-    await page.locator(".conn-live").waitFor();
+  await openPage({
+    viewport,
+    phone: true,
+    theme: "light",
+    language: "ja",
+    settings: { alertsOn: true, uiFontSize: 20 },
+    storage: { [QA_KEY]: "fresh" },
+    contextOptions: { locale: "ja-JP", permissions: ["notifications"] },
+    waitForLive: true,
+  }, async ({ page }) => {
     await waitForCount(page, "POST /api/push/status", 1);
     await page.evaluate(() => window.__push.holdSubscription("retired"));
     await cameToFront(page);
@@ -418,7 +410,7 @@ async function checkLineAtLargeText(browser: Browser, origin: string, width: num
       if (width > 320) assert.ok(actionBox.height < 45, `${tag}, ${state}: a label that fits keeps its one line (${Math.round(actionBox.height)}px tall)`);
     };
     await fits("rest", JA["Turn alerts on again"]!);
-    if (EVIDENCE) await page.screenshot({ path: join(EVIDENCE, `push-health-${width}-light-ja-20px.png`) });
+    await shot(page, `push-health-${width}-light-ja-20px.png`);
     await page.evaluate(() => window.__push.hold("POST /api/push/subscribe"));
     await notice.getByRole("button", { name: JA["Turn alerts on again"]!, exact: true }).tap();
     await notice.getByRole("button", { name: JA["Turning alerts on…"]!, exact: true }).waitFor();
@@ -427,33 +419,21 @@ async function checkLineAtLargeText(browser: Browser, origin: string, width: num
     await notice.waitFor({ state: "detached" });
     await page.evaluate(() => window.__push.release("POST /api/push/subscribe"));
     console.log(`PASS ${tag}: Close on the screen at the line's right end beside the repair button, and it closes the line`);
-  } finally { await context.close(); }
+  });
 }
 
-const app = mkdtempSync(join(tmpdir(), "herdr-push-health-demo-"));
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  writeFileSync(index, html.replace(/<script type="module"/, () => `${HOLD_DEMO_TURN}<script src="./demo-transport.js"></script>${RELEASE_TIMERS}${STAND_IN}\n    <script type="module"`));
-  const server = serveDemo(app);
-  try {
-    if (EVIDENCE) mkdirSync(EVIDENCE, { recursive: true });
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      const origin = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-      for (const [width, theme, language] of [[PHONE.width, "light", "en"], [PHONE.width, "dark", "en"], [DESKTOP.width, "light", "en"], [DESKTOP.width, "dark", "en"], [PHONE.width, "light", "ko"]] as const) {
-        await run(browser, origin, width, theme, language);
-      }
-      for (const width of [320, PHONE.width, DESKTOP.width]) await checkFailedRepairAtLargeText(browser, origin, width);
-      for (const width of [320, PHONE.width]) await checkLineAtLargeText(browser, origin, width);
-    } finally { await browser.close(); }
-  } finally { server.stop(true); }
-  if (EVIDENCE) {
-    writeFileSync(join(EVIDENCE, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-    writeFileSync(join(EVIDENCE, "push-health-result.json"), `${JSON.stringify({ script: "scripts/push-health-demo-regression.ts", ok: true, results, captures: manifest.length }, null, 2)}\n`);
+await withDemoBrowser({
+  tempPrefix: "herdr-push-health-demo-",
+  beforeTransport: HOLD_DEMO_TURN,
+  transformIndex: (html) => html.replace('<script type="module"', `${RELEASE_TIMERS}${STAND_IN}\n    <script type="module"`),
+}, async (session) => {
+  for (const [width, theme, language] of [[PHONE.width, "light", "en"], [PHONE.width, "dark", "en"], [DESKTOP.width, "light", "en"], [DESKTOP.width, "dark", "en"], [PHONE.width, "light", "ko"]] as const) {
+    await run(session, width, theme, language);
   }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+  for (const width of [320, PHONE.width, DESKTOP.width]) await checkFailedRepairAtLargeText(session, width);
+  for (const width of [320, PHONE.width]) await checkLineAtLargeText(session, width);
+  if (session.evidence) {
+    writeFileSync(join(session.evidence, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    writeFileSync(join(session.evidence, "push-health-result.json"), `${JSON.stringify({ script: "scripts/push-health-demo-regression.ts", ok: true, results, captures: manifest.length }, null, 2)}\n`);
+  }
+});

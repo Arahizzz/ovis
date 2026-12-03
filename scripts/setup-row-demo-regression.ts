@@ -1,76 +1,66 @@
 /** With UI_EVIDENCE_DIR, each state is captured under setup-row/. */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import type { Page } from "playwright-core";
+import { saveEvidence, waitForAnimations } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
-const app = mkdtempSync(join(tmpdir(), "ovis-setup-row-"));
-const evidence = process.env["UI_EVIDENCE_DIR"] ? join(process.env["UI_EVIDENCE_DIR"], "setup-row") : null;
-if (evidence) mkdirSync(evidence, { recursive: true });
 const DIALOG = "Set up Ovis";
-const settled = (page: Page) => page.evaluate(() => Promise.all(document.getAnimations().filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)).map((animation) => animation.finished.catch(() => undefined))).then(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
+const settled = async (page: Page) => {
+  await waitForAnimations(page);
+  await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+};
+const SIZES = [
+  { width: 1920, height: 1080 },
+  { width: 1280, height: 720 },
+  { width: 390, height: 844, phone: true },
+  { width: 700, height: 900, drawer: true },
+] as const;
 
-let server: ReturnType<typeof Bun.serve> | undefined;
-let browser: Browser | undefined;
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>\n    <script type="module"`));
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const path = new URL(request.url).pathname;
-    if (path.startsWith("/icons/")) { const icon = Bun.file(join(app, path)); return (await icon.exists()) ? new Response(icon) : new Response("not found", { status: 404 }); }
-    if (!path.startsWith("/herdr-web-ui/demo/app/")) return new Response("not found", { status: 404 });
-    let file: string;
-    try { file = decodeURIComponent(path.slice("/herdr-web-ui/demo/app/".length)); }
-    catch { return new Response("bad path", { status: 400 }); }
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(app, file));
-    return (await body.exists()) ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  const root = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const sizes = [
-    { width: 1920, height: 1080 },
-    { width: 1280, height: 720 },
-    { width: 390, height: 844, phone: true },
-    { width: 700, height: 900, drawer: true },
-  ] as const;
-  for (const size of sizes) {
+await withDemoBrowser({
+  tempPrefix: "ovis-setup-row-",
+  serveOptions: { extraRoots: ["/icons/"] },
+}, async ({ baseUrl, evidence, openPage }) => {
+  const evidenceDir = evidence ? join(evidence, "setup-row") : null;
+  if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
+  for (const size of SIZES) {
     for (const theme of ["dark", "light"] as const) {
       const at = `${size.width}x${size.height}-${theme}`;
       const phone = "phone" in size;
       const drawer = "drawer" in size;
-      const context = await browser.newContext(phone
-        ? { viewport: { width: size.width, height: size.height }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, locale: "en-US", colorScheme: theme }
-        : { viewport: { width: size.width, height: size.height }, locale: "en-US", colorScheme: theme });
-      await context.addInitScript(([value]) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
-        if (sessionStorage.getItem("seeded") === null) {
-          localStorage.setItem("ovis:setup-guide", JSON.stringify({ status: "closed" }));
-          localStorage.setItem("ovis:first-hints", "pending");
-          localStorage.setItem("ovis:setup-row", "on");
-          sessionStorage.setItem("seeded", "1");
-        }
-      }, [theme] as const);
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      const shot = async (name: string) => { if (evidence) { await settled(page); await page.screenshot({ path: join(evidence, `${name}-${at}.png`) }); } };
-      try {
-        await page.goto(root);
+      await openPage({
+        width: size.width,
+        height: size.height,
+        phone,
+        theme,
+        settings: { language: "en", theme, palette: "codex", darkTheme: "codex", lightTheme: "codex" },
+        beforeGoto: async (_page, context) => {
+          await context.addInitScript(() => {
+            if (sessionStorage.getItem("seeded") === null) {
+              localStorage.setItem("ovis:setup-guide", JSON.stringify({ status: "closed" }));
+              localStorage.setItem("ovis:first-hints", "pending");
+              localStorage.setItem("ovis:setup-row", "on");
+              sessionStorage.setItem("seeded", "1");
+            }
+          });
+        },
+        checkErrors: at,
+      }, async ({ context, page }) => {
+        const shot = async (name: string) => {
+          if (evidenceDir) {
+            await settled(page);
+            await saveEvidence(page, evidenceDir, `${name}-${at}.png`);
+          }
+        };
         await page.locator(".conn-live").waitFor({ state: "attached" });
         if (phone || drawer) {
-          await page.locator(".conn-live").waitFor({ state: "attached" });
           await page.getByText("Idempotent payments", { exact: true }).first().waitFor();
           await settled(page);
           await settled(page);
           assert.equal(await page.locator(".first-hint").count(), 0, `no hint where the sidebar is a drawer ${at}`);
           console.log(`PASS no first-start hint where the sidebar is a drawer (${at})`);
-          continue;
+          return;
         }
 
         const hint = page.getByRole("dialog", { name: "Chat or Terminal", exact: true });
@@ -134,21 +124,14 @@ try {
           const listed = await context.newPage();
           try {
             await listed.addInitScript(() => localStorage.setItem("ovis:setup-row", "on"));
-            await listed.goto(`${root}?demo_devices=list`);
+            await listed.goto(`${baseUrl}?demo_devices=list`);
             await listed.locator(".sidebar-footer .setup-row-open").filter({ hasText: "Setup: 1 left" }).waitFor();
           } finally {
             await listed.close();
           }
         }
         console.log(`PASS the hints show one at a time by their anchors and close for good, and Setup: N left counts what is left and opens a checklist whose Connect your phone opens Add a connection (${at})`);
-        assert.deepEqual(errors, [], `no page errors ${at}`);
-      } finally {
-        await context.close();
-      }
+      });
     }
   }
-} finally {
-  await browser?.close();
-  await server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

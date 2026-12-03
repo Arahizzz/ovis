@@ -3,17 +3,42 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
-import { buildDemoApp, buildDevelopmentDemoApp } from "./demo-build.ts";
+import type { BrowserContext, Page } from "playwright-core";
+import { withBrowserPage } from "./browser-page.ts";
+import { buildDevelopmentDemoApp } from "./demo-build.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
+import { serveDemo } from "./demo-server.ts";
 import { openSettingsFolds, openSettingsPage, themeSide } from "./settings-page.ts";
 import { SETTINGS, closeSettings, dialogOf, historyHolds, openPalette, openSettings } from "./settings-pages-harness.ts";
 import { DEFAULT_SETTINGS, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../src/lib/settings.ts";
-import { checkChromeTmpdir } from "./chrome-path.ts";
 
 // All files and HTTP traffic stay in these disposable, loopback-only apps; no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "herdr-settings-demo-"));
-const devApp = mkdtempSync(join(tmpdir(), "herdr-settings-dev-"));
+
+const ACCOUNT_SERVICE = "https://account.ovis.sh";
+const ACCOUNT_CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
+
+async function routeAccountMeta(context: BrowserContext, url: string): Promise<void> {
+  // the PC's server names the account service its page signs in with (server/static.ts)
+  await context.route((address) => address.href.startsWith(url) && (address.pathname.endsWith("/") || address.pathname.endsWith("/index.html")), async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace("</head>", `<meta name="ovis-pc-account-service" content="${ACCOUNT_SERVICE}" />\n</head>`) });
+  });
+}
+
+async function seedAccountSession(page: Page, provider: "github" | "google"): Promise<void> {
+  await page.evaluate(([service, provider]) => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open("ovis-account", 1);
+    request.onupgradeneeded = () => { request.result.createObjectStore("account"); };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const tx = request.result.transaction("account", "readwrite");
+      tx.objectStore("account").put({ service, account: "fixture", provider, access_token: "fixture-access", refresh_token: "fixture-refresh", expires_at: Date.now() + 3_600_000 }, "session");
+      tx.oncomplete = () => { request.result.close(); resolve(); };
+      tx.onabort = () => reject(tx.error);
+    };
+  }), [ACCOUNT_SERVICE, provider] as const);
+}
 
 const HOLD_VOICE = `(() => {
   const fetch = window.fetch, held = [];
@@ -41,13 +66,8 @@ interface HeldVoice { voiceAsked: () => number; releaseVoice: () => void; groupO
  * StrictMode runs the landing's effect, its cleanup and the effect again, and the group is still
  * followed into view when the held answer comes.
  */
-async function heldGroupLanding(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 480 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en" });
-  try {
-    await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+async function heldGroupLanding({ browser }: DemoBrowserSession, url: string): Promise<void> {
+  await withBrowserPage(browser, { width: 390, height: 480, contextOptions: { locale: "en" }, settings: SETTINGS, checkErrors: true }, async ({ page }) => {
     const body = page.locator(".settings-body:not([hidden])");
     const observers = () => page.evaluate(() => (window as unknown as HeldVoice).groupObservers());
     const land = async (): Promise<void> => {
@@ -80,21 +100,12 @@ async function heldGroupLanding(browser: import("playwright-core").Browser, url:
     await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
     assert.equal(await body.evaluate((node) => node.scrollTop), 0, "a reader who scrolled away is not pulled back");
     assert.equal((await observers()).live, 0, "the reader's scroll ended the follow");
-    assert.deepEqual(errors, []);
     console.log("PASS under development StrictMode the OpenAI key's group is followed into view when its held form arrives, and a reader's scroll ends it");
-  } finally {
-    await context.close();
-  }
+  });
 }
 
-async function focusAndLandings(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en" });
-  try {
-    await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(url);
+async function focusAndLandings({ openPage }: DemoBrowserSession): Promise<void> {
+  await openPage({ width: 1440, height: 900, contextOptions: { locale: "en" }, settings: SETTINGS, checkErrors: true }, async ({ page }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     await openSettings(page);
     const dialog = dialogOf(page);
@@ -144,22 +155,13 @@ async function focusAndLandings(browser: import("playwright-core").Browser, url:
     await page.evaluate(() => (window as unknown as { releaseCatalog: () => void }).releaseCatalog());
     await dialog.getByRole("button", { name: "Check again", exact: true }).waitFor();
     assert.equal(await focusedOn(".agents-check-again"), true, "and once the read lands");
-    assert.deepEqual(errors, []);
     console.log("PASS at 1440 a no-op tab press, a group the server fills in, a key field drawn again and Check again keep the focus and Save where they belong");
-  } finally {
-    await context.close();
-  }
+  });
 }
 
-async function dialogSearch(browser: import("playwright-core").Browser, url: string): Promise<void> {
+async function dialogSearch({ openPage }: DemoBrowserSession): Promise<void> {
   for (const width of [1440, 390] as const) {
-    const context = await browser.newContext(width === 390 ? { viewport: { width, height: 844 }, isMobile: true, hasTouch: true, locale: "en" } : { viewport: { width, height: 900 }, locale: "en" });
-    try {
-      await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
+    await openPage({ width, height: width === 390 ? 844 : 900, contextOptions: { deviceScaleFactor: 1, locale: "en" }, settings: SETTINGS, checkErrors: true }, async ({ page }) => {
       await page.locator(".conn-live").waitFor({ state: "attached" });
       await openSettings(page);
       const dialog = dialogOf(page);
@@ -286,23 +288,14 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
         await search.press("Escape");
         await page.locator(".settings-dialog").waitFor({ state: "detached" });
       }
-      assert.deepEqual(errors, []);
-    } finally {
-      await context.close();
-    }
+    });
   }
   console.log("PASS Settings' search at 1440 and 390px: settings of every page found and changed in place, groups by name, pages opened, nothing matching said, Escape empties first");
 }
 
-async function foldedGroups(browser: import("playwright-core").Browser, url: string): Promise<void> {
+async function foldedGroups({ baseUrl: url, openPage }: DemoBrowserSession): Promise<void> {
   for (const width of [1440, 390] as const) {
-    const context = await browser.newContext(width === 390 ? { viewport: { width, height: 844 }, isMobile: true, hasTouch: true, locale: "en" } : { viewport: { width, height: 900 }, locale: "en" });
-    try {
-      await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify({ ...SETTINGS, sidebarPeek: true }));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
+    await openPage({ width, height: width === 390 ? 844 : 900, contextOptions: { deviceScaleFactor: 1, locale: "en" }, settings: { ...SETTINGS, sidebarPeek: true }, checkErrors: true }, async ({ page }) => {
       await page.locator(".conn-live").waitFor({ state: "attached" });
       await openSettings(page);
       const dialog = dialogOf(page);
@@ -336,23 +329,14 @@ async function foldedGroups(browser: import("playwright-core").Browser, url: str
       const queued = page.getByRole("switch", { name: "Send queued messages automatically", exact: true });
       await queued.waitFor();
       assert.equal(await page.locator(".settings-body:not([hidden]) [data-section='composer-more']").evaluate((group) => group.closest("details")?.open === true && document.activeElement === group), true, `${width}px: the link opened the fold and focused its group`);
-      assert.deepEqual(errors, []);
-    } finally {
-      await context.close();
-    }
+    });
   }
   console.log("PASS folded groups at 1440 and 390px: closed on opening with a count of what changed, opened by a click, a link to a group inside and a search");
 }
 
-async function runtimeInUse(browser: import("playwright-core").Browser, url: string): Promise<void> {
+async function runtimeInUse({ baseUrl: url, openPage }: DemoBrowserSession): Promise<void> {
   for (const width of [390, 1280]) {
-    const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 800 }, isMobile: width === 390, hasTouch: width === 390, locale: "en" });
-    try {
-      await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`${url}?settings=about`);
+    await openPage({ url: `${url}?settings=about`, width, height: width === 390 ? 844 : 800, contextOptions: { deviceScaleFactor: 1, locale: "en" }, settings: SETTINGS, checkErrors: true }, async ({ page }) => {
       const panel = dialogOf(page).getByRole("tabpanel", { name: "About", exact: true });
       const row = panel.locator(".settings-row").filter({ hasText: "In use" });
       await row.getByText("herdr 0.9.0", { exact: true }).waitFor();
@@ -367,60 +351,57 @@ async function runtimeInUse(browser: import("playwright-core").Browser, url: str
       await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
       await confirm.waitFor({ state: "detached" });
       assert.equal(await choice.getByRole("button", { name: "herdr 0.9.0", exact: true }).getAttribute("aria-pressed"), "true", `${width}px: cancelled, nothing switched`);
-      assert.deepEqual(errors, []);
-    } finally {
-      await context.close();
-    }
+    });
   }
   console.log("PASS About names the runtime in use, and offers the switch only with two installed, asking first");
 }
 
-async function installedNotes(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en" });
-  try {
-    await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-    await context.addInitScript((revision) => {
-      const answers: Record<string, unknown> = {
-        "/api/updates": { managed: true, auto_update: false, phase: "idle", current_revision: revision, latest_revision: null, current_version: null, latest_version: null, available: false, checked_at: "2099-01-01T00:00:00Z", blocked_reason: null, error: null },
-        "/api/updates/installed": { revision, version: "99.0.0", previous_version: "98.0.0", installed_at: "2099-01-01T00:00:00Z", omitted: 0, releases: [{ version: "99.0.0", date: "2099-01-01", notes: "- A fixture release note." }] },
-      };
-      let inner = window.fetch;
-      const outer: typeof window.fetch = (input, init) => {
-        const path = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname;
-        const answer = Object.keys(answers).find((key) => path.endsWith(key));
-        return answer !== undefined ? Promise.resolve(new Response(JSON.stringify(answers[answer]), { headers: { "content-type": "application/json" } })) : inner(input, init);
-      };
-      Object.defineProperty(window, "fetch", { configurable: true, get: () => outer, set: (next: typeof window.fetch) => {
-        inner = next;
-        Object.defineProperty(window, "fetch", { configurable: true, writable: true, value: outer });
-      } });
-    }, execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim());
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${url}?settings=about`);
+async function installedNotes({ baseUrl: url, openPage }: DemoBrowserSession): Promise<void> {
+  const revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  await openPage({
+    url: `${url}?settings=about`,
+    width: 1280,
+    height: 800,
+    contextOptions: { locale: "en" },
+    settings: SETTINGS,
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript((revision) => {
+        const answers: Record<string, unknown> = {
+          "/api/updates": { managed: true, auto_update: false, phase: "idle", current_revision: revision, latest_revision: null, current_version: null, latest_version: null, available: false, checked_at: "2099-01-01T00:00:00Z", blocked_reason: null, error: null },
+          "/api/updates/installed": { revision, version: "99.0.0", previous_version: "98.0.0", installed_at: "2099-01-01T00:00:00Z", omitted: 0, releases: [{ version: "99.0.0", date: "2099-01-01", notes: "- A fixture release note." }] },
+        };
+        let inner = window.fetch;
+        const outer: typeof window.fetch = (input, init) => {
+          const path = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname;
+          const answer = Object.keys(answers).find((key) => path.endsWith(key));
+          return answer !== undefined ? Promise.resolve(new Response(JSON.stringify(answers[answer]), { headers: { "content-type": "application/json" } })) : inner(input, init);
+        };
+        Object.defineProperty(window, "fetch", { configurable: true, get: () => outer, set: (next: typeof window.fetch) => {
+          inner = next;
+          Object.defineProperty(window, "fetch", { configurable: true, writable: true, value: outer });
+        } });
+      }, revision);
+    },
+    checkErrors: true,
+  }, async ({ page }) => {
     const panel = dialogOf(page).getByRole("tabpanel", { name: "About", exact: true });
     await panel.getByRole("region", { name: "What the last update brought", exact: true }).getByText("A fixture release note.").waitFor();
     assert.equal(await panel.getByRole("heading", { name: "Updates", exact: true }).count(), 1, "the Updates section keeps its name");
     await panel.getByText(/^Running v/).waitFor();
-    assert.deepEqual(errors, []);
-  } finally {
-    await context.close();
-  }
+  });
   console.log("PASS About's compact Updates line keeps what the last update brought, its name and the running version");
 }
 
-async function alertChipsReset(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en" });
-  try {
-    await context.addInitScript((settings) => {
-      localStorage.setItem("ovis:settings", settings);
-      localStorage.setItem("ovis:alert-filters", JSON.stringify({ permission: false, error: true, pcsOff: [] }));
-    }, JSON.stringify({ ...SETTINGS, alertDone: "always" }));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${url}?settings=alerts`);
+async function alertChipsReset({ baseUrl: url, openPage }: DemoBrowserSession): Promise<void> {
+  await openPage({
+    url: `${url}?settings=alerts`,
+    width: 1280,
+    height: 800,
+    contextOptions: { locale: "en" },
+    settings: { ...SETTINGS, alertDone: "always" },
+    storage: { "ovis:alert-filters": JSON.stringify({ permission: false, error: true, pcsOff: [] }) },
+    checkErrors: true,
+  }, async ({ page }) => {
     const chips = dialogOf(page).getByRole("group", { name: "Alert me when", exact: true });
     const pressed = async () => Object.fromEntries(await Promise.all(["Needs input", "Needs permission", "Long turn finished", "Any turn finished", "Stopped on an error"]
       .map(async (name) => [name, await chips.getByRole("button", { name, exact: true }).getAttribute("aria-pressed")])));
@@ -429,10 +410,7 @@ async function alertChipsReset(browser: import("playwright-core").Browser, url: 
     await dialogOf(page).getByRole("button", { name: "Restore defaults: Alert me when", exact: true }).click();
     await dialogOf(page).getByRole("button", { name: "Restore defaults: Alert me when", exact: true }).waitFor({ state: "detached" });
     assert.deepEqual(await pressed(), { "Needs input": "true", "Needs permission": "true", "Long turn finished": "true", "Any turn finished": "false", "Stopped on an error": "false" }, "↺ puts back all five");
-    assert.deepEqual(errors, []);
-  } finally {
-    await context.close();
-  }
+  });
   console.log("PASS Alerts' chips: every turn lights the long turns, and ↺ restores all five");
 }
 
@@ -440,48 +418,34 @@ async function alertChipsReset(browser: import("playwright-core").Browser, url: 
  * The sign-in is a fixture in this page's IndexedDB and the account service a route of this
  * context: nothing reaches GitHub or account.ovis.sh.
  */
-async function accountPcList(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const service = "https://account.ovis.sh";
+async function accountPcList({ baseUrl: url, openPage, shot }: DemoBrowserSession): Promise<void> {
   for (const [width, theme] of [[390, "light"], [390, "dark"], [1280, "light"], [1280, "dark"]] as const) {
-    const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 800 }, isMobile: width === 390, hasTouch: width === 390, locale: "en" });
     const removed: string[] = [];
-    try {
-      await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify({ ...SETTINGS, theme }));
-      // the PC's server names the account service its page signs in with (server/static.ts)
-      await context.route((address) => address.href.startsWith(url) && (address.pathname.endsWith("/") || address.pathname.endsWith("/index.html")), async (route) => {
-        const response = await route.fetch();
-        await route.fulfill({ response, body: (await response.text()).replace("</head>", `<meta name="ovis-pc-account-service" content="${service}" />\n</head>`) });
-      });
-      await context.route(`${service}/**`, (route) => {
-        const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
-        if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
-        const path = new URL(route.request().url()).pathname;
-        if (route.request().method() === "DELETE" && path.startsWith("/v1/pcs/")) {
-          removed.push(path.slice("/v1/pcs/".length));
-          return route.fulfill({ status: 204, headers: cors });
-        }
-        if (path !== "/v1/pcs") return route.fulfill({ status: 404, headers: cors, json: { error: { code: "not_found" } } });
-        return route.fulfill({ headers: cors, json: { pcs: [
-          { server_id: "a".repeat(32), label: "home-server", added_at: "2026-11-01T00:00:00Z", last_seen_at: new Date().toISOString() },
-          { server_id: "b".repeat(32), label: "office-mac", added_at: "2026-10-01T00:00:00Z", last_seen_at: new Date(Date.now() - 9 * 24 * 3_600_000).toISOString() },
-        ].filter((pc) => !removed.includes(pc.server_id)) } });
-      });
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
+    await openPage({
+      width,
+      height: width === 390 ? 844 : 800,
+      contextOptions: { deviceScaleFactor: 1, locale: "en" },
+      settings: { ...SETTINGS, theme },
+      beforeGoto: async (_page, context) => {
+        await routeAccountMeta(context, url);
+        await context.route(`${ACCOUNT_SERVICE}/**`, (route) => {
+          if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: ACCOUNT_CORS });
+          const path = new URL(route.request().url()).pathname;
+          if (route.request().method() === "DELETE" && path.startsWith("/v1/pcs/")) {
+            removed.push(path.slice("/v1/pcs/".length));
+            return route.fulfill({ status: 204, headers: ACCOUNT_CORS });
+          }
+          if (path !== "/v1/pcs") return route.fulfill({ status: 404, headers: ACCOUNT_CORS, json: { error: { code: "not_found" } } });
+          return route.fulfill({ headers: ACCOUNT_CORS, json: { pcs: [
+            { server_id: "a".repeat(32), label: "home-server", added_at: "2026-11-01T00:00:00Z", last_seen_at: new Date().toISOString() },
+            { server_id: "b".repeat(32), label: "office-mac", added_at: "2026-10-01T00:00:00Z", last_seen_at: new Date(Date.now() - 9 * 24 * 3_600_000).toISOString() },
+          ].filter((pc) => !removed.includes(pc.server_id)) } });
+        });
+      },
+      checkErrors: true,
+    }, async ({ page }) => {
       await page.locator(".conn-live").waitFor({ state: "attached" });
-      await page.evaluate((service) => new Promise<void>((resolve, reject) => {
-        const request = indexedDB.open("ovis-account", 1);
-        request.onupgradeneeded = () => { request.result.createObjectStore("account"); };
-        request.onerror = () => reject(request.error);
-        request.onsuccess = () => {
-          const tx = request.result.transaction("account", "readwrite");
-          tx.objectStore("account").put({ service, account: "fixture", provider: "github", access_token: "fixture-access", refresh_token: "fixture-refresh", expires_at: Date.now() + 3_600_000 }, "session");
-          tx.oncomplete = () => { request.result.close(); resolve(); };
-          tx.onabort = () => reject(tx.error);
-        };
-      }), service);
+      await seedAccountSession(page, "github");
       await openSettings(page);
       await openSettingsPage(page, "Devices and PCs");
       const list = page.locator("[data-section='devices'] .my-pcs");
@@ -510,10 +474,8 @@ async function accountPcList(browser: import("playwright-core").Browser, url: st
       assert.deepEqual(fit, Array.from({ length: 2 }, () => ({ inside: true, overflow: 0, inView: true })), `the account's PC rows fit the list (${width}px, ${theme})`);
       const accountTop = (await page.locator("[data-section='account']").boundingBox())!.y;
       assert.ok(accountTop < (await page.locator("[data-section='devices']").boundingBox())!.y, `the Account group sits above the device list (${width}px, ${theme})`);
-      if (process.env.UI_EVIDENCE_DIR) {
-        await list.scrollIntoViewIfNeeded();
-        await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `account-pcs-${width}-${theme}.png`), animations: "disabled" });
-      }
+      await list.scrollIntoViewIfNeeded();
+      await shot(page, `account-pcs-${width}-${theme}.png`, { animations: "disabled" });
       // Manage account offers Remove only on the PC the account has not heard from: one in use would list itself again
       await page.locator("[data-section='account'] [data-action='manage-account']").click();
       const sheetPcs = page.locator("[data-testid='manage-account'] [data-testid='account-pcs']");
@@ -526,7 +488,7 @@ async function accountPcList(browser: import("playwright-core").Browser, url: st
       const asked = await confirm.innerText();
       assert.ok(asked.includes("add it on office-mac"), `the removal's confirm says where the PC is added again (${width}px, ${theme})`);
       assert.ok(!asked.includes("revokes nothing"), `the removal's confirm no longer says it revokes nothing on the PC (${width}px, ${theme})`);
-      if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `account-pc-remove-${width}-${theme}.png`), animations: "disabled" });
+      await shot(page, `account-pc-remove-${width}-${theme}.png`, { animations: "disabled" });
       await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
       await confirm.waitFor({ state: "detached" });
       assert.deepEqual(removed, [], `a cancelled removal removes nothing (${width}px, ${theme})`);
@@ -538,10 +500,7 @@ async function accountPcList(browser: import("playwright-core").Browser, url: st
       await list.locator(".devices-row").filter({ hasText: "office-mac" }).waitFor({ state: "detached" });
       assert.deepEqual(removed, ["b".repeat(32)], `the removal is the directory's, once (${width}px, ${theme})`);
       assert.equal(await sheetPcs.locator("[data-action='remove-pc']").count(), 0, `the PC in use has no Remove (${width}px, ${theme})`);
-      assert.deepEqual(errors, []);
-    } finally {
-      await context.close();
-    }
+    });
   }
   console.log("PASS the account's PCs are styled rows of My devices at 390 and 1280px, light and dark: no button on a row; Manage account removes only a PC not heard from, behind a confirm");
 }
@@ -552,57 +511,42 @@ async function accountPcList(browser: import("playwright-core").Browser, url: st
  * lists the account's ways to sign in, with Remove on every one but the one this page signed in
  * with. The account service is a route of this context: nothing reaches Google, GitHub or account.ovis.sh.
  */
-async function accountGoogle(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const service = "https://account.ovis.sh";
+async function accountGoogle({ baseUrl: url, openPage, evidence, shot: takeShot }: DemoBrowserSession): Promise<void> {
   for (const width of [390, 1280] as const) {
     for (const offered of [["github", "google"], ["github"]] as const) {
       for (const signedIn of [false, true]) {
         if (signedIn && offered.length === 1) continue;
-        const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 800 }, isMobile: width === 390, hasTouch: width === 390, locale: "en" });
-        try {
-          await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify({ ...SETTINGS, theme: "light" }));
-          await context.route((address) => address.href.startsWith(url) && (address.pathname.endsWith("/") || address.pathname.endsWith("/index.html")), async (route) => {
-            const response = await route.fetch();
-            await route.fulfill({ response, body: (await response.text()).replace("</head>", `<meta name="ovis-pc-account-service" content="${service}" />\n</head>`) });
-          });
-          await context.route(`${service}/**`, (route) => {
-            const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
-            if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
-            switch (new URL(route.request().url()).pathname) {
-              case "/v1/providers": return route.fulfill({ headers: cors, json: { providers: offered, device: offered } });
-              case "/v1/pcs": return route.fulfill({ headers: cors, json: { pcs: [] } });
-              case "/v1/identities": return route.fulfill({ headers: cors, json: { identities: [
-                { provider: "github", added_at: "2026-11-01T00:00:00Z" },
-                { provider: "google", added_at: "2026-11-06T00:00:00Z" },
-              ] } });
-              default: return route.fulfill({ status: 404, headers: cors, json: { error: { code: "not_found" } } });
-            }
-          });
-          const page = await context.newPage();
-          const errors: string[] = [];
-          page.on("pageerror", (error) => errors.push(error.message));
-          await page.goto(url);
+        await openPage({
+          width,
+          height: width === 390 ? 844 : 800,
+          contextOptions: { deviceScaleFactor: 1, locale: "en" },
+          settings: { ...SETTINGS, theme: "light" },
+          beforeGoto: async (_page, context) => {
+            await routeAccountMeta(context, url);
+            await context.route(`${ACCOUNT_SERVICE}/**`, (route) => {
+              if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: ACCOUNT_CORS });
+              switch (new URL(route.request().url()).pathname) {
+                case "/v1/providers": return route.fulfill({ headers: ACCOUNT_CORS, json: { providers: offered, device: offered } });
+                case "/v1/pcs": return route.fulfill({ headers: ACCOUNT_CORS, json: { pcs: [] } });
+                case "/v1/identities": return route.fulfill({ headers: ACCOUNT_CORS, json: { identities: [
+                  { provider: "github", added_at: "2026-11-01T00:00:00Z" },
+                  { provider: "google", added_at: "2026-11-06T00:00:00Z" },
+                ] } });
+                default: return route.fulfill({ status: 404, headers: ACCOUNT_CORS, json: { error: { code: "not_found" } } });
+              }
+            });
+          },
+          checkErrors: true,
+        }, async ({ page }) => {
           await page.locator(".conn-live").waitFor({ state: "attached" });
-          if (signedIn) {
-            await page.evaluate((service) => new Promise<void>((resolve, reject) => {
-              const request = indexedDB.open("ovis-account", 1);
-              request.onupgradeneeded = () => { request.result.createObjectStore("account"); };
-              request.onerror = () => reject(request.error);
-              request.onsuccess = () => {
-                const tx = request.result.transaction("account", "readwrite");
-                tx.objectStore("account").put({ service, account: "fixture", provider: "google", access_token: "fixture-access", refresh_token: "fixture-refresh", expires_at: Date.now() + 3_600_000 }, "session");
-                tx.oncomplete = () => { request.result.close(); resolve(); };
-                tx.onabort = () => reject(tx.error);
-              };
-            }), service);
-          }
+          if (signedIn) await seedAccountSession(page, "google");
           await openSettings(page);
           await openSettingsPage(page, "Devices and PCs");
           let account = page.locator("[data-section='account']");
           const shot = async (name: string) => {
-            if (!process.env.UI_EVIDENCE_DIR) return;
+            if (!evidence) return;
             await account.scrollIntoViewIfNeeded();
-            await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `${name}-${width}.png`), animations: "disabled" });
+            await takeShot(page, `${name}-${width}.png`, { animations: "disabled" });
           };
           if (!signedIn) {
             // signed out, the page draws no account card: Add a connection's relay tab is where this page signs in
@@ -643,7 +587,7 @@ async function accountGoogle(browser: import("playwright-core").Browser, url: st
             assert.equal(await deleteAt.locator("summary").textContent(), "Delete account", `Delete account sits at the foot of Manage account (${width}px)`);
             assert.ok(await deleteAt.evaluate((node) => [...node.closest("[data-testid='manage-account']")!.querySelectorAll(".account-methods")].every((part) => part.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)),
               `Delete account comes after the ways to sign in (${width}px)`);
-            if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `account-google-methods-${width}.png`), animations: "disabled" });
+            await takeShot(page, `account-google-methods-${width}.png`, { animations: "disabled" });
             await page.keyboard.press("Escape");
             await sheet.waitFor({ state: "detached" });
             if (width === 1280) {
@@ -656,26 +600,17 @@ async function accountGoogle(browser: import("playwright-core").Browser, url: st
               await found("Signed in with Google").waitFor();
             }
           }
-          assert.deepEqual(errors, []);
-        } finally {
-          await context.close();
-        }
+        });
       }
     }
   }
   console.log("PASS Continue with Google shows under GitHub only while the service offers it, and the account lists its ways to sign in, at 390 and 1280px");
 }
 
-async function rowResets(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en" });
-  try {
-    await context.addInitScript((settings) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings); }, JSON.stringify(SETTINGS));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+async function rowResets({ baseUrl: url, openPage }: DemoBrowserSession): Promise<void> {
+  await openPage({ url: `${url}?settings=appearance`, width: 1440, height: 900, contextOptions: { locale: "en" }, settings: SETTINGS, preserveSettings: true, checkErrors: true }, async ({ page }) => {
     const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem("ovis:settings")!) as Record<string, unknown>);
     const reset = (row: string) => page.getByRole("button", { name: `Restore defaults: ${row}`, exact: true });
-    await page.goto(`${url}?settings=appearance`);
     await page.locator(".conn-live").waitFor({ state: "attached" });
     await page.locator(".theme-cards:has([data-theme-card])").waitFor();
     const mode = page.getByRole("group", { name: "Theme", exact: true });
@@ -725,16 +660,11 @@ async function rowResets(browser: import("playwright-core").Browser, url: string
     assert.equal(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.dataset["themeCard"]), next, "the picked card takes the focus");
     await page.keyboard.press("Home");
     await page.waitForFunction((id) => document.documentElement.dataset.palette === id, listed[0]!);
-
-    assert.deepEqual(errors, []);
-  } finally {
-    await context.close();
-  }
+  });
   console.log("PASS Appearance: ↺ shows only off the default and puts back its row's keys; theme cards pick by arrow and follow the Theme mode");
 }
 
-async function rowSentences(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  type Page = import("playwright-core").Page;
+async function rowSentences({ baseUrl: url, openPage }: DemoBrowserSession): Promise<void> {
   interface Box { left: number; top: number; right: number; bottom: number }
   const over = (a: Box, b: Box): boolean => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
   const drawn = (page: Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
@@ -746,12 +676,7 @@ async function rowSentences(browser: import("playwright-core").Browser, url: str
     await page.locator(".theme-cards:has([data-theme-card])").waitFor();
   };
 
-  const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en" });
-  try {
-    await desktop.addInitScript((settings) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings); }, JSON.stringify(SETTINGS));
-    const page = await desktop.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+  await openPage({ url: undefined, width: 1440, height: 900, contextOptions: { locale: "en" }, settings: SETTINGS, preserveSettings: true, checkErrors: true }, async ({ page }) => {
     await appearance(page);
     const sentence = page.locator(".settings-help");
     const density = rowOf(page, "Density");
@@ -1013,17 +938,9 @@ async function rowSentences(browser: import("playwright-core").Browser, url: str
     await rowOf(page, "Density").locator(".settings-label").hover();
     await sentence.waitFor();
     assert.equal(await sentence.textContent(), text, "a watching device reads the same sentence");
-    assert.deepEqual(errors, []);
-  } finally {
-    await desktop.close();
-  }
+  });
 
-  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en" });
-  try {
-    await phone.addInitScript((settings) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings); }, JSON.stringify(SETTINGS));
-    const page = await phone.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+  await openPage({ url: undefined, phone: true, contextOptions: { locale: "en" }, settings: SETTINGS, preserveSettings: true, checkErrors: true }, async ({ page }) => {
     await appearance(page);
     const density = rowOf(page, "Density");
     const text = await describes(page.getByRole("group", { name: "Density", exact: true }));
@@ -1066,20 +983,12 @@ async function rowSentences(browser: import("playwright-core").Browser, url: str
     assert.equal(await page.locator(".settings-dialog").count(), 1, "Escape closed the sentence a tap opened, not Settings");
     await page.keyboard.press("Escape");
     await page.locator(".settings-dialog").waitFor({ state: "detached" });
-    assert.deepEqual(errors, []);
-  } finally {
-    await phone.close();
-  }
+  });
   console.log("PASS a row's sentence: over the page on a resting mouse and on keyboard focus, off its control and the row below, closed alone by Escape and by a press on its control, gone when the pointer comes onto another row's control under it or a search hides its row, scrolled by the wheel where it has less room than its words need, none for a click or a tap into a field, waiting for a row out of view, describing a row's button and field, opened in the row by a finger's or a pen's tap, inside the card and closed by Escape, and the same on a watching device");
 }
 
-async function mergedRows(browser: import("playwright-core").Browser, url: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en" });
-  try {
-    await context.addInitScript((settings) => { if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings); }, JSON.stringify({ ...SETTINGS, voiceInput: "on", voiceEngine: "auto" }));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+async function mergedRows({ baseUrl: url, openPage }: DemoBrowserSession): Promise<void> {
+  await openPage({ url: undefined, width: 1440, height: 900, contextOptions: { locale: "en" }, settings: { ...SETTINGS, voiceInput: "on", voiceEngine: "auto" }, preserveSettings: true, checkErrors: true }, async ({ page }) => {
     const pick = async (pageName: string, group: string, option: string) => {
       await page.goto(`${url}?settings=${pageName}`);
       await page.locator(".conn-live").waitFor({ state: "attached" });
@@ -1105,62 +1014,39 @@ async function mergedRows(browser: import("playwright-core").Browser, url: strin
     await pick("chat", "Tidy dictated text", "Terminal");
     assert.equal(await pressed("chat", "Tidy dictated text"), "Terminal");
     assert.deepEqual(await page.evaluate(() => { const saved = JSON.parse(localStorage.getItem("ovis:settings")!); return [saved.voicePolishChat, saved.voicePolishTerminal]; }), [false, true]);
-    assert.deepEqual(errors, []);
-  } finally {
-    await context.close();
-  }
+  });
   console.log("PASS the merged rows (Agents order, Show thinking, Tidy dictated text) keep both settings each stands for, through a reload");
 }
 
-try {
-  await buildDemoApp(app);
-  await buildDevelopmentDemoApp(devApp);
-  writeFileSync(join(devApp, "hold-voice.js"), HOLD_VOICE);
-  for (const [dir, extra] of [[app, ""], [devApp, `<script src="./hold-voice.js"></script>`]] as const) {
-    const index = join(dir, "index.html");
-    writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${extra}${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`));
-  }
-  const roots = { "/herdr-web-ui/demo/app/": app, "/herdr-web-ui/demo/dev/": devApp };
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const path = new URL(request.url).pathname;
-    const [prefix, root] = Object.entries(roots).find(([prefix]) => path.startsWith(prefix)) ?? [];
-    if (prefix === undefined || root === undefined) return new Response("not found", { status: 404 });
-    let file: string;
-    try { file = decodeURIComponent(path.slice(prefix.length)); }
-    catch { return new Response("bad path", { status: 400 }); }
-    if (!file || file.endsWith("/")) file += "index.html";
-    if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400 });
-    const body = Bun.file(join(root, file));
-    return await body.exists() ? new Response(body) : new Response("not found", { status: 404 });
-  } });
-  const url = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/`;
-  const devUrl = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/dev/`;
+await withDemoBrowser({
+  tempPrefix: "herdr-settings-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`),
+}, async (session) => {
+  const devApp = mkdtempSync(join(tmpdir(), "herdr-settings-dev-"));
+  let devServer: ReturnType<typeof Bun.serve> | undefined;
   try {
-    checkChromeTmpdir();
-    const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      await dialogSearch(browser, url);
-      await foldedGroups(browser, url);
-      await mergedRows(browser, url);
-      await rowSentences(browser, url);
-      await rowResets(browser, url);
-      await accountPcList(browser, url);
-      await accountGoogle(browser, url);
-      await runtimeInUse(browser, url);
-      await alertChipsReset(browser, url);
-      await installedNotes(browser, url);
-      await focusAndLandings(browser, url);
-      await heldGroupLanding(browser, devUrl);
-    } finally {
-      await browser.close();
-      console.log("CLEANUP browser closed");
-    }
+    await buildDevelopmentDemoApp(devApp);
+    writeFileSync(join(devApp, "hold-voice.js"), HOLD_VOICE);
+    const devIndex = join(devApp, "index.html");
+    writeFileSync(devIndex, readFileSync(devIndex, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script><script src="./hold-voice.js"></script>${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`));
+    const devPrefix = "/herdr-web-ui/demo/dev/";
+    devServer = serveDemo(devApp, { prefix: devPrefix });
+    const devUrl = `http://127.0.0.1:${devServer.port}${devPrefix}`;
+
+    await dialogSearch(session);
+    await foldedGroups(session);
+    await mergedRows(session);
+    await rowSentences(session);
+    await rowResets(session);
+    await accountPcList(session);
+    await accountGoogle(session);
+    await runtimeInUse(session);
+    await alertChipsReset(session);
+    await installedNotes(session);
+    await focusAndLandings(session);
+    await heldGroupLanding(session, devUrl);
   } finally {
-    server.stop(true);
-    console.log("CLEANUP loopback demo server stopped");
+    devServer?.stop(true);
+    rmSync(devApp, { recursive: true, force: true });
   }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-  rmSync(devApp, { recursive: true, force: true });
-  console.log("CLEANUP disposable demo apps removed");
-}
+});

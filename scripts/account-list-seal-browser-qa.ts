@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { chromium, webkit } from "playwright-core";
+import { webkit } from "playwright-core";
 import {
   epochKeyCommitment, generateStoredEncryptionKey, newEpochKey, nextEpoch, openSealed, openWrap, readStoredEncryptionKey, sealFields, wrapEpochKey, wrapFromText, wrapToText,
 } from "../shared/account-list-seal.ts";
 import type { SealVector, SealVectorResult } from "../shared/account-list-seal-vectors.ts";
 import { fromBase64Url, toBase64Url } from "../shared/relay-pair-sas.ts";
-import { chromePath } from "./chrome-path.ts";
+import { launchBrowser, withBrowserPage } from "./browser-page.ts";
 
 // A device seals and opens with WebCrypto and a key it cannot export, kept in IndexedDB. Bun's
 // tests cannot show that a browser does the same, so the vectors and both directions run here.
@@ -27,13 +27,10 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
   const module = modules.get(new URL(request.url).pathname);
   return module ? new Response(module, { headers: { "content-type": "text/javascript" } }) : new Response("<!doctype html><title>Seal test</title>", { headers: { "content-type": "text/html" } });
 } });
+const origin = `http://127.0.0.1:${server.port}`;
+const browser = engine === "WebKit" ? await webkit.launch({ headless: true }) : await launchBrowser();
 try {
-  const browser = engine === "WebKit" ? await webkit.launch({ headless: true }) : await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    await page.goto(`http://127.0.0.1:${server.port}`);
-
+  await withBrowserPage(browser, { url: origin }, async ({ context, page }) => {
     const results = await page.evaluate(async (given: SealVector[]) => {
       const modulePath = "/account-list-seal-vectors.js";
       const { sealVectorResult }: typeof import("../shared/account-list-seal-vectors.ts") = await import(modulePath);
@@ -98,7 +95,7 @@ try {
       later: toBase64Url(await sealFields({ place: { list: LIST, seq: 4 }, epoch: removal.epoch, commitment: removal.commitment, fields })),
     };
     const second = fromStore ? await context.newPage() : page;
-    if (fromStore) await second.goto(`http://127.0.0.1:${server.port}`);
+    if (fromStore) await second.goto(origin);
     const there = await second.evaluate(async (given: typeof handed) => {
       const modulePath = "/account-list-seal.js";
       const seal: typeof import("../shared/account-list-seal.ts") = await import(modulePath);
@@ -167,9 +164,8 @@ try {
     assert.deepEqual(await openWrap({ list: LIST, epoch: 2, commitment: made.commitment, wrap: service, member: pc }), { open: false, why: "other_key" });
     assert.equal(fromBase64Url(stored.secret).length, 138);
     console.log(`PASS made in ${engine}, opened in Bun: a PC's stored key opens its wrap of the next epoch and the field sealed under it, and no other member's wrap`);
-  } finally {
-    await browser.close();
-  }
+  });
 } finally {
+  await browser.close();
   await server.stop(true);
 }

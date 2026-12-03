@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
 import { paneSendText, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withBrowserPage } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRows } from "./shown-rows.ts";
 
 type InputWindow = Window & { typed_: { pane: string; text: string }[] };
@@ -19,23 +20,26 @@ export async function checkKeyBarKeepsKeyboardDown(browser: Browser, origin: str
   try {
     for (const { mode, touch } of [{ mode: "direct", touch: true }, { mode: "line", touch: true }, { mode: "direct", touch: false }]) {
       const tag = touch ? mode : `${mode}, fine pointer`;
-      const context = await browser.newContext({ viewport: { width: 412, height: 915 }, isMobile: touch, hasTouch: touch, deviceScaleFactor: 2.625 });
-      try {
-        await context.addInitScript((m) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: m })), mode);
-        await context.addInitScript(() => {
-          const typed: InputWindow["typed_"] = [];
-          (window as unknown as InputWindow).typed_ = typed;
-          const send = WebSocket.prototype.send;
-          WebSocket.prototype.send = function (this: WebSocket, data) {
-            if (typeof data === "string") {
-              const frame = JSON.parse(data) as { type?: string; pane_id?: string; text?: string };
-              if (frame.type === "input" && frame.pane_id !== undefined && frame.text !== undefined) typed.push({ pane: frame.pane_id, text: frame.text });
-            }
-            return send.call(this, data);
-          };
-        });
-        const page = await context.newPage();
-        await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+      await withBrowserPage(browser, {
+        viewport: { width: 412, height: 915 },
+        contextOptions: { isMobile: touch, hasTouch: touch, deviceScaleFactor: 2.625 },
+        settings: { language: "en", terminalInputMode: mode },
+        url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+        beforeGoto: async (_page, context) => {
+          await context.addInitScript(() => {
+            const typed: InputWindow["typed_"] = [];
+            (window as unknown as InputWindow).typed_ = typed;
+            const send = WebSocket.prototype.send;
+            WebSocket.prototype.send = function (this: WebSocket, data) {
+              if (typeof data === "string") {
+                const frame = JSON.parse(data) as { type?: string; pane_id?: string; text?: string };
+                if (frame.type === "input" && frame.pane_id !== undefined && frame.text !== undefined) typed.push({ pane: frame.pane_id, text: frame.text });
+              }
+              return send.call(this, data);
+            };
+          });
+        },
+      }, async ({ page }) => {
         await page.locator(shownRows()).first().waitFor();
         await page.waitForFunction((shown) => document.querySelector(shown)?.textContent?.includes("$") ?? false, shownRows());
         if (mode === "line") await page.locator(".terminal-input").waitFor();
@@ -71,7 +75,7 @@ export async function checkKeyBarKeepsKeyboardDown(browser: Browser, origin: str
         await page.locator(shownRows(), { hasText: marker }).waitFor({ timeout: 10_000 }).catch(async (error) => {
           throw new Error(`${tag}: the key bar's Enter did not run the typed command (${marker}); screen: ${JSON.stringify((await page.locator(shownRows()).first().textContent())?.slice(-300))}`, { cause: error });
         });
-        if (!touch) continue;
+        if (!touch) return;
         // Android's Back puts the keyboard away but leaves the field focused, and Chrome raises the
         // keyboard again on any tap while a text field has the focus (#3274): at the key's click, the
         // tap's end, the field must ask for no keyboard (inputmode=none), and get its own back after
@@ -108,7 +112,7 @@ export async function checkKeyBarKeepsKeyboardDown(browser: Browser, origin: str
           assert.equal(await page.evaluate((field) => document.activeElement?.matches(field) === true, field), true, `${tag}: with the keyboard up a ${key} tap keeps the focus`);
         }
         assert.deepEqual(await page.evaluate(() => (window as unknown as { modes_: (string | null)[] }).modes_), [], `${tag}: with the keyboard up a key tap never changes the field's inputmode`);
-      } finally { await context.close(); }
+      });
     }
     console.log("PASS key-bar taps on a touch screen send their keys without taking the focus (the keyboard stays down), in Direct typing and Input line modes; a fine pointer's click still focuses the grid");
   } finally {
@@ -118,18 +122,5 @@ export async function checkKeyBarKeepsKeyboardDown(browser: Browser, origin: str
 }
 
 if (import.meta.main) {
-  await import("./test-herdr.ts");
-  const { chromium } = await import("playwright-core");
-  const { createServer } = await import("../server/index.ts");
-  const { UsageService } = await import("../server/usage.ts");
-  const state = mkdtempSync(join(tmpdir(), "ovis-keybar-focus-state-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try {
-    await checkKeyBarKeepsKeyboardDown(browser, `http://127.0.0.1:${server.port}`);
-  } finally {
-    await browser.close();
-    server.stop();
-    rmSync(state, { recursive: true, force: true });
-  }
+  await withLiveBrowser({ tempPrefix: "ovis-keybar-focus-state-" }, ({ browser, origin }) => checkKeyBarKeepsKeyboardDown(browser, origin));
 }

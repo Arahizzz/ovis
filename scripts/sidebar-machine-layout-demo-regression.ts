@@ -1,15 +1,12 @@
 /** Usage: bun scripts/sidebar-machine-layout-demo-regression.ts [--geometry-only] */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Locator, type Page } from "playwright-core";
-import { chromePath } from "./chrome-path.ts";
-import { prepareMachineControlsDemo } from "./sidebar-machine-controls-fixture.ts";
-import { serveDemo } from "./demo-server.ts";
+import type { Browser, Locator, Page } from "playwright-core";
+import { withBrowserPage } from "./browser-page.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
+import { MACHINE_CONTROLS_FIXTURE_SCRIPT } from "./sidebar-machine-controls-fixture.ts";
 
-const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-machine-layout-"));
-const evidenceDir = process.env.UI_EVIDENCE_DIR;
 const geometryOnly = process.argv.includes("--geometry-only") || process.env.SIDEBAR_GEOMETRY_ONLY === "1";
 const REMOTE_NAME = "Demo remote PC";
 const MANAGED_NAME = "Managed demo PC";
@@ -136,7 +133,7 @@ async function menuGeometry(page: Page, manage: Locator, scenario: Scenario): Pr
 const OFF_ERROR = "ssh: connect to host a-long-fixture-hostname.tail1234.ts.net port 22: Connection refused";
 
 // a PC it keeps failing to reach: that it cannot be reached, with why, whole and beside or under Check again, which asks once
-async function offRow(page: Page, group: Locator, scenario: Scenario): Promise<void> {
+async function offRow(page: Page, evidence: string | null, group: Locator, scenario: Scenario): Promise<void> {
   const setRemote = (patch: Record<string, unknown>) => page.evaluate((fields) => (window as unknown as { machineControlsFixture: { setRemote(patch: unknown): void } }).machineControlsFixture.setRemote(fields), patch);
   await setRemote({ state: "reconnecting", error: OFF_ERROR });
   const row = group.locator(".machine-off");
@@ -155,7 +152,7 @@ async function offRow(page: Page, group: Locator, scenario: Scenario): Promise<v
   assert.ok(fit.whole, `${scenario.name} why the PC is off is shown whole: ${JSON.stringify(fit)}`);
   // a 240 px sidebar has no room beside the words: Check again goes under them
   if (scenario.desktopSidebar && (scenario.sidebarWidth ?? 240) === 240) assert.ok(fit.button.top >= fit.words.bottom - 1, `${scenario.name} Check again wraps under the words in a narrow sidebar: ${JSON.stringify(fit)}`);
-  if (scenario.screenshots && evidenceDir) await page.screenshot({ path: join(evidenceDir, `sidebar-machine-layout-${scenario.name}-off.png`) });
+  if (scenario.screenshots && evidence) await page.screenshot({ path: join(evidence, `sidebar-machine-layout-${scenario.name}-off.png`) });
   const reads = await getHook(page, "calls.sessionReads") as number;
   await press(button, scenario);
   await page.waitForFunction((count) => (window as unknown as { machineControlsFixture: { calls: { sessionReads: number } } }).machineControlsFixture.calls.sessionReads === count, reads + 1);
@@ -170,12 +167,12 @@ async function offRow(page: Page, group: Locator, scenario: Scenario): Promise<v
   await setRemote({ state: "disconnected", error: null });
 }
 
-async function capture(page: Page, scenario: Scenario, state: "menu" | "renaming"): Promise<void> {
-  if (!evidenceDir || !scenario.screenshots) return;
-  await page.screenshot({ path: join(evidenceDir, `sidebar-machine-layout-${scenario.name}-${state}.png`) });
+async function capture(page: Page, evidence: string | null, scenario: Scenario, state: "menu" | "renaming"): Promise<void> {
+  if (!evidence || !scenario.screenshots) return;
+  await page.screenshot({ path: join(evidence, `sidebar-machine-layout-${scenario.name}-${state}.png`) });
 }
 
-async function renameGeometry(page: Page, manage: Locator, scenario: Scenario): Promise<void> {
+async function renameGeometry(page: Page, evidence: string | null, manage: Locator, scenario: Scenario): Promise<void> {
   const before = (await getHook(page, "calls.mutations") as unknown[]).length;
   await press(item(page, RENAME_LABEL[scenario.language]!), scenario);
   await surface(page).waitFor({ state: "detached" });
@@ -193,7 +190,7 @@ async function renameGeometry(page: Page, manage: Locator, scenario: Scenario): 
   });
   assert.ok(fit.list.scrollWidth <= fit.list.clientWidth + 1, `${scenario.name} a 100-character name does not widen the PC list: ${JSON.stringify(fit)}`);
   assert.ok(fit.field.left >= fit.sidebar.left - 1 && fit.field.right <= fit.sidebar.right + 1, `${scenario.name} the name's field fits the sidebar: ${JSON.stringify(fit)}`);
-  await capture(page, scenario, "renaming");
+  await capture(page, evidence, scenario, "renaming");
   await press(input, scenario);
   assert.equal(await renamingGroup(page).evaluate((group) => group.classList.contains("is-folded")), false, `${scenario.name} a press in the name's field does not fold the PC`);
   assert.equal(await input.evaluate((element) => document.activeElement === element), true, `${scenario.name} the field keeps the focus after a press in it`);
@@ -205,23 +202,15 @@ async function renameGeometry(page: Page, manage: Locator, scenario: Scenario): 
   await machineGroup(page, REMOTE_NAME).waitFor({ state: "attached" });
 }
 
-async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>, url: string, scenario: Scenario, fullBehavior: boolean): Promise<void> {
-  const context = await browser.newContext({
+async function withScenario(browser: Browser, url: string, evidence: string | null, scenario: Scenario, fullBehavior: boolean): Promise<void> {
+  await withBrowserPage(browser, {
+    url,
     viewport: scenario.viewport,
-    isMobile: scenario.touch,
-    hasTouch: scenario.touch,
-    locale: "en-US",
-    deviceScaleFactor: 1,
-  });
-  const errors: string[] = [];
-  try {
-    await context.addInitScript((setting) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: setting.language, theme: setting.theme, density: setting.density, defaultView: "chat" }));
-      if (setting.sidebarWidth !== null) localStorage.setItem("ovis:sidebar-width", String(setting.sidebarWidth));
-    }, { language: scenario.language, theme: scenario.theme, density: scenario.density, sidebarWidth: scenario.desktopSidebar ? scenario.sidebarWidth ?? 240 : null });
-    const page = await context.newPage();
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(url);
+    contextOptions: { isMobile: scenario.touch, hasTouch: scenario.touch, locale: "en-US", deviceScaleFactor: 1 },
+    settings: { language: scenario.language, theme: scenario.theme, density: scenario.density, defaultView: "chat" },
+    ...(scenario.desktopSidebar ? { storage: { "ovis:sidebar-width": String(scenario.sidebarWidth ?? 240) } } : {}),
+    checkErrors: scenario.name,
+  }, async ({ page }) => {
     await page.locator(".conn-live").waitFor({ state: "attached" });
     if (scenario.touch && !scenario.desktopSidebar) {
       await page.locator(".drawer-toggle").tap();
@@ -233,9 +222,8 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     if (geometryOnly) {
       const manage = await openMenu(page, remoteGroup, scenario);
       await menuGeometry(page, manage, scenario);
-      await renameGeometry(page, manage, scenario);
+      await renameGeometry(page, evidence, manage, scenario);
       console.log(`PASS ${scenario.name} geometry-only baseline`);
-      assert.deepEqual(errors, [], `${scenario.name} has no uncaught browser errors`);
       return;
     }
 
@@ -261,9 +249,9 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     assert.equal(await surface(page).locator(".is-danger").count(), 1, `${scenario.name} only Remove PC… is a danger item`);
     assert.equal((await surface(page).locator(".machine-menu-name").textContent())?.trim(), REMOTE_NAME, `${scenario.name} the menu's head names the PC`);
     await menuGeometry(page, manage, scenario);
-    await capture(page, scenario, "menu");
-    await renameGeometry(page, manage, scenario);
-    await offRow(page, remoteGroup, scenario);
+    await capture(page, evidence, scenario, "menu");
+    await renameGeometry(page, evidence, manage, scenario);
+    await offRow(page, evidence, remoteGroup, scenario);
     if (!scenario.desktopSidebar) {
       const removeManage = await openMenu(page, remoteGroup, scenario);
       await press(item(page, REMOVE_LABEL[scenario.language]!), scenario);
@@ -358,24 +346,15 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     }
 
     console.log(`PASS ${scenario.name} Manage PC menu, its items and the rename field fit`);
-    assert.deepEqual(errors, [], `${scenario.name} has no uncaught browser errors`);
-  } finally {
-    await context.close();
-  }
+  });
 }
 
-let server: ReturnType<typeof Bun.serve> | undefined;
-let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-try {
-  if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
-  await prepareMachineControlsDemo(app);
-  server = serveDemo(app, { prefix: "/" });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const url = `http://127.0.0.1:${server.port}/`;
-  for (const scenario of geometryOnly ? [scenarios[0]!] : scenarios) await withScenario(browser, url, scenario, scenario.name === "en-desktop-240-dark");
+await withDemoBrowser({
+  tempPrefix: "herdr-sidebar-machine-layout-",
+  prefix: "/",
+  prepareApp: (app) => { writeFileSync(join(app, "machine-controls-fixture.js"), MACHINE_CONTROLS_FIXTURE_SCRIPT); },
+  transformIndex: (html) => html.replace('<script type="module"', '<script src="./machine-controls-fixture.js"></script>\n    <script type="module"'),
+}, async ({ browser, baseUrl, evidence }) => {
+  for (const scenario of geometryOnly ? [scenarios[0]!] : scenarios) await withScenario(browser, baseUrl, evidence, scenario, scenario.name === "en-desktop-240-dark");
   console.log(`PASS sidebar machine layout regression${geometryOnly ? " (geometry-only)" : ""}`);
-} finally {
-  await browser?.close();
-  server?.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+});

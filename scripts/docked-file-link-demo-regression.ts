@@ -1,15 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Locator } from "playwright-core";
+import type { BrowserContext, Locator, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 import { DEMO_PREFIX, serveDemo } from "./demo-server.ts";
-
-const app = mkdtempSync(join(tmpdir(), "ovis-docked-file-link-demo-"));
-const evidence = process.env.UI_EVIDENCE_DIR;
 
 const FILES_SCRIPT = `<script>(${(() => {
   const demoFetch = window.fetch;
@@ -28,58 +23,59 @@ const FILES_SCRIPT = `<script>(${(() => {
   };
 }).toString()})();</script>`;
 
-const server = await (async () => {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${FILES_SCRIPT}\n    <script type="module"`));
-  return serveDemo(app);
-})();
-let draftServer: ReturnType<typeof serveDemo> | undefined;
+interface Opened { context: BrowserContext; page: Page; chatFrame: Locator; shellFrame: Locator; shellPane: string }
 
-try {
-  draftServer = serveDemo(app);
-  const draftPath = "doc/draft-ietf-httpapi-idempotency-key-header.html";
-  const draftUrl = new URL(`${DEMO_PREFIX}${draftPath}`, draftServer.url).href;
-  mkdirSync(join(app, "doc"));
-  writeFileSync(join(app, draftPath), "<title>draft</title><h1>Idempotency-Key draft</h1>");
-  // The first navigation of a background tab must reach the fixture even before
-  // Playwright can attach to the tab and intercept requests.
-  const transport = join(app, "demo-transport.js");
-  const demo = readFileSync(transport, "utf8");
-  const ietf = "https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/";
-  assert.ok(demo.includes(ietf), "the conversation has the draft link");
-  writeFileSync(transport, demo.replace(ietf, draftUrl));
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+await withDemoBrowser({
+  tempPrefix: "ovis-docked-file-link-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `${FILES_SCRIPT}\n    <script type="module"`),
+}, async ({ app, baseUrl, openPage, shot }) => {
+  const draftServer = serveDemo(app);
   try {
-    if (evidence) mkdirSync(evidence, { recursive: true });
-    const chatPane = panes.api;
-    const errors: string[] = [];
+    const draftPath = "doc/draft-ietf-httpapi-idempotency-key-header.html";
+    const draftUrl = new URL(`${DEMO_PREFIX}${draftPath}`, draftServer.url).href;
+    mkdirSync(join(app, "doc"));
+    writeFileSync(join(app, draftPath), "<title>draft</title><h1>Idempotency-Key draft</h1>");
+    // The first navigation of a background tab must reach the fixture even before
+    // Playwright can attach to the tab and intercept requests.
+    const transport = join(app, "demo-transport.js");
+    const demo = readFileSync(transport, "utf8");
+    const ietf = "https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/";
+    assert.ok(demo.includes(ietf), "the conversation has the draft link");
+    writeFileSync(transport, demo.replace(ietf, draftUrl));
 
-    const open = async (touch: boolean) => {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US", hasTouch: touch });
-      await context.addInitScript(() => {
-        if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", fileOpen: "panel" }));
-        const clicks: { event: MouseEvent; reached: boolean }[] = [];
-        Object.assign(window, { pressClicks: clicks });
-        window.addEventListener("click", (event) => { clicks.push({ event, reached: false }); }, true);
-        document.addEventListener("click", (event) => { const seen = clicks.find((click) => click.event === event); if (seen) seen.reached = true; });
-        window.addEventListener("pointerdown", (event) => { Object.assign(window, { pressedOn: event.target }); }, true);
+    const chatPane = panes.api;
+    const panelOf = (page: Page) => page.locator("aside.file-panel:not(.files-panel)");
+    const selected = (page: Page, pane: string) => page.waitForFunction((id) => new URLSearchParams(location.search).get("pane") === id, pane);
+
+    const withOpened = (touch: boolean, run: (opened: Opened) => Promise<void>): Promise<void> =>
+      openPage({
+        width: 1280,
+        height: 800,
+        contextOptions: { hasTouch: touch },
+        language: "en",
+        settings: { fileOpen: "panel" },
+        preserveSettings: true,
+        timeoutMs: 10_000,
+        beforeGoto: async (_page, context) => {
+          await context.addInitScript(() => {
+            const clicks: { event: MouseEvent; reached: boolean }[] = [];
+            Object.assign(window, { pressClicks: clicks });
+            window.addEventListener("click", (event) => { clicks.push({ event, reached: false }); }, true);
+            document.addEventListener("click", (event) => { const seen = clicks.find((click) => click.event === event); if (seen) seen.reached = true; });
+            window.addEventListener("pointerdown", (event) => { Object.assign(window, { pressedOn: event.target }); }, true);
+          });
+        },
+        url: `${baseUrl}?pane=${encodeURIComponent(chatPane)}&view=chat`,
+        checkErrors: true,
+      }, async ({ context, page }) => {
+        const chatFrame = page.locator(`section.pane-frame[data-layout-pane=${JSON.stringify(chatPane)}]`);
+        await chatFrame.locator("button.markdown-file", { hasText: "src/lib/idempotency.ts" }).waitFor();
+        const shellPane = await page.evaluate(async (pane_id) => {
+          const response = await window.fetch("/api/pane/split", { method: "POST", body: JSON.stringify({ pane_id, direction: "right" }) });
+          return ((await response.json()) as { pane: { pane_id: string } }).pane.pane_id;
+        }, chatPane);
+        await run({ context, page, chatFrame, shellFrame: page.locator(`section.pane-frame[data-layout-pane=${JSON.stringify(shellPane)}]`), shellPane });
       });
-      const page = await context.newPage();
-      page.setDefaultTimeout(10_000);
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(new URL(`${DEMO_PREFIX}?pane=${encodeURIComponent(chatPane)}&view=chat`, server.url).href);
-      const chatFrame = page.locator(`section.pane-frame[data-layout-pane=${JSON.stringify(chatPane)}]`);
-      await chatFrame.locator("button.markdown-file", { hasText: "src/lib/idempotency.ts" }).waitFor();
-      const shellPane = await page.evaluate(async (pane_id) => {
-        const response = await window.fetch("/api/pane/split", { method: "POST", body: JSON.stringify({ pane_id, direction: "right" }) });
-        return ((await response.json()) as { pane: { pane_id: string } }).pane.pane_id;
-      }, chatPane);
-      return { context, page, chatFrame, shellFrame: page.locator(`section.pane-frame[data-layout-pane=${JSON.stringify(shellPane)}]`), shellPane };
-    };
-    type Opened = Awaited<ReturnType<typeof open>>;
-    const panelOf = (page: Opened["page"]) => page.locator("aside.file-panel:not(.files-panel)");
-    const selected = (page: Opened["page"], pane: string) => page.waitForFunction((id) => new URLSearchParams(location.search).get("pane") === id, pane);
 
     const dock = async ({ page, shellFrame, shellPane }: Opened, touch = false) => {
       const head = shellFrame.locator(".pane-frame-head");
@@ -119,7 +115,7 @@ try {
       return pressed instanceof Node && element.contains(pressed);
     });
 
-    const clicksOn = (page: Opened["page"], selector: string) => page.evaluate((selector) => {
+    const clicksOn = (page: Page, selector: string) => page.evaluate((selector) => {
       const pressed = document.querySelector(selector);
       return (window as unknown as { pressClicks: { event: MouseEvent; reached: boolean }[] }).pressClicks.map(({ event, reached }) => ({
         trusted: event.isTrusted, onPressed: event.target instanceof Node && pressed !== null && pressed.contains(event.target),
@@ -127,7 +123,7 @@ try {
       }));
     }, selector);
 
-    const handedOn = async (page: Opened["page"], selector: string, what: string) => {
+    const handedOn = async (page: Page, selector: string, what: string) => {
       const clicks = await clicksOn(page, selector);
       const own = clicks.filter((click) => click.trusted);
       const handed = clicks.filter((click) => !click.trusted && click.onPressed);
@@ -140,8 +136,7 @@ try {
     };
 
     const fileLink = 'button.markdown-file';
-    const desktop = await open(false);
-    {
+    await withOpened(false, async (desktop) => {
       const { page, chatFrame } = desktop;
       const panel = panelOf(page);
       const link = chatFrame.locator(fileLink, { hasText: "src/lib/idempotency.ts" });
@@ -151,7 +146,7 @@ try {
       await link.click();
       await selected(page, chatPane);
       await panel.getByText("Shown for src/lib/idempotency.ts", { exact: false }).waitFor({ timeout: 5_000 }).catch(() => {});
-      if (evidence) await page.screenshot({ path: join(evidence, "docked-file-link-other-pane-1280.png") });
+      await shot(page, "docked-file-link-other-pane-1280.png");
       assert.equal(await panel.count(), 1, "the file the link names opens in the panel");
       assert.match((await panel.getAttribute("aria-label")) ?? "", /idempotency\.ts$/, "the panel shows the file of the pressed link");
       assert.equal(new URLSearchParams(new URL(page.url()).search).get("pane"), chatPane, "the pressed pane is the selected one");
@@ -221,12 +216,10 @@ try {
       await opened.waitForURL(draftUrl, { waitUntil: "commit" });
       await opened.getByRole("heading", { name: "Idempotency-Key draft", exact: true }).waitFor({ timeout: 10_000 });
       console.log("PASS a web link pressed with Ctrl in a pane that is not selected opens its page, keeping the key");
-      await desktop.context.close();
-    }
+    });
 
     // a finger's tap: the browser makes its click from a new hit test, which must not click what moved under the finger as well
-    const touch = await open(true);
-    {
+    await withOpened(true, async (touch) => {
       const { page, chatFrame } = touch;
       const link = chatFrame.locator(fileLink, { hasText: "src/lib/idempotency.ts" });
       await dock(touch, true);
@@ -236,11 +229,8 @@ try {
       await panelOf(page).getByText("Shown for src/lib/idempotency.ts", { exact: false }).waitFor();
       await handedOn(page, fileLink, "a tap on a file link");
       console.log("PASS a tap on a file link in a pane that is not selected opens its file, and the tap clicks nothing else");
-    }
-    assert.deepEqual(errors, []);
-  } finally { await browser.close(); }
-} finally {
-  await draftServer?.stop(true);
-  await server.stop(true);
-  rmSync(app, { recursive: true, force: true });
-}
+    });
+  } finally {
+    await draftServer.stop(true);
+  }
+});

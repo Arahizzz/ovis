@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
+import { launchBrowser } from "./browser-page.ts";
 import panes from "../site/demo/fixtures/panes.json";
 import { buildDemoApp } from "./demo-build.ts";
 import { serveDemo } from "./demo-server.ts";
@@ -196,6 +198,27 @@ export async function composerFitDemo(app: string) {
     }
   };
   return { server, url, withCard };
+}
+
+export async function withComposerFitDemo(
+  run: (ctx: { app: string; browser: Browser; url: string; withCard: (browser: Browser, width: number, state: Case, fn: (page: Page) => Promise<void>) => Promise<void> }) => Promise<void>,
+): Promise<void> {
+  const app = mkdtempSync(join(tmpdir(), "herdr-composer-fit-demo-"));
+  try {
+    const { server, url, withCard } = await composerFitDemo(app);
+    try {
+      const browser = await launchBrowser();
+      try {
+        await run({ app, browser, url, withCard });
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    rmSync(app, { recursive: true, force: true });
+  }
 }
 
 export { LONG_MODEL, draft, drawn, measure, upload, type Case, type ComposerScrollGeometry, type Draw };

@@ -1,10 +1,11 @@
 /** The plan meters beside Settings, on a staged report: no real sign-in is read or sent. */
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import type { Browser, BrowserContext, BrowserContextOptions, Page } from "playwright-core";
+import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
 import { AGENT_CATALOG, catalogRow } from "../shared/agent-catalog.ts";
 import type { UsageReport } from "../shared/protocol.ts";
+import { systemUsageContext, UsageService } from "../server/usage.ts";
+import { ensureEvidenceDir, saveEvidence, withBrowserPage, type BrowserPageSession } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 async function openUsageDrawer(page: Page): Promise<void> {
@@ -14,6 +15,22 @@ async function openUsageDrawer(page: Page): Promise<void> {
     const drawer = document.querySelector("#workspace-drawer.is-open");
     return drawer !== null && drawer.getBoundingClientRect().left === 0 && drawer.getAnimations().length === 0;
   });
+}
+
+async function openAgentsSettings(page: Page): Promise<void> {
+  await page.locator(".sidebar-footer-settings").click();
+  await openSettingsPage(page, "Agents");
+}
+
+const shot = (target: Locator, filename: string): Promise<void> => saveEvidence(target, ensureEvidenceDir(), filename);
+
+async function putPreferences(origin: string, settings: Record<string, unknown>, label?: string): Promise<void> {
+  const response = await fetch(`${origin}/api/preferences`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", origin },
+    body: JSON.stringify({ settings }),
+  });
+  assert.equal(response.status, 200, label);
 }
 
 const at = (hours: number): string => new Date(Date.now() + hours * 3600_000).toISOString();
@@ -38,10 +55,33 @@ const report = (): UsageReport => ({
   ],
 });
 
-async function usageContext(browser: Browser, options: BrowserContextOptions): Promise<BrowserContext> {
-  const context = await browser.newContext(options);
-  await context.route("**/api/agent-catalog", (route) => route.fulfill({ json: { platform: "linux", agents: [] } }));
-  return context;
+interface UsagePageOptions {
+  readonly phone?: boolean;
+  readonly catalog?: unknown[];
+  readonly showUsage?: boolean;
+  readonly checkErrors?: boolean;
+  readonly beforeGoto?: (page: Page, context: BrowserContext) => Promise<void>;
+}
+
+function withUsagePage<T>(
+  browser: Browser,
+  origin: string,
+  options: UsagePageOptions,
+  run: (session: BrowserPageSession) => Promise<T>,
+): Promise<T> {
+  return withBrowserPage(browser, {
+    viewport: options.phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+    contextOptions: options.phone ? { hasTouch: true, isMobile: true, locale: "en-US" } : { locale: "en-US" },
+    ...(options.showUsage ? { settings: { showUsage: true } } : {}),
+    url: origin,
+    checkErrors: options.checkErrors,
+    beforeGoto: async (page, context) => {
+      if (options.catalog !== undefined) {
+        await context.route("**/api/agent-catalog", (route) => route.fulfill({ json: { platform: "linux", agents: options.catalog } }));
+      }
+      await options.beforeGoto?.(page, context);
+    },
+  }, run);
 }
 
 const RELOADED = "x-usage-qa-reloaded";
@@ -60,13 +100,13 @@ async function staged(context: BrowserContext): Promise<{ asked: string[]; after
 }
 
 export async function checkUsageMeters(browser: Browser, origin: string): Promise<void> {
-  const context = await usageContext(browser, { viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  try {
-    const { asked, afterReload } = await staged(context);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(origin);
+  let tracked!: { asked: string[]; afterReload: string[] };
+  await withUsagePage(browser, origin, {
+    catalog: [],
+    checkErrors: true,
+    beforeGoto: async (_page, context) => { tracked = await staged(context); },
+  }, async ({ context, page }) => {
+    const { asked, afterReload } = tracked;
     const strip = page.locator(".usage-strip");
     const settingsButton = page.locator(".sidebar-footer-settings");
     const limits = page.locator('.segmented[aria-label="Plan limits"]');
@@ -75,8 +115,7 @@ export async function checkUsageMeters(browser: Browser, origin: string): Promis
     await settingsButton.waitFor();
     assert.equal(await strip.count(), 0);
     assert.deepEqual(asked, [], "no usage request before the user turns it on");
-    await settingsButton.click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     assert.equal(await limits.getByRole("button", { name: "Off", exact: true }).getAttribute("aria-pressed"), "true");
     await limits.getByRole("button", { name: "Remaining", exact: true }).click();
     await page.keyboard.press("Escape");
@@ -107,10 +146,7 @@ export async function checkUsageMeters(browser: Browser, origin: string): Promis
     assert.equal(await popover.getByRole("meter", { name: "Usage credits", exact: true }).getAttribute("aria-valuenow"), "20.8", "the credits meter counts what is left, as the limits do");
     assert.equal(await popover.locator(".usage-row-label").evaluateAll((labels) => labels.every((label) => label.scrollWidth <= label.clientWidth)), true, "no row label is cut short");
     assert.equal(await popover.locator(".usage-note.is-problem").count(), 1, "only the expired sign-in reads as an error");
-    if (process.env.UI_EVIDENCE_DIR) {
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
-      await page.locator(".sidebar-shell").screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-popover.png") });
-    }
+    await shot(page.locator(".sidebar-shell"), "usage-popover.png");
     const refreshed = page.waitForRequest((request) => request.url().endsWith("/api/usage?refresh=1"));
     await popover.getByRole("button", { name: "Refresh", exact: true }).click();
     await refreshed;
@@ -119,17 +155,13 @@ export async function checkUsageMeters(browser: Browser, origin: string): Promis
     assert.equal(await strip.evaluate((el) => el === document.activeElement), true, "Escape hands focus back to the strip");
 
     const names = () => page.locator(".usage-popover .usage-provider").evaluateAll((sections) => sections.map((section) => section.getAttribute("aria-label")));
-    await settingsButton.click();
-    await openSettingsPage(page, "Agents");
-    if (process.env.UI_EVIDENCE_DIR) {
-      await page.getByRole("tabpanel", { name: "Agents", exact: true }).screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-settings.png") });
-    }
+    await openAgentsSettings(page);
+    await shot(page.getByRole("tabpanel", { name: "Agents", exact: true }), "usage-settings.png");
     await page.locator('.segmented[aria-label="Limit shown"]').getByRole("button", { name: "Weekly", exact: true }).click();
     await page.keyboard.press("Escape");
     assert.match(await strip.getAttribute("aria-label") ?? "", /^Subscription usage: Claude · me@example\.com 37% left, Codex · me@work\.example 9% left, Codex · me@example\.com 70% left,/);
     assert.equal(await page.locator(".usage-chip").nth(1).evaluate((chip) => chip.classList.contains("is-high")), true);
-    await settingsButton.click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     const orderSaved = page.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/preferences"
       && (response.request().postDataJSON() as { settings?: Record<string, unknown> } | null)?.settings?.["usageOrder"] !== undefined, { timeout: 10_000 });
     await page.getByRole("button", { name: "Used", exact: true }).click();
@@ -143,14 +175,13 @@ export async function checkUsageMeters(browser: Browser, origin: string): Promis
     assert.deepEqual((await names()).slice(0, 3), ["Claude · me@example.com", "Codex · me@example.com", "Cursor"], "a hidden account is left out of the popover too");
     assert.equal(await popover.locator(".usage-provider").count(), 6);
     assert.equal(await popover.locator(".usage-row-value").first().textContent(), "42%");
-    if (process.env.UI_EVIDENCE_DIR) await page.locator(".sidebar-shell").screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-popover-used.png") });
+    await shot(page.locator(".sidebar-shell"), "usage-popover-used.png");
     await page.keyboard.press("Escape");
     const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}") as { usageHidden?: string[]; usageCount?: string; usageGlance?: string });
     assert.deepEqual([stored.usageHidden, stored.usageCount, stored.usageGlance], [["codex:work"], "used", "week"]);
     assert.equal((await orderSaved).status(), 200, "the moved order reached the server before this page closes");
 
-    await settingsButton.click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     // The strip disappears before the shared preference's debounced save. Reload only once
     // the server has taken OFF, or its older ON value will turn usage back on during hydration.
     const usageOffSaved = page.waitForResponse((response) => response.request().method() === "PUT"
@@ -176,21 +207,17 @@ export async function checkUsageMeters(browser: Browser, origin: string): Promis
     await page.locator("html[data-usage-preferences-hydrated]").waitFor();
     assert.deepEqual(afterReload, [], "a hidden strip asks for nothing");
     await context.setExtraHTTPHeaders({});
-    assert.deepEqual(errors, []);
-  } finally {
-    await context.close();
-  }
+  });
 
   // The desktop check saved OFF: seed the shared preference too, or hydration overrides
   // this phone's local ON value before its strip can be opened.
-  const usageOn = await fetch(`${origin}/api/preferences`, { method: "PUT", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ settings: { showUsage: true } }) });
-  assert.equal(usageOn.status, 200, "the phone's shared usage preference is enabled");
-  const phone = await usageContext(browser, { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: "en-US" });
-  try {
-    await staged(phone);
-    await phone.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
-    const page = await phone.newPage();
-    await page.goto(origin);
+  await putPreferences(origin, { showUsage: true }, "the phone's shared usage preference is enabled");
+  await withUsagePage(browser, origin, {
+    phone: true,
+    catalog: [],
+    showUsage: true,
+    beforeGoto: async (_page, context) => { await staged(context); },
+  }, async ({ page }) => {
     await openUsageDrawer(page);
     await page.locator(".usage-strip").click();
     const popover = page.getByRole("dialog", { name: "Subscription usage", exact: true });
@@ -199,21 +226,16 @@ export async function checkUsageMeters(browser: Browser, origin: string): Promis
     assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= 390, "the popover stays inside the phone's screen");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await popover.locator(".usage-row-label").evaluateAll((labels) => labels.every((label) => label.scrollWidth <= label.clientWidth)), true, "no row label is cut short on a phone");
-    if (process.env.UI_EVIDENCE_DIR) await page.locator(".sidebar-shell").screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-popover-phone.png") });
+    await shot(page.locator(".sidebar-shell"), "usage-popover-phone.png");
 
     await page.keyboard.press("Escape");
-    await page.locator(".sidebar-footer-settings").click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     const accounts = page.locator(".usage-accounts");
     await accounts.first().scrollIntoViewIfNeeded();
     assert.equal(await accounts.locator(".usage-accounts-row").count(), 7);
     assert.equal(await accounts.evaluateAll((cards) => cards.every((card) => [...card.querySelectorAll(".usage-accounts-row")].every((row) => row.scrollWidth <= row.clientWidth))), true, "each account row fits the phone");
-    if (process.env.UI_EVIDENCE_DIR) {
-      await page.getByRole("tabpanel", { name: "Agents", exact: true }).screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-settings-phone.png") });
-    }
-  } finally {
-    await phone.close();
-  }
+    await shot(page.getByRole("tabpanel", { name: "Agents", exact: true }), "usage-settings-phone.png");
+  });
   console.log("PASS plan meters beside the Settings gear: session left by default, accounts, order, hiding, week and used, row fit, popover, refresh, Escape, off switch and phone fit");
   await checkStatuslineSwitch(browser, origin);
   await checkFailures(browser, origin);
@@ -266,15 +288,12 @@ const lineCounts = (target: ReturnType<Page["locator"]>): Promise<number[]> => t
  * standing in for the numbers of a sign-in this PC holds, it leaves that sign-in its plan, its problem and Sign in again.
  */
 async function checkRecordedAccounts(browser: Browser, origin: string): Promise<void> {
-  const reset = await fetch(`${origin}/api/preferences`, { method: "PUT", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ settings: { showUsage: true, usageOrder: [], usageHidden: [], usageCount: "left", usageGlance: "session" } }) });
-  assert.equal(reset.status, 200);
+  await putPreferences(origin, { showUsage: true, usageOrder: [], usageHidden: [], usageCount: "left", usageGlance: "session" });
   const installed = { installed: true, binary: "/usr/bin/claude", on_path: true, version: "2.1.311", version_error: null, meets_min_version: true };
   const claudeCode = catalogRow(AGENT_CATALOG.find((entry) => entry.id === "claude")!, "linux", installed);
-  const staged = async (context: BrowserContext, report: () => UsageReport = recordedReport): Promise<void> => {
-    await context.route("**/api/agent-catalog", (route) => route.fulfill({ json: { platform: "linux", agents: [claudeCode] } }));
+  const routeRecorded = async (context: BrowserContext, getReport: () => UsageReport = recordedReport): Promise<void> => {
     await context.route("**/api/usage/statusline", (route) => route.fulfill({ json: { installed: false, supported: true } }));
-    await context.route("**/api/usage*", (route) => route.fulfill({ json: report() }));
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
+    await context.route("**/api/usage*", (route) => route.fulfill({ json: getReport() }));
   };
   const notes = (popover: ReturnType<Page["locator"]>) => popover.locator(".usage-provider").evaluateAll((sections) =>
     sections.map((section) => [...section.querySelectorAll(".usage-recorded > span")].map((line) => line.textContent)));
@@ -290,11 +309,11 @@ async function checkRecordedAccounts(browser: Browser, origin: string): Promise<
   const accountRows = (row: ReturnType<Page["locator"]>) => row.locator(".usage-accounts-row").evaluateAll((rows) => rows.map((account) =>
     [...account.querySelectorAll(".usage-account-meta > span")].map((cell) => `${cell.textContent}${cell.classList.contains("has-problem") ? " (problem)" : ""}${cell.classList.contains("is-recorded") ? " (record)" : ""}`)));
 
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  try {
-    await staged(context);
-    const page = await context.newPage();
-    await page.goto(origin);
+  await withUsagePage(browser, origin, {
+    catalog: [claudeCode],
+    showUsage: true,
+    beforeGoto: async (_page, context) => routeRecorded(context),
+  }, async ({ page }) => {
     const strip = page.locator(".usage-strip");
     await strip.waitFor();
     assert.deepEqual(await chips(page), [["69%", "is-recorded"], ["13%", "is-recorded", "is-stale"], ["88%"]]);
@@ -317,11 +336,10 @@ async function checkRecordedAccounts(browser: Browser, origin: string): Promise<
       "a stale record's 13% left and its bar are drawn in the dim ink, not red");
     assert.equal(await popover.locator(".usage-note.is-problem").count(), 0, "a record is no problem of a sign-in");
     assert.equal(await popover.getByRole("button", { name: /Sign in again/ }).count(), 0);
-    if (process.env.UI_EVIDENCE_DIR) await page.locator(".sidebar-shell").screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-recorded-popover.png") });
+    await shot(page.locator(".sidebar-shell"), "usage-recorded-popover.png");
 
     await page.keyboard.press("Escape");
-    await page.locator(".sidebar-footer-settings").click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     const row = page.locator('.agents-item[data-agent="claude"]');
     await row.getByRole("button", { name: "Sign in to Claude Code", exact: true }).waitFor();
     assert.equal(await row.locator(".agents-state").textContent(), "Not signed in");
@@ -329,22 +347,20 @@ async function checkRecordedAccounts(browser: Browser, origin: string): Promise<
     await row.locator(".usage-accounts-row").nth(1).waitFor();
     assert.deepEqual(await accountRows(row), [["Recorded by Oh My Pi · Session 69% left", "just now (record)"], ["Recorded by Oh My Pi · Session 13% left", "Old record · 3 h ago (record)"]]);
     assert.equal(await row.getByRole("button", { name: /Sign in again/ }).count(), 0);
-    if (process.env.UI_EVIDENCE_DIR) await page.getByRole("tabpanel", { name: "Agents", exact: true }).screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-recorded-settings.png") });
+    await shot(page.getByRole("tabpanel", { name: "Agents", exact: true }), "usage-recorded-settings.png");
     // removing one forgets a list entry: what stays is the tool's record, not a sign-in of this PC's
     await row.getByRole("button", { name: "Remove Claude · omp@example.com", exact: true }).click();
     const confirmation = page.getByRole("alertdialog");
     assert.match(await confirmation.locator(".confirm-body").textContent() ?? "", /Oh My Pi keeps its record of it/);
     await confirmation.getByRole("button", { name: "Cancel", exact: true }).click();
     await confirmation.waitFor({ state: "detached" });
-  } finally {
-    await context.close();
-  }
+  });
 
-  const signedIn = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  try {
-    await staged(signedIn, standInReport);
-    const page = await signedIn.newPage();
-    await page.goto(origin);
+  await withUsagePage(browser, origin, {
+    catalog: [claudeCode],
+    showUsage: true,
+    beforeGoto: async (_page, context) => routeRecorded(context, standInReport),
+  }, async ({ page }) => {
     const strip = page.locator(".usage-strip");
     await strip.waitFor();
     const drawn = await chips(page);
@@ -362,11 +378,10 @@ async function checkRecordedAccounts(browser: Browser, origin: string): Promise<
     assert.equal(await popover.getByRole("button", { name: "Sign in again to Claude · me@team.example", exact: true }).count(), 1);
     const { alarm } = await inks(page);
     assert.equal(await popover.locator(".usage-provider:not(.is-stale) .usage-row.is-high .usage-bar > span").evaluate((bar) => getComputedStyle(bar).backgroundColor), alarm);
-    if (process.env.UI_EVIDENCE_DIR) await page.locator(".sidebar-shell").screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-recorded-signed-in-popover.png") });
+    await shot(page.locator(".sidebar-shell"), "usage-recorded-signed-in-popover.png");
 
     await page.keyboard.press("Escape");
-    await page.locator(".sidebar-footer-settings").click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     const row = page.locator('.agents-item[data-agent="claude"]');
     await row.getByRole("button", { name: "Sign in again to Claude · me@team.example", exact: true }).waitFor();
     assert.equal(await row.locator(".agents-state").textContent(), "4 accounts · 3 need attention");
@@ -379,23 +394,23 @@ async function checkRecordedAccounts(browser: Browser, origin: string): Promise<
       ["Recorded by Oh My Pi · just now · Session 80% left", "Failed (problem)"],
       ["Recorded by Oh My Pi · just now · Session 50% left", "Failed (problem)"],
     ]);
-    if (process.env.UI_EVIDENCE_DIR) await page.getByRole("tabpanel", { name: "Agents", exact: true }).screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-recorded-signed-in-settings.png") });
-  } finally {
-    await signedIn.close();
-  }
+    await shot(page.getByRole("tabpanel", { name: "Agents", exact: true }), "usage-recorded-signed-in-settings.png");
+  });
 
-  const kept = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  try {
-    await staged(kept, () => ({ server_time: at(-1), providers: [{ id: "claude", key: "claude:kept", account: "kept@example.com", plan: null, problem: null, checked_at: at(-1 - 4 / 60), recorded: { by: "gjc", stale: false, signed_in: false }, windows: [
-      { kind: "session", scope: null, used_percent: 40, resets_at: at(2), starts_at: at(2 - 5) },
-    ] }] }));
-    const page = await kept.newPage();
-    await page.clock.install();
-    await page.goto(origin);
+  await withUsagePage(browser, origin, {
+    catalog: [claudeCode],
+    showUsage: true,
+    beforeGoto: async (page, context) => {
+      await routeRecorded(context, () => ({ server_time: at(-1), providers: [{ id: "claude", key: "claude:kept", account: "kept@example.com", plan: null, problem: null, checked_at: at(-1 - 4 / 60), recorded: { by: "gjc", stale: false, signed_in: false }, windows: [
+        { kind: "session", scope: null, used_percent: 40, resets_at: at(2), starts_at: at(2 - 5) },
+      ] }] }));
+      await page.clock.install();
+    },
+  }, async ({ context, page }) => {
     const strip = page.locator(".usage-strip");
     await strip.waitFor();
     assert.deepEqual(await chips(page), [["60%", "is-recorded"]]);
-    await kept.route("**/api/usage*", () => {});
+    await context.route("**/api/usage*", () => {});
     await page.clock.setSystemTime(Date.now() - 15 * 60_000);
     await page.clock.fastForward(12 * 60_000);
     await page.locator(".usage-chip.is-stale").waitFor();
@@ -406,15 +421,14 @@ async function checkRecordedAccounts(browser: Browser, origin: string): Promise<
     const [lines] = await notes(popover);
     assert.match(lines?.[0] ?? "", /^Recorded by Gajae Code, /);
     assert.equal(lines?.[1], "It may have changed since.");
-  } finally {
-    await kept.close();
-  }
+  });
 
-  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: "en-US" });
-  try {
-    await staged(phone);
-    const page = await phone.newPage();
-    await page.goto(origin);
+  await withUsagePage(browser, origin, {
+    phone: true,
+    catalog: [claudeCode],
+    showUsage: true,
+    beforeGoto: async (_page, context) => routeRecorded(context),
+  }, async ({ page }) => {
     await openUsageDrawer(page);
     await page.locator(".usage-strip").click();
     const popover = page.getByRole("dialog", { name: "Subscription usage", exact: true });
@@ -422,42 +436,40 @@ async function checkRecordedAccounts(browser: Browser, origin: string): Promise<
     const box = await popover.boundingBox();
     assert.ok(box && box.x >= 0 && box.x + box.width <= 390, "the popover stays inside the phone's screen");
     assert.deepEqual(await lineCounts(popover.locator(".usage-recorded > span")), [1, 1, 1]);
-    if (process.env.UI_EVIDENCE_DIR) await page.locator(".sidebar-shell").screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-recorded-popover-phone.png") });
+    await shot(page.locator(".sidebar-shell"), "usage-recorded-popover-phone.png");
     await page.keyboard.press("Escape");
-    await page.locator(".sidebar-footer-settings").click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     const row = page.locator('.agents-item[data-agent="claude"]');
     await row.locator(".agents-toggle").click();
     const accounts = row.locator(".usage-accounts-row");
     await accounts.nth(1).waitFor();
     assert.equal(await accounts.evaluateAll((rows) => rows.every((account) => account.scrollWidth <= account.clientWidth)), true, "each account row fits the phone");
     assert.deepEqual(await lineCounts(accounts.locator(".usage-account-fact:last-child")), [1, 1]);
-    if (process.env.UI_EVIDENCE_DIR) await page.getByRole("tabpanel", { name: "Agents", exact: true }).screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "usage-recorded-settings-phone.png") });
-  } finally {
-    await phone.close();
-  }
+    await shot(page.getByRole("tabpanel", { name: "Agents", exact: true }), "usage-recorded-settings-phone.png");
+  });
   console.log("PASS accounts another tool recorded: dotted chip, recorder and age in the popover, strip and Settings, a stale one dimmed and no alarm, no sign-in of Claude Code from a record alone, a sign-in kept with its plan, problem and Sign in again while a record stands in, phone fit");
 }
 
 /** Only on or off is sent, and nothing reaches the test server's own home. */
 async function checkStatuslineSwitch(browser: Browser, origin: string): Promise<void> {
-  const context = await usageContext(browser, { viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  try {
-    let installed = false;
-    const posted: unknown[] = [];
-    await context.route("**/api/usage/statusline", (route) => {
-      if (route.request().method() === "POST") {
-        const body = route.request().postDataJSON() as { enabled: boolean };
-        posted.push(body);
-        installed = body.enabled;
-      }
-      return route.fulfill({ json: { installed, supported: true } });
-    });
-    await context.route("**/api/usage*", (route) => route.fulfill({ json: { providers: [installed ? report().providers[0]!
-      : { id: "claude", key: "claude:u1", account: "me@example.com", plan: "max", problem: "expired", checked_at: null, windows: [], statusline_offer: true }] } satisfies UsageReport }));
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
-    const page = await context.newPage();
-    await page.goto(origin);
+  let installed = false;
+  const posted: unknown[] = [];
+  await withUsagePage(browser, origin, {
+    catalog: [],
+    showUsage: true,
+    beforeGoto: async (_page, context) => {
+      await context.route("**/api/usage/statusline", (route) => {
+        if (route.request().method() === "POST") {
+          const body = route.request().postDataJSON() as { enabled: boolean };
+          posted.push(body);
+          installed = body.enabled;
+        }
+        return route.fulfill({ json: { installed, supported: true } });
+      });
+      await context.route("**/api/usage*", (route) => route.fulfill({ json: { providers: [installed ? report().providers[0]!
+        : { id: "claude", key: "claude:u1", account: "me@example.com", plan: "max", problem: "expired", checked_at: null, windows: [], statusline_offer: true }] } satisfies UsageReport }));
+    },
+  }, async ({ page }) => {
     await page.locator(".usage-strip").click();
     const offer = page.getByRole("button", { name: "Read from Claude's status line instead", exact: true });
     await offer.click();
@@ -466,36 +478,35 @@ async function checkStatuslineSwitch(browser: Browser, origin: string): Promise<
     assert.deepEqual(posted, [{ enabled: true }]);
 
     await page.keyboard.press("Escape");
-    await page.locator(".sidebar-footer-settings").click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     const statusline = page.getByRole("switch", { name: "Read Claude's limits from its status line", exact: true });
     await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Read Claude\'s limits from its status line"]')?.getAttribute("aria-checked") === "true");
     await statusline.click();
     await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Read Claude\'s limits from its status line"]')?.getAttribute("aria-checked") === "false");
     assert.deepEqual(posted, [{ enabled: true }, { enabled: false }]);
-  } finally {
-    await context.close();
-  }
+  });
   console.log("PASS a refused Claude sign-in offers the status line in place; Settings' switch shows and undoes it, sending only on or off");
 }
 
 /** Each failed read says what it ran into; Claude's on this PC offers its status line for a failure and a 429 too. */
 async function checkFailures(browser: Browser, origin: string): Promise<void> {
   for (const phone of [false, true]) {
-    const context = await usageContext(browser, { viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 }, locale: "en-US", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
-    try {
-      await context.route("**/api/usage/statusline", (route) => route.fulfill({ json: { installed: false, supported: true } }));
-      await context.route("**/api/usage*", (route) => route.fulfill({ json: { providers: [
-        { id: "claude", key: "claude:u1", account: "me@example.com", plan: "max", problem: "failed", failure: "upstream", checked_at: null, windows: [], statusline_offer: true },
-        { id: "claude", key: "claude:cliproxy:hub-1.json", account: "hub@example.com", plan: null, problem: "failed", failure: "hub", checked_at: null, windows: [] },
-        { id: "codex", key: "codex:c1", account: "me@example.com", plan: "pro", problem: "failed", failure: "timeout", checked_at: null, windows: [] },
-        { id: "cursor", key: "cursor:c1", account: null, plan: "pro", problem: "failed", failure: "bad_response", checked_at: null, windows: [] },
-        { id: "grok", key: "grok:g1", account: null, plan: null, problem: "failed", failure: "network", checked_at: null, windows: [] },
-        { id: "copilot", key: "copilot:me", account: "me", plan: "free", problem: "failed", checked_at: null, windows: [] },
-      ] } satisfies UsageReport }));
-      await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
-      const page = await context.newPage();
-      await page.goto(origin);
+    await withUsagePage(browser, origin, {
+      phone,
+      catalog: [],
+      showUsage: true,
+      beforeGoto: async (_page, context) => {
+        await context.route("**/api/usage/statusline", (route) => route.fulfill({ json: { installed: false, supported: true } }));
+        await context.route("**/api/usage*", (route) => route.fulfill({ json: { providers: [
+          { id: "claude", key: "claude:u1", account: "me@example.com", plan: "max", problem: "failed", failure: "upstream", checked_at: null, windows: [], statusline_offer: true },
+          { id: "claude", key: "claude:cliproxy:hub-1.json", account: "hub@example.com", plan: null, problem: "failed", failure: "hub", checked_at: null, windows: [] },
+          { id: "codex", key: "codex:c1", account: "me@example.com", plan: "pro", problem: "failed", failure: "timeout", checked_at: null, windows: [] },
+          { id: "cursor", key: "cursor:c1", account: null, plan: "pro", problem: "failed", failure: "bad_response", checked_at: null, windows: [] },
+          { id: "grok", key: "grok:g1", account: null, plan: null, problem: "failed", failure: "network", checked_at: null, windows: [] },
+          { id: "copilot", key: "copilot:me", account: "me", plan: "free", problem: "failed", checked_at: null, windows: [] },
+        ] } satisfies UsageReport }));
+      },
+    }, async ({ page }) => {
       if (phone) await openUsageDrawer(page);
       await page.locator(".usage-strip").click();
       const popover = page.getByRole("dialog", { name: "Subscription usage", exact: true });
@@ -511,10 +522,8 @@ async function checkFailures(browser: Browser, origin: string): Promise<void> {
       ]);
       assert.equal(await popover.getByRole("button", { name: "Read from Claude's status line instead", exact: true }).count(), 1, "offered for the failed Claude on this PC only");
       assert.equal(await popover.locator(".usage-note").evaluateAll((notes) => notes.every((note) => note.scrollWidth <= note.clientWidth)), true, "every note fits");
-      if (process.env.UI_EVIDENCE_DIR) await page.locator(".sidebar-shell").screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `usage-failures${phone ? "-phone" : ""}.png`) });
-    } finally {
-      await context.close();
-    }
+      await shot(page.locator(".sidebar-shell"), `usage-failures${phone ? "-phone" : ""}.png`);
+    });
   }
   console.log("PASS a failed read names what it ran into, a Hub account's the Hub, and a failed Claude on this PC offers its status line, desktop and phone");
 }
@@ -535,53 +544,53 @@ const expiredReport = (): UsageReport => ({
  * a dialog (UsageSignInDialog), whose Open terminal hands the tab over.
  */
 export async function checkUsageSignInAgain(browser: Browser, origin: string): Promise<void> {
-  const reset = await fetch(`${origin}/api/preferences`, { method: "PUT", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ settings: { usageOrder: [] } }) });
-  assert.equal(reset.status, 200, "the shared account order is cleared");
+  await putPreferences(origin, { usageOrder: [] }, "the shared account order is cleared");
   for (const phone of [false, true]) {
-    const context = await usageContext(browser, { viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 }, locale: "en-US", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
-    try {
-      const posted: unknown[] = [];
-      const answers = [
-        { status: 409, json: { error: { code: "cli_unavailable", message: "Install the official CLI on this PC before signing in" } } },
-        { status: 200, json: { login_id: "00000000-0000-4000-8000-000000000009", device_auth: false } },
-      ];
-      const tab = { status: 200, json: { pane_id: "w9:p9", workspace_id: "w9", manual: false, device_auth: false } };
-      const cancelled: unknown[] = [];
-      const events: string[] = [];
-      await context.addInitScript(() => {
-        const events: string[] = [];
-        Object.assign(window, { usageLoginEvents: events });
-        const original = window.fetch;
-        window.fetch = async (input, init) => {
-          const url = String(input);
-          if (url.endsWith("/api/usage/login") && init?.method === "POST"
-            && typeof init.body === "string" && !JSON.parse(init.body).follow) events.push("tab");
-          const response = await original(input, init);
-          if (url.endsWith("/api/usage/login/cancel")) events.push("cancel");
-          return response;
-        };
-      });
-      await context.route("**/api/usage/login/cancel", async (route) => {
-        cancelled.push(route.request().postDataJSON());
-        events.push("cancel");
-        return route.fulfill({ status: 204 });
-      });
-      await context.route("**/api/usage*", (route) => route.fulfill({ json: expiredReport() }));
-      await context.route("**/api/usage/login?provider=*", (route) => route.fulfill({ json: { accounts: ["me@team.example"] } }));
-      await context.route("**/api/usage/login/prompt*", (route) => route.fulfill({ json: { provider: "claude", url: null, user_code: null, wants_code: false, ended: false } }));
-      await context.route("**/api/usage/login", (route) => {
-        if (route.request().method() !== "POST") return route.continue();
-        const body = route.request().postDataJSON() as { follow?: boolean };
-        posted.push(body);
-        events.push(body.follow ? "follow" : "tab");
-        if (!body.follow) return route.fulfill(tab);
-        return route.fulfill(answers[(posted.filter((sent) => (sent as { follow?: boolean }).follow).length - 1) % answers.length]!);
-      });
-      await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(origin);
+    const posted: unknown[] = [];
+    const answers = [
+      { status: 409, json: { error: { code: "cli_unavailable", message: "Install the official CLI on this PC before signing in" } } },
+      { status: 200, json: { login_id: "00000000-0000-4000-8000-000000000009", device_auth: false } },
+    ];
+    const tab = { status: 200, json: { pane_id: "w9:p9", workspace_id: "w9", manual: false, device_auth: false } };
+    const cancelled: unknown[] = [];
+    const events: string[] = [];
+    await withUsagePage(browser, origin, {
+      phone,
+      catalog: [],
+      showUsage: true,
+      checkErrors: true,
+      beforeGoto: async (_page, context) => {
+        await context.addInitScript(() => {
+          const events: string[] = [];
+          Object.assign(window, { usageLoginEvents: events });
+          const original = window.fetch;
+          window.fetch = async (input, init) => {
+            const url = String(input);
+            if (url.endsWith("/api/usage/login") && init?.method === "POST"
+              && typeof init.body === "string" && !JSON.parse(init.body).follow) events.push("tab");
+            const response = await original(input, init);
+            if (url.endsWith("/api/usage/login/cancel")) events.push("cancel");
+            return response;
+          };
+        });
+        await context.route("**/api/usage/login/cancel", async (route) => {
+          cancelled.push(route.request().postDataJSON());
+          events.push("cancel");
+          return route.fulfill({ status: 204 });
+        });
+        await context.route("**/api/usage*", (route) => route.fulfill({ json: expiredReport() }));
+        await context.route("**/api/usage/login?provider=*", (route) => route.fulfill({ json: { accounts: ["me@team.example"] } }));
+        await context.route("**/api/usage/login/prompt*", (route) => route.fulfill({ json: { provider: "claude", url: null, user_code: null, wants_code: false, ended: false } }));
+        await context.route("**/api/usage/login", (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          const body = route.request().postDataJSON() as { follow?: boolean };
+          posted.push(body);
+          events.push(body.follow ? "follow" : "tab");
+          if (!body.follow) return route.fulfill(tab);
+          return route.fulfill(answers[(posted.filter((sent) => (sent as { follow?: boolean }).follow).length - 1) % answers.length]!);
+        });
+      },
+    }, async ({ page }) => {
       const openDrawer = async () => { if (phone) await openUsageDrawer(page); };
       await openDrawer();
       await page.locator(".usage-strip").click();
@@ -611,8 +620,7 @@ export async function checkUsageSignInAgain(browser: Browser, origin: string): P
       await following.waitFor({ state: "detached" });
 
       await openDrawer();
-      await page.locator(".sidebar-footer-settings").click();
-      await openSettingsPage(page, "Agents");
+      await openAgentsSettings(page);
       const rows = page.locator(".usage-accounts-row");
       await rows.nth(3).waitFor();
       assert.equal(await rows.count(), 4);
@@ -634,62 +642,41 @@ export async function checkUsageSignInAgain(browser: Browser, origin: string): P
       assert.deepEqual(events, ["follow", "follow", "cancel", "tab", "follow", "follow", "cancel", "tab"], "each tab starts after its followed sign-in was cancelled");
       assert.deepEqual(await page.evaluate(() => (window as Window & { usageLoginEvents: string[] }).usageLoginEvents),
         ["cancel", "tab", "cancel", "tab"], "the browser awaits each cancel response before issuing a tab start");
-      assert.deepEqual(errors, []);
-    } finally {
-      await context.close();
-    }
+    });
   }
   // a watching device signs in to nothing: no button in either place, and the popover says how instead
-  const watching = await usageContext(browser, { viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  try {
-    await watching.route("**/api/usage*", (route) => route.fulfill({ json: expiredReport() }));
-    await watching.route("**/api/health*", async (route) => {
-      const response = await route.fetch();
-      const body = await response.json() as { auth: Record<string, unknown> };
-      await route.fulfill({ response, json: { ...body, auth: { ...body.auth, role: "watch" } } });
-    });
-    await watching.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
-    const page = await watching.newPage();
-    await page.goto(origin);
+  await withUsagePage(browser, origin, {
+    catalog: [],
+    showUsage: true,
+    beforeGoto: async (_page, context) => {
+      await context.route("**/api/usage*", (route) => route.fulfill({ json: expiredReport() }));
+      await context.route("**/api/health*", async (route) => {
+        const response = await route.fetch();
+        const body = await response.json() as { auth: Record<string, unknown> };
+        await route.fulfill({ response, json: { ...body, auth: { ...body.auth, role: "watch" } } });
+      });
+    },
+  }, async ({ page }) => {
     await page.locator(".usage-strip").click();
     const popover = page.getByRole("dialog", { name: "Subscription usage", exact: true });
     await popover.waitFor();
     assert.equal(await popover.getByRole("button", { name: /^Sign in again/ }).count(), 0, "no Sign in again in a watching device's popover");
     assert.equal(await popover.locator(".usage-note.is-problem").first().textContent(), "Sign-in expired. Open Claude to renew it.");
     await page.keyboard.press("Escape");
-    await page.locator(".sidebar-footer-settings").click();
-    await openSettingsPage(page, "Agents");
+    await openAgentsSettings(page);
     await page.locator(".usage-accounts-row").nth(3).waitFor();
     assert.equal(await page.locator(".usage-accounts-row").count(), 4);
     assert.equal(await page.locator(".settings-dialog").getByRole("button", { name: /^Sign in again/ }).count(), 0, "no Sign in again in a watching device's Settings");
-  } finally {
-    await watching.close();
-  }
+  });
   console.log("PASS Sign in again: offered only for an expired account on this PC, in the popover and its Settings row, refusal shown, tab handed over, phone fit, none on a watching device");
 }
 
 if (import.meta.main) {
-  await import("./test-herdr.ts");
-  const { mkdtempSync, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { chromium } = await import("playwright-core");
-  const { chromePath } = await import("./chrome-path.ts");
-  const { createServer } = await import("../server/index.ts");
-  const { systemUsageContext, UsageService } = await import("../server/usage.ts");
-  const root = mkdtempSync(join(tmpdir(), "herdr-usage-meters-"));
-  let server: ReturnType<typeof createServer> | undefined;
-  let browser: Browser | undefined;
-  try {
-    server = createServer({
-      port: 0, hostname: "127.0.0.1", token: "", stateDir: root,
-      usage: new UsageService({ ...systemUsageContext(), home: root, env: {} }, []),
-    });
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    await checkUsageMeters(browser, `http://127.0.0.1:${server.port}`);
-    await checkUsageSignInAgain(browser, `http://127.0.0.1:${server.port}`);
-  } finally {
-    await browser?.close();
-    server?.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
+  await withLiveBrowser({
+    tempPrefix: "herdr-usage-meters-",
+    server: (root) => ({ stateDir: root, usage: new UsageService({ ...systemUsageContext(), home: root, env: {} }, []) }),
+  }, async ({ browser, origin }) => {
+    await checkUsageMeters(browser, origin);
+    await checkUsageSignInAgain(browser, origin);
+  });
 }
