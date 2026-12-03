@@ -31,9 +31,18 @@ if (portFile === undefined) {
     process.exit(2);
   }
   const profile = join(root, "profile");
-  chrome = spawn(program, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain", "about:blank"], { stdio: "ignore" });
+  // a throwaway browser for loopback test pages only: no sandbox, as every browser script on CI's runners
+  chrome = spawn(program, ["--headless=new", "--no-sandbox", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  let said = "";
+  chrome.stderr?.on("data", (chunk: Buffer) => { said = (said + chunk.toString("utf8")).slice(-4000); });
   portFile = join(profile, "DevToolsActivePort");
   for (const until = Date.now() + 30_000; !existsSync(portFile) && Date.now() < until;) await Bun.sleep(100);
+  if (!existsSync(portFile)) {
+    console.error(`${program} did not open its debugging port within 30 s:\n${said}`);
+    chrome.kill();
+    rmSync(root, { recursive: true, force: true });
+    process.exit(2);
+  }
 }
 
 /** what reached the test's sites: each request's host and path */
