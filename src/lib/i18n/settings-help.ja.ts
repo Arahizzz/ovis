@@ -28,7 +28,7 @@ export const SETTINGS_HELP_JA: Record<string, string> = {
   "On this device, while the sidebar is hidden, resting the mouse on its button shows it over the pane until the mouse leaves. A click on the button keeps it open.": "このデバイスで、サイドバーを隠しているときにそのボタンへマウスを置くと、マウスが離れるまでサイドバーをペインの上に表示します。ボタンをクリックすると開いたままになります。",
   "On this device, workspaces a tool marked as background (role=background in herdr) move below the others, under a folded heading. The one you have open and any whose agent is asking you something stay in sight.": "このデバイスで、ツールがバックグラウンドと印を付けたワークスペース（herdr の role=background）を、ほかのワークスペースの下の、たたんだ見出しの中に移します。開いているワークスペースと、エージェントが質問しているワークスペースは表示されたままです。",
   "On this device, each agent's row shows how much of its context is left, as the ring in the message box does. It turns red at 20% or less, and shows only for agents whose context size is known.": "このデバイスで、各エージェントの行に、コンテキストの残りをメッセージ入力欄のリングと同じ形で表示します。残りが 20% 以下になると赤くなり、コンテキストの大きさがわかるエージェントだけに表示されます。",
-  "On this device, the PCs list shows each workspace's agents under it. The Agents list stays as it is.": "このデバイスの PC 一覧で、各ワークスペースの下にそのエージェントを表示します。エージェント一覧はそのままです。",
+  "On this device, the PCs list shows each workspace's agents under it.": "このデバイスの PC 一覧で、各ワークスペースの下にそのエージェントを表示します。",
   "Color draws each agent's logo in its brand colors; Mono draws them without color. The choice applies on every device.": "「カラー」は各エージェントのロゴをブランドカラーで、「モノクロ」は色なしで描きます。この選択はすべてのデバイスに反映されます。",
   "How an agent's state is marked in the sidebar and on tabs, on this device. In the sidebar, Classic leaves a ready agent unmarked, while Dots and Symbols mark every state, as herdr's own terminal app does.": "このデバイスで、サイドバーとタブにエージェントの状態を示すマークです。サイドバーでは、「クラシック」は準備完了のエージェントにマークを付けず、「ドット」と「記号」は herdr のターミナルアプリと同じようにすべての状態を示します。",
   "Whether a pane first shows its chat or its terminal, on this device. A pane you switch yourself stays as you left it; changing this choice puts every pane back on it.": "このデバイスで、ペインを最初に開いたときにチャットとターミナルのどちらを表示するかです。自分で切り替えたペインはそのまま残り、この選択を変えるとすべてのペインがこの選択に戻ります。",
@@ -72,4 +72,5 @@ export const SETTINGS_HELP_JA: Record<string, string> = {
   "The herdr plugins on this PC, to read only: a plugin is installed, enabled or removed in herdr.": "この PC の herdr プラグインの一覧で、表示だけです。プラグインのインストール、有効化、削除は herdr で行います。",
   "Adds a theme from a file of colors: a Base16 scheme, or a file with a dark and a light side. Only colors are read from it; the theme is chosen at once and joins the cards above.": "Base16 のスキームか、ダーク側とライト側を 1 つにまとめた色のファイルからテーマを追加します。ファイルからは色だけを読み取り、追加したテーマはすぐに選択されて上のカード一覧に表示されます。",
   "Gives this PC a new identity on the relay. Phones paired through the relay will then need to scan a new code.": "この PC のリレー ID を新しく作り直します。リレー経由でペアリングしたスマートフォンは、新しいコードを読み取り直す必要があります。",
+  "On this device, a row at the top of the sidebar shows All, only Workspaces or only Agents.": "この端末で、サイドバーの一番上に、すべて・ワークスペースのみ・エージェントのみを選ぶ行を置きます。",
 };

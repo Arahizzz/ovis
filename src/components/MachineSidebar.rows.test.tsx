@@ -5,9 +5,11 @@ import { openPage, type Page } from "../lib/page.fixture.ts";
 import type { Machine } from "../../shared/machines.ts";
 import type { PaneInfo, SessionSnapshot, WorkspaceInfo } from "../../shared/protocol.ts";
 import type { AppActions } from "../lib/actions.ts";
-import { SettingsProvider, SIDEBAR_FILTER_STORAGE_KEY } from "../lib/settings.ts";
+import { SettingsProvider, SIDEBAR_FILTER_STORAGE_KEY, SIDEBAR_LIST_SWITCH_STORAGE_KEY, SIDEBAR_LISTS_STORAGE_KEY } from "../lib/settings.ts";
 import { useRosterState } from "../lib/useMachineRoster.ts";
-import { installOtherPcs, OtherPcs, type OtherPcEvents } from "../lib/relay/otherPcs.ts";
+import { installOtherPcs, OtherPcs, useAccountOtherPcs, type OtherPcEvents } from "../lib/relay/otherPcs.ts";
+import { ACCOUNT_PCS_CHANGED_EVENT } from "../lib/account/myPcs.ts";
+import { ACCOUNT_SESSION_EVENT } from "../lib/account/store.ts";
 import { MachineSidebar } from "./MachineSidebar.tsx";
 
 const actions = new Proxy({}, { get: () => () => {} }) as AppActions;
@@ -93,6 +95,8 @@ it("uses a foldable driving group rather than a link for an own-window PC", asyn
   expect(page.container.querySelector(`a[href="/s/${desktopPcId}/"]`)).toBeNull();
   expect(title.getAttribute("aria-expanded")).toBe("true");
   expect(group.querySelector('li[data-workspace="studio-ws"]')).not.toBeNull();
+  // a PC's own window keeps Add PC in Settings
+  expect(page.container.querySelector(".machine-add-pc")).toBeNull();
   await act(async () => { title.click(); });
   expect(title.getAttribute("aria-expanded")).toBe("false");
   expect(group.querySelector('li[data-workspace="studio-ws"]')).toBeNull();
@@ -157,6 +161,135 @@ it("lists another PC of the hosted app as a folded tree of its own, whose + conn
   } finally {
     installOtherPcs(null);
   }
+});
+
+it("lists the account's PCs this device has no pairing for on a PC's page of the hosted app: a tree where its key opens one, the off ones in the off fold", async () => {
+  const [hereId, deskId, cursorA, cursorB, winId] = ["c", "d", "e", "f", "0"].map((digit) => digit.repeat(32)) as [string, string, string, string, string];
+  const meta = page.window.document.createElement("meta");
+  meta.setAttribute("name", "ovis-shell");
+  meta.setAttribute("content", "relay");
+  page.window.document.head.append(meta);
+  page.window.history.replaceState(null, "", `/s/${hereId}/`);
+  const opened: string[] = [];
+  const others = new OtherPcs({
+    open: async (serverId) => { opened.push(serverId); throw new Error("not in this test"); },
+    events: () => () => {}, hidden: () => false, onVisibility: () => () => {}, setTimeout: () => () => {}, storage: null, foldKey: (id) => id,
+    account: {
+      rows: () => [
+        { server_id: deskId, name: "Desk", relay: "wss://relay.ovis.sh", open: true, off: false },
+        { server_id: cursorA, name: "cursor", relay: "wss://relay.ovis.sh", open: true, off: true },
+        { server_id: cursorB, name: "cursor", relay: "wss://relay.ovis.sh", open: false, off: true },
+        { server_id: winId, name: "DESKTOP-K8DAINV", relay: "wss://relay.ovis.sh", open: false, off: true },
+      ],
+      read: async () => {},
+    },
+  });
+  installOtherPcs(others);
+  // this page has no IndexedDB, so this device's own pairings read as none
+  const warned = spyOn(console, "warn").mockImplementation(() => {});
+  const laptop = pc("local", "local", "Laptop", snapshotOf(["laptop-ws"], [pane("laptop:term", "laptop-ws")]));
+  function Shell() {
+    const { machines, setMachines } = useRosterState();
+    useEffect(() => { setMachines([laptop]); }, [setMachines]);
+    return createElement(MachineSidebar, {
+      machines, selectedMachineId: "local", selectedPaneId: null, activity, actions,
+      onSelect: () => {}, onNew: () => {}, onSetup: () => {}, onUsageLogin: () => {},
+    });
+  }
+  try {
+    // the account's PCs are read as the list shows: their first rows are told to the list's subscribers
+    const read = new Promise<void>((resolve) => { const stop = others.subscribe(() => { stop(); resolve(); }); });
+    await page.render(createElement(SettingsProvider, null, createElement(Shell)));
+    await act(async () => { await read; });
+    // the page's own PC is named beside the others, and Desk is a folded tree of its own, not a link
+    expect(page.one('section[aria-label="PC Laptop"]').classList.contains("is-headerless")).toBe(false);
+    const desk = page.one('section[aria-label="PC Desk"]');
+    expect(desk.classList.contains("is-offline")).toBe(false);
+    expect(page.container.querySelector(`a[href="/s/${deskId}/"]`)).toBeNull();
+    expect(opened).toEqual([]);
+    const summary = page.one<HTMLButtonElement>(".machine-list .machine-offline-toggle");
+    expect(summary.textContent).toBe("3 PCs off");
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    const offRows = [cursorA, cursorB, winId].map((id) => page.one(`a[href="/s/${id}/"]`).closest<HTMLElement>(".shell-pc")!);
+    for (const row of offRows) expect(row.closest("[hidden]")).not.toBeNull();
+    // nothing of this device checks an account PC: its muted row says Off to a screen reader alone (the fold says it),
+    // with no Check again that would drop its row
+    expect(offRows.map((row) => row.querySelector(".visually-hidden")?.textContent)).toEqual(["Off", "Off", "Off"]);
+    expect(page.container.querySelector(".shell-pc-check, .shell-pc-off")).toBeNull();
+    const tails = offRows.slice(0, 2).map((row) => row.querySelector(".machine-kind")?.textContent);
+    expect(tails[0]).not.toBe(tails[1]);
+    expect(tails.every((tail) => tail?.startsWith("· "))).toBe(true);
+    // adding a PC is the list's last row here, where every PC is: there is no list of PCs to pick from
+    const add = page.one<HTMLButtonElement>(".machine-list > button.machine-add-pc");
+    expect(add.textContent).toBe("Add PC");
+    expect(add.previousElementSibling?.querySelector(".shell-pcs")).not.toBeNull();
+  } finally {
+    warned.mockRestore();
+    installOtherPcs(null);
+    meta.remove();
+    page.window.history.replaceState(null, "", "/");
+  }
+});
+
+it("reads the account's PCs once as a PC's page opens with its list folded away, again when the list shows, when the account's PCs or the sign-in change, and when the window is back", async () => {
+  let reads = 0;
+  const others = new OtherPcs({
+    open: async () => { throw new Error("not in this test"); }, events: () => () => {}, hidden: () => false, onVisibility: () => () => {},
+    setTimeout: () => () => {}, storage: null, foldKey: (id) => id,
+    account: { rows: () => [], read: async () => { reads += 1; } },
+  });
+  // a window that has the focus as the page opens
+  Object.defineProperty(page.window.document, "hasFocus", { configurable: true, value: () => true });
+  function Probe({ shown }: { shown: boolean }) { useAccountOtherPcs(others, shown); return null; }
+  await page.render(createElement(Probe, { shown: false }));
+  expect(reads).toBe(1);
+  await page.render(createElement(Probe, { shown: false }));
+  expect(reads).toBe(1);
+  await page.render(createElement(Probe, { shown: true }));
+  expect(reads).toBe(2);
+  await act(async () => { page.window.dispatchEvent(new page.window.Event(ACCOUNT_PCS_CHANGED_EVENT)); });
+  expect(reads).toBe(3);
+  // a sign-out or another account read again, so nothing of the account before stays listed
+  await act(async () => { page.window.dispatchEvent(new page.window.Event(ACCOUNT_SESSION_EVENT)); });
+  expect(reads).toBe(4);
+  // back from another tab or app, where the sign-in may have changed without this window's event: read once
+  await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
+  expect(reads).toBe(4);
+  await act(async () => { page.window.dispatchEvent(new page.window.Event("blur")); page.window.dispatchEvent(new page.window.Event("focus")); });
+  expect(reads).toBe(5);
+});
+
+it("reads the account's PCs again the first time a PC's page opened in a background tab shows", async () => {
+  let reads = 0;
+  const others = new OtherPcs({
+    open: async () => { throw new Error("not in this test"); }, events: () => () => {}, hidden: () => false, onVisibility: () => () => {},
+    setTimeout: () => () => {}, storage: null, foldKey: (id) => id,
+    account: { rows: () => [], read: async () => { reads += 1; } },
+  });
+  let state: DocumentVisibilityState = "hidden";
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => state });
+  function Probe() { useAccountOtherPcs(others, false); return null; }
+  await page.render(createElement(Probe));
+  expect(reads).toBe(1);
+  state = "visible";
+  await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")); });
+  expect(reads).toBe(2);
+});
+
+it("reads the account's PCs again the first time a PC's page opened in a visible window without the focus gets it", async () => {
+  let reads = 0;
+  const others = new OtherPcs({
+    open: async () => { throw new Error("not in this test"); }, events: () => () => {}, hidden: () => false, onVisibility: () => () => {},
+    setTimeout: () => () => {}, storage: null, foldKey: (id) => id,
+    account: { rows: () => [], read: async () => { reads += 1; } },
+  });
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => "visible" });
+  Object.defineProperty(page.window.document, "hasFocus", { configurable: true, value: () => false });
+  function Probe() { useAccountOtherPcs(others, false); return null; }
+  await page.render(createElement(Probe));
+  expect(reads).toBe(1);
+  await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
+  expect(reads).toBe(2);
 });
 
 it("folds an unreachable group and an off link together at the end of the PC list", async () => {
@@ -239,6 +372,40 @@ it("steps with Down and Up through every shown row, across PCs and on into the A
   expect(up).toEqual(["api:claude", "docs", "web", "api"]);
   expect(await press("ArrowUp")).toBe(false);
   expect(focused()).toBe("api");
+});
+
+it("steps through the agents under their workspace, as the switch's Workspaces lists them", async () => {
+  laidOut();
+  page.window.localStorage.setItem(SIDEBAR_LIST_SWITCH_STORAGE_KEY, "true");
+  page.window.localStorage.setItem(SIDEBAR_LISTS_STORAGE_KEY, JSON.stringify("workspaces"));
+  await mount([desk]);
+  await act(async () => workspaceRow("api").focus());
+  const row = () => document.activeElement?.closest("li[data-agent-pane]")?.getAttribute("data-agent-pane") ?? focused();
+  const down: (string | null)[] = [];
+  for (let step = 0; step < 3; step++) {
+    expect(await press("ArrowDown")).toBe(true);
+    down.push(row());
+  }
+  expect(down).toEqual(["api:claude", "web", "web:pi"]);
+  expect(await press("ArrowUp")).toBe(true);
+  expect(row()).toBe("web");
+});
+
+it("steps through the agents under their workspace when the Agents list is hidden", async () => {
+  laidOut();
+  page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
+  page.window.localStorage.setItem("ovis:sidebar-hide-agents-list", "true");
+  await mount([desk]);
+  await act(async () => workspaceRow("api").focus());
+  const row = () => document.activeElement?.closest("li[data-agent-pane]")?.getAttribute("data-agent-pane") ?? focused();
+  const down: (string | null)[] = [];
+  for (let step = 0; step < 3; step++) {
+    expect(await press("ArrowDown")).toBe(true);
+    down.push(row());
+  }
+  expect(down).toEqual(["api:claude", "web", "web:pi"]);
+  expect(await press("ArrowUp")).toBe(true);
+  expect(row()).toBe("web");
 });
 
 it("passes over the agent row of a PC that is off, which cannot take the focus", async () => {

@@ -28,6 +28,12 @@ export const SERVER_BROWSER_RESULTS = "/api/browser/results";
 export const SERVER_BROWSER_OWN = "/api/browser/own";
 /** POST: an agent's window in the person's own browser comes to the front on this PC */
 export const SERVER_BROWSER_FRONT = /^\/api\/browser\/tabs\/([A-Za-z0-9_-]{1,64})\/front$/;
+/**
+ * GET: what each pane's agent did in whichever browser Ovis drives for it (the desktop app's, this PC's own, or another
+ * the agent tools reach), as the right panel tells it in a line (server/agent-tools/browser-calls.ts steps): asked of a
+ * PC whether or not it runs a browser of its own, so it is answered in dispatch.ts, not here.
+ */
+export const BROWSER_STEPS = "/api/browser/steps";
 /** a held tab's file chooser's files: chunks (`/<n>`, PUT) and the files given (POST) */
 export const SERVER_BROWSER_FILES = /^\/api\/browser\/tabs\/([A-Za-z0-9_-]{1,64})\/files(?:\/(\d{1,2}))?$/;
 
