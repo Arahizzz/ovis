@@ -117,6 +117,13 @@ const LABEL_DRAIN_MS = 500;
 export const OPENCODE_SESSIONS_LABEL = "ovis.opencode";
 
 /**
+ * The session a terminal's agent shows, `<agent>:<id>`, put there by whatever started it: an agent this
+ * core cannot see in front of the pane (a sandbox's, attached from its own core) has no process or
+ * hook report here to name it (docs/herdr-core-layout.md).
+ */
+export const SESSION_LABEL = "ovis.session";
+
+/**
  * Writes a terminal's named OpenCode sessions to its label when they change from what it holds, one
  * terminal's writes in order. A write that fails is tried again on the next change. Once stopped, a
  * write still queued is dropped rather than open a new line to hc after the server closed it.
@@ -204,7 +211,7 @@ export async function startHerdrCoreAdapter(hc: HcConnection, socketPath: string
   const sessionOf: SessionOf = (terminal) => {
     const named = noteSession(terminal.address, terminal.status, terminal.records, terminal.labels);
     const titled = named.length === 0 || !terminal.title || !options.opencodeTitled ? [] : options.opencodeTitled(terminal.title);
-    return paneSession(agentOfStatus(terminal.status), { named, titled });
+    return paneSession(agentOfStatus(terminal.status), { named, titled, labeled: terminal.labels?.[SESSION_LABEL] });
   };
   const forgetTurns = (live: ReadonlySet<string>) => {
     for (const address of firstTurns.keys()) if (!live.has(address)) firstTurns.delete(address);

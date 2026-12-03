@@ -96,6 +96,19 @@ describe("which agent a pane runs", () => {
     expect(paneSession("claude", { named: ["ses_a"], titled: ["ses_a"] })).toBeNull();
   });
 
+  it("takes the session an ovis.session label names for the agent the terminal reports", () => {
+    const id = "9f7d4fab-0321-42aa-98e0-82d2c2d4deda";
+    expect(paneSession("claude", { labeled: `claude-code:${id}` })).toEqual({ agent: "claude", source: "label", kind: "id", value: id });
+    expect(paneSession("claude", { labeled: `claude:${id}` })).toEqual({ agent: "claude", source: "label", kind: "id", value: id });
+    expect(paneSession("codex", { labeled: `claude-code:${id}` })).toBeNull();
+    expect(paneSession(null, { labeled: `claude-code:${id}` })).toBeNull();
+    expect(paneSession("claude", { labeled: id })).toBeNull();
+    expect(paneSession("claude", { labeled: "claude-code:../etc/passwd" })).toBeNull();
+    expect(paneSession("claude", { labeled: "claude-code:" })).toBeNull();
+    // OpenCode's own records decide its session: a label does not override them
+    expect(paneSession("opencode", { named: ["ses_a"], titled: ["ses_a"], labeled: "opencode:ses_b" })).toEqual({ agent: "opencode", source: "herdr:opencode", kind: "id", value: "ses_a" });
+  });
+
   it("reads a reported status in herdr's words, an error or an unknown word as none", () => {
     expect(["working", "blocked", "idle", "done", "error", "thinking", "", null, undefined].map(reportedStatus))
       .toEqual(["working", "blocked", "idle", "done", "unknown", "unknown", "unknown", "unknown", "unknown"]);

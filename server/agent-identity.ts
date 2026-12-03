@@ -173,7 +173,12 @@ export interface SessionFacts {
   /** the sessions the agent named as busy while it ran here (OpenCode's OSC 7501 records), the newest last */
   named?: readonly string[];
   titled?: readonly string[];
+  /** the terminal's `ovis.session` label, `<agent>:<session id>`: set by a launcher whose agent runs out of this PC's sight (a sandbox attached into the pane) */
+  labeled?: string;
 }
+
+/** A session id as a label may carry it: one word of id characters, no path. */
+const LABELED_SESSION = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * The conversation a pane's agent shows, in herdr's report shape so every resolver reads one form;
@@ -181,9 +186,22 @@ export interface SessionFacts {
  * so the session is the one it named that alone carries the terminal's title.
  */
 export function paneSession(agent: string | null, facts: SessionFacts): AgentSessionInfo | null {
-  if (agent !== "opencode") return null;
+  if (agent !== "opencode") return labeledSession(agent, facts.labeled);
   const titled = facts.titled ?? [];
   return titled.length === 1 && (facts.named ?? []).includes(titled[0]!) ? { agent: "opencode", source: "herdr:opencode", kind: "id", value: titled[0]! } : null;
+}
+
+/**
+ * The session an `ovis.session` label names, only for the agent the terminal reports now: a label
+ * left from an agent that has since ended, or from another one, names nothing.
+ */
+function labeledSession(agent: string | null, label: string | undefined): AgentSessionInfo | null {
+  if (!agent || !label) return null;
+  const split = label.indexOf(":");
+  if (split <= 0) return null;
+  const value = label.slice(split + 1);
+  if (reportedAgent(label.slice(0, split)) !== agent || !LABELED_SESSION.test(value)) return null;
+  return { agent, source: "label", kind: "id", value };
 }
 
 /**

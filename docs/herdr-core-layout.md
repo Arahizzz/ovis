@@ -22,6 +22,7 @@ terminal (`hc label`, `terminal.label`; a label set to the empty string is remov
 | `ovis.tab` | the tab's name | Ovis, on each terminal of a renamed tab |
 | `ovis.pane` | the pane's name (else the terminal's own `name`) | Ovis, on a renamed pane |
 | `ovis.opencode` | the OpenCode sessions the terminal reported, newest last, space separated | Ovis, while OpenCode runs there; removed once it is gone |
+| `ovis.session` | `<agent>:<session id>`, the conversation the terminal's agent shows; read only while that agent reports itself there | whatever runs the agent where this core cannot see its process, such as a sandbox whose agent runs on its own core and is attached into the pane |
 
 `ovis.*` labels hold only small facts about one terminal. Nothing else Ovis keeps (approvals,
 prompt answers, conversations) is stored in hc.
