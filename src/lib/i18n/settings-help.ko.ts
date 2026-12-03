@@ -28,7 +28,7 @@ export const SETTINGS_HELP_KO: Record<string, string> = {
   "On this device, while the sidebar is hidden, resting the mouse on its button shows it over the pane until the mouse leaves. A click on the button keeps it open.": "이 기기에서 사이드바를 숨겨 둔 동안 사이드바 버튼에 마우스를 올려 두면, 마우스가 벗어날 때까지 사이드바가 패널 위에 나타납니다. 버튼을 누르면 계속 열려 있습니다.",
   "On this device, workspaces a tool marked as background (role=background in herdr) move below the others, under a folded heading. The one you have open and any whose agent is asking you something stay in sight.": "이 기기에서, 도구가 백그라운드로 표시한 워크스페이스(herdr의 role=background)를 다른 워크스페이스 아래, 접힌 머리글 밑으로 옮깁니다. 지금 열어 둔 워크스페이스와 에이전트가 질문 중인 워크스페이스는 계속 보입니다.",
   "On this device, each agent's row shows how much of its context is left, as the ring in the message box does. It turns red at 20% or less, and shows only for agents whose context size is known.": "이 기기에서 각 에이전트 행에 컨텍스트가 얼마나 남았는지를 메시지 입력창의 링처럼 보여 줍니다. 20% 이하로 남으면 빨간색이 되고, 컨텍스트 크기를 알 수 있는 에이전트에만 표시됩니다.",
-  "On this device, the PCs list shows each workspace's agents under it. The Agents list stays as it is.": "이 기기의 PC 목록에서 각 워크스페이스 아래에 그 안의 에이전트를 함께 보여 줍니다. 에이전트 목록은 그대로입니다.",
+  "On this device, the PCs list shows each workspace's agents under it.": "이 기기의 PC 목록에서 각 워크스페이스 아래에 그 안의 에이전트를 함께 보여 줍니다.",
   "Color draws each agent's logo in its brand colors; Mono draws them without color. The choice applies on every device.": "색상은 각 에이전트 로고를 브랜드 색으로, 단색은 색 없이 그립니다. 이 선택은 모든 기기에 함께 적용됩니다.",
   "How an agent's state is marked in the sidebar and on tabs, on this device. In the sidebar, Classic leaves a ready agent unmarked, while Dots and Symbols mark every state, as herdr's own terminal app does.": "이 기기에서 사이드바와 탭에 에이전트 상태를 나타내는 표시입니다. 사이드바에서 기본은 준비됨 상태의 에이전트에 아무 표시도 하지 않고, 점과 기호는 herdr의 터미널 앱처럼 모든 상태를 표시합니다.",
   "Whether a pane first shows its chat or its terminal, on this device. A pane you switch yourself stays as you left it; changing this choice puts every pane back on it.": "이 기기에서 패널을 처음 열 때 채팅과 터미널 중 무엇을 보여 줄지 정합니다. 직접 바꾼 패널은 바꾼 그대로 유지되고, 이 선택을 바꾸면 모든 패널이 다시 이 선택을 따릅니다.",
@@ -72,4 +72,5 @@ export const SETTINGS_HELP_KO: Record<string, string> = {
   "The herdr plugins on this PC, to read only: a plugin is installed, enabled or removed in herdr.": "이 PC의 herdr 플러그인 목록이며 읽기 전용입니다. 플러그인의 설치, 켜기, 제거는 herdr에서 합니다.",
   "Adds a theme from a file of colors: a Base16 scheme, or a file with a dark and a light side. Only colors are read from it; the theme is chosen at once and joins the cards above.": "Base16 테마나, 어두운 쪽과 밝은 쪽을 함께 담은 색상 파일에서 테마를 추가합니다. 파일에서는 색만 읽으며, 추가한 테마는 바로 선택되어 위 카드 목록에 나타납니다.",
   "Gives this PC a new identity on the relay. Phones paired through the relay will then need to scan a new code.": "이 PC의 릴레이 신원을 새로 만듭니다. 릴레이로 페어링된 폰은 새 코드를 다시 스캔해야 합니다.",
+  "On this device, a row at the top of the sidebar shows All, only Workspaces or only Agents.": "이 기기에서 사이드바 맨 위에 전체, 워크스페이스만, 에이전트만을 고르는 줄을 둡니다.",
 };

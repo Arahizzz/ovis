@@ -5,10 +5,10 @@ import { connectionData, type createCore, type SocketData } from "./core/index.t
 import type { ClientConnectionLog } from "./client-connection-log.ts";
 import type { RequestLog } from "./request-log.ts";
 import { handlePaneRequest } from "./pane-routes.ts";
-import { alwaysAllowed, fapDevice, fapRunning, personHeldReceipt, revokeAlways } from "./agent-tools/launch.ts";
+import { alwaysAllowed, personAgentResume, fapDevice, fapRunning, personHeldReceipt, revokeAlways } from "./agent-tools/launch.ts";
 import { handleIntegrationsRequest } from "./integrations-routes.ts";
 import type { OrderSequence } from "./order-sequence.ts";
-import type { HealthAuth, ObservedIngress, SecuritySummary, SessionSnapshot } from "../shared/protocol.ts";
+import type { BrowserPaneSteps, HealthAuth, ObservedIngress, SecuritySummary, SessionSnapshot } from "../shared/protocol.ts";
 import { DEFAULT_PORT } from "../shared/protocol.ts";
 import type { Machine } from "../shared/machines.ts";
 import { authClient, deviceAuthorizationValue, deviceCookieValue, bearerMatches, handleAuthRequest, isAuthenticated, isSecureRequest, parseCookies, presentedToken, presentedTokenHeld, recordPresentedTokenFailure, requiresAuth, unauthorizedJson, windowSecretMatches } from "./auth.ts";
@@ -110,7 +110,7 @@ import type { UsageService } from "./usage.ts";
 import type { VoiceService } from "./voice.ts";
 import type { MemoryStore } from "./memory/store.ts";
 import type { ServerBrowser } from "./browser-host/host.ts";
-import { handleServerBrowserRequest, SERVER_BROWSER_FILES, type ChromeDownloadService } from "./browser-host/routes.ts";
+import { BROWSER_STEPS, handleServerBrowserRequest, SERVER_BROWSER_FILES, type ChromeDownloadService } from "./browser-host/routes.ts";
 import { DIRECT, LIVE_PATH, RELAY } from "./browser-host/live.ts";
 import { LiveProxy, liveTarget } from "./browser-host/live-proxy.ts";
 
@@ -170,6 +170,8 @@ export interface RequestServices {
   readonly memory: MemoryStore;
   /** the browser this PC runs for its agents (server/browser-host/host.ts), null without one */
   readonly serverBrowser: ServerBrowser | null;
+  /** what each pane's agent did in the browser Ovis drives for it (server/agent-tools/browser-calls.ts steps); unset without agent tools */
+  readonly browserSteps?: () => BrowserPaneSteps[];
   /** Chrome for Testing for this PC's own browser where it has no Chrome or Edge (browser-host/download.ts) */
   readonly chromeDownload?: ChromeDownloadService | null;
   readonly browserSnapshot: <S extends SessionSnapshot>(snapshot: S) => S;
@@ -287,7 +289,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // the same server runs the move to herdr-core here for the person on its side (docs/runtime-move.md,
   // "On another PC"); each move route still asks for the app's own header and no query (updateRequestAllowed)
   const bridgeMovePath = RUNTIME_MOVE_ROUTE.test(pathname);
-  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || (request.method === "GET" && (pathname.startsWith("/api/browser/tabs") || pathname.startsWith("/api/browser/results") || pathname === LIVE_PATH)) || ((request.method === "PUT" || request.method === "POST") && SERVER_BROWSER_FILES.test(pathname)) || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
+  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || (request.method === "GET" && (pathname.startsWith("/api/browser/tabs") || pathname.startsWith("/api/browser/results") || pathname === LIVE_PATH || pathname === BROWSER_STEPS)) || ((request.method === "PUT" || request.method === "POST") && SERVER_BROWSER_FILES.test(pathname)) || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
   const ip = relayPeer === undefined ? ctx.requestIP(request) : null;
   const loopback = ip !== null && isLoopbackAddress(ip.address);
   const forwarded = relayPeer === undefined && cameThroughProxy(request.headers);
@@ -666,7 +668,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     if (pathname.startsWith("/api/machines/local/")) {
       if (!sameOrigin(request) || (request.method !== "GET" && request.headers.get("x-herdr-machine") !== "1")) return jsonResponse({ error: { code: "invalid_origin", message: "Use PC controls from this app" } }, 403);
       pathname = pathname.replace("/api/machines/local/", "/api/");
-      if (!/^\/api\/(session|agents|agent-catalog$|agent-catalog\/(?:install|sign-in)$|integrations|pane\/|workspace\/|worktree\/|tab\/|layout\/ratio$|agent\/(?:rename|commands)$|plugins\/actions$|plugin\/action$|sessions\/(?:history|resume)$|browser\/tabs(?:\/[A-Za-z0-9_-]{1,64}\/(?:picture|files(?:\/\d{1,2})?))?$|browser\/results(?:\/[A-Za-z0-9_-]{1,64})?$|browser\/live$)/.test(pathname)) return badRequest("invalid_route", "Unknown PC endpoint");
+      if (!/^\/api\/(session|agents|agent-catalog$|agent-catalog\/(?:install|sign-in)$|integrations|pane\/|workspace\/|worktree\/|tab\/|layout\/ratio$|agent\/(?:rename|commands)$|plugins\/actions$|plugin\/action$|sessions\/(?:history|resume)$|browser\/tabs(?:\/[A-Za-z0-9_-]{1,64}\/(?:picture|files(?:\/\d{1,2})?))?$|browser\/results(?:\/[A-Za-z0-9_-]{1,64})?$|browser\/(?:live|steps)$)/.test(pathname)) return badRequest("invalid_route", "Unknown PC endpoint");
       url.pathname = pathname;
     } else {
       // a worktree made with an agent waits on git and then agent.start, up to 150 s on the PC, and a
@@ -862,6 +864,10 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       const upgraded = ctx.upgrade(request, { data });
       return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
     }
+    if (pathname === BROWSER_STEPS) {
+      if (request.method !== "GET") return jsonResponse({ error: { code: "method_not_allowed", message: "Use GET" } }, 405);
+      return jsonResponse({ panes: ctx.services.browserSteps?.() ?? [] }, 200, { "cache-control": "no-store" });
+    }
     return handleServerBrowserRequest(request, pathname, ctx.services.serverBrowser, ctx.services.chromeDownload ?? null, ownerAccess(access));
   }
   // Settings → Memory: every change is a person's on a screen; the bridge token never reaches it (not a bridge path)
@@ -980,17 +986,21 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // drives may: a connection server reaches a PC added through the relay as one
   const moveDriver = bridgeAuthorized || access.level === "full" && access.role === "drive" && access.via !== "open" && access.via !== "portal";
 
+  const requireMovePost = (driverMsg: string, pageMsg: string): NonNullable<typeof ctx.services.runtimeMove> | Response => {
+    if (!moveDriver) return jsonResponse({ error: { code: "forbidden", message: driverMsg } }, 403);
+    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+    if (!updateRequestAllowed(request)) return jsonResponse({ error: { code: "forbidden", message: pageMsg } }, 403);
+    return ctx.services.runtimeMove ?? jsonResponse({ error: { code: "runtime_locked", message: "this server cannot switch its runtime" } }, 409);
+  };
+
   if (pathname === `${RUNTIME_MOVE_PATH}/install`) {
     setRequestRoute(pathname);
     // downloads and runs a program on this PC: the runtime switch's own boundary, and only from this app's page
-    if (!moveDriver) return jsonResponse({ error: { code: "forbidden", message: "only a device that drives this PC can install herdr-core" } }, 403);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
     // its download alone may take 120 s (herdr-core/install.ts): the answer outlasts the usual minute, as
     // another PC's proxy waits for it (machine-api.ts slowMachinePath)
-    ctx.timeout(request, 180);
-    if (!updateRequestAllowed(request)) return jsonResponse({ error: { code: "forbidden", message: "an install must come from this app's own page" } }, 403);
-    const move = ctx.services.runtimeMove;
-    if (!move) return jsonResponse({ error: { code: "runtime_locked", message: "this server cannot switch its runtime" } }, 409);
+    if (moveDriver && request.method === "POST") ctx.timeout(request, 180);
+    const move = requireMovePost("only a device that drives this PC can install herdr-core", "an install must come from this app's own page");
+    if (move instanceof Response) return move;
     try {
       const refused = await move.install();
       if (refused === null) return jsonResponse({ installed: true });
@@ -1003,11 +1013,8 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   if (pathname === `${RUNTIME_MOVE_PATH}/stop`) {
     setRequestRoute(pathname);
     // ends a command in a pane of this PC: the move's own boundary, and only from this app's page
-    if (!moveDriver) return jsonResponse({ error: { code: "forbidden", message: "only a device that drives this PC can end a pane's command" } }, 403);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    if (!updateRequestAllowed(request)) return jsonResponse({ error: { code: "forbidden", message: "a stop must come from this app's own page" } }, 403);
-    const move = ctx.services.runtimeMove;
-    if (!move) return jsonResponse({ error: { code: "runtime_locked", message: "this server cannot switch its runtime" } }, 409);
+    const move = requireMovePost("only a device that drives this PC can end a pane's command", "a stop must come from this app's own page");
+    if (move instanceof Response) return move;
     let body: unknown;
     try { body = await request.json(); } catch { return badRequest("invalid_json", "send { \"pane_id\": \"...\", \"force\"?: true }"); }
     const fields = body !== null && typeof body === "object" ? body as Record<string, unknown> : {};
@@ -1028,11 +1035,8 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   if (pathname === `${RUNTIME_MOVE_PATH}/stop-all`) {
     setRequestRoute(pathname);
     // ends commands in panes of this PC: the move's own boundary, and only from this app's page
-    if (!moveDriver) return jsonResponse({ error: { code: "forbidden", message: "only a device that drives this PC can end a pane's command" } }, 403);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    if (!updateRequestAllowed(request)) return jsonResponse({ error: { code: "forbidden", message: "a stop must come from this app's own page" } }, 403);
-    const move = ctx.services.runtimeMove;
-    if (!move) return jsonResponse({ error: { code: "runtime_locked", message: "this server cannot switch its runtime" } }, 409);
+    const move = requireMovePost("only a device that drives this PC can end a pane's command", "a stop must come from this app's own page");
+    if (move instanceof Response) return move;
     let body: unknown;
     try { body = await request.json(); } catch { return badRequest("invalid_json", "send {} to ask, or { \"token\": \"...\" } to confirm"); }
     const token = body !== null && typeof body === "object" ? (body as Record<string, unknown>)["token"] : undefined;
@@ -1230,7 +1234,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   if (pathname === SESSION_RESUME_PATH) {
     setRequestRoute(SESSION_RESUME_PATH);
     // agent.start can legitimately take a minute; Bun's default idle timeout is shorter
-    return handleSessionResumeRequest(request, { readOnly, stores: { codexHome: options.codexHome, opencodeDb: options.opencodeDb, hermesHome: options.hermesHome }, holdOpen: (seconds) => ctx.timeout(request, seconds) });
+    return handleSessionResumeRequest(request, { readOnly, agentResume: personAgentResume, stores: { codexHome: options.codexHome, opencodeDb: options.opencodeDb, hermesHome: options.hermesHome }, holdOpen: (seconds) => ctx.timeout(request, seconds) });
   }
 
   if (acp && (pathname === "/api/pane/turn/cancel" || pathname === "/api/pane/turn/release" || pathname === "/api/pane/turn/cancel-children")) {
