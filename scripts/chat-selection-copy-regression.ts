@@ -1,17 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, webkit, type Locator, type Page } from "playwright-core";
+import { webkit, type Locator, type Page } from "playwright-core";
 import { FOLD_CODE_AFTER_LINES, FOLDED_CODE_LINES } from "../shared/markdown.ts";
-import { checkChromeTmpdir } from "./chrome-path.ts";
+import { withBrowserPage, type BrowserPageOptions } from "./browser-page.ts";
+import { withBunFixtureBrowser } from "./fixture-browser-harness.ts";
 
-const root = mkdtempSync(join(tmpdir(), "herdr-chat-selection-copy-"));
 const longCode = Array.from({ length: FOLD_CODE_AFTER_LINES + 1 }, (_, index) => `line ${index + 1}`).join("\n");
 const shownCode = longCode.split("\n").slice(0, FOLDED_CODE_LINES).join("\n");
 const reply = "Outside **selection** and [docs](https://example.com).\n\n- First item\n- Second item\n- Third item\n\nKeep `src/main.ts` and `worker` here.\n\nNext paragraph.\n\n```sh\n  first\n\n  second  \n```\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n\n```\n" + longCode + "\n```\n\nOutside end.";
 const snapshot = "❯ Thought TPS Todo are my words\n\nThought: 1s\n\nTPS 12\n\nTodo\n[ ] task\nContext 20%\n──────\n  spaces preserved  \n" + "long-path-".repeat(100) + "\n";
-const safari = process.env.COPY_WEBKIT === "1";
+const safari = process.env["COPY_WEBKIT"] === "1";
 let snapshotMode = false;
 let snapshotReads = 0;
 let growing = false;
@@ -32,9 +29,11 @@ async function readClipboard(page: Page): Promise<string> {
   return value;
 }
 
-// A copy button writes the clipboard asynchronously: each write is counted once it is done, so a read waits for it
-// (the button that was pressed can be redrawn meanwhile, so its own Copied mark is no signal). A refused write is not
-// counted: the previous copy's text left on the clipboard must not pass for this one.
+const readClipboardHtml = (page: Page) => page.evaluate(async () => (await (await navigator.clipboard.read())[0]!.getType("text/html")).text());
+// Count each successful clipboard write on the page so button clicks can wait for the async writeText()
+// to finish before reading the clipboard back (another button on the same row can show its Copied mark
+// meanwhile, so its own Copied mark is no signal). A refused write is not counted: the previous copy's
+// text left on the clipboard must not pass for this one.
 const countCopies = (): void => {
   const clipboard = navigator.clipboard;
   const write = clipboard.writeText.bind(clipboard);
@@ -51,34 +50,35 @@ async function copyWith(page: Page, button: Locator): Promise<void> {
   await button.click();
   await page.waitForFunction((count) => (window as unknown as { copiesDone: number }).copiesDone > count, before);
 }
-try {
-  const build = await Bun.build({ entrypoints: ["scripts/chat-virtual-fixture.tsx"], outdir: root, target: "browser", define: { "process.env.NODE_ENV": '"development"' } });
-  assert.ok(build.success, String(build.logs));
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    const path = new URL(request.url).pathname;
-    if (path === "/favicon.ico") return new Response(null, { status: 204 });
-    if (path.endsWith("/pane/commands")) return Response.json({ commands: [] });
-    if (path.endsWith("/pane/conversation")) return Response.json(snapshotMode
+
+await withBunFixtureBrowser({
+  tempPrefix: "herdr-chat-selection-copy-",
+  entry: "scripts/chat-virtual-fixture.tsx",
+  html: '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/chat-virtual-fixture.css"></head><body><p id="outside">Before the chat</p><div id="root"></div><script type="module" src="/chat-virtual-fixture.js"></script></body></html>',
+  fetch(_request, { pathname }) {
+    if (pathname.endsWith("/pane/commands")) return Response.json({ commands: [] });
+    if (pathname.endsWith("/pane/conversation")) return Response.json(snapshotMode
       ? { source: "scrollback", turns: [] }
       : { source: "claude-transcript", history_id: "copy-fixture", cursor: null, turns: [{ role: "assistant", ts: null, parts: [{ kind: "text", text: reply }] }] });
-    if (path.endsWith("/pane/read")) {
+    if (pathname.endsWith("/pane/read")) {
       snapshotReads++;
       const progress = Array.from({ length: snapshotReads * 30 }, (_, line) => `progress ${Math.floor(line / 30) + 1}.${line % 30 + 1}\n`).join("");
       return Response.json({ read: { text: growing ? snapshot + progress : snapshot, truncated: false } });
     }
-    if (path === "/") return new Response('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/chat-virtual-fixture.css"></head><body><p id="outside">Before the chat</p><div id="root"></div><script type="module" src="/chat-virtual-fixture.js"></script></body></html>', { headers: { "content-type": "text/html" } });
-    return new Response(Bun.file(join(root, path.slice(1))));
-  } });
+    return null;
+  },
+}, async ({ browser, origin }) => {
+  const activeBrowser = safari ? await webkit.launch({ headless: true }) : browser;
+  const open = (options: BrowserPageOptions, run: (page: Page) => Promise<void>) =>
+    withBrowserPage(activeBrowser, {
+      url: `${origin}/`, timeoutMs: 10_000,
+      contextOptions: { permissions: safari ? [] : ["clipboard-read", "clipboard-write"] },
+      beforeGoto: async (_page, context) => { await context.addInitScript(countCopies); },
+      ...options,
+    }, ({ page }) => run(page));
   try {
-    if (!safari) checkChromeTmpdir();
-    const browser = await (safari ? webkit : chromium).launch({ executablePath: safari ? undefined : process.env.CHROME_PATH, headless: true });
-    try {
-      for (const width of [1440, 390]) {
-        const context = await browser.newContext({ viewport: { width, height: 900 }, locale: "en-US", hasTouch: width === 390, isMobile: width === 390, permissions: safari ? [] : ["clipboard-read", "clipboard-write"] });
-        await context.addInitScript(countCopies);
-        const page = await context.newPage();
-        page.setDefaultTimeout(10_000);
-        await page.goto(`http://127.0.0.1:${server.port}/`);
+    for (const width of [1440, 390]) {
+      await open({ width, height: 900, phone: width === 390 }, async (page) => {
         await page.getByText("Outside end.", { exact: true }).waitFor();
         await page.locator(".markdown").evaluate((node) => {
           const range = document.createRange();
@@ -132,10 +132,7 @@ try {
           });
           await page.keyboard.press("ControlOrMeta+c");
           if (!safari) {
-            const html = await page.evaluate(async () => {
-              const items = await navigator.clipboard.read();
-              return (await items[0]!.getType("text/html")).text();
-            });
+            const html = await readClipboardHtml(page);
             assert.ok(html.includes(selector === "strong" ? "<strong>selection</strong>" : '<a href="https://example.com/">docs</a>'), `rich paste retains safe formatting: ${html}`);
           }
           assert.equal(await readClipboard(page), expectedText, "formatting and link destinations do not leak into plain text");
@@ -174,7 +171,7 @@ try {
         });
         await page.keyboard.press("ControlOrMeta+c");
         if (!safari) {
-          const html = await page.evaluate(async () => (await (await navigator.clipboard.read())[0]!.getType("text/html")).text());
+          const html = await readClipboardHtml(page);
           assert.ok(html.includes("<table><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody><tr><td>alpha</td><td>1</td></tr><tr><td>beta</td><td>2</td></tr></tbody></table>"), `rich paste keeps the table's rows and cells: ${html}`);
         }
         assert.equal(await readClipboard(page), "Name\tValue\nalpha\t1\nbeta\t2", "a table copies as the browser's tab-separated rows, without Markdown delimiters");
@@ -198,7 +195,7 @@ try {
         });
         await page.keyboard.press("ControlOrMeta+c");
         if (!safari) {
-          const html = await page.evaluate(async () => (await (await navigator.clipboard.read())[0]!.getType("text/html")).text());
+          const html = await readClipboardHtml(page);
           assert.ok(html.includes('id="outside"'), `a selection that starts outside the chat is left to the browser's own copy: ${html}`);
         }
         assert.equal(await readClipboard(page), "Before the chat\n\nOutside", "a selection that starts outside the chat copies the browser's own text");
@@ -233,16 +230,12 @@ try {
         assert.equal(await readClipboard(page), reply, "per-message Markdown Copy is unchanged");
         await copyWith(page, page.getByRole("button", { name: "Copy as plain text", exact: true }));
         assert.equal(await readClipboard(page), "Outside selection and docs.\n\n- First item\n- Second item\n- Third item\n\nKeep src/main.ts and worker here.\n\nNext paragraph.\n\n  first\n\n  second  \n\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n\n" + longCode + "\n\n\nOutside end.", "per-message Plain text Copy keeps text and line breaks");
-        await context.close();
         console.log(`PASS ${width}: selections copy as shown with safe rich HTML; explicit MD/TXT copy is unchanged`);
-      }
-      snapshotMode = true;
-      for (const width of [360, 393, 430]) {
-        const context = await browser.newContext({ viewport: { width, height: 800 }, locale: "en-US", hasTouch: true, isMobile: true, permissions: safari ? [] : ["clipboard-read", "clipboard-write"] });
-        await context.addInitScript(countCopies);
-        const page = await context.newPage();
-        page.setDefaultTimeout(10_000);
-        await page.goto(`http://127.0.0.1:${server.port}/`);
+      });
+    }
+    snapshotMode = true;
+    for (const width of [360, 393, 430]) {
+      await open({ width, height: 800, phone: true }, async (page) => {
         const terminal = page.locator(".chat-terminal-snapshot");
         await terminal.waitFor();
         assert.equal(await terminal.locator("pre").textContent(), snapshot, "the terminal read is not split or filtered");
@@ -293,17 +286,18 @@ try {
           await page.evaluate(() => getSelection()!.removeAllRanges());
           // measured in the frame the newer read is drawn: a later poll's own follow must not hide a missed one
           const released = await (await page.waitForFunction(() => {
-            const snapshot = document.querySelector(".chat-terminal-snapshot");
-            if (snapshot === null || snapshot.hasAttribute("data-newer-read")) return null;
+            const snap = document.querySelector(".chat-terminal-snapshot");
+            if (snap === null || snap.hasAttribute("data-newer-read")) return null;
             const node = document.querySelector<HTMLElement>(".chat-view")!;
-            return { length: snapshot.querySelector("pre")!.textContent!.length, gap: node.scrollHeight - node.scrollTop - node.clientHeight };
+            return { length: snap.querySelector("pre")!.textContent!.length, gap: node.scrollHeight - node.scrollTop - node.clientHeight };
           }, undefined, { polling: "raf" })).jsonValue() as { length: number; gap: number };
           assert.ok(released.length > pinned.length, "the newer read shows once the selection lets go");
           assert.ok(released.gap <= 2, `the chat at its end follows the read drawn when the selection lets go: ${JSON.stringify(released)}`);
         } finally { growing = false; }
-        await context.close();
         console.log(`PASS ${width}: terminal snapshot wraps, copies verbatim and keeps composer clearance`);
-      }
-    } finally { await browser.close(); }
-  } finally { await server.stop(true); }
-} finally { rmSync(root, { recursive: true, force: true }); }
+      });
+    }
+  } finally {
+    if (safari) await activeBrowser.close();
+  }
+});

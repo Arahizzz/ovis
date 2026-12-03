@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // The demo roster with what herdr plugins report on its panes (#1209): the Quota plugin's usage and
 // a summary on checkout-api's Claude, a task's progress on web-dashboard's Codex, a plugin's line for
@@ -11,7 +9,6 @@ import { withDemoBrowser } from "./demo-browser.ts";
 // rewritten; no live session is read. A roster the page reads carries the same as one pushed to it:
 // the page reads it again every 30 seconds, and a read without them would take them off the rows
 // until the next push.
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const LONG = "reviewing the authentication middleware and the session refresh path before the release branch is cut";
 const patch = `(() => {
   const EventSourceDemo = window.EventSource;
@@ -83,21 +80,22 @@ async function sheetReach(page: Page): Promise<{ title: boolean; pin: boolean; c
   });
 }
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterTransport: '<script src="./sidebar-tokens.js"></script>' }, async ({ app, newContext, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-tokens.js"), patch);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", fixtureScripts: { "sidebar-tokens.js": patch } }, async ({ openSidebarPage, shot }) => {
   for (const phone of [false, true]) for (const rows of ["one", "two"] as const) {
     const theme = rows === "one" ? "dark" : "light";
-    const context = await newContext(phone
-      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme }
-      : { viewport: { width: 1280, height: 900 }, colorScheme: theme });
-    try {
-      await context.addInitScript(([value, sidebarRows]) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, sidebarRows })), [theme, rows] as const);
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}`);
+    await openSidebarPage({
+      width: phone ? 390 : 1280,
+      height: phone ? 844 : 900,
+      phone,
+      theme,
+      language: "en",
+      settings: { sidebarRows: rows },
+      contextOptions: phone ? { deviceScaleFactor: 1 } : undefined,
+      pane: panes.shell,
+      openDrawer: phone,
+      checkErrors: true,
+    }, async ({ page }) => {
       if (phone) {
-        await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
         const toggle = page.locator(".agent-section-toggle");
         if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
       }
@@ -127,17 +125,14 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterT
       }));
       assert.ok(sizes.tokens < sizes.title, "smaller than the title");
       assert.equal(sizes.color, sizes.place, "dim as the place");
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.locator(".agents-sidebar").screenshot({ path: join(evidence, `tokens-${phone ? "phone" : "desktop"}-${rows}-line.png`) });
-      }
+      await shot(page.locator(".agents-sidebar"), `tokens-${phone ? "phone" : "desktop"}-${rows}-line.png`);
 
       if (phone) {
         await row(page, panes.api).locator(".row-menu-toggle").click();
         const detail = page.locator(".row-sheet .row-sheet-detail");
         assert.equal(await detail.textContent(), `5h 95% · Wk 67% · ${LONG}`, "the sheet says every token whole");
         assert.ok(await detail.evaluate((element) => element.scrollWidth <= element.clientWidth + 1), "the sheet wraps instead of cutting");
-        if (evidence && rows === "one") await page.locator(".row-sheet").screenshot({ path: join(evidence, "tokens-phone-sheet.png") });
+        if (rows === "one") await shot(page.locator(".row-sheet"), "tokens-phone-sheet.png");
         await page.evaluate((pane) => (window as unknown as { __tokens: { report(paneId: string, tokens: object): void } }).__tokens.report(pane, { quota: "5h 40% \u00b7 Wk 70%" }), panes.api);
         await page.waitForFunction(() => document.querySelector(".row-sheet .row-sheet-detail")?.textContent === "5h 40% \u00b7 Wk 70%");
         await page.locator(".row-sheet-cancel").click();
@@ -149,7 +144,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterT
         await row(page, panes.api).locator(".row-menu-toggle").click();
         await detail.waitFor();
         assert.deepEqual(await sheetReach(page), { title: true, pin: true, cancel: true, scrolls: true }, "long tokens scroll in the sheet and leave its title and actions in reach");
-        if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-many.png") });
+        if (rows === "one") await shot(page, "tokens-phone-sheet-many.png");
         await page.locator(".row-sheet-cancel").click();
         await page.locator(".row-sheet").waitFor({ state: "detached" });
         await page.evaluate(([pane, summary]) => (window as unknown as { __tokens: { report(paneId: string, tokens: object): void } }).__tokens.report(pane, { quota: "5h 95% \u00b7 Wk 67%", summary }), [panes.api, LONG] as const);
@@ -161,7 +156,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterT
         await waitsFor.waitFor();
         assert.equal(await waitsFor.textContent(), reason, "the sheet says what the agent waits for, whole");
         const reasonReach = await sheetReach(page);
-        if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-long-reason.png") });
+        if (rows === "one") await shot(page, "tokens-phone-sheet-long-reason.png");
         assert.deepEqual(reasonReach, { title: true, pin: true, cancel: true, scrolls: true }, "a long waiting reason scrolls in the sheet and leaves its title and actions in reach");
         await page.locator(".row-sheet-cancel").click();
         await page.locator(".row-sheet").waitFor({ state: "detached" });
@@ -178,7 +173,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterT
         await row(page, panes.api).locator(".row-menu-toggle").click();
         await page.locator(".row-sheet .row-menu-target-name").waitFor();
         const { pin, cancel, scrolls } = await sheetReach(page);
-        if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-long-name.png") });
+        if (rows === "one") await shot(page, "tokens-phone-sheet-long-name.png");
         assert.deepEqual({ pin, cancel, scrolls }, { pin: true, cancel: true, scrolls: true }, "on a short phone a long name scrolls in the sheet's head and leaves the actions and Cancel in reach");
         // a keyboard reaches the rest of the name: the head that scrolls is a named stop of Tab, and its own keys scroll it
         const focusIs = (selector: string): Promise<boolean> => page.evaluate((target) => document.activeElement?.matches(target) === true, selector);
@@ -188,7 +183,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterT
         assert.ok(await focusIs('.row-sheet-head[role="region"][aria-label]'), "Tab goes from Cancel round to the head, a region with a name");
         await page.keyboard.press("ArrowDown");
         await page.waitForFunction(() => (document.querySelector(".row-sheet-head")?.scrollTop ?? 0) > 0);
-        if (evidence && rows === "one") await page.screenshot({ path: join(evidence, "tokens-phone-sheet-long-name-keyboard.png") });
+        if (rows === "one") await shot(page, "tokens-phone-sheet-long-name-keyboard.png");
         await page.keyboard.press("Tab");
         assert.ok(await focusIs(".row-sheet-item"), "and Tab goes on from the head to the first action");
         await page.locator(".row-sheet-cancel").click();
@@ -208,9 +203,8 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-tokens-", prefix: "/", afterT
       await page.waitForFunction((pane) => document.querySelector(`.agent-list .agent-item[data-pane="${pane}"] .agent-tokens`)?.textContent === "5h 40% · Wk 70%", panes.api);
       await page.evaluate((pane) => (window as unknown as { __tokens: { report(paneId: string, tokens: object): void } }).__tokens.report(pane, { quota: "0% left" }), panes.api);
       await page.waitForFunction((pane) => document.querySelector(`.agent-list .agent-item[data-pane="${pane}"] .agent-tokens`) === null, panes.api);
-      if (evidence && !phone && rows === "one") await page.locator(".agents-sidebar").screenshot({ path: join(evidence, "tokens-desktop-herdr-rows.png") });
-      assert.deepEqual(errors, []);
+      if (!phone && rows === "one") await shot(page.locator(".agents-sidebar"), "tokens-desktop-herdr-rows.png");
       console.log(`PASS ${label}: plugin tokens draw a dim line of their own, cut with the whole text in the tooltip${phone ? " and the sheet" : ""}, follow herdr's rows and change live`);
-    } finally { await context.close(); }
+    });
   }
 });

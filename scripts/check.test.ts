@@ -1,2080 +1,1047 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
+  realpathSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { CI_NODE_MAJOR, DESK_WAIT_MS, HOST_LIMITS, MAX_LOCK_PORT, MAX_RUNS_LIMIT, acquire, acquireWaiting, takeTicket, ticketDesk, ticketPorts, applyHostLimits, checkoutIdentity, describeGroup, describeHolders, endGroup, holdFile, isolate, lock, lockPort, maxRuns, needsLock, plan, processStart, sanitizeCommand, slotsDir, takeoverLock, stopSessions, teardown, waitSeconds, warnNodeVersionMismatch } from "./check.ts";
+import {
+  acquire, acquireWaiting, applyHostLimits, checkoutIdentity, CI_NODE_MAJOR, describeGroup, describeHolders,
+  DESK_WAIT_MS, endGroup, holdFile, HOST_LIMITS, isolate, lock, lockPort, MAX_LOCK_PORT, MAX_RUNS_LIMIT, maxRuns,
+  needsLock, plan, processStart, sanitizeCommand, slotsDir, stopSessions, takeTicket, teardown, ticketDesk,
+  ticketPorts, waitSeconds, warnNodeVersionMismatch,
+} from "./check.ts";
+import { deadPid, initGitRepo, readUntil, writeFiles, writeStub } from "./ci-workflow.test-helpers.ts";
 
+const checkScript = fileURLToPath(new URL("./check.ts", import.meta.url));
 const made: string[] = [];
-afterEach(() => { for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true }); });
-// /tmp where there is one, as `isolate` itself prefers: macOS keeps its temp dir under a path so long
-// that a socket inside a directory made there is past the limit `isolate` enforces
+const held: { release: () => void }[] = [];
+afterEach(() => {
+  for (const h of held.splice(0).reverse()) { try { h.release(); } catch {} }
+  for (const p of made.splice(0)) rmSync(p, { recursive: true, force: true });
+});
 const scratchBase = existsSync("/tmp") ? realpathSync("/tmp") : tmpdir();
-const scratch = (): string => { const dir = mkdtempSync(join(scratchBase, "hwc-")); made.push(dir); return dir; };
-/**
- * A lock base whose `count` slot ports, admission port, ticket desk and ticket ports above them
- * nothing listens on, held for a moment to make sure, then given back. The queue's ports too:
- * acquire() asks them, and a run waiting there (another runner's test, or a real check on a CI host)
- * would come ahead of the test's run.
- *
- * Below 32768, under the ports a system hands out on its own by default: Linux gives a listener on
- * port 0 or an outgoing connection one from 32768 up (ip_local_port_range), macOS and Windows from
- * 49152 up. One
- * of those taking a ticket port after the look above (another test file's server, on a CI host
- * running files side by side) would take the place the test expects a run to take, and, listening
- * without a word, hold every ticket lookup for the whole lookup time (#1940, #1939).
- */
+const scratch = (): string => { const d = mkdtempSync(join(scratchBase, "hwc-")); made.push(d); return d; };
+const track = <T>(r: T): T => { if (r && typeof r === "object" && "release" in r) held.push(r as { release: () => void }); return r; };
+const release = (r: unknown): void => { if (r && typeof r === "object" && "release" in r) (r as { release: () => void }).release(); };
+const SLOTS_DIR_ENV = ["CHECK_SLOTS_DIR", "CHECK_SLOTS_MAX_RUNS"];
+
 function freePortRange(count: number): number {
   for (let attempt = 0; attempt < 50; attempt++) {
     const base = 20_000 + Math.floor(Math.random() * 12_000);
-    const held: { stop: (force?: boolean) => void }[] = [];
+    const listeners: { stop: (force?: boolean) => void }[] = [];
     try {
-      for (let index = 0; base + index <= ticketPorts(base, count, count).at(-1)!; index++) held.push(Bun.listen({ hostname: "127.0.0.1", port: base + index, socket: { data() {} } }));
+      for (let i = 0; base + i <= ticketPorts(base, count, count).at(-1)!; i++) listeners.push(Bun.listen({ hostname: "127.0.0.1", port: base + i, socket: { data() {} } }));
       return base;
-    } catch {} finally {
-      for (const listener of held) listener.stop(true);
-    }
+    } catch {} finally { for (const l of listeners) l.stop(true); }
   }
   throw new Error("no free port range");
 }
-const SLOTS_DIR_ENV = ["CHECK_SLOTS_DIR", "CHECK_SLOTS_MAX_RUNS"];
-const git = (cwd: string, ...args: string[]): void => {
-  const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
-  if (result.status !== 0) throw new Error(result.stderr || `git ${args.join(" ")} failed`);
-};
 
-describe("plan", () => {
-  it("reads the modes: the fast steps, the lanes, both, concurrent, or one command", () => {
-    expect(plan(["fast"])).toEqual({ fast: true, lanes: [], command: null, build: false, concurrent: false });
-    expect(plan(["browser"])).toEqual({ fast: false, lanes: ["browser"], command: null, build: false, concurrent: false });
-    expect(plan(["browser", "integration"])).toEqual({ fast: false, lanes: ["integration", "browser"], command: null, build: false, concurrent: false });
-    expect(plan(["full"])).toEqual({ fast: true, lanes: ["integration", "browser"], command: null, build: false, concurrent: false });
-    expect(plan(["concurrent"])).toEqual({ fast: false, lanes: ["integration", "browser"], command: null, build: false, concurrent: true });
-    expect(plan(["run", "bun", "test", "./a.test.ts"])).toEqual({ fast: false, lanes: [], command: ["bun", "test", "./a.test.ts"], build: false, concurrent: false });
-    expect(plan(["run", "--build", "bun", "scripts/browser-qa.ts"])).toEqual({ fast: false, lanes: [], command: ["bun", "scripts/browser-qa.ts"], build: true, concurrent: false });
-    expect(plan(["run", "--build", "--", "bun", "scripts/browser-qa.ts"])).toEqual({ fast: false, lanes: [], command: ["bun", "scripts/browser-qa.ts"], build: true, concurrent: false });
-  });
-
-  it("refuses what it does not know instead of running something else", () => {
-    for (const args of [[], ["quick"], ["fast", "run"], ["run"]]) expect(() => plan(args)).toThrow("Usage");
-  });
-
-  it("uses the existing lock for herdr-backed run commands and never serializes inline credentials", () => {
-    expect(needsLock(plan(["run", "bun", "test", "./a.contract.test.ts"]))).toBe(true);
-    expect(needsLock(plan(["fast"]))).toBe(false);
-    expect(needsLock(plan(["concurrent"]))).toBe(true);
-    expect(sanitizeCommand(["bun", "--api-token", "private", "--access-token=value", "https://example.test/?token=secret"]))
-      .toEqual(["bun", "--api-token", "[REDACTED]", "--access-token=[REDACTED]", "https://example.test/?token=[REDACTED]"]);
-  });
-});
-
-describe("check environment", () => {
-  it("uses CHECK_LOCK_PORT within the allowed range and keeps the default", () => {
-    expect(lockPort({})).toBe(41737);
-    expect(lockPort({ CHECK_LOCK_PORT: "" })).toBe(41737);
-    expect(lockPort({ CHECK_LOCK_PORT: "1024" })).toBe(1024);
-    expect(lockPort({ CHECK_LOCK_PORT: String(MAX_LOCK_PORT) })).toBe(MAX_LOCK_PORT);
-    expect(lockPort({ CHECK_LOCK_PORT: "50000" })).toBe(50000);
-    for (const value of ["1023", String(MAX_LOCK_PORT + 1), "65535", "65536", "-1", "1.5", "port", " 5000"]) {
-      expect(() => lockPort({ CHECK_LOCK_PORT: value })).toThrow("CHECK_LOCK_PORT");
-    }
-  });
-
-  it("acquires every slot and the admission port at the highest CHECK_LOCK_PORT it accepts", async () => {
-    const base = lockPort({ CHECK_LOCK_PORT: String(MAX_LOCK_PORT) });
-    expect(ticketPorts(base, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)).toBe(65535);
-    const top = { slots: MAX_RUNS_LIMIT, scan: MAX_RUNS_LIMIT, pid: process.pid, checkout: `/top-${process.pid}` };
-    const held = await acquireWaiting({ ...top, base }, { waitMs: 10_000, pollMs: 20 });
-    if (!("release" in held)) throw new Error(`the top lock range is held on this PC: ${describeHolders(held.holders)}`);
-    held.release();
-    // one port higher and the last ticket port would be past 65535: that base is refused
-    expect(ticketPorts(MAX_LOCK_PORT + 1, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)).toBe(65536);
-    expect(() => lockPort({ CHECK_LOCK_PORT: String(MAX_LOCK_PORT + 1) })).toThrow("CHECK_LOCK_PORT");
-  });
-
-  it("warns only when the local Node major differs from CI", () => {
-    const warnings: string[] = [];
-    const warn = (message: string): void => { warnings.push(message); };
-    warnNodeVersionMismatch("v24.18.0", warn);
-    expect(warnings).toEqual(["check: warning: local Node v24.18.0 differs from CI Node 22"]);
-    warnNodeVersionMismatch("v22.16.0", warn);
-    warnNodeVersionMismatch(null, warn);
-    expect(warnings).toHaveLength(1);
-  });
-
-  it("compares with the Node major the CI runner image installs", () => {
-    const dockerfile = readFileSync(fileURLToPath(new URL("./self-hosted-runner/Dockerfile", import.meta.url)), "utf8");
-    expect(Number(dockerfile.match(/^ARG NODE_VERSION=(\d+)\./m)?.[1])).toBe(CI_NODE_MAJOR);
-  });
-});
-
-describe("isolate", () => {
-  it("replaces the user's login shell for Unix test panes, but keeps the native Windows environment", () => {
-    const dir = scratch();
-    const home = join(dir, "home");
-    mkdirSync(home);
-    for (const name of [".bashrc", ".bash_profile", ".profile", "bash-env"]) {
-      writeFileSync(join(home, name), "export TEST_STARTUP_READ=yes\n");
-    }
-    const logout = join(dir, "logout-read");
-    writeFileSync(join(home, ".bash_logout"), `printf logout > '${logout}'\n`);
-    const { env } = isolate({ SHELL: "/bin/zsh", HOME: home, BASH_ENV: join(home, "bash-env") }, dir);
-    if (process.platform === "win32") {
-      expect(env["SHELL"]).toBe("/bin/zsh");
-    } else if (!existsSync("/bin/bash")) {
-      expect(env["SHELL"]).toBe("/bin/sh");
-    } else {
-      const shell = env["SHELL"];
-      if (!shell) throw new Error("Missing test shell");
-      // an interactive bash takes the controlling terminal, which stops a test run started from one
-      // (a herdr pane included): the -i probes run in a session of their own, with no terminal
-      const setsid = ["/usr/bin/setsid", "/bin/setsid"].find((path) => existsSync(path));
-      for (const args of setsid ? [["-i"], ["-l", "-i"], []] : [[]]) {
-        const probe = [shell, ...args, "-c", 'printf "%s|%s" "${TEST_STARTUP_READ-unread}" "$1"; exit', "test", "argument with spaces"];
-        const result = setsid ? spawnSync(setsid, probe, { env, encoding: "utf8" }) : spawnSync(probe[0]!, probe.slice(1), { env, encoding: "utf8" });
-        expect(result.status).toBe(0);
-        expect(result.stdout).toBe("unread|argument with spaces");
-        expect(existsSync(logout)).toBe(false);
-      }
-    }
-  });
-
-  it("points herdr, its plugins and the web UI at one directory of the run's own, under its own session name", () => {
-    const first = isolate({ PATH: "/bin", XDG_CONFIG_HOME: "/home/someone/.config" });
-    const second = isolate({ PATH: "/bin" });
-    try {
-      expect(first.env["PATH"]).toBe("/bin");
-      expect(first.env["XDG_CONFIG_HOME"]).not.toBe("/home/someone/.config");
-      for (const name of ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "OVIS_STATE_DIR"]) {
-        expect(existsSync(first.env[name]!)).toBe(true);
-        expect(first.env[name]).not.toBe(second.env[name]);
-      }
-      expect(first.sessions).toBe(join(first.env["XDG_CONFIG_HOME"]!, "herdr", "sessions"));
-      expect(first.env["HERDR_TEST_SESSION"]).toMatch(/^check-[0-9a-f]{6}$/);
-      expect(first.env["HERDR_TEST_SESSION"]).not.toBe(second.env["HERDR_TEST_SESSION"]);
-      if (process.platform !== "win32") {
-        for (const name of ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "OVIS_STATE_DIR"]) expect(statSync(first.env[name]!).mode & 0o777).toBe(0o700);
-      }
-      expect(first.env["HERDR_TEST_SHARDS"]).toBe("1");
-      expect(isolate({ HERDR_TEST_SHARDS: "4" }, scratch()).env["HERDR_TEST_SHARDS"]).toBe("4");
-      expect(isolate({ LANGUAGE: "ko:en_AU:en" }, scratch()).env["LANGUAGE"]).toBe("en_US:en");
-    } finally {
-      const dir = join(first.env["XDG_CONFIG_HOME"]!, "..");
-      first.remove();
-      second.remove();
-      expect(existsSync(dir)).toBe(false);
-    }
-  });
-
-  it("keeps a directory the caller named, and refuses one too long for a socket", () => {
-    const kept = scratch();
-    const isolation = isolate({}, kept);
-    expect(isolation.env["XDG_CONFIG_HOME"]).toBe(join(kept, "config"));
-    isolation.remove();
-    expect(existsSync(join(kept, "config"))).toBe(true);
-    expect(() => isolate({}, join(scratch(), "a".repeat(80)))).toThrow("too long for a unix socket");
-  });
-
-  it("refuses to run in the herdr the user works in, and hands on nothing that names it", () => {
-    expect(() => isolate({ HERDR_TEST_LIVE: "1" }, scratch())).toThrow("HERDR_TEST_LIVE");
-    // as a shell inside one of the user's panes has them, and a herdr config of the user's own,
-    // which the run's herdr and every server it starts would otherwise read
-    const { env } = isolate({ HERDR_SOCKET: "/live.sock", HERDR_SOCKET_PATH: "/live.sock", HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_TAB_ID: "w1:t1", HERDR_WORKSPACE_ID: "w1", HERDR_CONFIG_PATH: "/home/me/herdr.toml", OVIS_HERDR_BIN: "/bin/herdr" }, scratch());
-    expect(Object.keys(env).filter((name) => name.startsWith("HERDR_") || name.startsWith("OVIS_")).sort()).toEqual(["HERDR_SOCKET", "HERDR_TEST_DISPOSABLE_CONFIG", "HERDR_TEST_SESSION", "HERDR_TEST_SHARDS", "OVIS_HERDR_BIN", "OVIS_STATE_DIR"]);
-    // the socket it hands on is the run's own session's, where scripts/test-herdr.ts starts it
-    expect(env["HERDR_SOCKET"]).toBe(join(env["XDG_CONFIG_HOME"]!, "herdr", "sessions", env["HERDR_TEST_SESSION"]!, "herdr.sock"));
-  });
-});
-
-describe("lock", () => {
-  const freePort = async (): Promise<number> => {
-    const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-    const port = probe.port;
-    probe.stop(true);
-    return port;
-  };
-
-  it("lets one run in, names the run that holds it, and is free again once released", async () => {
-    const port = await freePort();
-    const first = await lock(port, 111);
-    expect("release" in first).toBe(true);
-    expect(await lock(port, 222)).toEqual({ heldBy: 111 });
-    (first as { release: () => void }).release();
-    const next = await lock(port, 222);
-    expect("release" in next).toBe(true);
-    (next as { release: () => void }).release();
-  });
-
-  it("says so when something that is no run listens on the port", async () => {
-    const other = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { socket.end("hello"); }, data() {} } });
-    try {
-      expect(await lock(other.port, 222)).toEqual({ heldBy: Number.NaN });
-    } finally {
-      other.stop(true);
-    }
-  });
-
-  it("is free again once the run that held it is killed", async () => {
-    const port = await freePort();
-    const holder = Bun.spawn([process.execPath, "-e", `const { lock } = await import(${JSON.stringify(fileURLToPath(new URL("./check.ts", import.meta.url)))}); await lock(${port}, 111, "/a"); console.log("HELD"); setInterval(() => {}, 1000);`], { stdout: "pipe" });
-    try {
-      const reader = holder.stdout.getReader();
-      let said = "";
-      while (!said.includes("HELD")) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("the holder ended before it held the lock");
-        said += new TextDecoder().decode(value);
-      }
-      expect(await lock(port, 222)).toEqual({ heldBy: 111, checkout: "/a" });
-      holder.kill("SIGKILL");
-      await holder.exited;
-      const next = await lock(port, 222);
-      expect("release" in next).toBe(true);
-      (next as { release: () => void }).release();
-    } finally {
-      holder.kill("SIGKILL");
-    }
-  });
-});
-
-describe("slots", () => {
-  const freeRange = async (count: number): Promise<number> => freePortRange(count);
-  const release = (result: Awaited<ReturnType<typeof acquire>> | Awaited<ReturnType<typeof lock>>): void => {
-    if ("release" in result) result.release();
-  };
-  const stepper = () => {
-    let asleep = Promise.withResolvers<void>();
-    let wake = Promise.withResolvers<void>();
-    return {
-      sleep: async () => { const woken = wake; asleep.resolve(); await woken.promise; },
-      asleep: () => asleep.promise,
-      wake: () => { asleep = Promise.withResolvers(); const woken = wake; wake = Promise.withResolvers(); woken.resolve(); },
-    };
-  };
-  const queueRange = () => freeRange(3);
-
-  it("takes the first free slot when another checkout holds an earlier one", async () => {
-    const base = await freeRange(3);
-    const other = await lock(base, 111, "/other");
-    try {
-      const mine = await acquire({ slots: 3, scan: 3, base, pid: 222, checkout: "/mine" });
-      expect(mine).toMatchObject({ port: base + 1 });
-      expect(await lock(base + 1, 333)).toEqual({ heldBy: 222, checkout: "/mine" });
-      release(mine);
-    } finally {
-      release(other);
-    }
-  });
-
-  it("refuses when every slot is taken and names each holder", async () => {
-    const base = await freeRange(3);
-    const first = await lock(base, 111, "/a");
-    const second = await lock(base + 1, 333, "/c");
-    try {
-      const refused = await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/b" });
-      expect(refused).toEqual({ refused: "busy", holders: [{ port: base, heldBy: 111, checkout: "/a" }, { port: base + 1, heldBy: 333, checkout: "/c" }] });
-      expect(describeHolders((refused as { holders: Parameters<typeof describeHolders>[0] }).holders)).toBe(`port ${base}: pid 111 in /a; port ${base + 1}: pid 333 in /c`);
-      const third = await lock(base + 2, 444);
-      expect("release" in third).toBe(true);
-      release(third);
-    } finally {
-      release(first);
-      release(second);
-    }
-  });
-
-  it("refuses a second run in the same checkout while slots are free, also past its own slot count", async () => {
-    const base = await freeRange(3);
-    const same = await lock(base + 2, 111, "/mine");
-    try {
-      const refused = await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/mine" });
-      expect(refused).toEqual({ refused: "same-checkout", holders: [{ port: base + 2, heldBy: 111, checkout: "/mine" }] });
-      const first = await lock(base, 333);
-      expect("release" in first).toBe(true);
-      release(first);
-      const elsewhere = await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/elsewhere" });
-      expect(elsewhere).toMatchObject({ port: base });
-      release(elsewhere);
-    } finally {
-      release(same);
-    }
-  });
-
-  it("refuses different lock ranges while the checkout claim is live, then admits after release", async () => {
-    const firstBase = await freeRange(3);
-    let secondBase = await freeRange(3);
-    while (Math.abs(firstBase - secondBase) <= 3) secondBase = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const first = await acquire({ slots: 1, scan: 3, base: firstBase, checkout: "/same", checkoutLock });
-    try {
-      expect("release" in first).toBe(true);
-      const refused = await acquire({ slots: 1, scan: 3, base: secondBase, checkout: "/same", checkoutLock });
-      try {
-        expect(refused).toEqual({ refused: "same-checkout", holders: [{ port: secondBase + 3, heldBy: process.pid, checkout: "/same" }] });
-      } finally { release(refused); }
-    } finally { release(first); }
-    const next = await acquire({ slots: 1, scan: 3, base: secondBase, checkout: "/same", checkoutLock });
-    expect("release" in next).toBe(true);
-    release(next);
-  });
-
-  it("claims the checkout for a run that takes no slot, so fast and a herdr-backed run refuse each other", async () => {
-    const base = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const fast = await acquire({ slots: 0, scan: 3, base, checkout: "/same", checkoutLock });
-    try {
-      expect("release" in fast).toBe(true);
-      const secondFast = await acquire({ slots: 0, scan: 3, base, checkout: "/same", checkoutLock });
-      try { expect(secondFast).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/same" }] }); }
-      finally { release(secondFast); }
-      const lane = await acquire({ slots: 1, scan: 3, base, checkout: "/same", checkoutLock });
-      try { expect(lane).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/same" }] }); }
-      finally { release(lane); }
-    } finally { release(fast); }
-    const lane = await acquire({ slots: 1, scan: 3, base, checkout: "/same", checkoutLock });
-    try {
-      expect("release" in lane).toBe(true);
-      const fastBeside = await acquire({ slots: 0, scan: 3, base, checkout: "/same", checkoutLock });
-      try { expect(fastBeside).toMatchObject({ refused: "same-checkout" }); }
-      finally { release(fastBeside); }
-      const elsewhere = await acquire({ slots: 0, scan: 3, base, checkout: "/other", checkoutLock: join(scratch(), "checkout.lock") });
-      try { expect(elsewhere).toMatchObject({ port: null }); }
-      finally { release(elsewhere); }
-    } finally { release(lane); }
-  });
-
-  it("admits a run that takes no slot while another run holds the admission port", async () => {
-    const base = await freeRange(3);
-    const admitting = await lock(base + 3, 111, "/admitting");
-    if (!("release" in admitting)) throw new Error("the admission port was free");
-    try {
-      const fast = await acquire({ slots: 0, scan: 3, base, checkout: "/mine", checkoutLock: join(scratch(), "checkout.lock") });
-      try { expect(fast).toMatchObject({ port: null }); }
-      finally { release(fast); }
-    } finally { release(admitting); }
-  });
-
-  it("takes over a checkout claim left by a dead pid", async () => {
-    const base = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const finished = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-    expect(finished.status).toBe(0);
-    writeFileSync(`${checkoutLock}.check-lock`, JSON.stringify({ pid: Number(finished.stdout.trim()), checkout: "/dead" }));
-    const result = await acquire({ slots: 1, scan: 3, base, checkout: "/mine", checkoutLock });
-    try {
-      expect("release" in result).toBe(true);
-      expect(JSON.parse(readFileSync(`${checkoutLock}.check-lock`, "utf8")).pid).toBe(process.pid);
-    } finally { release(result); }
-  });
-
-  it("refuses a stale checkout marker while a live process holds its reclaim file (no takeover socket)", async () => {
-    const base = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const finished = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-    expect(finished.status).toBe(0);
-    const marker = `${checkoutLock}.check-lock`;
-    writeFileSync(marker, JSON.stringify({ pid: Number(finished.stdout.trim()), checkout: "/dead" }));
-    writeFileSync(`${marker}.reclaim`, JSON.stringify({ pid: process.pid, checkout: "/reclaimer" }));
-    const result = await acquire({ slots: 1, scan: 3, base, checkout: "/mine", checkoutLock, fileTakeover: true });
-    try {
-      expect(result).toEqual({ refused: "same-checkout", holders: [{ port: base + 3, heldBy: process.pid, checkout: "/reclaimer" }] });
-      expect(readFileSync(marker, "utf8")).toContain('"/dead"');
-    } finally { release(result); }
-  });
-
-  it.skipIf(process.platform !== "linux")("refuses a stale checkout marker while a live run holds its takeover lock, and takes it over once that run is killed", async () => {
-    const base = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const finished = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-    expect(finished.status).toBe(0);
-    const marker = `${checkoutLock}.check-lock`;
-    writeFileSync(marker, JSON.stringify({ pid: Number(finished.stdout.trim()), checkout: "/dead" }));
-    const script = fileURLToPath(new URL("./check.ts", import.meta.url));
-    const holder = Bun.spawn([process.execPath, "-e", `const { takeoverLock } = await import(${JSON.stringify(script)}); const lock = await takeoverLock(process.env.MARKER, JSON.stringify({ pid: process.pid, checkout: "/taking-over" })); console.log("release" in lock ? "HELD" : "NOT HELD"); setInterval(() => {}, 1000);`], {
-      env: { ...process.env, MARKER: marker }, stdout: "pipe", stderr: "inherit",
-    });
-    try {
-      const reader = holder.stdout.getReader();
-      let said = "";
-      while (!said.includes("HELD")) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("the lock holder exited before it held the lock");
-        said += new TextDecoder().decode(value);
-      }
-      expect(said.trim()).toBe("HELD");
-      const refused = await acquire({ slots: 1, scan: 3, base, checkout: "/mine", checkoutLock });
-      try { expect(refused).toEqual({ refused: "same-checkout", holders: [{ port: base + 3, heldBy: holder.pid, checkout: "/taking-over" }] }); }
-      finally { release(refused); }
-      holder.kill("SIGKILL");
-      await holder.exited;
-      const taken = await acquire({ slots: 1, scan: 3, base, checkout: "/mine", checkoutLock });
-      try {
-        expect("release" in taken).toBe(true);
-        expect(JSON.parse(readFileSync(marker, "utf8"))).toMatchObject({ pid: process.pid, checkout: "/mine" });
-      } finally { release(taken); }
-    } finally { holder.kill("SIGKILL"); }
-  });
-
-  it("clears a reclaim file a run killed while taking over left, and the run after it meets the claim", async () => {
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const finished = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-    expect(finished.status).toBe(0);
-    const marker = `${checkoutLock}.check-lock`;
-    const stale = JSON.stringify({ pid: Number(finished.stdout.trim()), checkout: "/dead" });
-    writeFileSync(marker, stale);
-    writeFileSync(`${marker}.reclaim`, stale);
-    const firstBase = await freeRange(3);
-    let secondBase = await freeRange(3);
-    while (Math.abs(firstBase - secondBase) <= 3) secondBase = await freeRange(3);
-    const results = await Promise.all([firstBase, secondBase].map((base) => acquire({ slots: 1, scan: 3, base, checkout: "/mine", checkoutLock, fileTakeover: true })));
-    try {
-      expect(results.filter((result) => "release" in result)).toHaveLength(1);
-      expect(results.find((result) => "refused" in result)).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/mine" }] });
-      expect(JSON.parse(readFileSync(marker, "utf8")).pid).toBe(process.pid);
-      expect(existsSync(`${marker}.reclaim`)).toBe(false);
-    } finally { for (const result of results) release(result); }
-    expect(existsSync(marker)).toBe(false);
-  });
-
-  it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("names a process's start the same for runs in other time zones and locales", () => {
-    // macOS reads it from ps, whose clock and words follow the caller's TZ and locale; ps on Linux does too
-    const script = fileURLToPath(new URL("./check.ts", import.meta.url));
-    const said = [{ TZ: "UTC", LC_ALL: "C" }, { TZ: "Asia/Seoul", LC_ALL: "fr_FR.UTF-8" }].map((zone) => {
-      const child = spawnSync(process.execPath, ["-e", `const { processStart } = await import(${JSON.stringify(script)}); console.log(processStart(${process.pid}, "darwin"));`], { env: { ...process.env, ...zone }, encoding: "utf8" });
-      expect(child.status, child.stderr).toBe(0);
-      return child.stdout.trim();
-    });
-    expect(said[0]).not.toBe("null");
-    expect(said[1]).toBe(said[0]!);
-  });
-
-  it.skipIf(process.platform !== "linux" || !Bun.which("perl"))("takes over a marker whose run has exited but is not reaped yet", async () => {
-    const base = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const marker = `${checkoutLock}.check-lock`;
-    // a parent that never reaps its child: the child exits at once, and the parent's SIGCHLD, which the
-    // kernel sends as the child becomes a zombie, says so. The signal is held back until the parent waits
-    // for it: one that lands between the parent's last look for signals and its wait is seen by neither,
-    // and the parent would wait for ever without a word
-    const parent = spawn("perl", ["-MPOSIX", "-e", '$| = 1; POSIX::sigprocmask(POSIX::SIG_BLOCK, POSIX::SigSet->new(POSIX::SIGCHLD)); $SIG{CHLD} = sub { print "ZOMBIE\\n" }; my $pid = fork() // die "fork: $!"; POSIX::_exit(0) unless $pid; print "PID $pid\\n"; POSIX::sigsuspend(POSIX::SigSet->new) while 1;'], { stdio: ["ignore", "pipe", "inherit"] });
-    try {
-      let said = "";
-      const heard = new Promise<void>((resolve, reject) => {
-        parent.stdout!.on("data", (chunk: Buffer) => { said += chunk.toString(); if (/^PID \d+$/m.test(said) && /^ZOMBIE$/m.test(said)) resolve(); });
-        parent.once("exit", (code) => reject(new Error(`the parent exited (${code}) before its child was a zombie: ${said}`)));
-      });
-      await within(heard, 5_000, "the parent did not hear its child exit", () => said);
-      const pid = Number(/^PID (\d+)$/m.exec(said)![1]);
-      expect(readFileSync(`/proc/${pid}/stat`, "utf8")).toMatch(/\) Z /);
-      const started = processStart(pid);
-      for (const claim of [{ pid, checkout: "/exited", start: started }, { pid, checkout: "/exited-old" }]) {
-        writeFileSync(marker, JSON.stringify(claim));
-        const result = await acquire({ slots: 0, scan: 3, base, checkout: "/mine", checkoutLock });
-        try { expect(result).toMatchObject({ port: null }); }
-        finally { release(result); }
-      }
-    } finally { parent.kill("SIGKILL"); }
-  });
-
-  it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("takes over a dead marker although a draft a killed run left is still the same file", async () => {
-    const base = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const marker = `${checkoutLock}.check-lock`;
-    writeFileSync(marker, JSON.stringify({ pid: process.pid, checkout: "/killed", start: "an-earlier-start" }));
-    linkSync(marker, `${marker}.${process.pid}.draft`);
-    const result = await acquire({ slots: 0, scan: 3, base, checkout: "/mine", checkoutLock });
-    try {
-      expect(result).toMatchObject({ port: null });
-      expect(JSON.parse(readFileSync(marker, "utf8"))).toMatchObject({ pid: process.pid, checkout: "/mine" });
-    } finally { release(result); }
-  });
-
-  it("claims a report whose name is long, its working files named apart from it", async () => {
-    const base = await freeRange(3);
-    // 220 bytes: the claim's name (+ ".check-lock") fits under the 255-byte limit; a draft named after it would not
-    const report = join(scratch(), `${"r".repeat(215)}.json`);
-    const result = await acquire({ slots: 0, scan: 3, base, checkout: "/mine", reports: [report] });
-    try { expect(result).toMatchObject({ port: null }); }
-    finally { release(result); }
-  });
-
-  it("names no start rather than failing when the boot id cannot be read", () => {
-    expect(processStart(process.pid, "linux", scratch())).toBeNull();
-  });
-
-  it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("takes over a marker whose pid now belongs to a process that started later", async () => {
-    const base = await freeRange(3);
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const marker = `${checkoutLock}.check-lock`;
-    const started = processStart(process.pid);
-    expect(started).not.toBeNull();
-    writeFileSync(marker, JSON.stringify({ pid: process.pid, checkout: "/old", start: started }));
-    const honoured = await acquire({ slots: 0, scan: 3, base, checkout: "/mine", checkoutLock });
-    try { expect(honoured).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/old" }] }); }
-    finally { release(honoured); }
-    writeFileSync(marker, JSON.stringify({ pid: process.pid, checkout: "/old", start: `${started}-earlier` }));
-    const reused = await acquire({ slots: 0, scan: 3, base, checkout: "/mine", checkoutLock });
-    try {
-      expect(reused).toMatchObject({ port: null });
-      expect(JSON.parse(readFileSync(marker, "utf8"))).toMatchObject({ pid: process.pid, checkout: "/mine", start: started });
-    } finally { release(reused); }
-  });
-
-  for (const fileTakeover of process.platform === "linux" ? [false, true] : [true]) it(`admits exactly one cross-base contender reclaiming a stale checkout marker (${fileTakeover ? "reclaim file" : "takeover socket"})`, async () => {
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const marker = `${checkoutLock}.check-lock`;
-    const finished = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-    expect(finished.status).toBe(0);
-    const script = fileURLToPath(new URL("./check.ts", import.meta.url));
-    for (let round = 0; round < 10; round++) {
-      writeFileSync(marker, JSON.stringify({ pid: Number(finished.stdout.trim()), checkout: "/dead" }));
-      const firstBase = await freeRange(3);
-      let secondBase = await freeRange(3);
-      while (Math.abs(firstBase - secondBase) <= 3) secondBase = await freeRange(3);
-      const bases = [firstBase, secondBase];
-      const childCode = `import { readFileSync } from "node:fs"; import { acquire } from ${JSON.stringify(script)}; console.log("READY"); await new Promise(resolve => process.stdin.once("data", resolve)); const result = await acquire({ slots: 1, scan: 3, base: Number(process.env.BASE), checkout: "/same", checkoutLock: process.env.CHECKOUT_LOCK, fileTakeover: process.env.FILE_TAKEOVER === "1" }); console.log("RESULT " + ("release" in result ? "held " + process.pid + " " + readFileSync(process.env.CHECKOUT_LOCK + ".check-lock", "utf8") : result.refused)); if ("release" in result) { await new Promise(resolve => { process.stdin.once("data", resolve); process.stdin.once("end", resolve); }); result.release(); }`;
-      const children = bases.map((base) => Bun.spawn([process.execPath, "-e", childCode], {
-        env: { ...process.env, BASE: String(base), CHECKOUT_LOCK: checkoutLock, FILE_TAKEOVER: fileTakeover ? "1" : "0" },
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-      }));
-      const output = children.map(() => "");
-      const readers = children.map((child) => child.stdout.getReader());
-      const ready = readers.map(async (reader, index) => {
-        while (!output[index]?.includes("READY")) {
-          const { value, done } = await reader.read();
-          if (done) throw new Error(`cross-base contender ${index} exited before ready`);
-          output[index] += new TextDecoder().decode(value);
-        }
-      });
-      await Promise.all(ready);
-      for (const child of children) child.stdin.write("GO");
-      const outcomes = await Promise.all(readers.map(async (reader, index) => {
-        while (!/RESULT .*\n/.test(output[index] ?? "")) {
-          const { value, done } = await within(reader.read(), 5_000, `cross-base contender ${index} gave no result in round ${round}`);
-          if (done) break;
-          output[index] += new TextDecoder().decode(value);
-        }
-        const result = /RESULT (.*)/.exec(output[index] ?? "")?.[1];
-        return result?.startsWith("held ") ? "held" : result;
-      }));
-      for (const child of children) { child.stdin.write("RELEASE"); child.stdin.end(); }
-      await Promise.all(children.map(async (child) => {
-        const stderr = await new Response(child.stderr).text();
-        expect(await within(child.exited, 5_000, `cross-base contender timed out in round ${round}`), stderr).toBe(0);
-      }));
-      expect({ outcomes: outcomes.sort(), bases }).toEqual({ outcomes: ["held", "same-checkout"], bases });
-    }
-  });
-
-  it("tells runners that share the slots apart although they check out to one path", async () => {
-    const base = await freeRange(3);
-    const path = "/w/herdr-web-ui/herdr-web-ui";
-    expect(checkoutIdentity(path, {})).toBe(path);
-    const first = checkoutIdentity(path, { RUNNER_NAME: "herdr-ci-pc-1" });
-    const second = checkoutIdentity(path, { RUNNER_NAME: "herdr-ci-pc-2" });
-    expect(first).not.toBe(second);
-    const other = await lock(base, 111, first);
-    try {
-      const mine = await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: second });
-      expect(mine).toMatchObject({ port: base + 1 });
-      release(mine);
-      const again = await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: first });
-      expect(again).toEqual({ refused: "same-checkout", holders: [{ port: base, heldBy: 111, checkout: first }] });
-    } finally {
-      release(other);
-    }
-  });
-
-  it("waits for a busy slot and takes it once its holder ends", async () => {
-    const base = await freeRange(3);
-    const holder = await lock(base, 111, "/a");
-    let told: unknown = null;
-    const waiting = acquireWaiting({ slots: 1, scan: 3, base, pid: 222, checkout: "/b" }, {
-      waitMs: 10_000,
-      pollMs: 20,
-      onWait: (holders) => { told = holders; release(holder); },
-    });
-    const result = await waiting;
-    try {
-      expect(told).toEqual([{ port: base, heldBy: 111, checkout: "/a" }]);
-      expect(result).toMatchObject({ port: base });
-    } finally {
-      release(result);
-    }
-  });
-
-  it("stops waiting at its deadline, and never waits on a run in its own checkout", async () => {
-    const base = await freeRange(3);
-    const busy = await lock(base, 111, "/a");
-    try {
-      let waits = 0;
-      let clock = 0;
-      const late = await acquireWaiting({ slots: 1, scan: 3, base, pid: 222, checkout: "/b" }, {
-        waitMs: 60, pollMs: 20, onWait: () => { waits += 1; }, now: () => clock, sleep: async (ms) => { clock += ms; },
-      });
-      expect(late).toEqual({ refused: "busy", holders: [{ port: base, heldBy: 111, checkout: "/a" }] });
-      expect(waits).toBe(1);
-      const now = await acquireWaiting({ slots: 2, scan: 3, base, pid: 222, checkout: "/a" }, { waitMs: 10_000, pollMs: 20, onWait: () => { waits += 1; } });
-      expect(now).toEqual({ refused: "same-checkout", holders: [{ port: base, heldBy: 111, checkout: "/a" }] });
-      expect(waits).toBe(1);
-    } finally {
-      release(busy);
-    }
-  });
-
-  it("gives a freed slot to the run that has waited, not to one that arrives after it (#1881)", async () => {
-    const base = await queueRange();
-    const holder = await lock(base, 111, "/a");
-    const waiter = stepper();
-    const waiting = acquireWaiting({ slots: 1, scan: 3, base, pid: 222, checkout: "/b" }, { waitMs: 60_000, now: () => 1_000, sleep: waiter.sleep });
-    await waiter.asleep();
-    release(holder);
-    const ticket = ticketPorts(base, 1, 3)[0]!;
-    expect(await acquire({ slots: 1, scan: 3, base, pid: 333, checkout: "/c" }))
-      .toEqual({ refused: "busy", holders: [{ port: ticket, heldBy: 222, checkout: "/b", queuedAt: 1_000 }] });
-    waiter.wake();
-    const admitted = await waiting;
-    try {
-      expect(admitted).toMatchObject({ port: base });
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 333, checkout: "/c" }))
-        .toEqual({ refused: "busy", holders: [{ port: base, heldBy: 222, checkout: "/b" }] });
-    } finally {
-      release(admitted);
-    }
-  });
-
-  it("serves waiting runs in the order they first found the PC busy, whichever asks first", async () => {
-    const base = await queueRange();
-    const holder = await lock(base, 111, "/a");
-    const [first, second] = [stepper(), stepper()];
-    const lowest = await lock(ticketPorts(base, 1, 3)[0]!, 999, "/filler");
-    const earlier = acquireWaiting({ slots: 1, scan: 3, base, pid: 201, checkout: "/first" }, { waitMs: 60_000, now: () => 1_000, sleep: first.sleep });
-    await first.asleep();
-    release(lowest);
-    const later = acquireWaiting({ slots: 1, scan: 3, base, pid: 202, checkout: "/second" }, { waitMs: 60_000, now: () => 2_000, sleep: second.sleep });
-    await second.asleep();
-    expect((await acquire({ slots: 1, scan: 3, base, pid: 203, checkout: "/probe" }))).toMatchObject({
-      refused: "busy", holders: [{ port: ticketPorts(base, 1, 3)[1], queuedAt: 1_000 }, { port: ticketPorts(base, 1, 3)[0], queuedAt: 2_000 }],
-    });
-    expect(await acquire({ slots: 1, scan: 3, base, pid: 202, checkout: "/second", retry: true, ticket: { at: 2_000, port: ticketPorts(base, 1, 3)[0]! } }))
-      .toEqual({ refused: "busy", holders: [{ port: ticketPorts(base, 1, 3)[1], heldBy: 201, checkout: "/first", queuedAt: 1_000 }] });
-    release(holder);
-    second.wake();
-    await second.asleep();
-    first.wake();
-    const one = await earlier;
-    expect(one).toMatchObject({ port: base });
-    release(one);
-    second.wake();
-    const two = await later;
-    try {
-      expect(two).toMatchObject({ port: base });
-    } finally {
-      release(two);
-    }
-  });
-
-  it("leaves the admission port to the head of the queue: a run behind it never takes the port", async () => {
-    const base = await queueRange();
-    const admissionPort = base + 3;
-    const head = await takeTicket({ base, slots: 1, scan: 3, at: 1_000, pid: 201, checkout: "/head" });
-    const admission = await lock(admissionPort, 201, "/head");
-    const behind = await takeTicket({ base, slots: 1, scan: 3, at: 2_000, pid: 202, checkout: "/behind" });
-    try {
-      // the run behind finds its place without reaching for the port: refused by the head's ticket,
-      // not by the port; were it to hold the port while it looked, the head could not get in
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 202, checkout: "/behind", ticket: behind!.ticket }))
-        .toEqual({ refused: "busy", holders: [{ port: head!.ticket.port, heldBy: 201, checkout: "/head", queuedAt: 1_000 }] });
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 203, checkout: "/new" }))
-        .toEqual({ refused: "busy", holders: [{ port: admissionPort, heldBy: 201, checkout: "/head" }] });
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 204, checkout: "/overflow", retry: true }))
-        .toMatchObject({ refused: "busy", holders: [{ port: head!.ticket.port, heldBy: 201 }, { port: behind!.ticket.port, heldBy: 202 }] });
-    } finally {
-      release(admission);
-      head?.release();
-      behind?.release();
-    }
-  });
-
-  it("tells a second run in the same checkout so at once, also while runs wait in the queue", async () => {
-    const base = await queueRange();
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const first = await acquire({ slots: 2, scan: 3, base, pid: process.pid, checkout: "/same", checkoutLock });
-    const waiting = await takeTicket({ base, slots: 2, scan: 3, at: 1_000, pid: 301, checkout: "/other" });
-    try {
-      expect("release" in first).toBe(true);
-      expect(await acquire({ slots: 2, scan: 3, base, pid: process.pid, checkout: "/same", checkoutLock })).toMatchObject({ refused: "same-checkout" });
-    } finally {
-      waiting?.release();
-      release(first);
-    }
-  });
-
-  it("does not wait on a ticket port whose listener keeps talking, ticket-like or not", async () => {
-    const base = await queueRange();
-    const talkers = ["ticket\n", "hello\n"].map((first, index) => {
-      const server = createServer((socket) => {
-        socket.on("error", () => undefined);
-        socket.write(first);
-        // fixed wait: a peer that keeps a connection busy, which is what the lookup must not wait on
-        const trickle = setInterval(() => socket.write("1"), 20);
-        socket.on("close", () => clearInterval(trickle));
-      });
-      server.listen(ticketPorts(base, 1, 3)[index]!, "127.0.0.1");
-      return server;
-    });
-    try {
-      await Promise.all(talkers.map((server) => new Promise((resolve) => server.once("listening", resolve))));
-      const admitted = await acquire({ slots: 1, scan: 3, base, pid: 222, checkout: "/b" });
-      expect(admitted).toMatchObject({ port: base });
-      release(admitted);
-    } finally {
-      for (const server of talkers) server.close();
-    }
-  });
-
-  it("tells a waiting run that its checkout is in use at once, not after its turn in the queue", async () => {
-    const base = await queueRange();
-    const checkoutLock = join(scratch(), "checkout.lock");
-    const first = await acquire({ slots: 2, scan: 3, base, pid: process.pid, checkout: "/same", checkoutLock });
-    const older = await takeTicket({ base, slots: 2, scan: 3, at: 1_000, pid: 301, checkout: "/other" });
-    const mine = await takeTicket({ base, slots: 2, scan: 3, at: 2_000, pid: process.pid, checkout: "/same" });
-    try {
-      expect("release" in first).toBe(true);
-      expect(await acquire({ slots: 2, scan: 3, base, pid: process.pid, checkout: "/same", checkoutLock, retry: true, ticket: mine!.ticket }))
-        .toMatchObject({ refused: "same-checkout" });
-    } finally {
-      older?.release();
-      mine?.release();
-      release(first);
-    }
-  });
-
-  it("takes places one run at a time: a run waits for the ticket desk, then takes the next place", async () => {
-    const base = await queueRange();
-    const other = await lock(ticketDesk(base, 1, 3), 501, "/other");
-    try {
-      expect(await takeTicket({ base, slots: 1, scan: 3, at: 900, pid: 502, checkout: "/mine", deskWaitMs: 0 })).toBeNull();
-      const waiting = takeTicket({ base, slots: 1, scan: 3, at: 900, pid: 502, checkout: "/mine", deskWaitMs: 60_000 });
-      release(other);
-      const mine = await waiting;
-      expect(mine).not.toBeNull();
-      mine?.release();
-    } finally {
-      release(other);
-    }
-    const first = await takeTicket({ base, slots: 1, scan: 3, at: 1_000, pid: 501, checkout: "/other" });
-    const next = await takeTicket({ base, slots: 1, scan: 3, at: 900, pid: 502, checkout: "/mine" });
-    try {
-      expect(next!.ticket.at).toBeGreaterThan(first!.ticket.at);
-    } finally {
-      first?.release();
-      next?.release();
-    }
-  });
-
-  it("waits for the ticket desk no longer than CHECK_WAIT_SECONDS leaves", async () => {
-    const base = await queueRange();
-    const holder = await lock(base, 111, "/a");
-    const desk = await lock(ticketDesk(base, 1, 3), 501, "/other");
-    let clock = 1_000;
-    // The desk is waited for on the monotonic clock: here one of the test's own, a thirtieth of the
-    // desk's wait further on at every look, so a run that waits out the desk's own wait shows by the
-    // clock and not by how fast this host is (#1939).
-    let monotonic = 0;
-    const looks = spyOn(performance, "now").mockImplementation(() => (monotonic += DESK_WAIT_MS / 30));
-    try {
-      const held = await acquireWaiting({ slots: 1, scan: 3, base, pid: 222, checkout: "/b" }, { waitMs: 1, now: () => clock, sleep: async (ms) => { clock += ms + 1; } });
-      expect(held).toMatchObject({ refused: "busy" });
-      expect(looks).toHaveBeenCalled();
-      expect(monotonic).toBeLessThan(DESK_WAIT_MS / 2);
-    } finally {
-      looks.mockRestore();
-      release(desk);
-      release(holder);
-    }
-  });
-
-  it("keeps the order when the clock steps back: a later place still comes after every waiting one", async () => {
-    const base = await queueRange();
-    const earlier = await takeTicket({ base, slots: 1, scan: 3, at: 1_000, pid: 401, checkout: "/earlier" });
-    const later = await takeTicket({ base, slots: 1, scan: 3, at: 900, pid: 402, checkout: "/later" });
-    try {
-      expect(later!.ticket.at).toBeGreaterThan(earlier!.ticket.at);
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 402, checkout: "/later", retry: true, ticket: later!.ticket }))
-        .toEqual({ refused: "busy", holders: [{ port: earlier!.ticket.port, heldBy: 401, checkout: "/earlier", queuedAt: 1_000 }] });
-      const head = await acquire({ slots: 1, scan: 3, base, pid: 401, checkout: "/earlier", retry: true, ticket: earlier!.ticket });
-      expect(head).toMatchObject({ port: base });
-      release(head);
-    } finally {
-      earlier?.release();
-      later?.release();
-    }
-  });
-
-  it("gives its place up when it stops waiting, and waits without one when every ticket is held", async () => {
-    const base = await queueRange();
-    const holder = await lock(base, 111, "/a");
-    let clock = 1_000;
-    const waiter = stepper();
-    const late = acquireWaiting({ slots: 1, scan: 3, base, pid: 222, checkout: "/b" }, { waitMs: 5_000, now: () => clock, sleep: waiter.sleep });
-    await waiter.asleep();
-    clock = 6_000;
-    waiter.wake();
-    expect(await late).toMatchObject({ refused: "busy" });
-    release(holder);
-    const next = await acquire({ slots: 1, scan: 3, base, pid: 333, checkout: "/c" });
-    expect(next).toMatchObject({ port: base });
-    const tickets: Awaited<ReturnType<typeof takeTicket>>[] = [];
-    for (const _ of ticketPorts(base, 1, 3)) tickets.push(await takeTicket({ base, slots: 1, scan: 3, at: 500, pid: 444, checkout: "/queued" }));
-    expect(tickets.every((ticket) => ticket !== null)).toBe(true);
-    expect(await takeTicket({ base, slots: 1, scan: 3, at: 600, pid: 555, checkout: "/none" })).toBeNull();
-    const overflow = stepper();
-    const crowded = acquireWaiting({ slots: 1, scan: 3, base, pid: 555, checkout: "/none" }, { waitMs: 60_000, now: () => 700, sleep: overflow.sleep });
-    await overflow.asleep();
-    release(next);
-    for (const ticket of tickets) ticket?.release();
-    overflow.wake();
-    const served = await crowded;
-    try {
-      expect(served).toMatchObject({ port: base });
-    } finally {
-      release(served);
-    }
-  });
-
-  it("reads CHECK_WAIT_SECONDS as 0 to 7200, else no wait", () => {
-    expect(waitSeconds({})).toBe(0);
-    expect(waitSeconds({ CHECK_WAIT_SECONDS: "" })).toBe(0);
-    expect(waitSeconds({ CHECK_WAIT_SECONDS: "0" })).toBe(0);
-    expect(waitSeconds({ CHECK_WAIT_SECONDS: "1800" })).toBe(1800);
-    expect(waitSeconds({ CHECK_WAIT_SECONDS: "7200" })).toBe(7200);
-    for (const value of ["7201", "-1", "1.5", "ten", " 30"]) expect(() => waitSeconds({ CHECK_WAIT_SECONDS: value })).toThrow("CHECK_WAIT_SECONDS");
-  });
-
-  it("reads CHECK_MAX_RUNS as 1 to 8, else one slot per eight cores, from 1 to 2", () => {
-    expect(maxRuns({}, 32)).toBe(2);
-    expect(maxRuns({}, 64)).toBe(2);
-    expect(maxRuns({}, 16)).toBe(2);
-    expect(maxRuns({}, 15)).toBe(1);
-    expect(maxRuns({}, 4)).toBe(1);
-    expect(maxRuns({ CHECK_MAX_RUNS: "" }, 32)).toBe(2);
-    expect(maxRuns({ CHECK_MAX_RUNS: "1" }, 32)).toBe(1);
-    expect(maxRuns({ CHECK_MAX_RUNS: "8" }, 4)).toBe(8);
-    for (const value of ["0", "9", "-1", "1.5", "two", " 3"]) expect(() => maxRuns({ CHECK_MAX_RUNS: value }, 32)).toThrow("CHECK_MAX_RUNS");
-  });
-
-  it("lets a CI host's own limits replace the workflow's, and leaves them when the host names none", () => {
-    const workflow = { CHECK_MAX_RUNS: "3", HERDR_TEST_SHARDS: "4", BROWSER_WORKERS: "6", UNIT_TEST_WORKERS: "4" };
-    const host: Record<string, string | undefined> = { ...workflow, CHECK_HOST_MAX_RUNS: "6", CHECK_HOST_TEST_SHARDS: "8", CHECK_HOST_BROWSER_WORKERS: "12", CHECK_HOST_UNIT_WORKERS: "" };
-    applyHostLimits(host);
-    expect(host).toMatchObject({ CHECK_MAX_RUNS: "6", HERDR_TEST_SHARDS: "8", BROWSER_WORKERS: "12", UNIT_TEST_WORKERS: "4" });
-    expect(maxRuns(host, 4)).toBe(6);
-    const plain: Record<string, string | undefined> = { ...workflow };
-    applyHostLimits(plain);
-    expect(plain).toEqual(workflow);
-    const bad: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "12" };
-    applyHostLimits(bad);
-    expect(() => maxRuns(bad, 32)).toThrow("CHECK_MAX_RUNS");
-  });
-
-  it("takes the run limit from CHECK_SLOTS_MAX_RUNS where the launcher keeps the slots in a directory, never from what it left for an older check.ts", () => {
-    const sentence = "taken from /check-slots on this runner: merge main into the branch";
-    const host: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: sentence, CHECK_SLOTS_DIR: "/check-slots", CHECK_SLOTS_MAX_RUNS: "6", CHECK_HOST_TEST_SHARDS: "8" };
-    applyHostLimits(host);
-    expect(host).toMatchObject({ CHECK_MAX_RUNS: "6", HERDR_TEST_SHARDS: "8" });
-    const unnamed: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: sentence, CHECK_SLOTS_DIR: "/check-slots" };
-    applyHostLimits(unnamed);
-    expect(maxRuns(unnamed, 32)).toBe(3);
-    const before: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: sentence };
-    applyHostLimits(before);
-    expect(() => maxRuns(before, 32)).toThrow(`CHECK_MAX_RUNS must be a whole number from 1 to 8, not "${sentence}"`);
-    const plain: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_SLOTS_MAX_RUNS: "6" };
-    applyHostLimits(plain);
-    expect(maxRuns(plain, 32)).toBe(3);
-  });
-
-  it("takes its slots in CHECK_SLOTS_DIR, unless the run names a lock range of its own", () => {
-    expect(slotsDir({})).toBeUndefined();
-    expect(slotsDir({ CHECK_SLOTS_DIR: "" })).toBeUndefined();
-    expect(slotsDir({ CHECK_SLOTS_DIR: "/check-slots" })).toBe("/check-slots");
-    expect(slotsDir({ CHECK_SLOTS_DIR: "/check-slots", CHECK_LOCK_PORT: "" })).toBe("/check-slots");
-    expect(slotsDir({ CHECK_SLOTS_DIR: "/check-slots", CHECK_LOCK_PORT: "50000" })).toBeUndefined();
-  });
-
-  it("applies a CI host's limits before a run takes a slot", () => {
-    const env: Record<string, string | undefined> = { ...process.env, CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "12" };
-    for (const name of ["CHECK_DIR", "CHECK_REPORT", ...SLOTS_DIR_ENV]) delete env[name];
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "run", "--", "true"], {
-      env, encoding: "utf8", timeout: 30_000,
-    });
-    expect(result.error).toBeUndefined();
-    expect(result.status).toBe(2);
-    expect(result.stderr).toContain("CHECK_MAX_RUNS must be a whole number from 1 to 8, not \"12\"");
-  });
-
-  it("refuses the paused contender when an earlier holder turns over to its checkout", async () => {
-    const base = await freeRange(4);
-    let resume: () => void = () => {};
-    let observed: () => void = () => {};
-    const paused = new Promise<void>((resolve) => { observed = resolve; });
-    const old = createServer((socket) => {
-      resume = () => socket.end("111\n/other");
-      old.close();
-      observed();
-    });
-    await new Promise<void>((resolve) => old.listen(base, "127.0.0.1", resolve));
-    let replacement: Awaited<ReturnType<typeof lock>> | undefined;
-    const contender = acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/mine" });
-    try {
-      await paused;
-      replacement = await lock(base, 333, "/mine");
-      expect("release" in replacement).toBe(true);
-      resume();
-      const result = await contender;
-      try {
-        expect(result).toMatchObject({ refused: "same-checkout", holders: [{ port: base, heldBy: 333, checkout: "/mine" }] });
-      } finally { release(result); }
-    } finally {
-      resume();
-      old.close();
-      if (replacement) release(replacement);
-    }
-  });
-
-  it("counts a higher slot when a new run lowers the PC-wide capacity", async () => {
-    const base = await freeRange(4);
-    const higher = await lock(base + 1, 111, "/other");
-    try {
-      const result = await acquire({ slots: 1, scan: 3, base, pid: 222, checkout: "/mine" });
-      try {
-        expect(result).toEqual({ refused: "busy", holders: [{ port: base + 1, heldBy: 111, checkout: "/other" }] });
-      } finally { release(result); }
-      const first = await lock(base, 333);
-      expect("release" in first).toBe(true);
-      release(first);
-    } finally { release(higher); }
-  });
-
-  for (const resource of ["CHECK_DIR", "CHECK_REPORT"]) {
-    it(`refuses different checkouts sharing a canonical ${resource}`, async () => {
-      const base = await freeRange(4);
-      const dir = scratch();
-      const alias = join(scratch(), "alias");
-      symlinkSync(dir, alias, process.platform === "win32" ? "junction" : "dir");
-      const path = resource === "CHECK_DIR" ? dir : join(dir, "report.json");
-      const aliasPath = resource === "CHECK_DIR" ? alias : join(alias, "report.json");
-      const first = await acquire({ slots: 2, scan: 3, base, checkout: "/first", resources: [path] });
-      try {
-        expect("release" in first).toBe(true);
-        const second = await acquire({ slots: 2, scan: 3, base, checkout: "/second", resources: [aliasPath] });
-        try { expect(second).toMatchObject({ refused: "resource" }); }
-        finally { release(second); }
-      } finally { release(first); }
-      const next = await acquire({ slots: 2, scan: 3, base, checkout: "/second", resources: [aliasPath] });
-      expect("release" in next).toBe(true);
-      release(next);
-    });
-  }
-
-  it("reclaims only a dead owner's marker and rolls back partial resource claims", async () => {
-    const base = await freeRange(3);
-    const dir = scratch();
-    const finished = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-    expect(finished.status).toBe(0);
-    const marker = join(dir, ".check-lock");
-    writeFileSync(marker, JSON.stringify({ pid: Number(finished.stdout.trim()), checkout: "/dead" }));
-    const first = await acquire({ slots: 0, scan: 3, base, checkout: "/first", resources: [dir] });
-    try {
-      expect("release" in first).toBe(true);
-      expect(JSON.parse(readFileSync(marker, "utf8")).pid).toBe(process.pid);
-      const free = join(scratch(), "report.json");
-      const refused = await acquire({ slots: 0, scan: 3, base, checkout: "/second", resources: [free, dir] });
-      try {
-        expect(refused).toMatchObject({ refused: "resource" });
-        expect(existsSync(`${free}.check-lock`)).toBe(false);
-        expect(existsSync(marker)).toBe(true);
-      } finally { release(refused); }
-    } finally { release(first); }
-    expect(existsSync(marker)).toBe(false);
-  });
-
-  it("recovers from a corrupt resource marker instead of crashing", async () => {
-    const base = await freeRange(3);
-    const dir = scratch();
-    const marker = join(dir, ".check-lock");
-    writeFileSync(marker, "{ truncated");
-    const result = await acquire({ slots: 0, scan: 3, base, checkout: "/mine", resources: [dir] });
-    try {
-      expect("release" in result).toBe(true);
-      expect(JSON.parse(readFileSync(marker, "utf8")).pid).toBe(process.pid);
-    } finally { release(result); }
-    expect(existsSync(marker)).toBe(false);
-  });
-
-  it("locks a file resource by its name, not a symlink target that renameSync replaces", async () => {
-    const base = await freeRange(3);
-    const dir = scratch();
-    const target = join(dir, "previous.json");
-    const link = join(dir, "latest.json");
-    writeFileSync(target, "{}");
-    symlinkSync(target, link);
-    const first = await acquire({ slots: 0, scan: 3, base, checkout: "/first", reports: [link] });
-    try {
-      expect("release" in first).toBe(true);
-      rmSync(link);
-      writeFileSync(link, '{"replaced": true}');
-      const second = await acquire({ slots: 0, scan: 3, base, checkout: "/second", reports: [link] });
-      try { expect(second).toMatchObject({ refused: "resource" }); }
-      finally { release(second); }
-    } finally { release(first); }
-  });
-
-  it("locks a report by its name when the name is a symlink to a directory", async () => {
-    const base = await freeRange(3);
-    const dir = scratch();
-    const target = join(dir, "previous");
-    const link = join(dir, "latest.json");
-    mkdirSync(target);
-    symlinkSync(target, link);
-    const first = await acquire({ slots: 0, scan: 3, base, checkout: "/first", reports: [link] });
-    try {
-      expect("release" in first).toBe(true);
-      expect(existsSync(join(target, ".check-lock"))).toBe(false);
-      // persistReport's rename puts a regular file where the symlink was
-      rmSync(link);
-      writeFileSync(link, '{"replaced": true}');
-      const second = await acquire({ slots: 0, scan: 3, base, checkout: "/second", reports: [link] });
-      try { expect(second).toMatchObject({ refused: "resource" }); }
-      finally { release(second); }
-    } finally { release(first); }
-  });
-
-  it("leaves a marker it cannot read where it is, and does not claim the resource", async () => {
-    const base = await freeRange(3);
-    const dir = scratch();
-    const marker = join(dir, ".check-lock");
-    // a read that fails for a reason other than its content, whoever runs the test: the name
-    // exists and can be unlinked, but reading it answers EISDIR
-    mkdirSync(join(dir, "elsewhere"));
-    symlinkSync(join(dir, "elsewhere"), marker);
-    await expect(acquire({ slots: 0, scan: 3, base, checkout: "/mine", resources: [dir] })).rejects.toThrow();
-    expect(lstatSync(marker).isSymbolicLink()).toBe(true);
-  });
-
-  it("leaves the PC to a run from before slots, which names no checkout", async () => {
-    const base = await freeRange(3);
-    const old = await lock(base, 111);
-    if (!("release" in old)) throw new Error("the first slot was free");
-    try {
-      const refused = await acquire({ slots: 2, scan: 3, base, checkout: "/mine" });
-      try { expect(refused).toEqual({ refused: "busy", holders: [{ port: base, heldBy: 111 }] }); }
-      finally { release(refused); }
-      const next = await lock(base + 1, 222, "/other");
-      expect("release" in next).toBe(true);
-      if ("release" in next) next.release();
-    } finally { old.release(); }
-  });
-
-  it("serializes simultaneous admission without leaving a candidate slot behind", async () => {
-    const base = await freeRange(3);
-    const results = await Promise.all([
-      acquire({ slots: 1, scan: 3, base, checkout: "/first" }),
-      acquire({ slots: 1, scan: 3, base, checkout: "/second" }),
-    ]);
-    try { expect(results.filter((result) => "release" in result)).toHaveLength(1); }
-    finally { for (const result of results) release(result); }
-    const next = await acquire({ slots: 1, scan: 3, base, checkout: "/third" });
-    expect("release" in next).toBe(true);
-    release(next);
-  });
-});
+function twoRanges(): [number, number] {
+  const first = freePortRange(3);
+  let second = freePortRange(3);
+  while (Math.abs(first - second) <= 3) second = freePortRange(3);
+  return [first, second];
+}
 
 const listen = (stream: Readable): ((text: string) => Promise<void>) => {
   let said = "";
   const waiting: { text: string; resolve: () => void }[] = [];
   stream.on("data", (chunk: Buffer) => {
     said += chunk.toString();
-    for (const waiter of waiting.splice(0)) if (said.includes(waiter.text)) waiter.resolve(); else waiting.push(waiter);
+    for (const w of waiting.splice(0)) if (said.includes(w.text)) w.resolve(); else waiting.push(w);
   });
   return (text) => new Promise((resolve) => { if (said.includes(text)) resolve(); else waiting.push({ text, resolve }); });
 };
 const errno = (code: string): Error => Object.assign(new Error(`${code} (fixture)`), { code });
 const within = <T>(promise: Promise<T>, ms: number, what: string, detail: () => string = () => ""): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} within ${ms} ms ${detail()}`.trim())), ms); });
+  const late = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`${what} within ${ms} ms ${detail()}`.trim())), ms); });
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 };
 const processState = (pid: number): string => {
-  try { return readFileSync(`/proc/${pid}/status`, "utf8").split("\n").filter((line) => /^(?:State|PPid):/.test(line)).join(", "); }
-  catch (error) { return `pid ${pid}: ${(error as NodeJS.ErrnoException).code ?? "no /proc"}`; }
+  try { return readFileSync(`/proc/${pid}/status`, "utf8").split("\n").filter((l) => /^(?:State|PPid):/.test(l)).join(", "); }
+  catch (e) { return `pid ${pid}: ${(e as NodeJS.ErrnoException).code ?? "no /proc"}`; }
 };
 
-// The lock files a self-hosted runner's launcher makes for its containers (run.sh start_slots): an
-// empty file for each port of a lock range. flock(2) is called in glibc: Linux only, as the runners are.
-describe.skipIf(process.platform !== "linux")("slots in a directory (CHECK_SLOTS_DIR)", () => {
-  const checkScript = fileURLToPath(new URL("./check.ts", import.meta.url));
-  const slotFiles = (): { dir: string; base: number } => {
-    const dir = scratch();
-    const base = freePortRange(3);
-    for (let port = base; port <= ticketPorts(base, 3, 3).at(-1)!; port++) writeFileSync(join(dir, String(port)), "");
-    return { dir, base };
-  };
-  const release = (result: Awaited<ReturnType<typeof acquire>> | Awaited<ReturnType<typeof lock>>): void => {
-    if ("release" in result) result.release();
+describe("plan and check environment", () => {
+  it("parses modes, locks, sanitization, lockPort, waitSeconds, maxRuns, slotsDir, host limits, and Node version", async () => {
+    for (const [args, expected] of [
+      [["fast"], { fast: true, lanes: [], command: null, build: false, concurrent: false }],
+      [["browser"], { fast: false, lanes: ["browser"], command: null, build: false, concurrent: false }],
+      [["browser", "integration"], { fast: false, lanes: ["integration", "browser"], command: null, build: false, concurrent: false }],
+      [["full"], { fast: true, lanes: ["integration", "browser"], command: null, build: false, concurrent: false }],
+      [["concurrent"], { fast: false, lanes: ["integration", "browser"], command: null, build: false, concurrent: true }],
+      [["run", "bun", "test", "./a.test.ts"], { fast: false, lanes: [], command: ["bun", "test", "./a.test.ts"], build: false, concurrent: false }],
+      [["run", "--build", "bun", "scripts/browser-qa.ts"], { fast: false, lanes: [], command: ["bun", "scripts/browser-qa.ts"], build: true, concurrent: false }],
+      [["run", "--build", "--", "bun", "scripts/browser-qa.ts"], { fast: false, lanes: [], command: ["bun", "scripts/browser-qa.ts"], build: true, concurrent: false }],
+    ] as [string[], object][]) expect(plan(args)).toEqual(expected);
+    for (const args of [[], ["quick"], ["fast", "run"], ["run"]]) expect(() => plan(args)).toThrow("Usage");
+    expect([needsLock(plan(["run", "bun", "test", "./a.contract.test.ts"])), needsLock(plan(["fast"])), needsLock(plan(["concurrent"]))]).toEqual([true, false, true]);
+    expect(sanitizeCommand(["bun", "--api-token", "private", "--access-token=value", "https://example.test/?token=secret"]))
+      .toEqual(["bun", "--api-token", "[REDACTED]", "--access-token=[REDACTED]", "https://example.test/?token=[REDACTED]"]);
+
+    expect([lockPort({}), lockPort({ CHECK_LOCK_PORT: "" }), lockPort({ CHECK_LOCK_PORT: "1024" }), lockPort({ CHECK_LOCK_PORT: String(MAX_LOCK_PORT) }), lockPort({ CHECK_LOCK_PORT: "50000" })])
+      .toEqual([41737, 41737, 1024, MAX_LOCK_PORT, 50000]);
+    for (const v of ["1023", String(MAX_LOCK_PORT + 1), "65535", "65536", "-1", "1.5", "port", " 5000"]) expect(() => lockPort({ CHECK_LOCK_PORT: v })).toThrow("CHECK_LOCK_PORT");
+
+    const base = lockPort({ CHECK_LOCK_PORT: String(MAX_LOCK_PORT) });
+    expect([ticketPorts(base, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1), ticketPorts(MAX_LOCK_PORT + 1, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)]).toEqual([65535, 65536]);
+    const topHeld = await acquireWaiting({ slots: MAX_RUNS_LIMIT, scan: MAX_RUNS_LIMIT, pid: process.pid, checkout: `/top-${process.pid}`, base }, { waitMs: 10_000, pollMs: 20 });
+    if (!("release" in topHeld)) throw new Error(`the top lock range is held on this PC: ${describeHolders(topHeld.holders)}`);
+    topHeld.release();
+
+    const warnings: string[] = [];
+    warnNodeVersionMismatch("v24.18.0", (m) => { warnings.push(m); });
+    warnNodeVersionMismatch("v22.16.0", (m) => { warnings.push(m); });
+    warnNodeVersionMismatch(null, (m) => { warnings.push(m); });
+    expect(warnings).toEqual(["check: warning: local Node v24.18.0 differs from CI Node 22"]);
+    expect(Number(readFileSync(fileURLToPath(new URL("./self-hosted-runner/Dockerfile", import.meta.url)), "utf8").match(/^ARG NODE_VERSION=(\d+)\./m)?.[1])).toBe(CI_NODE_MAJOR);
+
+    expect([waitSeconds({}), waitSeconds({ CHECK_WAIT_SECONDS: "" }), waitSeconds({ CHECK_WAIT_SECONDS: "0" }), waitSeconds({ CHECK_WAIT_SECONDS: "1800" }), waitSeconds({ CHECK_WAIT_SECONDS: "7200" })]).toEqual([0, 0, 0, 1800, 7200]);
+    for (const v of ["7201", "-1", "1.5", "ten", " 30"]) expect(() => waitSeconds({ CHECK_WAIT_SECONDS: v })).toThrow("CHECK_WAIT_SECONDS");
+
+    expect([maxRuns({}, 32), maxRuns({}, 64), maxRuns({}, 16), maxRuns({}, 15), maxRuns({}, 4), maxRuns({ CHECK_MAX_RUNS: "" }, 32), maxRuns({ CHECK_MAX_RUNS: "1" }, 32), maxRuns({ CHECK_MAX_RUNS: "8" }, 4)]).toEqual([2, 2, 2, 1, 1, 2, 1, 8]);
+    for (const v of ["0", "9", "-1", "1.5", "two", " 3"]) expect(() => maxRuns({ CHECK_MAX_RUNS: v }, 32)).toThrow("CHECK_MAX_RUNS");
+
+    const wf = { CHECK_MAX_RUNS: "3", HERDR_TEST_SHARDS: "4", BROWSER_WORKERS: "6", UNIT_TEST_WORKERS: "4" };
+    const host: Record<string, string | undefined> = { ...wf, CHECK_HOST_MAX_RUNS: "6", CHECK_HOST_TEST_SHARDS: "8", CHECK_HOST_BROWSER_WORKERS: "12", CHECK_HOST_UNIT_WORKERS: "" };
+    applyHostLimits(host);
+    expect(host).toMatchObject({ CHECK_MAX_RUNS: "6", HERDR_TEST_SHARDS: "8", BROWSER_WORKERS: "12", UNIT_TEST_WORKERS: "4" });
+    expect(maxRuns(host, 4)).toBe(6);
+    const plain: Record<string, string | undefined> = { ...wf }; applyHostLimits(plain); expect(plain).toEqual(wf);
+    const bad: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "12" }; applyHostLimits(bad); expect(() => maxRuns(bad, 32)).toThrow("CHECK_MAX_RUNS");
+
+    const sentence = "taken from /check-slots on this runner: merge main into the branch";
+    const sd: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: sentence, CHECK_SLOTS_DIR: "/check-slots", CHECK_SLOTS_MAX_RUNS: "6", CHECK_HOST_TEST_SHARDS: "8" };
+    applyHostLimits(sd); expect(sd).toMatchObject({ CHECK_MAX_RUNS: "6", HERDR_TEST_SHARDS: "8" });
+    const un: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: sentence, CHECK_SLOTS_DIR: "/check-slots" };
+    applyHostLimits(un); expect(maxRuns(un, 32)).toBe(3);
+    const bef: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: sentence };
+    applyHostLimits(bef); expect(() => maxRuns(bef, 32)).toThrow(`CHECK_MAX_RUNS must be a whole number from 1 to 8, not "${sentence}"`);
+    const p2: Record<string, string | undefined> = { CHECK_MAX_RUNS: "3", CHECK_SLOTS_MAX_RUNS: "6" };
+    applyHostLimits(p2); expect(maxRuns(p2, 32)).toBe(3);
+
+    expect([slotsDir({}), slotsDir({ CHECK_SLOTS_DIR: "" }), slotsDir({ CHECK_SLOTS_DIR: "/check-slots" }), slotsDir({ CHECK_SLOTS_DIR: "/check-slots", CHECK_LOCK_PORT: "" }), slotsDir({ CHECK_SLOTS_DIR: "/check-slots", CHECK_LOCK_PORT: "50000" })])
+      .toEqual([undefined, undefined, "/check-slots", "/check-slots", undefined]);
+
+    const cliEnv: Record<string, string | undefined> = { ...process.env, CHECK_MAX_RUNS: "3", CHECK_HOST_MAX_RUNS: "12" };
+    for (const n of ["CHECK_DIR", "CHECK_REPORT", ...SLOTS_DIR_ENV]) delete cliEnv[n];
+    const cli = spawnSync(process.execPath, [checkScript, "run", "--", "true"], { env: cliEnv, encoding: "utf8", timeout: 30_000 });
+    expect([cli.error, cli.status, cli.stderr.includes('CHECK_MAX_RUNS must be a whole number from 1 to 8, not "12"')]).toEqual([undefined, 2, true]);
+  }, 30_000);
+});
+
+describe("isolate", () => {
+  it("isolates login shell, directories, session names, socket limits, and refuses live herdr", () => {
+    const dir = scratch(), home = join(dir, "home"), logout = join(dir, "logout-read");
+    writeFiles(home, { ".bashrc": "export TEST_STARTUP_READ=yes\n", ".bash_profile": "export TEST_STARTUP_READ=yes\n", ".profile": "export TEST_STARTUP_READ=yes\n", "bash-env": "export TEST_STARTUP_READ=yes\n", ".bash_logout": `printf logout > '${logout}'\n` });
+    const { env: shellEnv } = isolate({ SHELL: "/bin/zsh", HOME: home, BASH_ENV: join(home, "bash-env") }, dir);
+    if (process.platform === "win32") expect(shellEnv["SHELL"]).toBe("/bin/zsh");
+    else if (!existsSync("/bin/bash")) expect(shellEnv["SHELL"]).toBe("/bin/sh");
+    else {
+      const shell = shellEnv["SHELL"]!;
+      const setsid = ["/usr/bin/setsid", "/bin/setsid"].find((p) => existsSync(p));
+      for (const args of setsid ? [["-i"], ["-l", "-i"], []] : [[]]) {
+        const probe = [shell, ...args, "-c", 'printf "%s|%s" "${TEST_STARTUP_READ-unread}" "$1"; exit', "test", "argument with spaces"];
+        const r = setsid ? spawnSync(setsid, probe, { env: shellEnv, encoding: "utf8" }) : spawnSync(probe[0]!, probe.slice(1), { env: shellEnv, encoding: "utf8" });
+        expect([r.status, r.stdout, existsSync(logout)]).toEqual([0, "unread|argument with spaces", false]);
+      }
+    }
+
+    const first = isolate({ PATH: "/bin", XDG_CONFIG_HOME: "/home/someone/.config" });
+    const second = isolate({ PATH: "/bin" });
+    try {
+      expect(first.env["PATH"]).toBe("/bin");
+      expect(first.env["XDG_CONFIG_HOME"]).not.toBe("/home/someone/.config");
+      for (const n of ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "OVIS_STATE_DIR"]) {
+        expect(existsSync(first.env[n]!)).toBe(true);
+        expect(first.env[n]).not.toBe(second.env[n]);
+        if (process.platform !== "win32") expect(statSync(first.env[n]!).mode & 0o777).toBe(0o700);
+      }
+      expect(first.sessions).toBe(join(first.env["XDG_CONFIG_HOME"]!, "herdr", "sessions"));
+      expect(first.env["HERDR_TEST_SESSION"]).toMatch(/^check-[0-9a-f]{6}$/);
+      expect(first.env["HERDR_TEST_SESSION"]).not.toBe(second.env["HERDR_TEST_SESSION"]);
+      expect([first.env["HERDR_TEST_SHARDS"], isolate({ HERDR_TEST_SHARDS: "4" }, scratch()).env["HERDR_TEST_SHARDS"], isolate({ LANGUAGE: "ko:en_AU:en" }, scratch()).env["LANGUAGE"]]).toEqual(["1", "4", "en_US:en"]);
+    } finally {
+      const rootDir = join(first.env["XDG_CONFIG_HOME"]!, "..");
+      first.remove(); second.remove();
+      expect(existsSync(rootDir)).toBe(false);
+    }
+
+    const kept = scratch(), iso = isolate({}, kept);
+    expect(iso.env["XDG_CONFIG_HOME"]).toBe(join(kept, "config"));
+    iso.remove();
+    expect(existsSync(join(kept, "config"))).toBe(true);
+    expect(() => isolate({}, join(scratch(), "a".repeat(80)))).toThrow("too long for a unix socket");
+    expect(() => isolate({ HERDR_TEST_LIVE: "1" }, scratch())).toThrow("HERDR_TEST_LIVE");
+
+    const { env: stripped } = isolate({ HERDR_SOCKET: "/live.sock", HERDR_SOCKET_PATH: "/live.sock", HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_TAB_ID: "w1:t1", HERDR_WORKSPACE_ID: "w1", HERDR_CONFIG_PATH: "/home/me/herdr.toml", OVIS_HERDR_BIN: "/bin/herdr" }, scratch());
+    expect(Object.keys(stripped).filter((n) => n.startsWith("HERDR_") || n.startsWith("OVIS_")).sort()).toEqual(["HERDR_SOCKET", "HERDR_TEST_DISPOSABLE_CONFIG", "HERDR_TEST_SESSION", "HERDR_TEST_SHARDS", "OVIS_HERDR_BIN", "OVIS_STATE_DIR"]);
+    expect(stripped["HERDR_SOCKET"]).toBe(join(stripped["XDG_CONFIG_HOME"]!, "herdr", "sessions", stripped["HERDR_TEST_SESSION"]!, "herdr.sock"));
+  });
+});
+
+describe("lock and slots", () => {
+  const freePort = (): number => { const p = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }); const port = p.port; p.stop(true); return port; };
+  const stepper = () => {
+    let asleep = Promise.withResolvers<void>(), wake = Promise.withResolvers<void>();
+    return {
+      sleep: async () => { const w = wake; asleep.resolve(); await w.promise; },
+      asleep: () => asleep.promise,
+      wake: () => { asleep = Promise.withResolvers(); const w = wake; wake = Promise.withResolvers(); w.resolve(); },
+    };
   };
 
-  it("holds a slot's file as it holds its port: one run in, the holder named, free again once released", async () => {
-    const { dir, base } = slotFiles();
-    const first = await lock(base, 111, "/a-checkout-with-a-long-name", dir);
+  it("holds a port lock, detects non-run listeners, and frees on release or SIGKILL", async () => {
+    const port = freePort();
+    const first = track(await lock(port, 111));
     expect("release" in first).toBe(true);
-    expect(await lock(base, 222, "/b", dir)).toEqual({ heldBy: 111, checkout: "/a-checkout-with-a-long-name" });
-    const port = await lock(base, 333);
-    expect("release" in port).toBe(true);
-    release(port);
+    expect(await lock(port, 222)).toEqual({ heldBy: 111 });
     release(first);
-    // a second release is none: it must never close a file the run opened since
-    release(first);
-    const next = await lock(base, 22, "/b", dir);
-    expect("release" in next).toBe(true);
-    expect(await lock(base, 333, "/c", dir)).toEqual({ heldBy: 22, checkout: "/b" });
-    release(next);
-    expect(readFileSync(join(dir, String(base)), "utf8")).toBe("22\n/b");
-    const again = await acquire({ slots: 2, scan: 3, base, pid: 444, checkout: "/b", dir });
-    expect(again).toMatchObject({ port: base });
-    release(again);
-  });
-
-  it("is free again once the run that held it is killed, also while a program that run started lives on", async () => {
-    const { dir, base } = slotFiles();
-    // the run starts a program that outlives it, as a herdr server or a test's process may: what the
-    // run's lock file is open in would go on holding the lock
-    const holder = Bun.spawn([process.execPath, "-e", `const { lock } = await import(${JSON.stringify(checkScript)}); await lock(${base}, 111, "/a", ${JSON.stringify(dir)}); const child = Bun.spawn(["sleep", "120"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }); console.log("HELD " + child.pid + " "); setInterval(() => {}, 1000);`], { stdout: "pipe" });
-    let child = 0;
-    try {
-      const reader = holder.stdout.getReader();
-      let said = "";
-      while (!/HELD \d+ /.test(said)) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("the holder ended before it held the lock");
-        said += new TextDecoder().decode(value);
-      }
-      child = Number(/HELD (\d+) /.exec(said)![1]);
-      expect(await lock(base, 222, "/b", dir)).toEqual({ heldBy: 111, checkout: "/a" });
-      holder.kill("SIGKILL");
-      await holder.exited;
-      expect(() => process.kill(child, 0)).not.toThrow();
-      const next = await lock(base, 222, "/b", dir);
-      expect("release" in next).toBe(true);
-      release(next);
-    } finally {
-      holder.kill("SIGKILL");
-      if (child > 0) try { process.kill(child, "SIGKILL"); } catch {}
-    }
-  });
-
-  it.skipIf(!Bun.which("flock"))("reads a file another run is only looking at as held by no run, and never as its own", async () => {
-    const { dir, base } = slotFiles();
-    const file = join(dir, String(base));
-    // a run asking who holds the file has it shared for a moment; here, for as long as the test needs
-    // (--no-fork: the lock stays with the one process the test ends)
-    const looking = Bun.spawn(["flock", "--shared", "--no-fork", file, "sh", "-c", "echo LOOKING; exec sleep 120"], { stdout: "pipe" });
-    try {
-      const reader = looking.stdout.getReader();
-      let said = "";
-      while (!said.includes("LOOKING")) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("flock ended before it held the file");
-        said += new TextDecoder().decode(value);
-      }
-      expect(await lock(base, 222, "/b", dir)).toEqual({ heldBy: Number.NaN });
-      expect(readFileSync(file, "utf8")).toBe("");
-    } finally {
-      looking.kill("SIGKILL");
-      await looking.exited;
-    }
-    const next = await lock(base, 222, "/b", dir);
+    const next = track(await lock(port, 222));
     expect("release" in next).toBe(true);
     release(next);
+
+    const other = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(s) { s.end("hello"); }, data() {} } });
+    try { expect(await lock(other.port, 222)).toEqual({ heldBy: Number.NaN }); } finally { other.stop(true); }
+
+    const kPort = freePort();
+    const holder = Bun.spawn([process.execPath, "-e", `const { lock } = await import(${JSON.stringify(checkScript)}); await lock(${kPort}, 111, "/a"); console.log("HELD"); setInterval(() => {}, 1000);`], { stdout: "pipe" });
+    try {
+      await readUntil(holder.stdout, "HELD", "the holder ended before it held the lock");
+      expect(await lock(kPort, 222)).toEqual({ heldBy: 111, checkout: "/a" });
+      holder.kill("SIGKILL"); await holder.exited;
+      const after = track(await lock(kPort, 222));
+      expect("release" in after).toBe(true);
+    } finally { holder.kill("SIGKILL"); }
   });
 
-  it("never hands a held lock file to a program the run starts", async () => {
-    const { dir, base } = slotFiles();
-    const file = realpathSync(join(dir, String(base)));
-    const held = await lock(base, 111, "/a", dir);
-    try {
-      const open = readdirSync("/proc/self/fd").filter((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === file; } catch { return false; } });
-      expect(open).toHaveLength(1);
-      // close-on-exec, by the file's own flags: not by how this Bun starts a program
-      const flags = Number.parseInt(/^flags:\s*(\d+)/m.exec(readFileSync(`/proc/self/fdinfo/${open[0]}`, "utf8"))![1]!, 8);
-      expect(flags & 0o2000000).toBe(0o2000000);
-    } finally {
-      release(held);
-    }
+  it("allocates slots, enforces capacity/same-checkout/runner-identity/legacy/admission/simultaneous rules", async () => {
+    const b1 = freePortRange(3);
+    track(await lock(b1, 111, "/other"));
+    const mine = track(await acquire({ slots: 3, scan: 3, base: b1, pid: 222, checkout: "/mine" }));
+    expect(mine).toMatchObject({ port: b1 + 1 });
+    expect(await lock(b1 + 1, 333)).toEqual({ heldBy: 222, checkout: "/mine" });
+
+    const b2 = freePortRange(3);
+    track(await lock(b2, 111, "/a")); track(await lock(b2 + 1, 333, "/c"));
+    const busy = await acquire({ slots: 2, scan: 3, base: b2, pid: 222, checkout: "/b" });
+    expect(busy).toEqual({ refused: "busy", holders: [{ port: b2, heldBy: 111, checkout: "/a" }, { port: b2 + 1, heldBy: 333, checkout: "/c" }] });
+    expect(describeHolders((busy as { holders: Parameters<typeof describeHolders>[0] }).holders)).toBe(`port ${b2}: pid 111 in /a; port ${b2 + 1}: pid 333 in /c`);
+    expect("release" in track(await lock(b2 + 2, 444))).toBe(true);
+
+    const b3 = freePortRange(3);
+    track(await lock(b3 + 2, 111, "/mine"));
+    expect(await acquire({ slots: 2, scan: 3, base: b3, pid: 222, checkout: "/mine" })).toEqual({ refused: "same-checkout", holders: [{ port: b3 + 2, heldBy: 111, checkout: "/mine" }] });
+    const f3 = track(await lock(b3, 333)); expect("release" in f3).toBe(true); release(f3);
+    expect(track(await acquire({ slots: 2, scan: 3, base: b3, pid: 222, checkout: "/elsewhere" }))).toMatchObject({ port: b3 });
+
+    // cross-base checkout claim + slots=0 mutual exclusion + admission port independence
+    const [rA, rB] = twoRanges(), cLock = join(scratch(), "checkout.lock");
+    const c1 = track(await acquire({ slots: 1, scan: 3, base: rA, checkout: "/same", checkoutLock: cLock }));
+    expect("release" in c1).toBe(true);
+    expect(track(await acquire({ slots: 1, scan: 3, base: rB, checkout: "/same", checkoutLock: cLock }))).toEqual({ refused: "same-checkout", holders: [{ port: rB + 3, heldBy: process.pid, checkout: "/same" }] });
+    release(c1);
+    const c2 = track(await acquire({ slots: 1, scan: 3, base: rB, checkout: "/same", checkoutLock: cLock }));
+    expect("release" in c2).toBe(true); release(c2);
+
+    const fast = track(await acquire({ slots: 0, scan: 3, base: rA, checkout: "/same", checkoutLock: cLock }));
+    expect("release" in fast).toBe(true);
+    expect(track(await acquire({ slots: 0, scan: 3, base: rA, checkout: "/same", checkoutLock: cLock }))).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/same" }] });
+    expect(track(await acquire({ slots: 1, scan: 3, base: rA, checkout: "/same", checkoutLock: cLock }))).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/same" }] });
+    release(fast);
+    const lane = track(await acquire({ slots: 1, scan: 3, base: rA, checkout: "/same", checkoutLock: cLock }));
+    expect(track(await acquire({ slots: 0, scan: 3, base: rA, checkout: "/same", checkoutLock: cLock }))).toMatchObject({ refused: "same-checkout" });
+    expect(track(await acquire({ slots: 0, scan: 3, base: rA, checkout: "/other", checkoutLock: join(scratch(), "checkout.lock") }))).toMatchObject({ port: null });
+    release(lane);
+
+    const bAdm = freePortRange(3);
+    track(await lock(bAdm + 3, 111, "/admitting"));
+    expect(track(await acquire({ slots: 0, scan: 3, base: bAdm, checkout: "/mine", checkoutLock: join(scratch(), "checkout.lock") }))).toMatchObject({ port: null });
+
+    // runner identity distinguishes shared path
+    const bId = freePortRange(3), path = "/w/herdr-web-ui/herdr-web-ui";
+    expect(checkoutIdentity(path, {})).toBe(path);
+    const [id1, id2] = [checkoutIdentity(path, { RUNNER_NAME: "herdr-ci-pc-1" }), checkoutIdentity(path, { RUNNER_NAME: "herdr-ci-pc-2" })];
+    expect(id1).not.toBe(id2);
+    track(await lock(bId, 111, id1));
+    expect(track(await acquire({ slots: 2, scan: 3, base: bId, pid: 222, checkout: id2 }))).toMatchObject({ port: bId + 1 });
+    expect(await acquire({ slots: 2, scan: 3, base: bId, pid: 222, checkout: id1 })).toEqual({ refused: "same-checkout", holders: [{ port: bId, heldBy: 111, checkout: id1 }] });
+
+    // higher slot counted when capacity lowered + legacy checkout-less holder + simultaneous admission
+    const bHi = freePortRange(4);
+    track(await lock(bHi + 1, 111, "/other"));
+    expect(track(await acquire({ slots: 1, scan: 3, base: bHi, pid: 222, checkout: "/mine" }))).toEqual({ refused: "busy", holders: [{ port: bHi + 1, heldBy: 111, checkout: "/other" }] });
+    expect("release" in track(await lock(bHi, 333))).toBe(true);
+
+    const bOld = freePortRange(3);
+    track(await lock(bOld, 111));
+    expect(track(await acquire({ slots: 2, scan: 3, base: bOld, checkout: "/mine" }))).toEqual({ refused: "busy", holders: [{ port: bOld, heldBy: 111 }] });
+    expect("release" in track(await lock(bOld + 1, 222, "/other"))).toBe(true);
+
+    const bSim = freePortRange(3);
+    const sim = await Promise.all([acquire({ slots: 1, scan: 3, base: bSim, checkout: "/first" }), acquire({ slots: 1, scan: 3, base: bSim, checkout: "/second" })]);
+    for (const r of sim) track(r);
+    expect(sim.filter((r) => "release" in r)).toHaveLength(1);
+    for (const r of sim) release(r);
+    expect("release" in track(await acquire({ slots: 1, scan: 3, base: bSim, checkout: "/third" }))).toBe(true);
   });
 
-  it("refuses when every slot's file is held and names each holder, takes the first one freed, and leaves the admission file", async () => {
-    const { dir, base } = slotFiles();
-    const first = await lock(base, 111, "/a", dir);
-    const second = await lock(base + 1, 333, "/c", dir);
-    try {
-      const refused = await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/b", dir });
-      expect(refused).toEqual({ refused: "busy", holders: [{ port: base, heldBy: 111, checkout: "/a" }, { port: base + 1, heldBy: 333, checkout: "/c" }] });
-      release(first);
-      const mine = await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/b", dir });
-      try {
-        expect(mine).toMatchObject({ port: base });
-        expect(await acquire({ slots: 2, scan: 3, base, pid: 444, checkout: "/d", dir }))
-          .toEqual({ refused: "busy", holders: [{ port: base, heldBy: 222, checkout: "/b" }, { port: base + 1, heldBy: 333, checkout: "/c" }] });
-        release(second);
-        expect(await acquire({ slots: 2, scan: 3, base, pid: 555, checkout: "/b", dir }))
-          .toEqual({ refused: "same-checkout", holders: [{ port: base, heldBy: 222, checkout: "/b" }] });
-      } finally {
-        release(mine);
-      }
-      const admission = await lock(base + 3, 201, "/head", dir);
-      try {
-        expect(await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/b", dir }))
-          .toEqual({ refused: "busy", holders: [{ port: base + 3, heldBy: 201, checkout: "/head" }] });
-      } finally {
-        release(admission);
-      }
-    } finally {
-      release(first);
-      release(second);
-    }
-  });
+  it("handles stale checkout markers, file/socket takeover, zombie/reused PIDs, long reports, and resources", async () => {
+    const dead = deadPid();
+    const b1 = freePortRange(3), c1 = join(scratch(), "checkout.lock");
+    writeFileSync(`${c1}.check-lock`, JSON.stringify({ pid: dead, checkout: "/dead" }));
+    expect("release" in track(await acquire({ slots: 1, scan: 3, base: b1, checkout: "/mine", checkoutLock: c1 }))).toBe(true);
+    expect(JSON.parse(readFileSync(`${c1}.check-lock`, "utf8")).pid).toBe(process.pid);
 
-  it("keeps the queue in the ticket files: places in the order taken, one run at the desk at a time", async () => {
-    const { dir, base } = slotFiles();
-    const earlier = await takeTicket({ base, slots: 1, scan: 3, at: 1_000, pid: 401, checkout: "/earlier", dir });
-    const later = await takeTicket({ base, slots: 1, scan: 3, at: 900, pid: 402, checkout: "/later", dir });
-    try {
-      expect(earlier!.ticket).toEqual({ at: 1_000, port: ticketPorts(base, 1, 3)[0]! });
-      expect(later!.ticket).toEqual({ at: 1_001, port: ticketPorts(base, 1, 3)[1]! });
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 403, checkout: "/new", dir })).toEqual({
-        refused: "busy",
-        holders: [{ port: earlier!.ticket.port, heldBy: 401, checkout: "/earlier", queuedAt: 1_000 }, { port: later!.ticket.port, heldBy: 402, checkout: "/later", queuedAt: 1_001 }],
+    const b2 = freePortRange(3), c2 = join(scratch(), "checkout.lock"), m2 = `${c2}.check-lock`;
+    writeFileSync(m2, JSON.stringify({ pid: dead, checkout: "/dead" }));
+    writeFileSync(`${m2}.reclaim`, JSON.stringify({ pid: process.pid, checkout: "/reclaimer" }));
+    expect(track(await acquire({ slots: 1, scan: 3, base: b2, checkout: "/mine", checkoutLock: c2, fileTakeover: true }))).toEqual({ refused: "same-checkout", holders: [{ port: b2 + 3, heldBy: process.pid, checkout: "/reclaimer" }] });
+    expect(readFileSync(m2, "utf8")).toContain('"/dead"');
+
+    const c3 = join(scratch(), "checkout.lock"), m3 = `${c3}.check-lock`, stale = JSON.stringify({ pid: dead, checkout: "/dead" });
+    writeFileSync(m3, stale); writeFileSync(`${m3}.reclaim`, stale);
+    const [r3a, r3b] = twoRanges();
+    const res3 = await Promise.all([r3a, r3b].map((b) => acquire({ slots: 1, scan: 3, base: b, checkout: "/mine", checkoutLock: c3, fileTakeover: true })));
+    for (const r of res3) track(r);
+    expect(res3.filter((r) => "release" in r)).toHaveLength(1);
+    expect(res3.find((r) => "refused" in r)).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/mine" }] });
+    expect([JSON.parse(readFileSync(m3, "utf8")).pid, existsSync(`${m3}.reclaim`)]).toEqual([process.pid, false]);
+    for (const r of res3) release(r);
+    expect(existsSync(m3)).toBe(false);
+
+    // long report name + processStart without boot id + processStart TZ/locale + reused PID + draft link
+    expect(track(await acquire({ slots: 0, scan: 3, base: freePortRange(3), checkout: "/mine", reports: [join(scratch(), `${"r".repeat(215)}.json`)] }))).toMatchObject({ port: null });
+    expect(processStart(process.pid, "linux", scratch())).toBeNull();
+    if (process.platform === "linux" || process.platform === "darwin") {
+      const said = [{ TZ: "UTC", LC_ALL: "C" }, { TZ: "Asia/Seoul", LC_ALL: "fr_FR.UTF-8" }].map((z) => {
+        const ch = spawnSync(process.execPath, ["-e", `const { processStart } = await import(${JSON.stringify(checkScript)}); console.log(processStart(${process.pid}, "darwin"));`], { env: { ...process.env, ...z }, encoding: "utf8" });
+        expect(ch.status, ch.stderr).toBe(0);
+        return ch.stdout.trim();
       });
-      const admission = await lock(base + 3, 201, "/head", dir);
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 402, checkout: "/later", retry: true, ticket: later!.ticket, dir }))
-        .toEqual({ refused: "busy", holders: [{ port: earlier!.ticket.port, heldBy: 401, checkout: "/earlier", queuedAt: 1_000 }] });
-      release(admission);
-      const desk = await lock(ticketDesk(base, 1, 3), 501, "/other", dir);
-      expect(await takeTicket({ base, slots: 1, scan: 3, at: 2_000, pid: 502, checkout: "/mine", deskWaitMs: 0, dir })).toBeNull();
-      release(desk);
-      const head = await acquire({ slots: 1, scan: 3, base, pid: 401, checkout: "/earlier", retry: true, ticket: earlier!.ticket, dir });
-      expect(head).toMatchObject({ port: base });
-      earlier!.release();
-      expect(await acquire({ slots: 1, scan: 3, base, pid: 403, checkout: "/new", dir }))
-        .toEqual({ refused: "busy", holders: [{ port: later!.ticket.port, heldBy: 402, checkout: "/later", queuedAt: 1_001 }] });
-      release(head);
-    } finally {
-      earlier?.release();
-      later?.release();
-    }
-  });
+      expect(said[0]).not.toBe("null");
+      expect(said[1]).toBe(said[0]!);
 
-  it.skipIf(!Bun.which("flock"))("counts a held ticket file its run has not written yet as a run ahead in line", async () => {
-    const { dir, base } = slotFiles();
-    const port = ticketPorts(base, 1, 3)[0]!;
-    const taking = Bun.spawn(["flock", "--exclusive", "--no-fork", join(dir, String(port)), "sh", "-c", "echo TAKEN; exec sleep 120"], { stdout: "pipe" });
-    try {
-      const reader = taking.stdout.getReader();
-      let said = "";
-      while (!said.includes("TAKEN")) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("flock ended before it held the file");
-        said += new TextDecoder().decode(value);
-      }
-      const refused = await acquire({ slots: 1, scan: 3, base, pid: 222, checkout: "/b", dir });
-      expect(refused).toEqual({ refused: "busy", holders: [{ port, heldBy: Number.NaN, queuedAt: Number.NEGATIVE_INFINITY }] });
-      expect(describeHolders((refused as { holders: Parameters<typeof describeHolders>[0] }).holders)).toBe(`port ${port}: a run taking its place in line`);
-    } finally {
-      taking.kill("SIGKILL");
-      await taking.exited;
-    }
-    const next = await acquire({ slots: 1, scan: 3, base, pid: 222, checkout: "/b", dir });
-    expect(next).toMatchObject({ port: base });
-    release(next);
-  });
+      const bDraft = freePortRange(3), cDraft = join(scratch(), "checkout.lock"), mDraft = `${cDraft}.check-lock`;
+      writeFileSync(mDraft, JSON.stringify({ pid: process.pid, checkout: "/killed", start: "an-earlier-start" }));
+      linkSync(mDraft, `${mDraft}.${process.pid}.draft`);
+      expect(track(await acquire({ slots: 0, scan: 3, base: bDraft, checkout: "/mine", checkoutLock: cDraft }))).toMatchObject({ port: null });
+      expect(JSON.parse(readFileSync(mDraft, "utf8"))).toMatchObject({ pid: process.pid, checkout: "/mine" });
 
-  it("names a holder in one line of text, whatever another job wrote in a file it holds", async () => {
-    const { dir, base } = slotFiles();
-    const [first, second] = ticketPorts(base, 1, 3);
-    // any job may write in a file another run holds: a line break would start a workflow command in this job's log
-    const forged = holdFile(dir, first!, "ticket\n1000\n1\nfirst\n::add-mask::VISIBLE\nx\u001b[2K");
-    const late = holdFile(dir, second!, "ticket\n99999999999999999999\n2\n/late");
-    try {
-      const refused = await acquire({ slots: 1, scan: 3, base, pid: 222, checkout: "/b", dir });
-      const told = describeHolders((refused as { holders: Parameters<typeof describeHolders>[0] }).holders);
-      expect(told).toBe(`port ${first}: pid 1 in first\\x0a::add-mask::VISIBLE\\x0ax\\x1b[2K, waiting since 1970-01-01T00:00:01.000Z; port ${second}: pid 2 in /late, waiting since a time it cannot say`);
-    } finally {
-      forged!.release();
-      late!.release();
+      const bReuse = freePortRange(3), cReuse = join(scratch(), "checkout.lock"), mReuse = `${cReuse}.check-lock`;
+      const started = processStart(process.pid); expect(started).not.toBeNull();
+      writeFileSync(mReuse, JSON.stringify({ pid: process.pid, checkout: "/old", start: started }));
+      expect(track(await acquire({ slots: 0, scan: 3, base: bReuse, checkout: "/mine", checkoutLock: cReuse }))).toMatchObject({ refused: "same-checkout", holders: [{ heldBy: process.pid, checkout: "/old" }] });
+      writeFileSync(mReuse, JSON.stringify({ pid: process.pid, checkout: "/old", start: `${started}-earlier` }));
+      expect(track(await acquire({ slots: 0, scan: 3, base: bReuse, checkout: "/mine", checkoutLock: cReuse }))).toMatchObject({ port: null });
+      expect(JSON.parse(readFileSync(mReuse, "utf8"))).toMatchObject({ pid: process.pid, checkout: "/mine", start: started });
     }
-  });
 
-  it("waits in the directory's queue for a held slot's file, and takes it once its holder lets go", async () => {
-    const { dir, base } = slotFiles();
-    const holder = await lock(base, 111, "/a", dir);
-    let told: unknown = null;
-    let seen: unknown = null;
-    let rounds = 0;
-    const result = await acquireWaiting({ slots: 1, scan: 3, base, pid: 222, checkout: "/b", dir }, {
-      waitMs: 60_000,
-      now: () => 1_000,
-      onWait: (holders) => { told = holders; },
-      sleep: async () => {
-        // this clock stands still: a run still waiting once the slot is free would wait for ever, and no test timeout ends that
-        if (++rounds > 1) throw new Error("the run still waits after the holder let go");
-        seen = await acquire({ slots: 1, scan: 3, base, pid: 333, checkout: "/c", dir });
-        release(holder);
-      },
+    // canonical CHECK_DIR/CHECK_REPORT resources, dead reclaim/rollback, corrupt marker, symlinked report, unreadable marker
+    for (const resource of ["CHECK_DIR", "CHECK_REPORT"]) {
+      const b = freePortRange(4), dir = scratch(), alias = join(scratch(), "alias");
+      symlinkSync(dir, alias, process.platform === "win32" ? "junction" : "dir");
+      const [p, ap] = resource === "CHECK_DIR" ? [dir, alias] : [join(dir, "report.json"), join(alias, "report.json")];
+      const f = track(await acquire({ slots: 2, scan: 3, base: b, checkout: "/first", resources: [p] }));
+      expect("release" in f).toBe(true);
+      expect(track(await acquire({ slots: 2, scan: 3, base: b, checkout: "/second", resources: [ap] }))).toMatchObject({ refused: "resource" });
+      release(f);
+      expect("release" in track(await acquire({ slots: 2, scan: 3, base: b, checkout: "/second", resources: [ap] }))).toBe(true);
+    }
+
+    const rDir = scratch(), rMark = join(rDir, ".check-lock");
+    writeFileSync(rMark, JSON.stringify({ pid: dead, checkout: "/dead" }));
+    const rf = track(await acquire({ slots: 0, scan: 3, base: freePortRange(3), checkout: "/first", resources: [rDir] }));
+    expect([("release" in rf), JSON.parse(readFileSync(rMark, "utf8")).pid]).toEqual([true, process.pid]);
+    const freeRep = join(scratch(), "report.json");
+    expect(track(await acquire({ slots: 0, scan: 3, base: freePortRange(3), checkout: "/second", resources: [freeRep, rDir] }))).toMatchObject({ refused: "resource" });
+    expect([existsSync(`${freeRep}.check-lock`), existsSync(rMark)]).toEqual([false, true]);
+    release(rf); expect(existsSync(rMark)).toBe(false);
+
+    const corDir = scratch(), corMark = join(corDir, ".check-lock");
+    writeFileSync(corMark, "{ truncated");
+    const cor = track(await acquire({ slots: 0, scan: 3, base: freePortRange(3), checkout: "/mine", resources: [corDir] }));
+    expect([("release" in cor), JSON.parse(readFileSync(corMark, "utf8")).pid]).toEqual([true, process.pid]);
+    release(cor); expect(existsSync(corMark)).toBe(false);
+
+    for (const targetIsDir of [false, true]) {
+      const sDir = scratch(), target = join(sDir, targetIsDir ? "previous" : "previous.json"), link = join(sDir, "latest.json");
+      if (targetIsDir) mkdirSync(target); else writeFileSync(target, "{}");
+      symlinkSync(target, link);
+      const sf = track(await acquire({ slots: 0, scan: 3, base: freePortRange(3), checkout: "/first", reports: [link] }));
+      expect("release" in sf).toBe(true);
+      if (targetIsDir) expect(existsSync(join(target, ".check-lock"))).toBe(false);
+      rmSync(link); writeFileSync(link, '{"replaced": true}');
+      expect(track(await acquire({ slots: 0, scan: 3, base: freePortRange(3), checkout: "/second", reports: [link] }))).toMatchObject({ refused: "resource" });
+      release(sf);
+    }
+
+    const uDir = scratch(), uMark = join(uDir, ".check-lock");
+    mkdirSync(join(uDir, "elsewhere")); symlinkSync(join(uDir, "elsewhere"), uMark);
+    await expect(acquire({ slots: 0, scan: 3, base: freePortRange(3), checkout: "/mine", resources: [uDir] })).rejects.toThrow();
+    expect(lstatSync(uMark).isSymbolicLink()).toBe(true);
+  }, 30_000);
+
+  it.skipIf(process.platform !== "linux")("refuses stale marker held by live takeover socket and takes over after SIGKILL", async () => {
+    const base = freePortRange(3), cLock = join(scratch(), "checkout.lock"), marker = `${cLock}.check-lock`;
+    writeFileSync(marker, JSON.stringify({ pid: deadPid(), checkout: "/dead" }));
+    const holder = Bun.spawn([process.execPath, "-e", `const { takeoverLock } = await import(${JSON.stringify(checkScript)}); const lock = await takeoverLock(process.env.MARKER, JSON.stringify({ pid: process.pid, checkout: "/taking-over" })); console.log("release" in lock ? "HELD" : "NOT HELD"); setInterval(() => {}, 1000);`], {
+      env: { ...process.env, MARKER: marker }, stdout: "pipe", stderr: "inherit",
     });
     try {
-      expect(told).toEqual([{ port: base, heldBy: 111, checkout: "/a" }]);
-      expect(seen).toEqual({ refused: "busy", holders: [{ port: ticketPorts(base, 1, 3)[0]!, heldBy: 222, checkout: "/b", queuedAt: 1_000 }] });
-      expect(result).toMatchObject({ port: base });
-    } finally {
-      release(result);
+      expect((await readUntil(holder.stdout, "HELD", "the lock holder exited before it held the lock")).trim()).toBe("HELD");
+      expect(track(await acquire({ slots: 1, scan: 3, base, checkout: "/mine", checkoutLock: cLock }))).toEqual({ refused: "same-checkout", holders: [{ port: base + 3, heldBy: holder.pid, checkout: "/taking-over" }] });
+      holder.kill("SIGKILL"); await holder.exited;
+      const taken = track(await acquire({ slots: 1, scan: 3, base, checkout: "/mine", checkoutLock: cLock }));
+      expect("release" in taken).toBe(true);
+      expect(JSON.parse(readFileSync(marker, "utf8"))).toMatchObject({ pid: process.pid, checkout: "/mine" });
+    } finally { holder.kill("SIGKILL"); }
+  });
+
+  it.skipIf(process.platform !== "linux" || !Bun.which("perl"))("takes over a marker whose run is a zombie", async () => {
+    const base = freePortRange(3), cLock = join(scratch(), "checkout.lock"), marker = `${cLock}.check-lock`;
+    const parent = spawn("perl", ["-MPOSIX", "-e", '$| = 1; POSIX::sigprocmask(POSIX::SIG_BLOCK, POSIX::SigSet->new(POSIX::SIGCHLD)); $SIG{CHLD} = sub { print "ZOMBIE\\n" }; my $pid = fork() // die "fork: $!"; POSIX::_exit(0) unless $pid; print "PID $pid\\n"; POSIX::sigsuspend(POSIX::SigSet->new) while 1;'], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      let said = "";
+      await within(new Promise<void>((resolve, reject) => {
+        parent.stdout!.on("data", (c: Buffer) => { said += c.toString(); if (/^PID \d+$/m.test(said) && /^ZOMBIE$/m.test(said)) resolve(); });
+        parent.once("exit", (code) => reject(new Error(`the parent exited (${code}) before its child was a zombie: ${said}`)));
+      }), 5_000, "the parent did not hear its child exit", () => said);
+      const pid = Number(/^PID (\d+)$/m.exec(said)![1]);
+      expect(readFileSync(`/proc/${pid}/stat`, "utf8")).toMatch(/\) Z /);
+      for (const claim of [{ pid, checkout: "/exited", start: processStart(pid) }, { pid, checkout: "/exited-old" }]) {
+        writeFileSync(marker, JSON.stringify(claim));
+        const r = track(await acquire({ slots: 0, scan: 3, base, checkout: "/mine", checkoutLock: cLock }));
+        expect(r).toMatchObject({ port: null });
+        release(r);
+      }
+    } finally { parent.kill("SIGKILL"); }
+  });
+
+  it.each(process.platform === "linux" ? [false, true] : [true])("admits exactly one cross-base contender reclaiming a stale marker (fileTakeover=%s)", async (fileTakeover) => {
+    const cLock = join(scratch(), "checkout.lock"), marker = `${cLock}.check-lock`, dead = deadPid();
+    const childCode = `import { readFileSync } from "node:fs"; import { acquire } from ${JSON.stringify(checkScript)}; console.log("READY"); await new Promise(r => process.stdin.once("data", r)); const result = await acquire({ slots: 1, scan: 3, base: Number(process.env.BASE), checkout: "/same", checkoutLock: process.env.CHECKOUT_LOCK, fileTakeover: process.env.FILE_TAKEOVER === "1" }); console.log("RESULT " + ("release" in result ? "held " + process.pid + " " + readFileSync(process.env.CHECKOUT_LOCK + ".check-lock", "utf8") : result.refused)); if ("release" in result) { await new Promise(r => { process.stdin.once("data", r); process.stdin.once("end", r); }); result.release(); }`;
+    for (let round = 0; round < 10; round++) {
+      writeFileSync(marker, JSON.stringify({ pid: dead, checkout: "/dead" }));
+      const bases = twoRanges();
+      const children = bases.map((b) => Bun.spawn([process.execPath, "-e", childCode], {
+        env: { ...process.env, BASE: String(b), CHECKOUT_LOCK: cLock, FILE_TAKEOVER: fileTakeover ? "1" : "0" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      }));
+      const output = children.map(() => ""), readers = children.map((c) => c.stdout.getReader());
+      await Promise.all(readers.map(async (r, i) => { while (!output[i]?.includes("READY")) { const { value, done } = await r.read(); if (done) throw new Error(`contender ${i} exited before ready`); output[i] += new TextDecoder().decode(value); } }));
+      for (const c of children) c.stdin.write("GO");
+      const outcomes = await Promise.all(readers.map(async (r, i) => {
+        while (!/RESULT .*\n/.test(output[i] ?? "")) { const { value, done } = await within(r.read(), 5_000, `contender ${i} gave no result in round ${round}`); if (done) break; output[i] += new TextDecoder().decode(value); }
+        const res = /RESULT (.*)/.exec(output[i] ?? "")?.[1];
+        return res?.startsWith("held ") ? "held" : res;
+      }));
+      for (const c of children) { c.stdin.write("RELEASE"); c.stdin.end(); }
+      await Promise.all(children.map(async (c) => expect(await within(c.exited, 5_000, `contender timed out in round ${round}`), await new Response(c.stderr).text()).toBe(0)));
+      expect({ outcomes: outcomes.sort(), bases }).toEqual({ outcomes: ["held", "same-checkout"], bases });
     }
-  });
+  }, 30_000);
 
-  it("fails where the directory lacks a file, and takes no port instead", async () => {
-    const dir = scratch();
-    const base = freePortRange(3);
-    await expect(acquire({ slots: 1, scan: 3, base, pid: 222, checkout: "/b", dir })).rejects.toThrow("ENOENT");
-    await expect(takeTicket({ base, slots: 1, scan: 3, at: 1_000, pid: 222, checkout: "/b", dir })).rejects.toThrow("ENOENT");
-    const port = await lock(base, 333);
-    expect("release" in port).toBe(true);
-    release(port);
-    const fast = await acquire({ slots: 0, scan: 3, base, pid: 222, checkout: "/b", dir });
-    expect(fast).toEqual({ release: expect.any(Function), port: null });
-  });
+  it("manages FIFO ticket queue, ticket desk, deadlines, clock step-back, overflow, talkers, and paused turnover", async () => {
+    // wait and acquire when freed
+    const b1 = freePortRange(3), h1 = track(await lock(b1, 111, "/a"));
+    let told: unknown = null;
+    const w1 = track(await acquireWaiting({ slots: 1, scan: 3, base: b1, pid: 222, checkout: "/b" }, { waitMs: 10_000, pollMs: 20, onWait: (hs) => { told = hs; release(h1); } }));
+    expect([told, w1]).toEqual([[{ port: b1, heldBy: 111, checkout: "/a" }], expect.objectContaining({ port: b1 })]);
 
-  /** The write of an answer in a volume with room for `room` bytes in all, as the runners' has for 1 MiB: where the files hold more, nothing is written. */
+    // deadline and immediate same-checkout refusal
+    const b2 = freePortRange(3); track(await lock(b2, 111, "/a"));
+    let waits = 0, clock = 0;
+    expect(await acquireWaiting({ slots: 1, scan: 3, base: b2, pid: 222, checkout: "/b" }, { waitMs: 60, pollMs: 20, onWait: () => { waits++; }, now: () => clock, sleep: async (ms) => { clock += ms; } }))
+      .toEqual({ refused: "busy", holders: [{ port: b2, heldBy: 111, checkout: "/a" }] });
+    expect(await acquireWaiting({ slots: 2, scan: 3, base: b2, pid: 222, checkout: "/a" }, { waitMs: 10_000, pollMs: 20, onWait: () => { waits++; } }))
+      .toEqual({ refused: "same-checkout", holders: [{ port: b2, heldBy: 111, checkout: "/a" }] });
+    expect(waits).toBe(1);
+
+    // FIFO #1881
+    const b3 = freePortRange(3), h3 = track(await lock(b3, 111, "/a")), s3 = stepper();
+    const w3 = acquireWaiting({ slots: 1, scan: 3, base: b3, pid: 222, checkout: "/b" }, { waitMs: 60_000, now: () => 1_000, sleep: s3.sleep });
+    await s3.asleep(); release(h3);
+    expect(await acquire({ slots: 1, scan: 3, base: b3, pid: 333, checkout: "/c" })).toEqual({ refused: "busy", holders: [{ port: ticketPorts(b3, 1, 3)[0]!, heldBy: 222, checkout: "/b", queuedAt: 1_000 }] });
+    s3.wake();
+    const a3 = track(await w3);
+    expect(a3).toMatchObject({ port: b3 });
+    expect(await acquire({ slots: 1, scan: 3, base: b3, pid: 333, checkout: "/c" })).toEqual({ refused: "busy", holders: [{ port: b3, heldBy: 222, checkout: "/b" }] });
+
+    // arrival order regardless of retry order
+    const b4 = freePortRange(3), h4 = track(await lock(b4, 111, "/a")), [sf, ss] = [stepper(), stepper()];
+    const filler = track(await lock(ticketPorts(b4, 1, 3)[0]!, 999, "/filler"));
+    const earlier = acquireWaiting({ slots: 1, scan: 3, base: b4, pid: 201, checkout: "/first" }, { waitMs: 60_000, now: () => 1_000, sleep: sf.sleep });
+    await sf.asleep(); release(filler);
+    const later = acquireWaiting({ slots: 1, scan: 3, base: b4, pid: 202, checkout: "/second" }, { waitMs: 60_000, now: () => 2_000, sleep: ss.sleep });
+    await ss.asleep();
+    expect(await acquire({ slots: 1, scan: 3, base: b4, pid: 203, checkout: "/probe" })).toMatchObject({ refused: "busy", holders: [{ port: ticketPorts(b4, 1, 3)[1], queuedAt: 1_000 }, { port: ticketPorts(b4, 1, 3)[0], queuedAt: 2_000 }] });
+    expect(await acquire({ slots: 1, scan: 3, base: b4, pid: 202, checkout: "/second", retry: true, ticket: { at: 2_000, port: ticketPorts(b4, 1, 3)[0]! } })).toEqual({ refused: "busy", holders: [{ port: ticketPorts(b4, 1, 3)[1], heldBy: 201, checkout: "/first", queuedAt: 1_000 }] });
+    release(h4); ss.wake(); await ss.asleep(); sf.wake();
+    const one = track(await earlier); expect(one).toMatchObject({ port: b4 }); release(one);
+    ss.wake(); expect(track(await later)).toMatchObject({ port: b4 });
+
+    // admission port left to queue head + same-checkout while queued + queued same-checkout retry
+    const b5 = freePortRange(3);
+    const head = track(await takeTicket({ base: b5, slots: 1, scan: 3, at: 1_000, pid: 201, checkout: "/head" }))!;
+    track(await lock(b5 + 3, 201, "/head"));
+    const behind = track(await takeTicket({ base: b5, slots: 1, scan: 3, at: 2_000, pid: 202, checkout: "/behind" }))!;
+    expect(await acquire({ slots: 1, scan: 3, base: b5, pid: 202, checkout: "/behind", ticket: behind.ticket })).toEqual({ refused: "busy", holders: [{ port: head.ticket.port, heldBy: 201, checkout: "/head", queuedAt: 1_000 }] });
+    expect(await acquire({ slots: 1, scan: 3, base: b5, pid: 203, checkout: "/new" })).toEqual({ refused: "busy", holders: [{ port: b5 + 3, heldBy: 201, checkout: "/head" }] });
+    expect(await acquire({ slots: 1, scan: 3, base: b5, pid: 204, checkout: "/overflow", retry: true })).toMatchObject({ refused: "busy", holders: [{ port: head.ticket.port, heldBy: 201 }, { port: behind.ticket.port, heldBy: 202 }] });
+
+    const b6 = freePortRange(3), c6 = join(scratch(), "checkout.lock");
+    track(await acquire({ slots: 2, scan: 3, base: b6, pid: process.pid, checkout: "/same", checkoutLock: c6 }));
+    track(await takeTicket({ base: b6, slots: 2, scan: 3, at: 1_000, pid: 301, checkout: "/other" }));
+    const mine6 = track(await takeTicket({ base: b6, slots: 2, scan: 3, at: 2_000, pid: process.pid, checkout: "/same" }))!;
+    expect(await acquire({ slots: 2, scan: 3, base: b6, pid: process.pid, checkout: "/same", checkoutLock: c6 })).toMatchObject({ refused: "same-checkout" });
+    expect(await acquire({ slots: 2, scan: 3, base: b6, pid: process.pid, checkout: "/same", checkoutLock: c6, retry: true, ticket: mine6.ticket })).toMatchObject({ refused: "same-checkout" });
+
+    // ticket desk serialization + monotonic desk wait bound (#1939) + clock step-back + overflow without ticket
+    const b7 = freePortRange(3), d7 = track(await lock(ticketDesk(b7, 1, 3), 501, "/other"));
+    expect(await takeTicket({ base: b7, slots: 1, scan: 3, at: 900, pid: 502, checkout: "/mine", deskWaitMs: 0 })).toBeNull();
+    const wt7 = takeTicket({ base: b7, slots: 1, scan: 3, at: 900, pid: 502, checkout: "/mine", deskWaitMs: 60_000 });
+    release(d7); const got7 = track(await wt7); expect(got7).not.toBeNull(); release(got7);
+    const t7a = track(await takeTicket({ base: b7, slots: 1, scan: 3, at: 1_000, pid: 501, checkout: "/other" }))!;
+    const t7b = track(await takeTicket({ base: b7, slots: 1, scan: 3, at: 900, pid: 502, checkout: "/mine" }))!;
+    expect(t7b.ticket.at).toBeGreaterThan(t7a.ticket.at);
+    expect(await acquire({ slots: 1, scan: 3, base: b7, pid: 502, checkout: "/mine", retry: true, ticket: t7b.ticket })).toEqual({ refused: "busy", holders: [{ port: t7a.ticket.port, heldBy: 501, checkout: "/other", queuedAt: 1_000 }] });
+    expect(track(await acquire({ slots: 1, scan: 3, base: b7, pid: 501, checkout: "/other", retry: true, ticket: t7a.ticket }))).toMatchObject({ port: b7 });
+
+    const b8 = freePortRange(3); track(await lock(b8, 111, "/a")); track(await lock(ticketDesk(b8, 1, 3), 501, "/other"));
+    let c8 = 1_000, mono = 0;
+    const looks = spyOn(performance, "now").mockImplementation(() => (mono += DESK_WAIT_MS / 30));
+    try {
+      expect(await acquireWaiting({ slots: 1, scan: 3, base: b8, pid: 222, checkout: "/b" }, { waitMs: 1, now: () => c8, sleep: async (ms) => { c8 += ms + 1; } })).toMatchObject({ refused: "busy" });
+      expect(looks).toHaveBeenCalled(); expect(mono).toBeLessThan(DESK_WAIT_MS / 2);
+    } finally { looks.mockRestore(); }
+
+    const b9 = freePortRange(3), h9 = track(await lock(b9, 111, "/a")), s9 = stepper();
+    let c9 = 1_000;
+    const late9 = acquireWaiting({ slots: 1, scan: 3, base: b9, pid: 222, checkout: "/b" }, { waitMs: 5_000, now: () => c9, sleep: s9.sleep });
+    await s9.asleep(); c9 = 6_000; s9.wake();
+    expect(await late9).toMatchObject({ refused: "busy" });
+    release(h9);
+    const n9 = track(await acquire({ slots: 1, scan: 3, base: b9, pid: 333, checkout: "/c" }));
+    expect(n9).toMatchObject({ port: b9 });
+    const tix = [];
+    for (const _ of ticketPorts(b9, 1, 3)) tix.push(track(await takeTicket({ base: b9, slots: 1, scan: 3, at: 500, pid: 444, checkout: "/queued" })));
+    expect(tix.every((t) => t !== null)).toBe(true);
+    expect(await takeTicket({ base: b9, slots: 1, scan: 3, at: 600, pid: 555, checkout: "/none" })).toBeNull();
+    const ov = stepper();
+    const crowded = acquireWaiting({ slots: 1, scan: 3, base: b9, pid: 555, checkout: "/none" }, { waitMs: 60_000, now: () => 700, sleep: ov.sleep });
+    await ov.asleep(); release(n9); for (const t of tix) release(t); ov.wake();
+    expect(track(await crowded)).toMatchObject({ port: b9 });
+
+    // talkers on ticket ports
+    const bT = freePortRange(3);
+    const talkers = ["ticket\n", "hello\n"].map((first, i) => {
+      const s = createServer((sock) => { sock.on("error", () => undefined); sock.write(first); const t = setInterval(() => sock.write("1"), 20); sock.on("close", () => clearInterval(t)); });
+      s.listen(ticketPorts(bT, 1, 3)[i]!, "127.0.0.1"); return s;
+    });
+    try {
+      await Promise.all(talkers.map((s) => new Promise((r) => s.once("listening", r))));
+      expect(track(await acquire({ slots: 1, scan: 3, base: bT, pid: 222, checkout: "/b" }))).toMatchObject({ port: bT });
+    } finally { for (const s of talkers) s.close(); }
+
+    // paused contender sees turnover
+    const bTurn = freePortRange(4);
+    let resume = () => {}, observed = () => {};
+    const paused = new Promise<void>((r) => { observed = r; });
+    const oldSrv = createServer((sock) => { resume = () => sock.end("111\n/other"); oldSrv.close(); observed(); });
+    await new Promise<void>((r) => oldSrv.listen(bTurn, "127.0.0.1", r));
+    const contender = acquire({ slots: 2, scan: 3, base: bTurn, pid: 222, checkout: "/mine" });
+    try {
+      await paused;
+      expect("release" in track(await lock(bTurn, 333, "/mine"))).toBe(true);
+      resume();
+      expect(track(await contender)).toMatchObject({ refused: "same-checkout", holders: [{ port: bTurn, heldBy: 333, checkout: "/mine" }] });
+    } finally { resume(); oldSrv.close(); }
+  }, 30_000);
+});
+
+describe.skipIf(process.platform !== "linux")("slots in a directory (CHECK_SLOTS_DIR)", () => {
+  const slotFiles = () => {
+    const dir = scratch(), base = freePortRange(3);
+    for (let p = base; p <= ticketPorts(base, 3, 3).at(-1)!; p++) writeFileSync(join(dir, String(p)), "");
+    return { dir, base };
+  };
   const volume = (dir: string, room: number) => (fd: number, text: string): void => {
-    const used = readdirSync(dir).reduce((sum, name) => sum + statSync(join(dir, name)).size, 0);
+    const used = readdirSync(dir).reduce((s, n) => s + statSync(join(dir, n)).size, 0);
     if (used + Buffer.byteLength(text) > room) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
     writeSync(fd, text, 0);
   };
 
-  it("takes back the room of what a job that is gone left written: with none for its answer, a run empties every file no run holds and holds its own", async () => {
+  it("holds lock files with CLOEXEC, manages slots/queue/sanitization/missing files, and reclaims ENOSPC space", async () => {
     const { dir, base } = slotFiles();
-    const full = join(dir, String(ticketPorts(base, 3, 3).at(-1)!));
-    writeFileSync(full, "x".repeat(5_000));
-    writeFileSync(join(dir, String(base + 1)), "999\n/gone");
-    writeFileSync(join(dir, "note"), "kept");
-    const held = holdFile(dir, base, "111\n/a", volume(dir, 4_096));
-    expect(held).not.toBeNull();
-    expect(statSync(full).size).toBe(0);
-    expect(readFileSync(join(dir, String(base + 1)), "utf8")).toBe("");
-    expect(readFileSync(join(dir, "note"), "utf8")).toBe("kept");
-    expect(await lock(base, 222, "/b", dir)).toEqual({ heldBy: 111, checkout: "/a" });
-    const other = await lock(base + 1, 333, "/c", dir);
-    expect("release" in other).toBe(true);
-    release(other);
-    held!.release();
-  });
+    const first = track(await lock(base, 111, "/a-checkout-with-a-long-name", dir));
+    expect("release" in first).toBe(true);
+    expect(await lock(base, 222, "/b", dir)).toEqual({ heldBy: 111, checkout: "/a-checkout-with-a-long-name" });
+    expect("release" in track(await lock(base, 333))).toBe(true);
 
-  it("empties no file a run holds, and holds nothing where what a job that still runs wrote leaves no room", async () => {
-    const { dir, base } = slotFiles();
-    const name = "x".repeat(3_000);
-    const filler = await lock(base + 1, 999, name, dir);
-    writeFileSync(join(dir, String(base + 2)), "888\n/gone");
-    expect(() => holdFile(dir, base, "111\n/a", volume(dir, 2_048))).toThrow(`no room in ${dir} for the lock file ${base}, also after emptying every file no run holds`);
-    expect(readFileSync(join(dir, String(base + 2)), "utf8")).toBe("");
-    expect(await lock(base + 1, 222, "/b", dir)).toEqual({ heldBy: 999, checkout: name });
-    release(filler);
-    expect(statSync(join(dir, String(base + 1))).size).toBe(3_004);
-    const next = holdFile(dir, base, "222\n/b", volume(dir, 2_048));
-    expect(next).not.toBeNull();
-    expect(statSync(join(dir, String(base + 1))).size).toBe(0);
-    next!.release();
-  });
+    const open = readdirSync("/proc/self/fd").filter((fd) => { try { return readlinkSync(`/proc/self/fd/${fd}`) === realpathSync(join(dir, String(base))); } catch { return false; } });
+    expect(open).toHaveLength(1);
+    expect(Number.parseInt(/^flags:\s*(\d+)/m.exec(readFileSync(`/proc/self/fdinfo/${open[0]}`, "utf8"))![1]!, 8) & 0o2000000).toBe(0o2000000);
 
-  it.skipIf(!Bun.which("flock"))("empties a file another run is only looking at, under a shared lock of its own", async () => {
-    const { dir, base } = slotFiles();
-    const file = join(dir, String(base + 1));
-    writeFileSync(file, "x".repeat(5_000));
-    const looking = Bun.spawn(["flock", "--shared", "--no-fork", file, "sh", "-c", "echo LOOKING; exec sleep 120"], { stdout: "pipe" });
-    try {
-      const reader = looking.stdout.getReader();
-      let said = "";
-      while (!said.includes("LOOKING")) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("flock ended before it held the file");
-        said += new TextDecoder().decode(value);
-      }
-      const held = holdFile(dir, base, "111\n/a", volume(dir, 4_096));
-      expect(held).not.toBeNull();
-      expect(statSync(file).size).toBe(0);
-      held!.release();
-    } finally {
-      looking.kill("SIGKILL");
-      await looking.exited;
-    }
-  });
-
-  it("lets go of a file it took and could not write in", async () => {
-    const { dir, base } = slotFiles();
-    writeFileSync(join(dir, String(base + 1)), "999\n/gone");
-    const failing = (...codes: string[]) => {
-      let writes = 0;
-      return { write: (): void => { const code = codes[writes++]!; throw Object.assign(new Error(`${code}: write`), { code }); }, writes: () => writes };
-    };
-    const broken = failing("EIO");
-    expect(() => holdFile(dir, base, "111\n/a", broken.write)).toThrow(/^EIO: write$/);
-    expect(broken.writes()).toBe(1);
-    expect(readFileSync(join(dir, String(base + 1)), "utf8")).toBe("999\n/gone");
-    const later = failing("ENOSPC", "EIO");
-    expect(() => holdFile(dir, base, "111\n/a", later.write)).toThrow(/^EIO: write$/);
-    expect(later.writes()).toBe(2);
-    const next = await lock(base, 222, "/b", dir);
-    expect("release" in next).toBe(true);
+    release(first); release(first);
+    const next = track(await lock(base, 22, "/b", dir));
+    expect(await lock(base, 333, "/c", dir)).toEqual({ heldBy: 22, checkout: "/b" });
     release(next);
+    expect(readFileSync(join(dir, String(base)), "utf8")).toBe("22\n/b");
+    const again = track(await acquire({ slots: 2, scan: 3, base, pid: 444, checkout: "/b", dir }));
+    expect(again).toMatchObject({ port: base }); release(again);
+
+    // full slots, free first, same-checkout, admission file
+    const s1 = track(await lock(base, 111, "/a", dir)), s2 = track(await lock(base + 1, 333, "/c", dir));
+    expect(await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/b", dir })).toEqual({ refused: "busy", holders: [{ port: base, heldBy: 111, checkout: "/a" }, { port: base + 1, heldBy: 333, checkout: "/c" }] });
+    release(s1);
+    const mine = track(await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/b", dir }));
+    expect(mine).toMatchObject({ port: base });
+    expect(await acquire({ slots: 2, scan: 3, base, pid: 444, checkout: "/d", dir })).toEqual({ refused: "busy", holders: [{ port: base, heldBy: 222, checkout: "/b" }, { port: base + 1, heldBy: 333, checkout: "/c" }] });
+    release(s2);
+    expect(await acquire({ slots: 2, scan: 3, base, pid: 555, checkout: "/b", dir })).toEqual({ refused: "same-checkout", holders: [{ port: base, heldBy: 222, checkout: "/b" }] });
+    release(mine);
+    const adm = track(await lock(base + 3, 201, "/head", dir));
+    expect(await acquire({ slots: 2, scan: 3, base, pid: 222, checkout: "/b", dir })).toEqual({ refused: "busy", holders: [{ port: base + 3, heldBy: 201, checkout: "/head" }] });
+    release(adm);
+
+    // ticket files, desk, wait queue, forged control chars
+    const earlier = track(await takeTicket({ base, slots: 1, scan: 3, at: 1_000, pid: 401, checkout: "/earlier", dir }))!;
+    const later = track(await takeTicket({ base, slots: 1, scan: 3, at: 900, pid: 402, checkout: "/later", dir }))!;
+    expect([earlier.ticket, later.ticket]).toEqual([{ at: 1_000, port: ticketPorts(base, 1, 3)[0]! }, { at: 1_001, port: ticketPorts(base, 1, 3)[1]! }]);
+    expect(await acquire({ slots: 1, scan: 3, base, pid: 403, checkout: "/new", dir })).toEqual({ refused: "busy", holders: [{ port: earlier.ticket.port, heldBy: 401, checkout: "/earlier", queuedAt: 1_000 }, { port: later.ticket.port, heldBy: 402, checkout: "/later", queuedAt: 1_001 }] });
+    const a2 = track(await lock(base + 3, 201, "/head", dir));
+    expect(await acquire({ slots: 1, scan: 3, base, pid: 402, checkout: "/later", retry: true, ticket: later.ticket, dir })).toEqual({ refused: "busy", holders: [{ port: earlier.ticket.port, heldBy: 401, checkout: "/earlier", queuedAt: 1_000 }] });
+    release(a2);
+    const dsk = track(await lock(ticketDesk(base, 1, 3), 501, "/other", dir));
+    expect(await takeTicket({ base, slots: 1, scan: 3, at: 2_000, pid: 502, checkout: "/mine", deskWaitMs: 0, dir })).toBeNull();
+    release(dsk);
+    const hd = track(await acquire({ slots: 1, scan: 3, base, pid: 401, checkout: "/earlier", retry: true, ticket: earlier.ticket, dir }));
+    expect(hd).toMatchObject({ port: base }); earlier.release();
+    expect(await acquire({ slots: 1, scan: 3, base, pid: 403, checkout: "/new", dir })).toEqual({ refused: "busy", holders: [{ port: later.ticket.port, heldBy: 402, checkout: "/later", queuedAt: 1_001 }] });
+    release(hd); later.release();
+
+    const [tp0, tp1] = ticketPorts(base, 1, 3);
+    const forged = track(holdFile(dir, tp0!, "ticket\n1000\n1\nfirst\n::add-mask::VISIBLE\nx\u001b[2K"))!;
+    const late = track(holdFile(dir, tp1!, "ticket\n99999999999999999999\n2\n/late"))!;
+    const rf = await acquire({ slots: 1, scan: 3, base, pid: 222, checkout: "/b", dir });
+    expect(describeHolders((rf as { holders: Parameters<typeof describeHolders>[0] }).holders)).toBe(`port ${tp0}: pid 1 in first\\x0a::add-mask::VISIBLE\\x0ax\\x1b[2K, waiting since 1970-01-01T00:00:01.000Z; port ${tp1}: pid 2 in /late, waiting since a time it cannot say`);
+    release(forged); release(late);
+
+    const hW = track(await lock(base, 111, "/a", dir));
+    let told: unknown = null, seen: unknown = null, rounds = 0;
+    const waited = track(await acquireWaiting({ slots: 1, scan: 3, base, pid: 222, checkout: "/b", dir }, {
+      waitMs: 60_000, now: () => 1_000, onWait: (h) => { told = h; },
+      sleep: async () => { if (++rounds > 1) throw new Error("still waits"); seen = await acquire({ slots: 1, scan: 3, base, pid: 333, checkout: "/c", dir }); release(hW); },
+    }));
+    expect([told, seen, waited]).toEqual([[{ port: base, heldBy: 111, checkout: "/a" }], { refused: "busy", holders: [{ port: tp0!, heldBy: 222, checkout: "/b", queuedAt: 1_000 }] }, expect.objectContaining({ port: base })]);
+    release(waited);
+
+    // missing files -> ENOENT without taking port
+    const empty = scratch(), bE = freePortRange(3);
+    await expect(acquire({ slots: 1, scan: 3, base: bE, pid: 222, checkout: "/b", dir: empty })).rejects.toThrow("ENOENT");
+    await expect(takeTicket({ base: bE, slots: 1, scan: 3, at: 1_000, pid: 222, checkout: "/b", dir: empty })).rejects.toThrow("ENOENT");
+    expect("release" in track(await lock(bE, 333))).toBe(true);
+    expect(await acquire({ slots: 0, scan: 3, base: bE, pid: 222, checkout: "/b", dir: empty })).toEqual({ release: expect.any(Function), port: null });
+
+    // ENOSPC reclamation, live file kept, write error releases lock
+    const { dir: dSp, base: bSp } = slotFiles();
+    const full = join(dSp, String(ticketPorts(bSp, 3, 3).at(-1)!));
+    writeFileSync(full, "x".repeat(5_000)); writeFileSync(join(dSp, String(bSp + 1)), "999\n/gone"); writeFileSync(join(dSp, "note"), "kept");
+    const hSp = track(holdFile(dSp, bSp, "111\n/a", volume(dSp, 4_096)))!;
+    expect([statSync(full).size, readFileSync(join(dSp, String(bSp + 1)), "utf8"), readFileSync(join(dSp, "note"), "utf8")]).toEqual([0, "", "kept"]);
+    expect(await lock(bSp, 222, "/b", dSp)).toEqual({ heldBy: 111, checkout: "/a" });
+    expect("release" in track(await lock(bSp + 1, 333, "/c", dSp))).toBe(true);
+    release(hSp);
+
+    const { dir: dNo, base: bNo } = slotFiles(), bigName = "x".repeat(3_000);
+    const filler = track(await lock(bNo + 1, 999, bigName, dNo));
+    writeFileSync(join(dNo, String(bNo + 2)), "888\n/gone");
+    expect(() => holdFile(dNo, bNo, "111\n/a", volume(dNo, 2_048))).toThrow(`no room in ${dNo} for the lock file ${bNo}, also after emptying every file no run holds`);
+    expect([readFileSync(join(dNo, String(bNo + 2)), "utf8"), await lock(bNo + 1, 222, "/b", dNo)]).toEqual(["", { heldBy: 999, checkout: bigName }]);
+    release(filler); expect(statSync(join(dNo, String(bNo + 1))).size).toBe(3_004);
+    const nx = track(holdFile(dNo, bNo, "222\n/b", volume(dNo, 2_048)))!;
+    expect(statSync(join(dNo, String(bNo + 1))).size).toBe(0); release(nx);
+
+    const { dir: dErr, base: bErr } = slotFiles();
+    writeFileSync(join(dErr, String(bErr + 1)), "999\n/gone");
+    const failing = (...codes: string[]) => { let w = 0; return { write: () => { const c = codes[w++]!; throw Object.assign(new Error(`${c}: write`), { code: c }); }, writes: () => w }; };
+    const f1 = failing("EIO"); expect(() => holdFile(dErr, bErr, "111\n/a", f1.write)).toThrow(/^EIO: write$/);
+    expect([f1.writes(), readFileSync(join(dErr, String(bErr + 1)), "utf8")]).toEqual([1, "999\n/gone"]);
+    const f2 = failing("ENOSPC", "EIO"); expect(() => holdFile(dErr, bErr, "111\n/a", f2.write)).toThrow(/^EIO: write$/);
+    expect([f2.writes(), "release" in track(await lock(bErr, 222, "/b", dErr))]).toEqual([2, true]);
+  });
+
+  it("frees killed holder's file even with surviving child, and handles flock shared/exclusive contenders", async () => {
+    const { dir, base } = slotFiles();
+    const holder = Bun.spawn([process.execPath, "-e", `const { lock } = await import(${JSON.stringify(checkScript)}); await lock(${base}, 111, "/a", ${JSON.stringify(dir)}); const child = Bun.spawn(["sleep", "120"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }); console.log("HELD " + child.pid + " "); setInterval(() => {}, 1000);`], { stdout: "pipe" });
+    let child = 0;
+    try {
+      const said = await readUntil(holder.stdout, /HELD \d+ /, "holder ended early");
+      child = Number(/HELD (\d+) /.exec(said)![1]);
+      expect(await lock(base, 222, "/b", dir)).toEqual({ heldBy: 111, checkout: "/a" });
+      holder.kill("SIGKILL"); await holder.exited;
+      expect(() => process.kill(child, 0)).not.toThrow();
+      expect("release" in track(await lock(base, 222, "/b", dir))).toBe(true);
+    } finally { holder.kill("SIGKILL"); if (child > 0) try { process.kill(child, "SIGKILL"); } catch {} }
+
+    if (!Bun.which("flock")) return;
+    const withFlock = async (mode: "--shared" | "--exclusive", file: string, marker: string, body: () => Promise<void>) => {
+      const proc = Bun.spawn(["flock", mode, "--no-fork", file, "sh", "-c", `echo ${marker}; exec sleep 120`], { stdout: "pipe" });
+      try { await readUntil(proc.stdout, marker, "flock ended early"); await body(); }
+      finally { proc.kill("SIGKILL"); await proc.exited; }
+    };
+    const { dir: d2, base: b2 } = slotFiles(), f2 = join(d2, String(b2));
+    await withFlock("--shared", f2, "LOOKING", async () => {
+      expect(await lock(b2, 222, "/b", d2)).toEqual({ heldBy: Number.NaN });
+      expect(readFileSync(f2, "utf8")).toBe("");
+    });
+    expect("release" in track(await lock(b2, 222, "/b", d2))).toBe(true);
+
+    const { dir: d3, base: b3 } = slotFiles(), tp = ticketPorts(b3, 1, 3)[0]!;
+    await withFlock("--exclusive", join(d3, String(tp)), "TAKEN", async () => {
+      const ref = await acquire({ slots: 1, scan: 3, base: b3, pid: 222, checkout: "/b", dir: d3 });
+      expect(ref).toEqual({ refused: "busy", holders: [{ port: tp, heldBy: Number.NaN, queuedAt: Number.NEGATIVE_INFINITY }] });
+      expect(describeHolders((ref as { holders: Parameters<typeof describeHolders>[0] }).holders)).toBe(`port ${tp}: a run taking its place in line`);
+    });
+    expect(track(await acquire({ slots: 1, scan: 3, base: b3, pid: 222, checkout: "/b", dir: d3 }))).toMatchObject({ port: b3 });
+
+    const { dir: d4, base: b4 } = slotFiles(), f4 = join(d4, String(b4 + 1));
+    writeFileSync(f4, "x".repeat(5_000));
+    await withFlock("--shared", f4, "LOOKING", async () => {
+      const h = track(holdFile(d4, b4, "111\n/a", volume(d4, 4_096)))!;
+      expect(statSync(f4).size).toBe(0);
+      release(h);
+    });
   });
 });
 
-describe("endGroup", () => {
+describe("endGroup and teardown", () => {
   it.skipIf(process.platform === "win32")("waits for a leaderless group until its descendant exits", async () => {
-    // The descendant says when SIGTERM reached it, then exits once released. Its handler can take
-    // effect after the code that installs it has run, and a SIGTERM before that kills it silently:
-    // it is ready only once the handler has caught a SIGTERM it sent itself. A timer keeps it alive
-    // (a read on the stdin it inherits sometimes let it exit on its own), and SIGUSR1 releases it.
     const descendant = 'let caught = 0; process.on("SIGTERM", () => process.stdout.write(caught++ === 0 ? `READY ${process.pid}\\n` : "TERM\\n")); process.on("SIGUSR1", () => process.exit(0)); setInterval(() => {}, 1 << 30); process.kill(process.pid, "SIGTERM");';
     const leader = `const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: "inherit" }).unref();`;
     const parent = spawn(process.execPath, ["-e", leader], { detached: true, stdio: ["pipe", "pipe", "inherit"] });
     const group = parent.pid!;
-    const leaderExited = new Promise<void>((resolve) => parent.once("exit", () => resolve()));
-    // the descendant holds the pipe's last writer once the leader is gone: its end is the descendant's exit
-    const outputEnded = new Promise<void>((resolve) => { parent.stdout!.once("end", () => resolve()); parent.stdout!.once("close", () => resolve()); });
+    const leaderExited = new Promise<void>((r) => parent.once("exit", () => r()));
+    const outputEnded = new Promise<void>((r) => { parent.stdout!.once("end", () => r()); parent.stdout!.once("close", () => r()); });
     let said = "";
-    parent.stdout!.on("data", (chunk: Buffer) => { said += chunk.toString(); });
-    const saw = listen(parent.stdout!);
-    const STEP_MS = 12_000;
+    parent.stdout!.on("data", (c: Buffer) => { said += c.toString(); });
+    const saw = listen(parent.stdout!), STEP_MS = 12_000;
     try {
       await within(saw("READY"), STEP_MS, "the descendant did not start");
       await within(leaderExited, STEP_MS, "the leader did not exit");
       const pid = Number(/READY (\d+)/.exec(said)?.[1]);
-      let released = false;
-      let reapDeadline = Number.POSITIVE_INFINITY;
+      let released = false, reapDeadline = Number.POSITIVE_INFINITY;
       const outcome = await endGroup(group, "SIGTERM", {
         now: () => 0,
         wait: async () => {
           if (!released) {
             await within(saw("TERM"), STEP_MS, "SIGTERM did not reach the descendant:", () => processState(pid));
-            released = true;
-            process.kill(pid, "SIGUSR1");
+            released = true; process.kill(pid, "SIGUSR1");
             await within(outputEnded, STEP_MS, "the released descendant did not exit:", () => processState(pid));
-            // an exited process stays in its group until the process that adopted it reaps it
             reapDeadline = Date.now() + STEP_MS;
-          } else if (Date.now() > reapDeadline) {
-            throw new Error(`the exited descendant was not reaped within ${STEP_MS} ms: ${processState(pid)}`);
-          }
+          } else if (Date.now() > reapDeadline) throw new Error(`the exited descendant was not reaped within ${STEP_MS} ms: ${processState(pid)}`);
           await new Promise((resolve) => setImmediate(resolve));
         },
       });
-      expect(released).toBe(true);
-      expect(outcome).toEqual({ pgid: group, result: "gone", signals: ["SIGTERM"], cause: null });
+      expect([released, outcome]).toEqual([true, { pgid: group, result: "gone", signals: ["SIGTERM"], cause: null }]);
       expect(() => process.kill(-group, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-    } finally {
-      parent.stdin!.destroy();
-      try { process.kill(-group, "SIGKILL"); } catch {}
-    }
+    } finally { parent.stdin!.destroy(); try { process.kill(-group, "SIGKILL"); } catch {} }
   }, 70_000);
 
-  it("fails after SIGKILL cannot empty the group", async () => {
-    let clock = 0;
-    const calls: [number, NodeJS.Signals | 0][] = [];
-    const outcome = await endGroup(4242, "SIGTERM", {
-      kill: (pid, signal) => { expect(pid).toBe(-4242); calls.push([clock, signal]); },
-      now: () => clock,
-      wait: async (ms) => { clock += ms; },
-    });
-    expect(outcome).toEqual({ pgid: 4242, result: "surviving", signals: ["SIGTERM", "SIGKILL"], cause: "still running after SIGKILL" });
-    const sent = calls.filter(([, signal]) => signal !== 0);
-    expect(sent.map(([, signal]) => signal)).toEqual(["SIGTERM", "SIGKILL"]);
+  it("handles SIGKILL escalation, EPERM, stopSessions, socket probes, and teardown retention", async () => {
+    let clock = 0; const calls: [number, NodeJS.Signals | 0][] = [];
+    const surv = await endGroup(4242, "SIGTERM", { kill: (pid, sig) => { expect(pid).toBe(-4242); calls.push([clock, sig]); }, now: () => clock, wait: async (ms) => { clock += ms; } });
+    expect(surv).toEqual({ pgid: 4242, result: "surviving", signals: ["SIGTERM", "SIGKILL"], cause: "still running after SIGKILL" });
+    const sent = calls.filter(([, s]) => s !== 0);
+    expect([sent.map(([, s]) => s), calls.at(1)]).toEqual([["SIGTERM", "SIGKILL"], [0, 0]]);
     const killAt = sent[1]![0];
-    expect(killAt).toBeGreaterThanOrEqual(5_000);
-    expect(killAt).toBeLessThan(6_000);
-    expect(calls.at(1)).toEqual([0, 0]);
-    expect(clock - killAt).toBeGreaterThanOrEqual(2_000);
-    expect(clock - killAt).toBeLessThan(3_000);
-    expect(describeGroup(outcome)).toContain("4242");
-  });
+    expect(killAt).toBeGreaterThanOrEqual(5_000); expect(killAt).toBeLessThan(6_000);
+    expect(clock - killAt).toBeGreaterThanOrEqual(2_000); expect(clock - killAt).toBeLessThan(3_000);
+    expect(describeGroup(surv)).toContain("4242");
 
-  it("treats EPERM as unproved death", async () => {
-    let clock = 0;
-    const seams = (kill: (signal: NodeJS.Signals | 0) => void) => ({ kill: (_pid: number, signal: NodeJS.Signals | 0) => kill(signal), now: () => clock, wait: async (ms: number) => { clock += ms; } });
-    // a probe answered EPERM is a process still there: escalate, then fail
-    const unprovable = await endGroup(7, "SIGINT", seams((signal) => { if (signal === 0) throw errno("EPERM"); }));
-    expect(unprovable).toMatchObject({ result: "surviving", signals: ["SIGINT", "SIGKILL"] });
-    expect(unprovable.cause).toContain("EPERM");
-    // a signal that may not be sent proves nothing either, and SIGKILL would not be allowed
-    const sent: (NodeJS.Signals | 0)[] = [];
-    const refused = await endGroup(7, "SIGTERM", seams((signal) => { sent.push(signal); throw errno("EPERM"); }));
-    expect(refused).toMatchObject({ result: "error", signals: ["SIGTERM"] });
-    expect(refused.cause).toContain("EPERM");
-    expect(sent).toEqual(["SIGTERM"]);
-    // only ESRCH is proof: at once, or after a few probes, and without SIGKILL
+    let c2 = 0;
+    const seams = (kill: (s: NodeJS.Signals | 0) => void) => ({ kill: (_p: number, s: NodeJS.Signals | 0) => kill(s), now: () => c2, wait: async (ms: number) => { c2 += ms; } });
+    const unprov = await endGroup(7, "SIGINT", seams((s) => { if (s === 0) throw errno("EPERM"); }));
+    expect([unprov.result, unprov.signals, unprov.cause?.includes("EPERM")]).toEqual(["surviving", ["SIGINT", "SIGKILL"], true]);
+    const sEperm: (NodeJS.Signals | 0)[] = [];
+    const ref = await endGroup(7, "SIGTERM", seams((s) => { sEperm.push(s); throw errno("EPERM"); }));
+    expect([ref.result, ref.signals, ref.cause?.includes("EPERM"), sEperm]).toEqual(["error", ["SIGTERM"], true, ["SIGTERM"]]);
     expect(await endGroup(7, "SIGTERM", seams(() => { throw errno("ESRCH"); }))).toEqual({ pgid: 7, result: "gone", signals: ["SIGTERM"], cause: null });
     let probes = 0;
-    expect(await endGroup(7, "SIGTERM", seams((signal) => { if (signal === 0 && ++probes > 1) throw errno(probes > 2 ? "ESRCH" : "EPERM"); })))
-      .toEqual({ pgid: 7, result: "gone", signals: ["SIGTERM"], cause: null });
-  });
-});
+    expect(await endGroup(7, "SIGTERM", seams((s) => { if (s === 0 && ++probes > 1) throw errno(probes > 2 ? "ESRCH" : "EPERM"); }))).toEqual({ pgid: 7, result: "gone", signals: ["SIGTERM"], cause: null });
 
-describe("teardown", () => {
-  it("stops every live session and names each that failed", async () => {
+    // stopSessions
     const sessions = join(scratch(), "sessions");
-    for (const session of ["a", "b", "c", "stopped"]) mkdirSync(join(sessions, session), { recursive: true });
-    for (const session of ["a", "b", "c"]) writeFileSync(join(sessions, session, "herdr.sock"), "");
+    for (const s of ["a", "b", "c", "stopped"]) mkdirSync(join(sessions, s), { recursive: true });
+    for (const s of ["a", "b", "c"]) writeFileSync(join(sessions, s, "herdr.sock"), "");
     const asked: string[] = [];
-    const results: Record<string, Parameters<typeof stopSessions>[1] extends (session: string) => infer R ? R : never> = {
+    const resMap: Record<string, { error?: Error; status: number | null; signal: NodeJS.Signals | null; stderr?: string }> = {
       a: { error: errno("ENOENT"), status: null, signal: null },
       b: { status: 1, signal: null, stderr: "server is not running\n" },
       c: { status: 0, signal: null },
     };
-    await expect(stopSessions(sessions, (session) => { asked.push(session); return results[session]!; }, async () => {})).rejects.toThrow(/a \(ENOENT.*b \(herdr server stop exited with code 1: server is not running\)/);
+    await expect(stopSessions(sessions, (s) => { asked.push(s); return resMap[s]!; }, async () => {})).rejects.toThrow(/a \(ENOENT.*b \(herdr server stop exited with code 1: server is not running\)/);
     expect(asked.sort()).toEqual(["a", "b", "c"]);
     await expect(stopSessions(sessions, () => ({ status: null, signal: "SIGTERM" }), async () => {})).rejects.toThrow("terminated by SIGTERM");
     await stopSessions(join(sessions, "none"), () => { throw new Error("nothing to stop"); });
-  });
 
-  it("accepts refused or missing sockets after a failed stop, but not live or unproven sockets", async () => {
-    const sessions = join(scratch(), "sessions");
-    const socket = join(sessions, "stale", "herdr.sock");
-    mkdirSync(join(sessions, "stale"), { recursive: true });
-    writeFileSync(socket, "");
-    const stop = () => ({ status: 1, signal: null, stderr: "Connection refused" });
-    for (const code of ["ECONNREFUSED", "ENOENT"]) {
-      await stopSessions(sessions, stop, async (path) => { expect(path).toBe(socket); throw errno(code); });
+    const stSess = join(scratch(), "sessions"), sock = join(stSess, "stale", "herdr.sock");
+    writeFiles(join(stSess, "stale"), { "herdr.sock": "" });
+    const failStop = () => ({ status: 1, signal: null, stderr: "Connection refused" });
+    for (const code of ["ECONNREFUSED", "ENOENT"]) await stopSessions(stSess, failStop, async (p) => { expect(p).toBe(sock); throw errno(code); });
+    await expect(stopSessions(stSess, failStop, async () => {})).rejects.toThrow("stale");
+    await expect(stopSessions(stSess, failStop, async () => { throw errno("EACCES"); })).rejects.toThrow("EACCES");
+
+    if (process.platform !== "win32") {
+      const ownSess = join(scratch(), "sessions"), ownSock = join(ownSess, "owned", "herdr.sock");
+      mkdirSync(join(ownSess, "owned"), { recursive: true });
+      const srv = createServer((c) => c.end());
+      try {
+        await new Promise<void>((res, rej) => { srv.once("error", rej); srv.listen(ownSock, res); });
+        await expect(stopSessions(ownSess, () => ({ status: 1, signal: null }))).rejects.toThrow("owned");
+      } finally { await new Promise<void>((res, rej) => srv.close((e) => (e ? rej(e) : res()))); }
+      writeFileSync(ownSock, "");
+      await stopSessions(ownSess, () => ({ status: 1, signal: null }));
+      await stopSessions(ownSess, () => { rmSync(ownSock); return { status: 1, signal: null }; });
     }
-    await expect(stopSessions(sessions, stop, async () => {})).rejects.toThrow("stale");
-    await expect(stopSessions(sessions, stop, async () => { throw errno("EACCES"); })).rejects.toThrow("EACCES");
-  });
 
-  it.skipIf(process.platform === "win32")("probes actual socket connections after a failed stop", async () => {
-    const sessions = join(scratch(), "sessions");
-    const socket = join(sessions, "owned", "herdr.sock");
-    mkdirSync(join(sessions, "owned"), { recursive: true });
-    const server = createServer((client) => client.end());
-    try {
-      await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
-      await expect(stopSessions(sessions, () => ({ status: 1, signal: null }))).rejects.toThrow("owned");
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    }
-    // A file with no listener gives the same ECONNREFUSED as a socket left after SIGKILL.
-    writeFileSync(socket, "");
-    await stopSessions(sessions, () => ({ status: 1, signal: null }));
-    await stopSessions(sessions, () => { rmSync(socket); return { status: 1, signal: null }; });
-  });
-
-  it("retains isolation and reports a cleanup exception", async () => {
-    const isolation = isolate({});
-    made.push(isolation.dir);
-    const evidence = join(isolation.env["OVIS_STATE_DIR"]!, "evidence.txt");
-    writeFileSync(evidence, "left behind");
+    const iso = isolate({}); made.push(iso.dir);
+    const ev = join(iso.env["OVIS_STATE_DIR"]!, "evidence.txt"); writeFileSync(ev, "left behind");
     const order: string[] = [];
-    const failed = await teardown([() => { order.push("first"); throw new Error("stop exploded"); }, async () => { order.push("second"); }], isolation);
-    expect(order).toEqual(["first", "second"]);
-    expect(failed).toEqual({ failures: ["stop exploded"], retained: isolation.dir });
-    expect(isAbsolute(failed.retained!)).toBe(true);
-    expect(readFileSync(evidence, "utf8")).toBe("left behind");
-    expect(await teardown([() => undefined], isolation, ["step process group 1 did not end"])).toEqual({ failures: [], retained: isolation.dir });
-    expect(await teardown([], { dir: isolation.dir, remove: () => { throw new Error("EBUSY (fixture)"); } }))
-      .toEqual({ failures: [`could not remove ${isolation.dir}: EBUSY (fixture)`], retained: isolation.dir });
-    expect(existsSync(evidence)).toBe(true);
-    expect(await teardown([() => undefined], isolation)).toEqual({ failures: [], retained: null });
-    expect(existsSync(isolation.dir)).toBe(false);
+    const failed = await teardown([() => { order.push("first"); throw new Error("stop exploded"); }, async () => { order.push("second"); }], iso);
+    expect([order, failed, isAbsolute(failed.retained!), readFileSync(ev, "utf8")]).toEqual([["first", "second"], { failures: ["stop exploded"], retained: iso.dir }, true, "left behind"]);
+    expect(await teardown([() => undefined], iso, ["step process group 1 did not end"])).toEqual({ failures: [], retained: iso.dir });
+    expect(await teardown([], { dir: iso.dir, remove: () => { throw new Error("EBUSY (fixture)"); } })).toEqual({ failures: [`could not remove ${iso.dir}: EBUSY (fixture)`], retained: iso.dir });
+    expect(existsSync(ev)).toBe(true);
+    expect(await teardown([() => undefined], iso)).toEqual({ failures: [], retained: null });
+    expect(existsSync(iso.dir)).toBe(false);
   });
 });
 
 describe("check CLI teardown", () => {
-  const checkScript = fileURLToPath(new URL("./check.ts", import.meta.url));
   const sessionsCommand = 'for s in fx-1 fx-2; do mkdir -p "$XDG_CONFIG_HOME/herdr/sessions/$s" && : > "$XDG_CONFIG_HOME/herdr/sessions/$s/herdr.sock"; done; echo kept > "$OVIS_STATE_DIR/evidence.txt"';
-  type Report = { status: string; exitCode: number; errors: string[]; verification: { status: string }; evidence: { retained: string[] }; steps: { name: string; status: string }[] };
+  type Report = { status: string; exitCode: number; endedAt?: string | null; errors: string[]; verification: { status: string }; evidence: { retained: string[] }; steps: { name: string; status: string; reason?: string }[] };
   const fixture = (stopFails: boolean) => {
-    const root = scratch();
-    const script = join(root, "check.ts");
+    const root = scratch(), script = join(root, "check.ts"), cwd = join(root, "repo");
     writeFileSync(script, `import { main } from ${JSON.stringify(checkScript)};\nawait main({ probeSession: async () => {} });\n`);
-    const herdr = join(root, "herdr");
-    writeFileSync(herdr, '#!/bin/sh\ncase "$1" in --version) echo "herdr 0.9.3"; exit 0;; esac\necho "$2" >> "$STUB_LOG"\nif [ -n "$STUB_STOP_FAIL" ]; then echo "cannot stop $2" >&2; exit 1; fi\nrm -f "$XDG_CONFIG_HOME/herdr/sessions/$2/herdr.sock"\n');
-    chmodSync(herdr, 0o755);
-    const cwd = join(root, "repo");
+    const herdr = writeStub(root, "herdr", 'case "$1" in --version) echo "herdr 0.9.3"; exit 0;; esac\necho "$2" >> "$STUB_LOG"\nif [ -n "$STUB_STOP_FAIL" ]; then echo "cannot stop $2" >&2; exit 1; fi\nrm -f "$XDG_CONFIG_HOME/herdr/sessions/$2/herdr.sock"\n');
     mkdirSync(cwd);
-    git(cwd, "init", "-q");
-    git(cwd, "config", "user.name", "check test");
-    git(cwd, "config", "user.email", "check@example.invalid");
-    writeFileSync(join(cwd, ".gitignore"), "node_modules/\n.check/\n");
-    git(cwd, "add", ".gitignore");
-    git(cwd, "commit", "-qm", "fixture");
+    initGitRepo(cwd, { ".gitignore": "node_modules/\n.check/\n" }, "fixture");
     const env: Record<string, string | undefined> = {
-      ...process.env,
-      CHECK_REPORT: ".check/report.json",
-      // slots, an admission port and a queue of its own: on the PC's (or a CI host's) shared lock
-      // range these throwaway runs would wait in line behind every real run waiting for a slot
-      CHECK_LOCK_PORT: String(freePortRange(MAX_RUNS_LIMIT)),
-      CHECK_MAX_RUNS: "8",
-      CHECK_WAIT_SECONDS: "90",
-      OVIS_HERDR_BIN: herdr,
-      STUB_LOG: join(root, "stops.log"),
-      STUB_STOP_FAIL: stopFails ? "1" : "",
+      ...process.env, CHECK_REPORT: ".check/report.json", CHECK_LOCK_PORT: String(freePortRange(MAX_RUNS_LIMIT)),
+      CHECK_MAX_RUNS: "8", CHECK_WAIT_SECONDS: "90", OVIS_HERDR_BIN: herdr, STUB_LOG: join(root, "stops.log"), STUB_STOP_FAIL: stopFails ? "1" : "",
     };
-    // A runner host's own limits (CHECK_HOST_*, from its env file) outrank CHECK_MAX_RUNS in the
-    // check: left in, they would set these throwaway runs' slot count to the host's, not the 8 asked
-    // for here (#1875).
-    for (const name of ["CHECK_DIR", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "HERDR_TEST_LIVE", ...Object.keys(HOST_LIMITS), ...SLOTS_DIR_ENV]) delete env[name];
-    const stops = (): string[] => existsSync(join(root, "stops.log")) ? readFileSync(join(root, "stops.log"), "utf8").split("\n").filter(Boolean).sort() : [];
-    const report = (path = join(cwd, ".check", "report.json")): Report => JSON.parse(readFileSync(path, "utf8")) as Report;
-    const isolated = (stdout: string): string => /config and state in (\S+)/.exec(stdout)?.[1] ?? "";
-    const runCheck = (command: string, extra: Record<string, string | undefined> = {}) => spawnSync(process.execPath, [script, "run", "sh", "-c", command], {
-      cwd, env: { ...env, ...extra }, encoding: "utf8", timeout: 200_000,
-    });
-    return { cwd, env, stops, report, isolated, runCheck, script };
+    for (const n of ["CHECK_DIR", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "HERDR_TEST_LIVE", ...Object.keys(HOST_LIMITS), ...SLOTS_DIR_ENV]) delete env[n];
+    return {
+      cwd, env, script,
+      stops: () => (existsSync(join(root, "stops.log")) ? readFileSync(join(root, "stops.log"), "utf8").split("\n").filter(Boolean).sort() : []),
+      report: (p = join(cwd, ".check/report.json")) => JSON.parse(readFileSync(p, "utf8")) as Report,
+      isolated: (stdout: string) => /config and state in (\S+)/.exec(stdout)?.[1] ?? "",
+      runCheck: (cmd: string, extra: Record<string, string | undefined> = {}, customScript = script) =>
+        spawnSync(process.execPath, [customScript, "run", "sh", "-c", cmd], { cwd, env: { ...env, ...extra }, encoding: "utf8", timeout: 200_000 }),
+    };
   };
 
-  it.skipIf(process.platform === "win32")("removes implicit state, keeps a named CHECK_DIR and releases its claims after the final report", () => {
-    const { cwd, stops, report, isolated, runCheck } = fixture(false);
-    const implicit = runCheck(sessionsCommand);
-    expect(implicit.status).toBe(0);
-    const dir = isolated(implicit.stdout);
-    expect(isAbsolute(dir)).toBe(true);
-    expect(existsSync(dir)).toBe(false);
-    expect(stops()).toEqual(["fx-1", "fx-2"]);
-    expect(report()).toMatchObject({ status: "success", exitCode: 0, errors: [], verification: { status: "verified" }, evidence: { retained: [] } });
-    expect(existsSync(join(cwd, ".check", "report.json.check-lock"))).toBe(false);
+  function spawnInterruptible(scriptPath: string, runArgs: string[], cwd: string, env: Record<string, string | undefined>) {
+    const child = spawn(process.execPath, [scriptPath, "run", ...runArgs], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    const exited = new Promise<number | null>((r) => child.once("exit", r));
+    let stdout = "", stderr = "";
+    child.stdout!.on("data", (c: Buffer) => { stdout += c.toString(); });
+    child.stderr!.on("data", (c: Buffer) => { stderr += c.toString(); });
+    return { child, exited, saw: listen(child.stdout!), stdout: () => stdout, stderr: () => stderr };
+  }
 
-    const named = join(cwd, ".check", "named");
-    const kept = runCheck(sessionsCommand, { CHECK_DIR: named, CHECK_REPORT: undefined });
-    expect(kept.status).toBe(0);
-    expect(isolated(kept.stdout)).toBe(named);
-    expect(readFileSync(join(named, "web-state", "evidence.txt"), "utf8")).toBe("kept\n");
-    expect(report(join(named, "report.json"))).toMatchObject({ status: "success", exitCode: 0, evidence: { retained: [] } });
-    expect(existsSync(join(named, ".check-lock"))).toBe(false);
-  }, 420_000);
+  it.skipIf(process.platform === "win32")("handles implicit/named CHECK_DIR, failed teardown, leaked background processes, surviving/overlapping groups, and CHECK_SLOTS_DIR", () => {
+    const f1 = fixture(false);
+    const imp = f1.runCheck(sessionsCommand), dir1 = f1.isolated(imp.stdout);
+    expect([imp.status, isAbsolute(dir1), existsSync(dir1), f1.stops(), existsSync(join(f1.cwd, ".check/report.json.check-lock"))]).toEqual([0, true, false, ["fx-1", "fx-2"], false]);
+    expect(f1.report()).toMatchObject({ status: "success", exitCode: 0, errors: [], verification: { status: "verified" }, evidence: { retained: [] } });
 
-  it.skipIf(process.platform !== "linux")("takes its slot in CHECK_SLOTS_DIR as a self-hosted runner's launcher names it, stops where a file is missing, and keeps a lock range of its own", () => {
-    const { cwd, runCheck } = fixture(false);
-    const dir = scratch();
-    for (let port = 41737; port <= ticketPorts(41737, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)!; port++) writeFileSync(join(dir, String(port)), "");
-    const probe = `"${process.execPath}" -e 'const { lock } = await import(process.env.CHECK_SCRIPT); console.log("SLOT " + JSON.stringify(await lock(41737, 1, "/probe", process.env.CHECK_SLOTS_DIR)));'`;
-    const held = runCheck(probe, { CHECK_LOCK_PORT: undefined, CHECK_SLOTS_DIR: dir, CHECK_SCRIPT: checkScript, RUNNER_NAME: "runner-7" });
-    expect(held.status).toBe(0);
-    expect(held.stdout).toContain(`"checkout":${JSON.stringify(`runner-7:${realpathSync(cwd)}`)}}`);
-    expect(held.stdout).toMatch(/SLOT \{"heldBy":\d+,/);
-    const empty = scratch();
-    const stopped = runCheck("echo RAN", { CHECK_LOCK_PORT: undefined, CHECK_SLOTS_DIR: empty });
-    expect(stopped.status).toBe(1);
-    expect(stopped.stderr).toContain("could not acquire the check lock");
-    expect(stopped.stdout).not.toContain("RAN");
-    const own = runCheck("echo RAN", { CHECK_SLOTS_DIR: empty });
-    expect(own.status).toBe(0);
-    expect(own.stdout).toContain("RAN");
-  }, 420_000);
+    const named = join(f1.cwd, ".check/named"), kept = f1.runCheck(sessionsCommand, { CHECK_DIR: named, CHECK_REPORT: undefined });
+    expect([kept.status, f1.isolated(kept.stdout), readFileSync(join(named, "web-state/evidence.txt"), "utf8"), existsSync(join(named, ".check-lock"))]).toEqual([0, named, "kept\n", false]);
+    expect(f1.report(join(named, "report.json"))).toMatchObject({ status: "success", exitCode: 0, evidence: { retained: [] } });
 
-  it.skipIf(process.platform === "win32")("fails a zero-exit command when teardown fails", () => {
-    const { stops, report, isolated, runCheck } = fixture(true);
-    const result = runCheck(sessionsCommand);
-    const dir = isolated(result.stdout);
-    made.push(dir);
-    expect(result.status).toBe(1);
-    const failed = report();
-    expect(failed).toMatchObject({ status: "failure", exitCode: 1, verification: { status: "unknown" }, evidence: { retained: [dir] } });
-    expect(failed.steps.find((step) => step.name === "run")?.status).toBe("success");
-    expect(failed.errors.some((error) => error.startsWith("teardown: could not stop herdr session fx-1") && error.includes("fx-2"))).toBe(true);
-    expect(stops()).toEqual(["fx-1", "fx-2"]);
-    expect(isAbsolute(dir)).toBe(true);
-    expect(result.stderr).toContain(dir);
-    expect(readFileSync(join(dir, "web-state", "evidence.txt"), "utf8")).toBe("kept\n");
-    expect(existsSync(join(dir, "config", "herdr", "sessions", "fx-2", "herdr.sock"))).toBe(true);
-  }, 210_000);
-
-  it.skipIf(process.platform === "win32")("preserves interruption codes and retained teardown evidence", async () => {
-    for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
-      const { cwd, env, stops, report, isolated, script } = fixture(true);
-      // `read` waits on the check's stdin, which stays open: the command runs until the signal. The
-      // check echoes the command line, so the marker is spelled so that only the command prints it.
-      const check = spawn(process.execPath, [script, "run", "sh", "-c", `${sessionsCommand}; echo "RE""ADY"; read line`], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-      const exited = new Promise<number | null>((resolve) => check.once("exit", (exitCode) => resolve(exitCode)));
-      let stdout = "";
-      check.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-      const saw = listen(check.stdout!);
-      try {
-        await within(saw("READY"), 150_000, "the command did not start");
-        check.kill(signal);
-        expect(await within(exited, 30_000, "the interrupted run did not finish")).toBe(code);
-      } finally {
-        check.kill("SIGKILL");
-      }
-      const dir = isolated(stdout);
-      made.push(dir);
-      const interrupted = report();
-      expect(interrupted).toMatchObject({ status: "interrupted", exitCode: code, verification: { status: "unknown" }, evidence: { retained: [dir] } });
-      expect(interrupted.steps.find((step) => step.name === "run")?.status).toBe("interrupted");
-      expect(interrupted.errors.some((error) => error.startsWith("teardown: could not stop herdr session"))).toBe(true);
-      expect(stops()).toEqual(["fx-1", "fx-2"]);
-      expect(readFileSync(join(dir, "web-state", "evidence.txt"), "utf8")).toBe("kept\n");
+    if (process.platform === "linux") {
+      const sDir = scratch();
+      for (let p = 41737; p <= ticketPorts(41737, MAX_RUNS_LIMIT, MAX_RUNS_LIMIT).at(-1)!; p++) writeFileSync(join(sDir, String(p)), "");
+      const probe = `"${process.execPath}" -e 'const { lock } = await import(process.env.CHECK_SCRIPT); console.log("SLOT " + JSON.stringify(await lock(41737, 1, "/probe", process.env.CHECK_SLOTS_DIR)));'`;
+      const heldRes = f1.runCheck(probe, { CHECK_LOCK_PORT: undefined, CHECK_SLOTS_DIR: sDir, CHECK_SCRIPT: checkScript, RUNNER_NAME: "runner-7" });
+      expect([heldRes.status, heldRes.stdout.includes(`"checkout":${JSON.stringify(`runner-7:${realpathSync(f1.cwd)}`)}`), /SLOT \{"heldBy":\d+,/.test(heldRes.stdout)]).toEqual([0, true, true]);
+      const empty = scratch(), stopped = f1.runCheck("echo RAN", { CHECK_LOCK_PORT: undefined, CHECK_SLOTS_DIR: empty });
+      expect([stopped.status, stopped.stderr.includes("could not acquire the check lock"), stopped.stdout.includes("RAN")]).toEqual([1, true, false]);
+      const own = f1.runCheck("echo RAN", { CHECK_SLOTS_DIR: empty });
+      expect([own.status, own.stdout.includes("RAN")]).toEqual([0, true]);
     }
-  }, 420_000);
 
-  it.skipIf(process.platform === "win32")("ends what a zero-exit command left running with its output closed", () => {
-    const { cwd, report, isolated, runCheck } = fixture(false);
-    const pidFile = join(cwd, "..", "left.pid");
-    const result = runCheck(`${sessionsCommand}; tail -f /dev/null </dev/null >/dev/null 2>&1 & echo $! > "$LEFT_PID"`, { LEFT_PID: pidFile });
-    const left = Number(readFileSync(pidFile, "utf8"));
+    const fFail = fixture(true), rFail = fFail.runCheck(sessionsCommand), dFail = fFail.isolated(rFail.stdout); made.push(dFail);
+    const repFail = fFail.report();
+    expect([rFail.status, isAbsolute(dFail), rFail.stderr.includes(dFail), fFail.stops(), readFileSync(join(dFail, "web-state/evidence.txt"), "utf8"), existsSync(join(dFail, "config/herdr/sessions/fx-2/herdr.sock"))]).toEqual([1, true, true, ["fx-1", "fx-2"], "kept\n", true]);
+    expect(repFail).toMatchObject({ status: "failure", exitCode: 1, verification: { status: "unknown" }, evidence: { retained: [dFail] } });
+    expect(repFail.steps.find((s) => s.name === "run")?.status).toBe("success");
+    expect(repFail.errors.some((e) => e.startsWith("teardown: could not stop herdr session fx-1") && e.includes("fx-2"))).toBe(true);
+
+    // leaked background process ended cleanly
+    const fBg = fixture(false), pidFile = join(fBg.cwd, "../left.pid");
+    const rBg = fBg.runCheck(`${sessionsCommand}; tail -f /dev/null </dev/null >/dev/null 2>&1 & echo $! > "$LEFT_PID"`, { LEFT_PID: pidFile });
+    const leftPid = Number(readFileSync(pidFile, "utf8"));
     try {
-      expect(result.status).toBe(0);
-      expect(result.stderr).toContain("ended processes left running in step process group");
-      expect(() => process.kill(left, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-      expect(existsSync(isolated(result.stdout))).toBe(false);
-      const ended = report();
-      expect(ended).toMatchObject({ status: "success", exitCode: 0, errors: [], evidence: { retained: [] } });
-      expect(ended.steps.find((step) => step.name === "run")).toMatchObject({ status: "success", reason: "ended processes the command left running" });
-    } finally {
-      try { process.kill(left, "SIGKILL"); } catch {}
-    }
-  }, 210_000);
+      expect([rBg.status, rBg.stderr.includes("ended processes left running in step process group"), existsSync(fBg.isolated(rBg.stdout))]).toEqual([0, true, false]);
+      expect(() => process.kill(leftPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      expect(fBg.report()).toMatchObject({ status: "success", exitCode: 0, errors: [], evidence: { retained: [] } });
+      expect(fBg.report().steps.find((s) => s.name === "run")).toMatchObject({ status: "success", reason: "ended processes the command left running" });
+    } finally { try { process.kill(leftPid, "SIGKILL"); } catch {} }
 
-  it.skipIf(process.platform === "win32")("finalizes an interrupted run whose step group cannot be stopped", async () => {
-    const { cwd, env, report, isolated } = fixture(false);
-    const deny = join(cwd, "..", "deny-groups.ts");
+    // surviving step group + overlapping interrupt
+    const fSurv = fixture(false), survScript = join(fSurv.cwd, "../survive-groups.ts");
+    writeFileSync(survScript, `import { main } from ${JSON.stringify(checkScript)};\nlet clock = 0;\nawait main({ kill() {}, now: () => clock, wait: async (ms) => { clock += ms; } });\n`);
+    const rSurv = fSurv.runCheck(sessionsCommand, {}, survScript), dSurv = fSurv.isolated(rSurv.stdout); made.push(dSurv);
+    expect([rSurv.status, isAbsolute(dSurv), rSurv.stderr.includes(dSurv), readFileSync(join(dSurv, "web-state/evidence.txt"), "utf8")]).toEqual([1, true, true, "kept\n"]);
+    expect(fSurv.report()).toMatchObject({ status: "failure", exitCode: 1, evidence: { retained: [dSurv] } });
+    expect(fSurv.report().errors.some((e) => /step process group \d+ did not end: still running after SIGKILL/.test(e))).toBe(true);
+    expect(fSurv.report().steps.find((s) => s.name === "run")?.status).toBe("success");
+
+    const fOver = fixture(false), overScript = join(fOver.cwd, "../overlapping-stop.ts");
+    writeFileSync(overScript, `import { main } from ${JSON.stringify(checkScript)};\nlet clock = 0, interrupted = false;\nawait main({ kill() {}, now: () => clock, async wait(ms) { clock += ms; if (!interrupted) { interrupted = true; await new Promise<void>((r) => { process.once("SIGINT", r); process.kill(process.pid, "SIGINT"); }); } } });\n`);
+    const rOver = fOver.runCheck(sessionsCommand, {}, overScript), dOver = fOver.isolated(rOver.stdout); made.push(dOver);
+    expect(rOver.status).toBe(130);
+    expect(fOver.report()).toMatchObject({ status: "interrupted", evidence: { retained: [dOver] } });
+    expect(fOver.report().errors).toHaveLength(1);
+    expect(fOver.report().errors[0]).toMatch(/step process group \d+ did not end: still running after SIGKILL/);
+  }, 420_000);
+
+  it.skipIf(process.platform === "win32")("preserves interruption codes, unkillable step groups, and bounded interrupted drain", async () => {
+    for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
+      const f = fixture(true);
+      const p = spawnInterruptible(f.script, ["sh", "-c", `${sessionsCommand}; echo "RE""ADY"; read line`], f.cwd, f.env);
+      try {
+        await within(p.saw("READY"), 150_000, "the command did not start");
+        p.child.kill(signal);
+        expect(await within(p.exited, 30_000, "the interrupted run did not finish")).toBe(code);
+      } finally { p.child.kill("SIGKILL"); }
+      const dir = f.isolated(p.stdout()); made.push(dir);
+      const rep = f.report();
+      expect(rep).toMatchObject({ status: "interrupted", exitCode: code, verification: { status: "unknown" }, evidence: { retained: [dir] } });
+      expect([rep.steps.find((s) => s.name === "run")?.status, rep.errors.some((e) => e.startsWith("teardown: could not stop herdr session")), f.stops(), readFileSync(join(dir, "web-state/evidence.txt"), "utf8")])
+        .toEqual(["interrupted", true, ["fx-1", "fx-2"], "kept\n"]);
+    }
+
+    // unkillable group (EPERM)
+    const fDeny = fixture(false), deny = join(fDeny.cwd, "../deny-groups.ts");
     writeFileSync(deny, `import { main } from ${JSON.stringify(checkScript)};\nawait main({ kill() { throw Object.assign(new Error("EPERM (fixture)"), { code: "EPERM" }); } });\n`);
-    // A listener survives even when the checker closes stdin; only our explicit cleanup ends it.
-    const command = 'Bun.serve({ port: 0, hostname: "127.0.0.1", fetch() { return new Response(); } }); console.log("GRO" + "UP " + process.pid);';
-    const check = spawn(process.execPath, [deny, "run", process.execPath, "-e", command], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-    const exited = new Promise<number | null>((resolve) => check.once("exit", (exitCode) => resolve(exitCode)));
-    let stdout = "";
-    check.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-    const saw = listen(check.stdout!);
+    const pDeny = spawnInterruptible(deny, [process.execPath, "-e", 'Bun.serve({ port: 0, hostname: "127.0.0.1", fetch() { return new Response(); } }); console.log("GRO" + "UP " + process.pid);'], fDeny.cwd, fDeny.env);
     let group = 0;
     try {
-      await within(saw("GROUP "), 150_000, "the command did not start");
-      group = Number(/GROUP (\d+)/.exec(stdout)?.[1]);
-      check.kill("SIGINT");
-      expect(await within(exited, 30_000, "the interrupted run did not finish")).toBe(130);
+      await within(pDeny.saw("GROUP "), 150_000, "the command did not start");
+      group = Number(/GROUP (\d+)/.exec(pDeny.stdout())?.[1]);
+      pDeny.child.kill("SIGINT");
+      expect(await within(pDeny.exited, 30_000, "the interrupted run did not finish")).toBe(130);
       expect(() => process.kill(-group, 0)).not.toThrow();
-      const dir = isolated(stdout);
-      made.push(dir);
-      const interrupted = report() as Report & { endedAt: string | null };
-      expect(interrupted).toMatchObject({ status: "interrupted", exitCode: 130, verification: { status: "unknown" }, evidence: { retained: [dir] } });
-      expect(interrupted.endedAt).not.toBeNull();
-      expect(interrupted.errors.some((error) => error.startsWith(`teardown: step process group ${group} did not end`) && error.includes("EPERM"))).toBe(true);
-      expect(existsSync(join(dir, "web-state"))).toBe(true);
-    } finally {
-      check.kill("SIGKILL");
-      await exited;
-      if (group) expect((await endGroup(group, "SIGKILL")).result).toBe("gone");
-    }
-  }, 210_000);
+      const dir = fDeny.isolated(pDeny.stdout()); made.push(dir);
+      const rep = fDeny.report();
+      expect(rep).toMatchObject({ status: "interrupted", exitCode: 130, verification: { status: "unknown" }, evidence: { retained: [dir] } });
+      expect([rep.endedAt !== null, rep.errors.some((e) => e.startsWith(`teardown: step process group ${group} did not end`) && e.includes("EPERM")), existsSync(join(dir, "web-state"))]).toEqual([true, true, true]);
+    } finally { pDeny.child.kill("SIGKILL"); await pDeny.exited; if (group) expect((await endGroup(group, "SIGKILL")).result).toBe("gone"); }
 
-  it.skipIf(process.platform === "win32")("bounds interrupted draining when an escaped process holds stdout", async () => {
-    const { cwd, env, report, isolated } = fixture(false);
-    const script = join(cwd, "..", "drain-timeout.ts");
-    writeFileSync(script, `import { main } from ${JSON.stringify(checkScript)};\nawait main({ scheduleDrainTimeout(expire, ms) { if (ms !== 9000) throw new Error("unexpected drain budget"); queueMicrotask(expire); return () => {}; } });\n`);
-    const pidFile = join(cwd, "..", "escaped.pid");
+    // escaped stdout holder hits drain timeout
+    const fDrain = fixture(false), drainScript = join(fDrain.cwd, "../drain-timeout.ts"), pidFile = join(fDrain.cwd, "../escaped.pid");
+    writeFileSync(drainScript, `import { main } from ${JSON.stringify(checkScript)};\nawait main({ scheduleDrainTimeout(expire, ms) { if (ms !== 9000) throw new Error("unexpected drain budget"); queueMicrotask(expire); return () => {}; } });\n`);
     const holder = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); Bun.serve({ port: 0, hostname: "127.0.0.1", fetch() { return new Response(); } }); console.log("ESCA" + "PED " + process.pid);`;
     const leader = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); process.stdin.resume();`;
-    const check = spawn(process.execPath, [script, "run", process.execPath, "-e", leader], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-    const exited = new Promise<number | null>((resolve) => check.once("exit", resolve));
-    let stdout = "";
-    let stderr = "";
-    check.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-    check.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
-    const saw = listen(check.stdout!);
+    const pDrain = spawnInterruptible(drainScript, [process.execPath, "-e", leader], fDrain.cwd, fDrain.env);
     try {
-      await within(saw("ESCAPED "), 150_000, "the escaped holder did not start");
-      check.kill("SIGINT");
-      expect(await within(exited, 15_000, "the interrupted drain did not finish")).toBe(130);
-      const dir = isolated(stdout);
-      made.push(dir);
+      await within(pDrain.saw("ESCAPED "), 150_000, "the escaped holder did not start");
+      pDrain.child.kill("SIGINT");
+      expect(await within(pDrain.exited, 15_000, "the interrupted drain did not finish")).toBe(130);
+      const dir = fDrain.isolated(pDrain.stdout()); made.push(dir);
       const failure = "could not end the interrupted steps: interrupted step output did not finish draining";
-      expect(report()).toMatchObject({ status: "interrupted", exitCode: 130, evidence: { retained: [dir] } });
-      expect(report().errors).toEqual([`teardown: ${failure}`]);
-      expect(stderr).toContain(failure);
-      expect(existsSync(dir)).toBe(true);
+      expect(fDrain.report()).toMatchObject({ status: "interrupted", exitCode: 130, evidence: { retained: [dir] }, errors: [`teardown: ${failure}`] });
+      expect([pDrain.stderr().includes(failure), existsSync(dir)]).toEqual([true, true]);
       expect(() => process.kill(-Number(readFileSync(pidFile, "utf8")), 0)).not.toThrow();
     } finally {
-      check.kill("SIGKILL");
-      await exited;
-      // a pid file caught half written reads 0, and group 0 is this test's own process group
+      pDrain.child.kill("SIGKILL"); await pDrain.exited;
       const escaped = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
       if (escaped > 0) expect((await endGroup(escaped, "SIGKILL")).result).toBe("gone");
     }
-  }, 180_000);
-
-  it.skipIf(process.platform === "win32")("fails and retains evidence when a zero-exit step group survives KILL", () => {
-    const { cwd, env, report, isolated } = fixture(false);
-    const survive = join(cwd, "..", "survive-groups.ts");
-    writeFileSync(survive, `import { main } from ${JSON.stringify(checkScript)};\nlet clock = 0;\nawait main({ kill() {}, now: () => clock, wait: async (ms) => { clock += ms; } });\n`);
-    const result = spawnSync(process.execPath, [survive, "run", "sh", "-c", sessionsCommand], { cwd, env, encoding: "utf8", timeout: 200_000 });
-    const dir = isolated(result.stdout);
-    made.push(dir);
-    expect(result.status).toBe(1);
-    const failed = report();
-    expect(failed).toMatchObject({ status: "failure", exitCode: 1, evidence: { retained: [dir] } });
-    expect(failed.errors.some((error) => /step process group \d+ did not end: still running after SIGKILL/.test(error))).toBe(true);
-    expect(failed.steps.find((step) => step.name === "run")?.status).toBe("success");
-    expect(isAbsolute(dir)).toBe(true);
-    expect(result.stderr).toContain(dir);
-    expect(readFileSync(join(dir, "web-state", "evidence.txt"), "utf8")).toBe("kept\n");
-  }, 210_000);
-
-  it.skipIf(process.platform === "win32")("shares a pending group termination with an interrupt", () => {
-    const { cwd, env, report, isolated } = fixture(false);
-    const script = join(cwd, "..", "overlapping-stop.ts");
-    writeFileSync(script, `import { main } from ${JSON.stringify(checkScript)};
-let clock = 0;
-let interrupted = false;
-await main({
-  kill() {},
-  now: () => clock,
-  async wait(ms) {
-    clock += ms;
-    if (!interrupted) {
-      interrupted = true;
-      await new Promise<void>((resolve) => {
-        process.once("SIGINT", resolve);
-        process.kill(process.pid, "SIGINT");
-      });
-    }
-  },
-});
-`);
-    const result = spawnSync(process.execPath, [script, "run", "sh", "-c", sessionsCommand], { cwd, env, encoding: "utf8", timeout: 200_000 });
-    const dir = isolated(result.stdout);
-    made.push(dir);
-    expect(result.status).toBe(130);
-    expect(report()).toMatchObject({ status: "interrupted", evidence: { retained: [dir] } });
-    expect(report().errors).toHaveLength(1);
-    expect(report().errors[0]).toMatch(/step process group \d+ did not end: still running after SIGKILL/);
-  }, 210_000);
+  }, 420_000);
 });
 
 describe("check CLI", () => {
-  it.skipIf(process.platform !== "linux" || process.arch !== "x64")("fails closed when source identity is lost after the fast checks", () => {
-    const cwd = scratch();
-    git(cwd, "init", "-q");
-    git(cwd, "config", "user.name", "check test");
-    git(cwd, "config", "user.email", "check@example.invalid");
-    writeFileSync(join(cwd, ".gitignore"), "node_modules/\n.check/\ndist/\n");
-    const noOp = 'node -e "process.exit(0)" --';
-    const fixtureBuild = 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"';
-    writeFileSync(join(cwd, "package.json"), JSON.stringify({
-      name: "check-cli-fixture",
-      scripts: {
-        "generate:types": noOp,
-        "generate:themes": noOp,
-        typecheck: noOp,
-        build: fixtureBuild,
-        "test:unit": noOp,
-      },
-    }));
-    git(cwd, "add", ".gitignore", "package.json");
-    git(cwd, "commit", "-qm", "fixture");
+  const noOp = 'node -e "process.exit(0)" --';
+  const fixtureBuild = 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"';
 
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    const actionlint = join(actionlintDirectory, "actionlint");
-    writeFileSync(actionlint, "#!/bin/sh\nexit 0\n");
-    chmodSync(actionlint, 0o755);
-
-    const env: Record<string, string | undefined> = { ...process.env, CHECK_DIR: ".check" };
-    delete env["CHECK_REPORT"];
-    delete env["GITHUB_EVENT_NAME"];
-    delete env["GITHUB_EVENT_PATH"];
-    const runCheck = () => spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "fast"], {
-      cwd,
-      env,
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-    git(cwd, "init", "-q", "nested");
-    writeFileSync(join(cwd, "nested", "source.txt"), "nested repository fixture");
-    const initialUnknown = runCheck();
-    expect(initialUnknown.status).toBe(1);
-    const initialReport = JSON.parse(readFileSync(join(cwd, ".check", "report.json"), "utf8")) as {
-      source: { unchanged: boolean | null; start: { fingerprint: string | null; reason: string | null } };
-      verification: { status: string };
-      errors: string[];
-    };
-    expect(initialReport.source.unchanged).toBeNull();
-    expect(initialReport.source.start.fingerprint).toBeNull();
-    expect(initialReport.source.start.reason).toContain("nested/");
-    expect(initialReport.verification.status).toBe("unknown");
-    expect(initialReport.errors.some((error) => error.includes("source identity unavailable at start") && error.includes("nested/"))).toBe(true);
-
-    rmSync(join(cwd, "nested"), { recursive: true });
-    writeFileSync(join(cwd, "package.json"), JSON.stringify({
-      name: "check-cli-fixture",
-      scripts: {
-        "generate:types": noOp,
-        "generate:themes": noOp,
-        typecheck: noOp,
-        build: fixtureBuild,
-        "test:unit": "git init -q nested && node -e \"require('node:fs').writeFileSync('nested/source.txt','fixture')\"",
-      },
-    }));
-    const result = runCheck();
-
-    expect(result.status).toBe(1);
-    const report = JSON.parse(readFileSync(join(cwd, ".check", "report.json"), "utf8")) as {
-      status: string;
-      exitCode: number;
-      revision: { head: string | null; testedSha: string | null; headSha: string | null };
-      source: { unchanged: boolean | null; end: { fingerprint: string | null; reason: string | null } };
-      verification: { status: string };
-      errors: string[];
-    };
-    expect(report.status).toBe("failure");
-    expect(report.exitCode).toBe(1);
-    expect(report.source.unchanged).toBe(false);
-    expect(report.source.end.fingerprint).toBeNull();
-    expect(report.source.end.reason).toContain("nested/");
-    expect(report.errors.some((error) => error.includes("source identity unavailable at end") && error.includes("nested/"))).toBe(true);
-    expect(report.verification.status).toBe("invalidated");
-    expect(report.revision.testedSha).toBe(report.revision.head);
-    expect(report.revision.headSha).toBe(report.revision.testedSha);
-
-    rmSync(join(cwd, "nested"), { recursive: true });
-    rmSync(join(cwd, "dist"), { recursive: true });
-    writeFileSync(join(cwd, "package.json"), JSON.stringify({
-      name: "check-cli-fixture",
-      scripts: { "generate:types": noOp, "generate:themes": noOp, typecheck: noOp, build: noOp, "test:unit": noOp },
-    }));
-    const missingBuild = runCheck();
-    expect(missingBuild.status).toBe(1);
-    const missingBuildReport = JSON.parse(readFileSync(join(cwd, ".check", "report.json"), "utf8"));
-    expect(missingBuildReport.source.unchanged).toBe(true);
-    expect(missingBuildReport.browserArtifact.buildThisRun).toBe(true);
-    expect(missingBuildReport.verification.status).toBe("unknown");
-    expect(missingBuildReport.errors).toContain("built dist identity unavailable; cannot verify the built artifact");
-  }, 180_000);
-
-  it.skipIf(process.platform !== "linux" || process.arch !== "x64")("refuses a fast run in a checkout another check run holds, before any step", () => {
+  function fastFixture(scripts: Record<string, string> = {}, extraFiles: Record<string, string> = {}, checkDir: string | undefined = ".check") {
     const cwd = realpathSync(scratch());
-    git(cwd, "init", "-q");
-    git(cwd, "config", "user.name", "check test");
-    git(cwd, "config", "user.email", "check@example.invalid");
-    writeFileSync(join(cwd, ".gitignore"), "node_modules/\ndist/\nran\n");
-    const noOp = 'node -e "process.exit(0)" --';
-    writeFileSync(join(cwd, "package.json"), JSON.stringify({
-      name: "check-cli-fixture",
-      scripts: {
-        "generate:types": 'node -e "require(\'node:fs\').writeFileSync(\'ran\',\'\')" --',
-        "generate:themes": noOp,
-        typecheck: noOp,
-        build: 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"',
-        "test:unit": noOp,
-      },
-    }));
-    git(cwd, "add", ".gitignore", "package.json");
-    git(cwd, "commit", "-qm", "fixture");
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    writeFileSync(join(actionlintDirectory, "actionlint"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(actionlintDirectory, "actionlint"), 0o755);
-    const marker = join(cwd, "node_modules", ".cache", "check", "checkout.lock.check-lock");
-    mkdirSync(join(cwd, "node_modules", ".cache", "check"), { recursive: true });
+    const repo = initGitRepo(cwd, {
+      ".gitignore": "node_modules/\n.check/\ndist/\nran\n",
+      "package.json": JSON.stringify({ name: "check-cli-fixture", scripts: { "generate:types": noOp, "generate:themes": noOp, typecheck: noOp, build: fixtureBuild, "test:unit": noOp, ...scripts } }),
+      ...extraFiles,
+    }, "fixture");
+    writeStub(join(cwd, "node_modules/.cache/actionlint-1.7.12"), "actionlint", "exit 0\n");
+    const env: Record<string, string | undefined> = { ...process.env, ...(checkDir ? { CHECK_DIR: checkDir } : {}) };
+    for (const n of [...(checkDir ? [] : ["CHECK_DIR"]), "CHECK_REPORT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"]) delete env[n];
+    return {
+      cwd, repo,
+      setScripts: (s: Record<string, string>) => writeFileSync(join(cwd, "package.json"), JSON.stringify({ name: "check-cli-fixture", scripts: { "generate:types": noOp, "generate:themes": noOp, typecheck: noOp, build: fixtureBuild, "test:unit": noOp, ...s } })),
+      runFast: () => spawnSync(process.execPath, [checkScript, "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 }),
+      report: () => JSON.parse(readFileSync(join(cwd, ".check/report.json"), "utf8")),
+    };
+  }
+
+  it.skipIf(process.platform !== "linux" || process.arch !== "x64")("fails closed on lost source identity, missing build, mid-run source change, held checkout lock, and parallel typecheck failure", () => {
+    const f1 = fastFixture();
+    f1.repo.git("init", "-q", "nested");
+    writeFileSync(join(f1.cwd, "nested/source.txt"), "nested repository fixture");
+    expect(f1.runFast().status).toBe(1);
+    const r0 = f1.report();
+    expect([r0.source.unchanged, r0.source.start.fingerprint, r0.source.start.reason.includes("nested/"), r0.verification.status, r0.errors.some((e: string) => e.includes("source identity unavailable at start") && e.includes("nested/"))])
+      .toEqual([null, null, true, "unknown", true]);
+
+    rmSync(join(f1.cwd, "nested"), { recursive: true });
+    f1.setScripts({ "test:unit": "git init -q nested && node -e \"require('node:fs').writeFileSync('nested/source.txt','fixture')\"" });
+    expect(f1.runFast().status).toBe(1);
+    const r1 = f1.report();
+    expect([r1.status, r1.exitCode, r1.source.unchanged, r1.source.end.fingerprint, r1.source.end.reason.includes("nested/"), r1.verification.status, r1.revision.testedSha === r1.revision.head, r1.revision.headSha === r1.revision.testedSha])
+      .toEqual(["failure", 1, false, null, true, "invalidated", true, true]);
+    expect(r1.errors.some((e: string) => e.includes("source identity unavailable at end") && e.includes("nested/"))).toBe(true);
+
+    rmSync(join(f1.cwd, "nested"), { recursive: true }); rmSync(join(f1.cwd, "dist"), { recursive: true });
+    f1.setScripts({ build: noOp, "test:unit": noOp });
+    expect(f1.runFast().status).toBe(1);
+    const r2 = f1.report();
+    expect([r2.source.unchanged, r2.browserArtifact.buildThisRun, r2.verification.status, r2.errors.includes("built dist identity unavailable; cannot verify the built artifact")]).toEqual([true, true, "unknown", true]);
+
+    // held checkout lock refuses before any step
+    const f2 = fastFixture({ "generate:types": 'node -e "require(\'node:fs\').writeFileSync(\'ran\',\'\')" --' }, {}, undefined);
     const holder = JSON.stringify({ pid: process.pid, checkout: "/the-other-run" });
-    writeFileSync(marker, holder);
-    const env: Record<string, string | undefined> = { ...process.env };
-    for (const name of ["CHECK_DIR", "CHECK_REPORT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"]) delete env[name];
+    writeFiles(join(f2.cwd, "node_modules/.cache/check"), { "checkout.lock.check-lock": holder });
+    const res2 = f2.runFast();
+    expect([res2.status, res2.stderr.includes(String(process.pid)), res2.stderr.includes("/the-other-run"), existsSync(join(f2.cwd, "ran")), readdirSync(join(f2.cwd, "node_modules/.cache/check")), readFileSync(join(f2.cwd, "node_modules/.cache/check/checkout.lock.check-lock"), "utf8")])
+      .toEqual([1, true, true, false, ["checkout.lock.check-lock"], holder]);
 
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 });
+    // mid-run source edit explains failure on console
+    const f3 = fastFixture({ "test:unit": 'node -e "require(\'node:fs\').writeFileSync(\'tracked.txt\',\'after\')"' }, { "tracked.txt": "before" });
+    const res3 = f3.runFast(), rep3 = f3.report(), said3 = res3.stderr.split("\n");
+    expect([res3.status, rep3.steps.every((s: { status: string }) => s.status === "success"), rep3.errors]).toEqual([1, true, ["source changed during the check; verification was invalidated"]]);
+    expect(said3).toContain("check: source changed during the check; verification was invalidated");
+    expect(said3).toContain(`check: report ${join(f3.cwd, ".check/report.json")}`);
 
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(String(process.pid));
-    expect(result.stderr).toContain("/the-other-run");
-    expect(existsSync(join(cwd, "ran"))).toBe(false);
-    expect(readdirSync(join(cwd, "node_modules", ".cache", "check"))).toEqual(["checkout.lock.check-lock"]);
-    expect(readFileSync(marker, "utf8")).toBe(holder);
-  }, 60_000);
-
-  it.skipIf(process.platform !== "linux" || process.arch !== "x64")("says on the console why a run whose steps all passed failed when the source changed mid-run", () => {
-    const cwd = scratch();
-    git(cwd, "init", "-q");
-    git(cwd, "config", "user.name", "check test");
-    git(cwd, "config", "user.email", "check@example.invalid");
-    writeFileSync(join(cwd, ".gitignore"), "node_modules/\n.check/\ndist/\n");
-    writeFileSync(join(cwd, "tracked.txt"), "before");
-    const noOp = 'node -e "process.exit(0)" --';
-    writeFileSync(join(cwd, "package.json"), JSON.stringify({
-      name: "check-cli-fixture",
-      scripts: {
-        "generate:types": noOp,
-        "generate:themes": noOp,
-        typecheck: noOp,
-        build: 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"',
-        "test:unit": 'node -e "require(\'node:fs\').writeFileSync(\'tracked.txt\',\'after\')"',
-      },
-    }));
-    git(cwd, "add", ".gitignore", "package.json", "tracked.txt");
-    git(cwd, "commit", "-qm", "fixture");
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    writeFileSync(join(actionlintDirectory, "actionlint"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(actionlintDirectory, "actionlint"), 0o755);
-    const env: Record<string, string | undefined> = { ...process.env, CHECK_DIR: ".check" };
-    for (const name of ["CHECK_REPORT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"]) delete env[name];
-
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 });
-
-    expect(result.status).toBe(1);
-    const reportPath = join(cwd, ".check", "report.json");
-    const report = JSON.parse(readFileSync(reportPath, "utf8")) as { steps: { status: string }[]; errors: string[] };
-    expect(report.steps.every((step) => step.status === "success")).toBe(true);
-    expect(report.errors).toEqual(["source changed during the check; verification was invalidated"]);
-    const said = result.stderr.split("\n");
-    expect(said).toContain("check: source changed during the check; verification was invalidated");
-    expect(said).toContain(`check: report ${reportPath}`);
-  }, 60_000);
-
-  it.skipIf(process.platform !== "linux" || process.arch !== "x64")("runs typecheck beside build and the unit tests, and still fails the run on its error", () => {
-    const cwd = scratch();
-    git(cwd, "init", "-q");
-    git(cwd, "config", "user.name", "check test");
-    git(cwd, "config", "user.email", "check@example.invalid");
-    writeFileSync(join(cwd, ".gitignore"), "node_modules/\n.check/\ndist/\n");
-    const noOp = 'node -e "process.exit(0)" --';
-    // typecheck reads what the unit tests write into a pipe: it ends only when both run at once
-    mkdirSync(join(cwd, "node_modules"));
-    expect(spawnSync("mkfifo", [join(cwd, "node_modules", "handshake")]).status).toBe(0);
-    writeFileSync(join(cwd, "package.json"), JSON.stringify({
-      name: "check-cli-fixture",
-      scripts: {
-        "generate:types": noOp,
-        "generate:themes": noOp,
-        typecheck: 'node -e "require(\'node:fs\').readFileSync(\'node_modules/handshake\');process.exit(2)"',
-        build: 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/index.html\',\'fixture\')"',
-        "test:unit": 'node -e "require(\'node:fs\').writeFileSync(\'node_modules/handshake\',\'unit tests started\')"',
-      },
-    }));
-    git(cwd, "add", ".gitignore", "package.json");
-    git(cwd, "commit", "-qm", "fixture");
-    const actionlintDirectory = join(cwd, "node_modules", ".cache", "actionlint-1.7.12");
-    mkdirSync(actionlintDirectory, { recursive: true });
-    writeFileSync(join(actionlintDirectory, "actionlint"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(actionlintDirectory, "actionlint"), 0o755);
-    const env: Record<string, string | undefined> = { ...process.env, CHECK_DIR: ".check" };
-    for (const name of ["CHECK_REPORT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"]) delete env[name];
-
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL("./check.ts", import.meta.url)), "fast"], { cwd, env, encoding: "utf8", timeout: 30_000 });
-
-    expect(result.status).toBe(2);
-    const report = JSON.parse(readFileSync(join(cwd, ".check", "report.json"), "utf8")) as { steps: { name: string; status: string; exitCode: number | null }[]; errors: string[] };
-    const step = (name: string) => report.steps.find((candidate) => candidate.name === name);
+    // typecheck runs concurrently with build + unit tests
+    const f4 = fastFixture({
+      typecheck: 'node -e "require(\'node:fs\').readFileSync(\'node_modules/handshake\');process.exit(2)"',
+      "test:unit": 'node -e "require(\'node:fs\').writeFileSync(\'node_modules/handshake\',\'unit tests started\')"',
+    });
+    expect(spawnSync("mkfifo", [join(f4.cwd, "node_modules/handshake")]).status).toBe(0);
+    const res4 = f4.runFast(), rep4 = f4.report();
+    const step = (n: string) => rep4.steps.find((s: { name: string }) => s.name === n);
+    expect([res4.status, rep4.errors]).toEqual([2, ["typecheck exited with code 2"]]);
     expect(step("typecheck")).toMatchObject({ status: "failure", exitCode: 2 });
-    expect(step("build")).toMatchObject({ status: "success" });
-    expect(step("unit tests")).toMatchObject({ status: "success" });
-    expect(report.errors).toEqual(["typecheck exited with code 2"]);
-  }, 60_000);
+    expect([step("build").status, step("unit tests").status]).toEqual(["success", "success"]);
+  }, 180_000);
 });

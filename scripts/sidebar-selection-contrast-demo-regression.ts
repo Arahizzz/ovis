@@ -13,18 +13,16 @@
  *   SIDEBAR_SELECTION_CASE=themes|forced runs one half)
  */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Browser, Locator, Page } from "playwright-core";
-import { appContext } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
+import type { Locator, Page } from "playwright-core";
+import { openSidebarDrawer, withSidebarDemoBrowser, type SidebarDemoBrowserSession } from "./sidebar-browser-helpers.ts";
 import { SUPPORTED_ENTRIES } from "../src/lib/themes.ts";
 
 type Mode = "dark" | "light";
 type RowKind = "workspace" | "agent";
 type State = "selected" | "selected+hover" | "selected+focus";
 
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const only = process.env["SIDEBAR_SELECTION_CASE"];
 const CUE_MIN = 3;
 const TEXT_MIN = 4.5;
@@ -180,21 +178,28 @@ async function selectRows(page: Page): Promise<void> {
   await page.locator(ROW.workspace.painted).waitFor({ state: "attached" });
 }
 
-async function open(browser: Browser, url: string, mode: Mode, phone: boolean): Promise<{ page: Page; errors: string[]; close(): Promise<void> }> {
-  const context = await appContext(browser, phone
-    ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, colorScheme: mode }
-    : { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, colorScheme: mode });
-  await context.addInitScript((mode) => {
-    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: mode, palette: "codex", defaultView: "chat" }));
-  }, mode);
-  const page = await context.newPage();
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(url);
-  await page.locator(".conn-live").waitFor({ state: "attached" });
-  await page.locator(".agents-sidebar .agent-item").first().waitFor({ state: "attached" });
-  await page.evaluate(() => document.fonts.ready);
-  return { page, errors, close: () => context.close() };
+async function withModePage(
+  session: SidebarDemoBrowserSession,
+  mode: Mode,
+  phone: boolean,
+  errorLabel: string | undefined,
+  run: (page: Page) => Promise<void>,
+): Promise<void> {
+  await session.openSidebarPage({
+    width: phone ? 390 : 1280,
+    height: phone ? 844 : 800,
+    phone,
+    theme: mode,
+    language: "en",
+    settings: { palette: "codex", defaultView: "chat" },
+    contextOptions: phone ? { deviceScaleFactor: 3 } : { deviceScaleFactor: 1 },
+    waitForAttached: ".conn-live",
+    checkErrors: errorLabel,
+  }, async ({ page }) => {
+    await page.locator(".agents-sidebar .agent-item").first().waitFor({ state: "attached" });
+    await page.evaluate(() => document.fonts.ready);
+    await run(page);
+  });
 }
 
 const usePalette = (page: Page, id: string, mode: Mode) => page.evaluate(({ id, mode }) => {
@@ -207,9 +212,8 @@ const usePalette = (page: Page, id: string, mode: Mode) => page.evaluate(({ id, 
 const rows: (Measurement & { entry: string; row: RowKind; state: State })[] = [];
 const failures: string[] = [];
 
-async function measureMode(browser: Browser, url: string, mode: Mode): Promise<void> {
-  const { page, errors, close } = await open(browser, url, mode, false);
-  try {
+async function measureMode(session: SidebarDemoBrowserSession, mode: Mode): Promise<void> {
+  await withModePage(session, mode, false, `${mode}: no uncaught browser errors`, async (page) => {
     await selectRows(page);
     for (const { id } of SUPPORTED_ENTRIES.filter((entry) => entry.mode === mode)) {
       await usePalette(page, id, mode);
@@ -242,16 +246,12 @@ async function measureMode(browser: Browser, url: string, mode: Mode): Promise<v
         }
       }
     }
-    assert.deepEqual(errors, [], `${mode}: no uncaught browser errors`);
-  } finally {
-    await close();
-  }
+  });
 }
 
 /** Forced colors replace every theme colour with the system's and drop box shadows: one pass per mode is the whole case. */
-async function measureForced(browser: Browser, url: string, mode: Mode): Promise<void> {
-  const { page, errors, close } = await open(browser, url, mode, false);
-  try {
+async function measureForced(session: SidebarDemoBrowserSession, mode: Mode): Promise<void> {
+  await withModePage(session, mode, false, `forced colors ${mode}: no uncaught browser errors`, async (page) => {
     await page.emulateMedia({ forcedColors: "active", colorScheme: mode });
     assert.ok(await page.evaluate(() => matchMedia("(forced-colors: active)").matches), `forced colors are active in ${mode}`);
     await selectRows(page);
@@ -268,23 +268,19 @@ async function measureForced(browser: Browser, url: string, mode: Mode): Promise
         for (const item of measured.text) if (item.contrast < TEXT_MIN) failures.push(`${entry} ${kind} ${state}: "${item.text}" ${item.contrast}:1 < ${TEXT_MIN}:1`);
       }
     }
-    assert.deepEqual(errors, [], `forced colors ${mode}: no uncaught browser errors`);
-  } finally {
-    await close();
-  }
+  });
 }
 
-async function screenshots(browser: Browser, url: string, dir: string): Promise<void> {
+async function screenshots(session: SidebarDemoBrowserSession): Promise<void> {
   for (const phone of [false, true]) for (const mode of ["dark", "light"] as const) {
-    const { page, close } = await open(browser, url, mode, phone);
-    try {
+    await withModePage(session, mode, phone, undefined, async (page) => {
       if (phone) {
-        await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+        await openSidebarDrawer(page);
         await page.locator(".sidebar.is-open").waitFor();
       }
       await selectRows(page);
       if (phone && await page.locator(".sidebar.is-open").count() === 0) {
-        await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+        await openSidebarDrawer(page);
         await page.locator(".sidebar.is-open").waitFor();
       }
       const agentsToggle = page.locator(".agent-section-toggle");
@@ -296,20 +292,17 @@ async function screenshots(browser: Browser, url: string, dir: string): Promise<
       await away(page);
       if (phone) await page.mouse.move(-50, -50);
       await settle(page);
-      await page.screenshot({ path: join(dir, `sidebar-selection-codex-${phone ? 390 : 1280}-${mode}.png`), style: ".droplet { visibility: hidden !important; }" });
-    } finally {
-      await close();
-    }
+      await session.shot(page, `sidebar-selection-codex-${phone ? 390 : 1280}-${mode}.png`, { style: ".droplet { visibility: hidden !important; }" });
+    });
   }
 }
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-selection-", prefix: "/" }, async ({ browser, baseUrl: url }) => {
-  if (!only || only === "themes") for (const mode of ["dark", "light"] as const) await measureMode(browser, url, mode);
-  if (!only || only === "forced") for (const mode of ["dark", "light"] as const) await measureForced(browser, url, mode);
-  if (evidence && !only) {
-    mkdirSync(evidence, { recursive: true });
-    writeFileSync(join(evidence, "measurements.json"), JSON.stringify(rows, null, 2));
-    await screenshots(browser, url, evidence);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-selection-", prefix: "/" }, async (session) => {
+  if (!only || only === "themes") for (const mode of ["dark", "light"] as const) await measureMode(session, mode);
+  if (!only || only === "forced") for (const mode of ["dark", "light"] as const) await measureForced(session, mode);
+  if (session.evidence && !only) {
+    writeFileSync(join(session.evidence, "measurements.json"), JSON.stringify(rows, null, 2));
+    await screenshots(session);
   }
 });
 const themed = new Set(rows.map((row) => row.entry).filter((entry) => !entry.startsWith("forced-colors/")));

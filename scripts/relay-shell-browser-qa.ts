@@ -20,11 +20,9 @@
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { chromium } from "playwright-core";
-import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
+import type { BrowserContext, Locator, Page } from "playwright-core";
 import { startBunRelay } from "../relay/bun.ts";
 import type { BunRelay } from "../relay/bun.ts";
 import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
@@ -43,52 +41,64 @@ import { encodeFrame, FrameType } from "../shared/relay-mux.ts";
 import { decodeOffer, encodeOffer } from "../shared/relay-offer.ts";
 import type { RelayOffer } from "../shared/relay-offer.ts";
 import { ADMISSION_MS, ASSIGNMENT_MS, PC_ANSWER_MS } from "../src/lib/relay/channel.ts";
-import { chromePath } from "./chrome-path.ts";
 import { assertCspClean, watchCsp } from "./csp-violations.ts";
 import type { CspWatch } from "./csp-violations.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { servePagesSite } from "./pages-static.ts";
 import { relayBrowserSocket, relayServerTree } from "./relay-browser-bridge.ts";
-import { closeMarked, whileOpen } from "./relay-qa-teardown.ts";
 import type { RelayServerTree } from "./relay-browser-bridge.ts";
+import {
+  ACCOUNT_SERVICE_ORIGIN,
+  bounded as boundedTimeout,
+  buildShell,
+  createSyncedRelayService,
+  fetchPcOffer,
+  HOSTED_APP_ORIGIN,
+  localRelayAddress,
+  postRelayApi,
+  relayContextOptions,
+  routeFakeAccountService,
+  routeHostedApp,
+  startPcRelay as startRelayHelper,
+  TEST_RELAY_LIMITS,
+  TEST_RELAY_URL,
+} from "./relay-browser-helpers.ts";
+import { closeMarked } from "./relay-qa-teardown.ts";
 import { relayShellQaVersions } from "./relay-shell-qa-versions.ts";
 import { openSettingsFolds, openSettingsPage } from "./settings-page.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { answerServerChallenge, deriveServerId } from "../shared/relay-server-proof.ts";
 
 export async function defaultStep2BrowserQa({ createServer }: RelayServerTree): Promise<void> {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-default-step2-qa-"));
   const prior = process.env["OVIS_ACCOUNT_OPENS_ALL"];
   delete process.env["OVIS_ACCOUNT_OPENS_ALL"];
   try {
-    const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null,
-      sidecar: false, accountService: { url: "off" } });
-    try {
-      const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+    await withLiveBrowser({ tempPrefix: "ovis-default-step2-qa-", server: false }, async ({ root, openPage }) => {
+      const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir: root, token: "", tailscaleOwner: null,
+        sidecar: false, accountService: { url: "off" } });
       try {
-        const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-        await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
-        await page.goto(`http://127.0.0.1:${app.port}`);
-        await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
-        const lockState = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/account/lock" && response.request().method() === "GET");
-        const unbound = lockState();
-        await openSettingsPage(page, "PCs & devices");
-        assert.ok((await unbound).status() >= 400);
-        assert.equal(await page.locator(".strict-mode").count(), 0);
-        assert.equal(await page.getByText("Strict mode needs this PC signed in to an Ovis account.", { exact: true }).count(), 0);
-        app.context.services.devices.bindByService("acct_browser_qa");
-        await page.reload();
-        await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
-        await openSettingsPage(page, "PCs & devices");
-        // one row of More settings, its switch; what it ends is named once it is turned on
-        await openSettingsFolds(page);
-        await page.getByRole("switch", { name: "Strict mode (Linux)", exact: true }).waitFor();
-        console.log("default Step 2: only the bound PC offers to turn on strict mode");
-      } finally { await closeMarked(browser); }
-    } finally { await app.stop(); }
+        await openPage({ viewport: { width: 1440, height: 900 }, language: "en", url: `http://127.0.0.1:${app.port}` }, async ({ page }) => {
+          await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
+          const lockState = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/account/lock" && response.request().method() === "GET");
+          const unbound = lockState();
+          await openSettingsPage(page, "PCs & devices");
+          assert.ok((await unbound).status() >= 400);
+          assert.equal(await page.locator(".strict-mode").count(), 0);
+          assert.equal(await page.getByText("Strict mode needs this PC signed in to an Ovis account.", { exact: true }).count(), 0);
+          app.context.services.devices.bindByService("acct_browser_qa");
+          await page.reload();
+          await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
+          await openSettingsPage(page, "PCs & devices");
+          // one row of More settings, its switch; what it ends is named once it is turned on
+          await openSettingsFolds(page);
+          await page.getByRole("switch", { name: "Strict mode (Linux)", exact: true }).waitFor();
+          console.log("default Step 2: only the bound PC offers to turn on strict mode");
+        });
+      } finally { await app.stop(); }
+    });
   } finally {
     if (prior === undefined) delete process.env["OVIS_ACCOUNT_OPENS_ALL"];
     else process.env["OVIS_ACCOUNT_OPENS_ALL"] = prior;
-    rmSync(stateDir, { recursive: true, force: true });
   }
 }
 
@@ -107,12 +117,11 @@ export async function relayShellQa(tree: RelayServerTree): Promise<void> {
 async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
   const { createServer, RelayService } = tree;
   const repo = join(import.meta.dir, "..");
-  const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-  if (evidence) mkdirSync(evidence, { recursive: true });
+  await withLiveBrowser({ tempPrefix: "ovis-relay-shell-qa-", server: false }, async ({ root, browser, newContext, evidence, shot: saveShot }) => {
   const keep = (name: string, text: string): void => { if (evidence) writeFileSync(join(evidence, name), text); };
-  const shot = async (page: Page, name: string): Promise<void> => { if (evidence) await page.screenshot({ path: join(evidence, `task-16-${name}.png`) }); };
+  const shot = (page: Page, name: string): Promise<void> => saveShot(page, `task-16-${name}.png`);
 
-  const RELAY = "wss://relay.test";
+  const RELAY = TEST_RELAY_URL;
   const OTHER_KEY = generateKeyPair().publicKey;
   const OTHER_ID = deriveServerId(OTHER_KEY);
 
@@ -122,40 +131,37 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
     return { promise, resolve, reject };
   }
-  async function bounded<T>(promise: Promise<T>, what: string, ms = 20_000): Promise<T> {
-    const late = deferred<T>();
-    const timer = setTimeout(() => late.reject(new Error(`${what}: not within ${ms} ms`)), ms);
-    try { return await Promise.race([promise, late.promise]); } finally { clearTimeout(timer); }
-  }
+  const bounded = <T>(promise: Promise<T>, what: string, ms = 20_000): Promise<T> => boundedTimeout(promise, what, ms);
 
   // Many reconnect scenarios share one loopback address and deliberately exceed production's minute budget.
-  const relayOptions = { port: 0, limits: { perAddressPerMinute: 10_000, globalPerMinute: 10_000 } };
+  const relayOptions = { port: 0, limits: TEST_RELAY_LIMITS };
   let relay: BunRelay | null = startBunRelay(relayOptions);
   let relayPort = relay.port;
-  const relayUrl = (url: string): string => { const target = new URL(url); return `ws://127.0.0.1:${relayPort}${target.pathname}${target.search}`; };
-  let synced = deferred<void>();
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-relay-shell-qa-"));
+  const relayUrl = (url: string): string => localRelayAddress(() => relayPort, url);
+  const stateDir = mkdtempSync(join(root, "state-"));
   const herdrConfigPath = join(stateDir, "config.toml");
   writeFileSync(herdrConfigPath, "[ui]\ncopy_on_select = true\n");
   const dataSockets = new Set<WebSocket>();
   const socketsChanged = new EventTarget();
-  const service = new RelayService({ stateDir, relay: RELAY, connect: (url) => {
-    const socket = new WebSocket(relayUrl(url));
-    socket.addEventListener("message", (event) => {
-      if (typeof event.data === "string" && event.data.includes('"sync"')) synced.resolve();
-    });
-    const counted = (): void => {
-      dataSockets.add(socket);
-      socketsChanged.dispatchEvent(new Event("change"));
-      socket.addEventListener("close", () => { dataSockets.delete(socket); socketsChanged.dispatchEvent(new Event("change")); });
-    };
-    if (new URL(url).searchParams.has("connection_id")) counted();
-    // a warm socket is a phone's connection from the moment the relay binds it to one
-    else if (new URL(url).searchParams.has("warm")) {
-      socket.addEventListener("message", (event) => { if (typeof event.data === "string" && event.data.includes('"bound"')) counted(); });
-    }
-    return socket;
-  } });
+  const primaryRelay = createSyncedRelayService({
+    stateDir,
+    relay: RELAY,
+    relayPort: () => relayPort,
+    RelayServiceClass: RelayService,
+    onSocket: (socket, url) => {
+      const counted = (): void => {
+        dataSockets.add(socket);
+        socketsChanged.dispatchEvent(new Event("change"));
+        socket.addEventListener("close", () => { dataSockets.delete(socket); socketsChanged.dispatchEvent(new Event("change")); });
+      };
+      if (new URL(url).searchParams.has("connection_id")) counted();
+      // a warm socket is a phone's connection from the moment the relay binds it to one
+      else if (new URL(url).searchParams.has("warm")) {
+        socket.addEventListener("message", (event) => { if (typeof event.data === "string" && event.data.includes('"bound"')) counted(); });
+      }
+    },
+  });
+  const service = primaryRelay.service;
   const pcConnections = (count: number, what: string): Promise<void> => bounded(new Promise<void>((resolve) => {
     const check = (): void => { if (dataSockets.size === count) { socketsChanged.removeEventListener("change", check); resolve(); } };
     socketsChanged.addEventListener("change", check);
@@ -164,13 +170,9 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
   const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false, relay: service, pushLoopbackHttp: true, herdrConfigPath });
   const base = `http://127.0.0.1:${app.port}`;
   const devices = app.context.services.devices;
-  const relayApi = (path: string) => fetch(`${base}/api/relay${path}`, { method: "POST", headers: { origin: base, "x-herdr-update": "1" } });
+  const relayApi = (path: string) => postRelayApi(base, path);
   const startPcRelay = async (): Promise<void> => {
-    synced = deferred<void>();
-    const response = await relayApi("/start");
-    const body = await response.text();
-    assert.equal(response.status, 200, `relay start: ${body}`);
-    await bounded(synced.promise, "the PC's control socket synced with the relay");
+    await startRelayHelper(base, primaryRelay.resetSynced(), "the PC's control socket synced with the relay", 20_000);
     assert.equal(service.status().phase, "online");
   };
   const stopPcRelay = async (): Promise<void> => {
@@ -178,15 +180,14 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     assert.equal(service.status().phase, "off");
   };
   const restartRelay = async (): Promise<void> => {
-    synced = deferred<void>();
+    const resynced = primaryRelay.resetSynced();
     relay = startBunRelay(relayOptions);
     relayPort = relay.port;
-    await bounded(synced.promise, "the PC reconnected to the restarted relay", 45_000);
+    await bounded(resynced, "the PC reconnected to the restarted relay", 45_000);
   };
 
-  const shellDir = mkdtempSync(join(tmpdir(), "ovis-relay-shell-qa-site-"));
-  const built = Bun.spawnSync([process.execPath, "--bun", join(repo, "node_modules/.bin/vite"), "build", "--mode", "shell", "--outDir", shellDir, "--emptyOutDir", "--logLevel", "warn"], { cwd: repo, stdout: "inherit", stderr: "inherit" });
-  if (built.exitCode !== 0) throw new Error(`the shell build failed with exit code ${built.exitCode}`);
+  const shellDir = mkdtempSync(join(root, "site-"));
+  await buildShell(shellDir, repo);
   const hostRequests: string[] = [];
   const site = servePagesSite(shellDir, 0, "127.0.0.1", (request) => {
     const url = new URL(request.url);
@@ -195,14 +196,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
   });
   const origin = `http://127.0.0.1:${site.port}`;
 
-  const serverOffer = async (name = "Desk PC"): Promise<RelayOffer> => {
-    const response = await relayApi("/offer");
-    const body = await response.text();
-    assert.equal(response.status, 200, `offer: ${body}`);
-    const offer = decodeOffer((JSON.parse(body) as { url: string }).url);
-    if (!offer) throw new Error("the PC gave no offer");
-    return { ...offer, name };
-  };
+  const serverOffer = (name = "Desk PC"): Promise<RelayOffer> => fetchPcOffer(base, name);
   const offerUrl = (offer: RelayOffer): string => encodeOffer(offer, origin);
   const scopeOf = (serverId: string): string => `${origin}/s/${serverId}/`;
 
@@ -311,7 +305,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     return { offer, serverId, stop: () => { for (const socket of sockets) socket.close(); } };
   }
 
-  const stateDir2 = mkdtempSync(join(tmpdir(), "ovis-relay-shell-qa-2-"));
+  const stateDir2 = mkdtempSync(join(root, "state-2-"));
   let synced2 = deferred<void>();
   const service2 = new RelayService({ stateDir: stateDir2, relay: RELAY, connect: (url) => {
     const socket = new WebSocket(relayUrl(url));
@@ -354,7 +348,6 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     }, subscriptions);
   };
 
-  let browser: Browser | undefined;
   const csp: CspWatch[] = [];
   const report: string[] = [];
   const started = Date.now();
@@ -404,9 +397,14 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
 
   interface Opened { context: BrowserContext; page: Page; bridge: Bridge }
   const open = async (options: { width?: number; height?: number; theme?: "dark" | "light"; clock?: boolean; mode?: Bridge["mode"] } = {}): Promise<Opened> => {
-    if (!browser) throw new Error("no browser");
-    const mobile = (options.width ?? 390) < 600;
-    const context = await browser.newContext({ viewport: { width: options.width ?? 390, height: options.height ?? 844 }, colorScheme: options.theme ?? "dark", deviceScaleFactor: 2, isMobile: mobile, hasTouch: mobile });
+    const width = options.width ?? 390;
+    const context = await newContext(relayContextOptions({
+      width,
+      height: options.height ?? 844,
+      theme: options.theme ?? "dark",
+      deviceScaleFactor: 2,
+      serviceWorkers: "allow",
+    }));
     const bridge = new Bridge();
     bridge.mode = options.mode ?? "carry";
     await bridgeRelay(context, bridge);
@@ -441,14 +439,14 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
   };
 
   async function accountQa(): Promise<void> {
-    const APP = "https://app.ovis.sh";
-    const ACCOUNT_SERVICE = "https://account.ovis.sh";
+    const APP = HOSTED_APP_ORIGIN;
+    const ACCOUNT_SERVICE = ACCOUNT_SERVICE_ORIGIN;
     const ACCT = "acct_github";
     const { FakeAccountService } = await import("../shared/account-service-fake.ts");
     const fake = new FakeAccountService();
     const lines: string[] = [];
     const log9 = (line: string): void => { lines.push(line); note(`account: ${line}`); };
-    const shot9 = async (page: Page, name: string): Promise<void> => { if (evidence) await page.screenshot({ path: join(evidence, `task-9-${name}.png`) }); };
+    const shot9 = (page: Page, name: string): Promise<void> => saveShot(page, `task-9-${name}.png`);
     const until = async (check: () => boolean | Promise<boolean>, what: string, ms = 20_000): Promise<void> => {
       for (const deadline = Date.now() + ms; !(await check());) {
         if (Date.now() > deadline) throw new Error(`${what}: not within ${ms} ms`);
@@ -480,13 +478,13 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
 
     const pcs9: { stop: () => Promise<void> }[] = [];
     const accountPc = async (name: string) => {
-      const dir = mkdtempSync(join(tmpdir(), "ovis-relay-account-qa-"));
-      let ready = deferred<void>();
-      const pcRelay = new RelayService({ stateDir: dir, relay: RELAY, connect: (url) => {
-        const socket = new WebSocket(relayUrl(url));
-        socket.addEventListener("message", (event) => { if (typeof event.data === "string" && event.data.includes('"sync"')) ready.resolve(); });
-        return socket;
-      } });
+      const dir = mkdtempSync(join(root, "account-qa-"));
+      const { service: pcRelay, synced: pcSynced, resetSynced: resetPcSynced } = createSyncedRelayService({
+        stateDir: dir,
+        relay: RELAY,
+        relayPort: () => relayPort,
+        RelayServiceClass: RelayService,
+      });
       const pcHerdrConfig = join(dir, "config.toml");
       writeFileSync(pcHerdrConfig, "[ui]\ncopy_on_select = true\n");
       const pc = createServer({ port: 0, hostname: "127.0.0.1", stateDir: dir, token: "", tailscaleOwner: null, sidecar: false, relay: pcRelay, herdrConfigPath: pcHerdrConfig,
@@ -499,7 +497,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
         ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
       });
       assert.equal((await local("/api/relay/start")).status, 200);
-      await bounded(ready.promise, `${name} synced with the relay`);
+      await bounded(pcSynced(), `${name} synced with the relay`);
       const response = await local("/api/relay/offer");
       const body = await response.text();
       assert.equal(response.status, 200, `${name} offer: ${body}`);
@@ -509,7 +507,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
         offer, id: offer.server_id, local, mailbox: services.accountMailbox,
         joined: (): boolean => services.devices.account() === ACCT && !services.accountHolds.enrolling(),
         pairings: async () => (await (await fetch(`${at}/api/relay/pairings`, { headers: { origin: at } })).json() as { pairings: { id: string; digits: string }[] }).pairings,
-        resync: (): Promise<void> => { ready = deferred<void>(); return ready.promise; },
+        resync: (): Promise<void> => resetPcSynced(),
         lastSeen: (): string | null => fake.pcs(ACCT).find((entry) => entry.server_id === offer.server_id)?.last_seen_at ?? null,
       };
     };
@@ -552,33 +550,16 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
       assert.equal(await page.locator(`[role=dialog][data-add-pc-mode="${mode}"]`).getByRole("button", { name: "Pair", exact: true }).count(), 0, `${mode}: no second Pair button`);
     };
     const hosted = async (options: { width: number; height: number; theme: "dark" | "light" }) => {
-      if (!browser) throw new Error("no browser");
-      const mobile = options.width < 600;
       // the worker would fetch past these routes; the shell runs without one
-      const context = await browser.newContext({ viewport: { width: options.width, height: options.height }, colorScheme: options.theme, deviceScaleFactor: mobile ? 3 : 1, isMobile: mobile, hasTouch: mobile, serviceWorkers: "block" });
+      const context = await newContext(relayContextOptions({ width: options.width, height: options.height, theme: options.theme }));
       contexts.push(context);
       const bridge = new Bridge();
       await bridgeRelay(context, bridge);
-      await context.route(/^https:\/\/app\.ovis\.sh\//, whileOpen(context, async (route) => {
-        const url = new URL(route.request().url());
-        await route.fulfill({ response: await route.fetch({ url: `${origin}${url.pathname}${url.search}` }) });
-      }));
-      await context.route(/^https:\/\/account\.ovis\.sh\//, async (route) => {
-        const request = route.request();
-        const cors = { "access-control-allow-origin": APP, "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
-        if (request.method() === "OPTIONS") { await route.fulfill({ status: 204, headers: cors }); return; }
-        const body = request.postDataBuffer();
-        const answer = await fake.fetch(new Request(request.url(), { method: request.method(), headers: request.headers(), ...(body === null ? {} : { body }) }));
-        // a redirect fulfilled here is followed on the network, past these routes (to the real app.ovis.sh): the sign-in's
-        // way back is a new navigation instead, which the app.ovis.sh route serves
-        const location = answer.headers.get("location");
-        if (answer.status === 302 && location !== null && location.startsWith(`${APP}/`)) {
-          await route.fulfill({ status: 200, contentType: "text/html", body: `<!doctype html><meta http-equiv="refresh" content="0;url=${location.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}">` });
-          accountSeen.dispatchEvent(new CustomEvent("request", { detail: `${request.method()} ${new URL(request.url()).pathname}` }));
-          return;
-        }
-        await route.fulfill({ status: answer.status, headers: { ...Object.fromEntries(answer.headers), ...cors }, body: Buffer.from(await answer.arrayBuffer()) });
-        accountSeen.dispatchEvent(new CustomEvent("request", { detail: `${request.method()} ${new URL(request.url()).pathname}` }));
+      await routeHostedApp(context, origin);
+      await routeFakeAccountService(context, fake, {
+        afterRequest: (method, pathname) => {
+          accountSeen.dispatchEvent(new CustomEvent("request", { detail: `${method} ${pathname}` }));
+        },
       });
       const page = await context.newPage();
       page.setDefaultTimeout(20_000);
@@ -900,7 +881,6 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
 
   try {
     await startPcRelay();
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
     const identity = await serverOffer();
     const ID = identity.server_id;
     const scope = scopeOf(ID);
@@ -1836,7 +1816,7 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     keep("task-16-states.txt", `# relay-shell-browser-qa: dist-shell at ${origin} (scripts/pages-static.ts), PC ${base} (createServer, relay ${RELAY} bridged to the Bun relay)\n${report.join("\n")}\n`);
     console.log(report.join("\n"));
   } finally {
-    if (browser) await closeMarked(browser);
+    await closeMarked(browser);
     site.stop(true);
     await service.shutdown();
     await service2.shutdown();
@@ -1844,10 +1824,8 @@ async function legacyRelayShellQa(tree: RelayServerTree): Promise<void> {
     app2.stop();
     for (const fake of fakes) fake.stop();
     await relay?.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(stateDir2, { recursive: true, force: true });
-    rmSync(shellDir, { recursive: true, force: true });
   }
+  });
 }
 
 if (import.meta.main) await relayShellQa(await relayServerTree());

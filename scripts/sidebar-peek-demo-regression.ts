@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { PEEK_CLOSE_MS, PEEK_OPEN_MS } from "../src/lib/sidebarPeek.ts";
 import { installClock } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { openSidebarDrawer, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // Only the disposable demo build is served; no live session is read.
-const evidence = process.env["UI_EVIDENCE_DIR"];
 
 const sidebar = (page: Page) => page.locator("#workspace-drawer");
 const peeking = (page: Page) => page.locator("#workspace-drawer.is-peek");
@@ -28,23 +25,25 @@ const onToggle = async (page: Page): Promise<void> => {
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 4 });
 };
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-peek-", prefix: "/" }, async ({ newContext, baseUrl }) => {
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-peek-", prefix: "/" }, async ({ openSidebarPage, baseUrl, evidence, shot }) => {
   const url = (sidebarParam: string) => `${baseUrl}?pane=${encodeURIComponent(panes.shell)}${sidebarParam}`;
   for (const theme of ["dark", "light"] as const) {
-    {
-      const context = await newContext({ viewport: { width: 1280, height: 900 }, colorScheme: theme });
-      try {
-        const page = await context.newPage();
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
+    await openSidebarPage({
+      width: 1280,
+      height: 900,
+      theme,
+      settings: false,
+      // the row opened from the peek is the Claude pane's: its turn stays at work, or on a slow runner
+      // the end the demo times 4.5s in folds that row away first
+      holdTurn: true,
+      url: url("&sidebar=hidden"),
+      beforeGoto: async (page, context) => {
         await installClock(page);
         await context.addInitScript((value) => { if (localStorage.getItem("ovis:settings") === null) { localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value })); localStorage.setItem("ovis:sidebar-filter-shown", "true"); } }, theme);
-        // the row opened from the peek is the Claude pane's: its turn stays at work, or on a slow runner
-        // the end the demo times 4.5s in folds that row away first
-        await context.addInitScript(() => Reflect.set(window, "__ovisDemoHoldTurn", true));
-
-        await page.goto(url("&sidebar=hidden"));
-        await page.locator(".app.sidebar-collapsed").waitFor();
+      },
+      checkErrors: true,
+    }, async ({ page }) => {
+      await page.locator(".app.sidebar-collapsed").waitFor();
         await away(page);
         await onToggle(page);
         await page.clock.runFor(PEEK_OPEN_MS * 4);
@@ -59,9 +58,8 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-peek-", prefix: "/" }, async 
         await setting.click();
         await page.waitForFunction(() => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").sidebarPeek === true);
         if (evidence) {
-          mkdirSync(evidence, { recursive: true });
           await setting.evaluate((element) => element.scrollIntoView({ block: "center" }));
-          await page.locator(".settings-dialog").screenshot({ path: join(evidence, `sidebar-peek-settings-1280-${theme}.png`) });
+          await shot(page.locator(".settings-dialog"), `sidebar-peek-settings-1280-${theme}.png`);
         }
         await page.keyboard.press("Escape");
         await page.locator(".settings-dialog").waitFor({ state: "detached" });
@@ -82,7 +80,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-peek-", prefix: "/" }, async 
         assert.ok(Math.abs(box.y - (header.y + header.height)) <= 1, "right under the header");
         assert.ok(box.width >= 240 && box.width <= 640, `at its open width (${box.width}px)`);
         assert.equal(await sidebar(page).locator(".sidebar-footer-row > .sidebar-footer-settings + .sidebar-footer-inbox").getAttribute("title"), "Inbox", "the peek's foot holds Inbox beside the gear");
-        if (evidence) await page.screenshot({ path: join(evidence, `sidebar-peek-1280-${theme}.png`) });
+        await shot(page, `sidebar-peek-1280-${theme}.png`);
 
         await page.goto(url("&sidebar=hidden"));
         await page.locator(".app.sidebar-collapsed").waitFor();
@@ -174,28 +172,25 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-peek-", prefix: "/" }, async 
         assert.equal(await peeking(page).count(), 0, "an open sidebar is no peek");
         assert.equal(await sidebar(page).isVisible(), true, "and it stays open when the pointer leaves");
         assert.ok(await paneWidth(page) < widthBefore, "the pinned sidebar takes its column back");
-        assert.deepEqual(errors, []);
         console.log(`PASS desktop ${theme}: off by default; on, the toggle's hover shows the sidebar over the pane without moving it or the focus, the trip in keeps it, a row opens its pane, a keyboard-focused field or a drag in it holds it, leaving or Escape hides it and a click keeps it open`);
-      } finally { await context.close(); }
-    }
+    });
 
-    {
-      const context = await newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme });
-      try {
-        await context.addInitScript((value) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value, sidebarPeek: true })), theme);
-        const page = await context.newPage();
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.goto(url(""));
-        assert.equal(await toggle(page).isVisible(), false, "a phone has no collapse toggle to rest on");
-        await page.getByRole("button", { name: "Open workspace list", exact: true }).tap();
-        await page.locator("#workspace-drawer.is-open").waitFor();
-        assert.equal(await peeking(page).count(), 0, "the drawer is no peek");
-        await page.waitForFunction(() => document.getAnimations().every((animation) => animation.playState !== "running"));
-        if (evidence) await page.screenshot({ path: join(evidence, `sidebar-peek-390-${theme}.png`) });
-        assert.deepEqual(errors, []);
-        console.log(`PASS phone ${theme}: with the setting on, the drawer opens and closes by tap as before`);
-      } finally { await context.close(); }
-    }
+    await openSidebarPage({
+      phone: true,
+      theme,
+      language: "en",
+      settings: { sidebarPeek: true },
+      contextOptions: { deviceScaleFactor: 1 },
+      url: url(""),
+      checkErrors: true,
+    }, async ({ page }) => {
+      assert.equal(await toggle(page).isVisible(), false, "a phone has no collapse toggle to rest on");
+      await openSidebarDrawer(page, { touch: true });
+      await page.locator("#workspace-drawer.is-open").waitFor();
+      assert.equal(await peeking(page).count(), 0, "the drawer is no peek");
+      await page.waitForFunction(() => document.getAnimations().every((animation) => animation.playState !== "running"));
+      await shot(page, `sidebar-peek-390-${theme}.png`);
+      console.log(`PASS phone ${theme}: with the setting on, the drawer opens and closes by tap as before`);
+    });
   }
 });

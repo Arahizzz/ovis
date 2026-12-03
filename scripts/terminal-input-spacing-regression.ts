@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
 import { workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { chromePath } from "./chrome-path.ts";
 import { KEY_BAR_FULL_ITEMS } from "../src/lib/keyBar.ts";
+import { saveEvidence, withBrowserPage } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 
 type KeyboardQA = Window & { keyboardQA: (height: number | null) => void };
 
-export async function checkTerminalInputSpacing(browser: Browser, origin: string, evidence?: string): Promise<void> {
+export async function checkTerminalInputSpacing(browser: Browser, origin: string, evidence?: string | null): Promise<void> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ovis-input-spacing-")));
   let workspaceId: string | null = null;
   try {
@@ -22,23 +23,26 @@ export async function checkTerminalInputSpacing(browser: Browser, origin: string
       { label: "unfolded 720x870", width: 720, height: 870, inset: 0, keyboard: 0 },
       { label: "landscape 915x412", width: 915, height: 412, inset: 16, keyboard: 0 },
     ]) {
-      const context = await browser.newContext({ viewport: { width: size.width, height: size.height }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, locale: "en-US" });
-      try {
+      await withBrowserPage(browser, {
+        viewport: { width: size.width, height: size.height },
+        contextOptions: { isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
+        settings: { language: "en", terminalInputMode: "line" },
         // Basic's bar across the screen's width, whose own padding holds the home indicator's room
-        await context.addInitScript((items) => {
-          localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "line" }));
-          localStorage.setItem("ovis:key-bar", JSON.stringify({ items, custom: null, history: true, controls: true }));
-          const viewport = window.visualViewport!;
-          let height: number | null = null;
-          Object.defineProperty(viewport, "height", { get: () => height ?? window.innerHeight });
-          (window as unknown as KeyboardQA).keyboardQA = (value) => { height = value; viewport.dispatchEvent(new Event("resize")); };
-        }, KEY_BAR_FULL_ITEMS);
-        const page = await context.newPage();
-        if (size.inset > 0) {
-          const cdp = await context.newCDPSession(page);
-          await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { top: 0, topMax: 0, left: 0, leftMax: 0, bottom: size.inset, bottomMax: size.inset, right: 0, rightMax: 0 } } as never);
-        }
-        await page.goto(`${origin}/?pane=${encodeURIComponent(created.root_pane.pane_id)}`);
+        storage: { "ovis:key-bar": JSON.stringify({ items: KEY_BAR_FULL_ITEMS, custom: null, history: true, controls: true }) },
+        url: `${origin}/?pane=${encodeURIComponent(created.root_pane.pane_id)}`,
+        beforeGoto: async (page, context) => {
+          await context.addInitScript(() => {
+            const viewport = window.visualViewport!;
+            let height: number | null = null;
+            Object.defineProperty(viewport, "height", { get: () => height ?? window.innerHeight });
+            (window as unknown as KeyboardQA).keyboardQA = (value) => { height = value; viewport.dispatchEvent(new Event("resize")); };
+          });
+          if (size.inset > 0) {
+            const cdp = await context.newCDPSession(page);
+            await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { top: 0, topMax: 0, left: 0, leftMax: 0, bottom: size.inset, bottomMax: size.inset, right: 0, rightMax: 0 } } as never);
+          }
+        },
+      }, async ({ page }) => {
         await page.locator(".terminal-input").waitFor();
         if (size.keyboard > 0) {
           await page.locator(".terminal-input-text").focus();
@@ -100,8 +104,8 @@ export async function checkTerminalInputSpacing(browser: Browser, origin: string
           if (!key.inView) continue;
           assert.ok(key.landsAbove && key.landsBelow, `${size.label}: a tap just inside ${key.name}'s 44px touch target lands on the key (above ${key.landsAbove}, below ${key.landsBelow})`);
         }
-        if (evidence) await page.screenshot({ path: join(evidence, `input-spacing-${size.label.replace(/\s+/g, "-")}.png`) });
-      } finally { await context.close(); }
+        await saveEvidence(page, evidence ?? null, `input-spacing-${size.label.replace(/\s+/g, "-")}.png`);
+      });
     }
     console.log("PASS the phone's terminal input line and key bar are evenly spaced (field and send button, keys with 44px targets) folded, unfolded, over a gesture bar, with the keyboard up and in landscape");
   } finally {
@@ -111,20 +115,5 @@ export async function checkTerminalInputSpacing(browser: Browser, origin: string
 }
 
 if (import.meta.main) {
-  await import("./test-herdr.ts");
-  const { chromium } = await import("playwright-core");
-  const { createServer } = await import("../server/index.ts");
-  const { UsageService } = await import("../server/usage.ts");
-  const state = mkdtempSync(join(tmpdir(), "ovis-input-spacing-state-"));
-  const evidence = process.env["UI_EVIDENCE_DIR"];
-  if (evidence) mkdirSync(evidence, { recursive: true });
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try {
-    await checkTerminalInputSpacing(browser, `http://127.0.0.1:${server.port}`, evidence);
-  } finally {
-    await browser.close();
-    server.stop();
-    rmSync(state, { recursive: true, force: true });
-  }
+  await withLiveBrowser({ tempPrefix: "ovis-input-spacing-state-" }, ({ browser, origin, evidence }) => checkTerminalInputSpacing(browser, origin, evidence));
 }

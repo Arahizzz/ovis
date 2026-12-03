@@ -1,17 +1,17 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { paneRead, paneSendText, workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
-import { chromePath } from "./chrome-path.ts";
+import type { Browser } from "playwright-core";
+import { paneRead, paneSendText, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { openLens } from "./header-lens.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 
 /** Only owned no-echo fixtures; assert delivery without storing the entered value. */
 export async function checkSecretInput(browser: Browser, origin: string): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "herdr-secret-ui-"));
+  const evidence = ensureEvidenceDir();
   const created = await workspaceCreate({ cwd: root, label: "ovis-test-secret-ui" });
   const pane = created.root_pane.pane_id;
   const result = join(root, "accepted");
@@ -38,187 +38,188 @@ process.stdin.on("data", chunk => {
   if (text.includes("\\r")) { writeFileSync(${JSON.stringify(result)}, String(count)); count = 0; process.stdout.write(working ? "\\r\\n" : "\\r\\nAccepted\\r\\nReady>"); working = false; }
 });
 `);
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  try {
-    await context.addInitScript((pane) => {
-      localStorage.setItem(`ovis:view:${pane}`, "terminal");
-      const Native = window.WebSocket;
-      const sockets = new Set<WebSocket>();
-      window.WebSocket = class extends Native {
-        constructor(url: string | URL, protocols?: string | string[]) { super(url, protocols); sockets.add(this); }
-      };
-      (window as any).dropTestSockets = () => { for (const socket of sockets) socket.close(); };
-    }, pane);
-    await paneSendText(pane, `exec '${Bun.which("node")}' '${script}'\n`);
-    const page = await context.newPage();
-    page.setDefaultTimeout(10_000);
-    const errors: string[] = [];
-    const sent: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("websocket", (socket) => {
-      socket.on("framereceived", ({ payload }) => {
-        const frame = JSON.parse(String(payload));
-        if (frame.type === "secret-result" && !frame.ok) console.error("Secret fixture refusal:", frame.code);
-      });
-      socket.on("framesent", ({ payload }) => {
-      const frame = JSON.parse(String(payload));
-      if (["secret", "submit", "input"].includes(frame.type)) sent.push(frame.type);
-      // Never retain payloads in browser-test logs either.
-      });
-    });
-    await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
-    const field = page.getByLabel("Password or PIN", { exact: true });
-    await field.waitFor();
-    assert.equal(await field.getAttribute("type"), "password");
-    assert.equal(await page.locator(".terminal-input").count(), 0);
-    await page.locator(".pane-frame.is-current").focus();
-    await page.keyboard.press("ControlOrMeta+Shift+E");
-    assert.equal(await field.evaluate(node => node === document.activeElement), true, "focus prefers the mounted masked-input field");
-    assert.deepEqual(sent, [], "focusing masked input does not send a secret or terminal input");
-    await field.fill("fixture-secret");
-    assert.equal(await field.evaluate((element) => element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }))), false);
-    assert.equal(await page.locator("body").innerText().then((text) => text.includes("fixture-secret")), false);
-    assert.equal(await page.evaluate(() => JSON.stringify({ ...localStorage }).includes("fixture-secret")), false);
-    await openLens(page, "chat");
-    await field.waitFor();
-    // the same field across the lens switch: a remount would have dropped what was typed
-    assert.equal(await field.inputValue(), "fixture-secret", "switching lenses keeps the masked input mounted");
-    await page.getByText("Loading conversation…", { exact: true }).waitFor({ state: "hidden" });
-    assert.equal(await page.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
-    if (process.env.UI_EVIDENCE_DIR) {
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
-      await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "secret-input-mobile.png") });
-    }
-    // A dropped connection must discard the DOM value even if it reconnects before the 1s poll.
-    await page.evaluate(() => (window as any).dropTestSockets());
-    await page.waitForFunction(() => (document.querySelector('.secret-input input') as HTMLInputElement | null)?.value === "");
-    assert.deepEqual(sent, []);
-    await field.fill("fixture-secret");
-    await page.evaluate(() => {
-      Object.defineProperty(document, "hidden", { configurable: true, value: true });
-      document.dispatchEvent(new Event("visibilitychange"));
-      delete (document as any).hidden;
-    });
-    assert.equal(await field.inputValue(), "");
-    await field.fill("fixture-secret");
-    await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
-    await field.waitFor({ state: "detached" });
-    const accepted = async (value: string, never = "Masked input never reached fixture"): Promise<void> => {
-      // the file's content, not its existence: writeFileSync makes the file empty before it writes the count
-      const expected = String(`${value}\r`.length);
-      const deadline = Date.now() + 5000;
-      let took: string | null = null;
-      while ((took = existsSync(result) ? readFileSync(result, "utf8") : null) !== expected) {
-        if (Date.now() > deadline) throw new Error(`${never}: it took ${took === null ? "nothing" : JSON.stringify(took)}, not ${expected} characters`);
-        await Bun.sleep(25);
-      }
+  const installDropSockets = () => {
+    const Native = window.WebSocket;
+    const sockets = new Set<WebSocket>();
+    window.WebSocket = class extends Native {
+      constructor(url: string | URL, protocols?: string | string[]) { super(url, protocols); sockets.add(this); }
     };
-    await accepted("fixture-secret");
-    assert.deepEqual(sent, ["secret"]);
-    assert.equal(await page.evaluate(() => JSON.stringify({ ...localStorage }).includes("fixture-secret")), false);
-    assert.equal(await page.locator("body").innerText().then((text) => text.includes("fixture-secret")), false);
-    await paneSendText(pane, "\u0010");
-    await field.waitFor();
-    assert.equal(await field.inputValue(), "");
-    await field.fill("wrapped-secret");
-    await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
-    await field.waitFor({ state: "detached" });
-    assert.deepEqual(sent, ["secret", "secret"]);
-    // git's HTTPS password, a prompt of the wider set (the server says secret-prompts-2): masked like the others,
-    // the input line gone, and sent as a secret
-    rmSync(result, { force: true });
-    await paneSendText(pane, "\u000e");
-    await field.waitFor();
-    assert.equal(await page.locator(".terminal-input").count(), 0);
-    await field.fill("git-token-secret");
-    await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
-    await field.waitFor({ state: "detached" });
-    await accepted("git-token-secret");
-    assert.deepEqual(sent, ["secret", "secret", "secret"]);
-    assert.equal(await page.evaluate(() => JSON.stringify({ ...localStorage }).includes("git-token-secret")), false);
-    // ssh-keygen's offer of no passphrase: the empty field is an answer there, and the program gets Enter alone
-    rmSync(result, { force: true });
-    await paneSendText(pane, "\u000f");
-    await field.waitFor();
-    assert.equal(await field.inputValue(), "");
-    await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
-    await field.waitFor({ state: "detached" });
-    await accepted("");
-    assert.deepEqual(sent, ["secret", "secret", "secret", "secret"]);
-    // A program that read its answer and works on, its prompt still the last text on the screen, asks no more: the
-    // field leaves, so a second Send cannot wait in the terminal for what comes next
-    rmSync(result, { force: true });
-    await paneSendText(pane, "\u0014");
-    await field.waitFor();
-    await field.fill("git-token-secret");
-    await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
-    await accepted("git-token-secret");
-    await field.waitFor({ state: "detached" });
-    assert.match((await paneRead({ paneId: pane, source: "visible", format: "text" })).text.trimEnd(), /Password for 'https:\/\/alice@github\.com':$/, "the prompt is still the last text");
-    assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret"]);
-    // A prompt as wide as the pane, its last space wrapped onto the next row: herdr draws the two rows apart, and
-    // the cursor past that space is still the prompt asking
-    rmSync(result, { force: true });
-    await paneSendText(pane, "\u0015");
-    await field.waitFor();
-    await field.fill("edge-secret");
-    await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
-    await field.waitFor({ state: "detached" });
-    await accepted("edge-secret");
-    assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret", "secret"]);
-    rmSync(result, { force: true });
-    await paneSendText(pane, "\u0016");
-    // A previous prompt can still appear as its terminal frame is replaced. Enter the secret
-    // only into the form that shows this command's new prompt.
-    const below = page.locator(".secret-input").filter({ has: page.getByText("Password:", { exact: true }) });
-    await below.getByLabel("Password or PIN", { exact: true }).fill("below-secret");
-    await below.getByRole("button", { name: "Send", exact: true }).click();
-    await accepted("below-secret");
-    await below.waitFor({ state: "detached" });
-    assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret", "secret", "secret"]);
-    await paneSendText(pane, "\u0010");
-    await field.waitFor();
-    await openLens(page, "terminal");
-    await page.setViewportSize({ width: 1280, height: 800 });
-    if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "secret-input-desktop.png") });
-    await field.fill("discarded-secret");
-    await page.locator(".secret-input").getByRole("button", { name: "Cancel", exact: true }).click();
-    await field.waitFor({ state: "detached" });
-    assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret", "secret", "secret", "input"]);
-    assert.deepEqual(errors, []);
-    const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    try {
-      await desktop.addInitScript((pane) => {
-        localStorage.setItem(`ovis:view:${pane}`, "terminal");
-        const Native = window.WebSocket;
-        const sockets = new Set<WebSocket>();
-        // Dropped, the link stays down until restored: a reconnect then dials a port nothing listens on. The server is on
-        // this device, so the page ignores navigator.onLine, and setOffline alone raced a reconnect that got through.
-        let blocked = false;
-        window.WebSocket = class extends Native {
-          constructor(url: string | URL, protocols?: string | string[]) { super(blocked ? "ws://127.0.0.1:9/" : url, protocols); sockets.add(this); }
-        };
-        window.addEventListener("ovis:test-drop-sockets", () => {
-          blocked = true;
-          const live = [...sockets].filter((socket) => socket.readyState !== Native.CLOSED);
-          let closing = live.length;
-          document.documentElement.toggleAttribute("data-test-sockets-dropped", closing === 0);
-          for (const socket of live) {
-            // Registered after the app's listener: it has handled the close before this marks it.
-            socket.addEventListener("close", () => {
-              if (--closing === 0) document.documentElement.setAttribute("data-test-sockets-dropped", "");
-            }, { once: true });
-            socket.close();
-          }
+    (window as any).dropTestSockets = () => { for (const socket of sockets) socket.close(); };
+  };
+  const installDesktopSockets = () => {
+    const Native = window.WebSocket;
+    const sockets = new Set<WebSocket>();
+    // Dropped, the link stays down until restored: a reconnect then dials a port nothing listens on. The server is on
+    // this device, so the page ignores navigator.onLine, and setOffline alone raced a reconnect that got through.
+    let blocked = false;
+    window.WebSocket = class extends Native {
+      constructor(url: string | URL, protocols?: string | string[]) { super(blocked ? "ws://127.0.0.1:9/" : url, protocols); sockets.add(this); }
+    };
+    window.addEventListener("ovis:test-drop-sockets", () => {
+      blocked = true;
+      const live = [...sockets].filter((socket) => socket.readyState !== Native.CLOSED);
+      let closing = live.length;
+      document.documentElement.toggleAttribute("data-test-sockets-dropped", closing === 0);
+      for (const socket of live) {
+        // Registered after the app's listener: it has handled the close before this marks it.
+        socket.addEventListener("close", () => {
+          if (--closing === 0) document.documentElement.setAttribute("data-test-sockets-dropped", "");
+        }, { once: true });
+        socket.close();
+      }
+    });
+    window.addEventListener("ovis:test-restore-sockets", () => { blocked = false; });
+  };
+  const accepted = async (value: string, never = "Masked input never reached fixture"): Promise<void> => {
+    // the file's content, not its existence: writeFileSync makes the file empty before it writes the count
+    const expected = String(`${value}\r`.length);
+    const deadline = Date.now() + 5000;
+    let took: string | null = null;
+    while ((took = existsSync(result) ? readFileSync(result, "utf8") : null) !== expected) {
+      if (Date.now() > deadline) throw new Error(`${never}: it took ${took === null ? "nothing" : JSON.stringify(took)}, not ${expected} characters`);
+      await Bun.sleep(25);
+    }
+  };
+  try {
+    await paneSendText(pane, `exec '${Bun.which("node")}' '${script}'\n`);
+    await withBrowserPage(browser, {
+      viewport: { width: 390, height: 844 },
+      contextOptions: { isMobile: true, hasTouch: true },
+      storage: { [`ovis:view:${pane}`]: "terminal" },
+      timeoutMs: 10_000,
+      checkErrors: true,
+      beforeGoto: async (_page, context) => { await context.addInitScript(installDropSockets); },
+    }, async ({ page }) => {
+      const sent: string[] = [];
+      page.on("websocket", (socket) => {
+        socket.on("framereceived", ({ payload }) => {
+          const frame = JSON.parse(String(payload));
+          if (frame.type === "secret-result" && !frame.ok) console.error("Secret fixture refusal:", frame.code);
         });
-        window.addEventListener("ovis:test-restore-sockets", () => { blocked = false; });
-      }, pane);
-      // With a mouse the prompt is answered in the grid, as in any terminal: no masked field takes the grid's place
-      // (the field is the phone's, where the keyboard would learn what is typed), and the grid keeps the keyboard
-      const view = await desktop.newPage();
-      view.setDefaultTimeout(10_000);
-      await view.addInitScript(() => { localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "direct" })); });
-      await view.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+        socket.on("framesent", ({ payload }) => {
+          const frame = JSON.parse(String(payload));
+          if (["secret", "submit", "input"].includes(frame.type)) sent.push(frame.type);
+          // Never retain payloads in browser-test logs either.
+        });
+      });
+      await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+      const field = page.getByLabel("Password or PIN", { exact: true });
+      await field.waitFor();
+      assert.equal(await field.getAttribute("type"), "password");
+      assert.equal(await page.locator(".terminal-input").count(), 0);
+      await page.locator(".pane-frame.is-current").focus();
+      await page.keyboard.press("ControlOrMeta+Shift+E");
+      assert.equal(await field.evaluate(node => node === document.activeElement), true, "focus prefers the mounted masked-input field");
+      assert.deepEqual(sent, [], "focusing masked input does not send a secret or terminal input");
+      await field.fill("fixture-secret");
+      assert.equal(await field.evaluate((element) => element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }))), false);
+      assert.equal(await page.locator("body").innerText().then((text) => text.includes("fixture-secret")), false);
+      assert.equal(await page.evaluate(() => JSON.stringify({ ...localStorage }).includes("fixture-secret")), false);
+      await openLens(page, "chat");
+      await field.waitFor();
+      // the same field across the lens switch: a remount would have dropped what was typed
+      assert.equal(await field.inputValue(), "fixture-secret", "switching lenses keeps the masked input mounted");
+      await page.getByText("Loading conversation…", { exact: true }).waitFor({ state: "hidden" });
+      assert.equal(await page.getByRole("textbox", { name: "Message", exact: true }).count(), 0);
+      await saveEvidence(page, evidence, "secret-input-mobile.png");
+      // A dropped connection must discard the DOM value even if it reconnects before the 1s poll.
+      await page.evaluate(() => (window as any).dropTestSockets());
+      await page.waitForFunction(() => (document.querySelector('.secret-input input') as HTMLInputElement | null)?.value === "");
+      assert.deepEqual(sent, []);
+      await field.fill("fixture-secret");
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        delete (document as any).hidden;
+      });
+      assert.equal(await field.inputValue(), "");
+      await field.fill("fixture-secret");
+      await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
+      await field.waitFor({ state: "detached" });
+      await accepted("fixture-secret");
+      assert.deepEqual(sent, ["secret"]);
+      assert.equal(await page.evaluate(() => JSON.stringify({ ...localStorage }).includes("fixture-secret")), false);
+      assert.equal(await page.locator("body").innerText().then((text) => text.includes("fixture-secret")), false);
+      await paneSendText(pane, "\u0010");
+      await field.waitFor();
+      assert.equal(await field.inputValue(), "");
+      await field.fill("wrapped-secret");
+      await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
+      await field.waitFor({ state: "detached" });
+      assert.deepEqual(sent, ["secret", "secret"]);
+      // git's HTTPS password, a prompt of the wider set (the server says secret-prompts-2): masked like the others,
+      // the input line gone, and sent as a secret
+      rmSync(result, { force: true });
+      await paneSendText(pane, "\u000e");
+      await field.waitFor();
+      assert.equal(await page.locator(".terminal-input").count(), 0);
+      await field.fill("git-token-secret");
+      await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
+      await field.waitFor({ state: "detached" });
+      await accepted("git-token-secret");
+      assert.deepEqual(sent, ["secret", "secret", "secret"]);
+      assert.equal(await page.evaluate(() => JSON.stringify({ ...localStorage }).includes("git-token-secret")), false);
+      // ssh-keygen's offer of no passphrase: the empty field is an answer there, and the program gets Enter alone
+      rmSync(result, { force: true });
+      await paneSendText(pane, "\u000f");
+      await field.waitFor();
+      assert.equal(await field.inputValue(), "");
+      await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
+      await field.waitFor({ state: "detached" });
+      await accepted("");
+      assert.deepEqual(sent, ["secret", "secret", "secret", "secret"]);
+      // A program that read its answer and works on, its prompt still the last text on the screen, asks no more: the
+      // field leaves, so a second Send cannot wait in the terminal for what comes next
+      rmSync(result, { force: true });
+      await paneSendText(pane, "\u0014");
+      await field.waitFor();
+      await field.fill("git-token-secret");
+      await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
+      await accepted("git-token-secret");
+      await field.waitFor({ state: "detached" });
+      assert.match((await paneRead({ paneId: pane, source: "visible", format: "text" })).text.trimEnd(), /Password for 'https:\/\/alice@github\.com':$/, "the prompt is still the last text");
+      assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret"]);
+      // A prompt as wide as the pane, its last space wrapped onto the next row: herdr draws the two rows apart, and
+      // the cursor past that space is still the prompt asking
+      rmSync(result, { force: true });
+      await paneSendText(pane, "\u0015");
+      await field.waitFor();
+      await field.fill("edge-secret");
+      await page.locator(".secret-input").getByRole("button", { name: "Send", exact: true }).click();
+      await field.waitFor({ state: "detached" });
+      await accepted("edge-secret");
+      assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret", "secret"]);
+      rmSync(result, { force: true });
+      await paneSendText(pane, "\u0016");
+      // A previous prompt can still appear as its terminal frame is replaced. Enter the secret
+      // only into the form that shows this command's new prompt.
+      const below = page.locator(".secret-input").filter({ has: page.getByText("Password:", { exact: true }) });
+      await below.getByLabel("Password or PIN", { exact: true }).fill("below-secret");
+      await below.getByRole("button", { name: "Send", exact: true }).click();
+      await accepted("below-secret");
+      await below.waitFor({ state: "detached" });
+      assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret", "secret", "secret"]);
+      await paneSendText(pane, "\u0010");
+      await field.waitFor();
+      await openLens(page, "terminal");
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await saveEvidence(page, evidence, "secret-input-desktop.png");
+      await field.fill("discarded-secret");
+      await page.locator(".secret-input").getByRole("button", { name: "Cancel", exact: true }).click();
+      await field.waitFor({ state: "detached" });
+      assert.deepEqual(sent, ["secret", "secret", "secret", "secret", "secret", "secret", "secret", "input"]);
+    });
+
+    // With a mouse the prompt is answered in the grid, as in any terminal: no masked field takes the grid's place
+    // (the field is the phone's, where the keyboard would learn what is typed), and the grid keeps the keyboard
+    await withBrowserPage(browser, {
+      viewport: { width: 1280, height: 800 },
+      settings: { language: "en", terminalInputMode: "direct" },
+      storage: { [`ovis:view:${pane}`]: "terminal" },
+      timeoutMs: 10_000,
+      url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+      beforeGoto: async (_page, context) => { await context.addInitScript(installDesktopSockets); },
+    }, async ({ context: desktop, page: view }) => {
       await view.locator(".pane-terminal .xterm-screen").waitFor();
       const masked = view.getByLabel("Password or PIN", { exact: true });
       const focusedGrid = view.locator(".pane-terminal .xterm-helper-textarea:focus:not([readonly])");
@@ -273,17 +274,21 @@ process.stdin.on("data", chunk => {
       await view.keyboard.type("z");
       await view.keyboard.press("Enter");
       await accepted("z", "nothing typed offline reached the program");
-      await view.close();
-      // chosen on for a desktop, or in place of the input line, which a prompt puts away, the field stands over the
-      // grid's last rows without taking any
-      for (const mode of ["direct", "line"] as const) {
-        const view = await desktop.newPage();
-        view.setDefaultTimeout(10_000);
-        await view.addInitScript((mode) => {
-          localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: mode }));
-          if (mode === "direct") localStorage.setItem("ovis:terminal-password-field", "true");
-        }, mode);
-        await view.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+    });
+
+    // chosen on for a desktop, or in place of the input line, which a prompt puts away, the field stands over the
+    // grid's last rows without taking any
+    for (const mode of ["direct", "line"] as const) {
+      await withBrowserPage(browser, {
+        viewport: { width: 1280, height: 800 },
+        settings: { language: "en", terminalInputMode: mode },
+        storage: {
+          [`ovis:view:${pane}`]: "terminal",
+          ...(mode === "direct" ? { "ovis:terminal-password-field": "true" } : {}),
+        },
+        timeoutMs: 10_000,
+        url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+      }, async ({ page: view }) => {
         await view.locator(".pane-terminal .xterm-screen").waitFor();
         if (mode === "line") await view.getByRole("textbox", { name: "Terminal input line", exact: true }).waitFor();
         const frame = () => view.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
@@ -303,17 +308,12 @@ process.stdin.on("data", chunk => {
         assert.equal(await view.evaluate(() => (window as any).gridResized), 0, `the grid's observer never fired (${mode} input)`);
         await view.locator(".secret-input").getByRole("button", { name: "Cancel", exact: true }).click();
         await masked.waitFor({ state: "detached" });
-        await view.close();
-      }
-    } finally { await desktop.close(); }
+      });
+    }
     console.log("PASS masked secret input: both lenses, no drafts/queue/echo, disconnect, background and cancel");
-  } finally { await context.close(); await workspaceClose(created.workspace.workspace_id); rmSync(root, { recursive: true, force: true }); }
+  } finally { await workspaceClose(created.workspace.workspace_id); rmSync(root, { recursive: true, force: true }); }
 }
 
 if (import.meta.main) {
-  const root = mkdtempSync(join(tmpdir(), "herdr-secret-browser-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: root });
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try { await checkSecretInput(browser, `http://127.0.0.1:${server.port}`); }
-  finally { await browser.close(); server.stop(); rmSync(root, { recursive: true, force: true }); }
+  await withLiveBrowser({ tempPrefix: "herdr-secret-browser-" }, ({ browser, origin }) => checkSecretInput(browser, origin));
 }

@@ -1,12 +1,9 @@
 /** Usage: bun scripts/sidebar-heads-demo-regression.ts [--only=<words in a check's name>] */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
-import { appContext } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
-import { chromePath } from "./chrome-path.ts";
+import type { Browser, Page } from "playwright-core";
+import { launchBrowser, withBrowserPage } from "./browser-page.ts";
 import { openPcMenu as openMenu, pcHeaderOf, pcMenuItems } from "./pc-menu.ts";
+import { openSidebarDrawer, waitFrames, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // the demo's one PC as two, each with the demo's own roster: only this disposable fixture rewrites it (as
 // scripts/sidebar-spacing-demo-regression.ts does)
@@ -65,7 +62,6 @@ interface Scene {
  *  pointer coarse instead. */
 const HYBRID = "--blink-settings=primaryPointerType=4,availablePointerTypes=6,primaryHoverType=2,availableHoverTypes=3";
 
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length);
 
 const heads = (page: Page) => page.evaluate(() => {
@@ -114,7 +110,7 @@ const openPcMenu = (page: Page, pc: string, finger: boolean) => openMenu(pcHeade
 
 const menuItems = (page: Page) => pcMenuItems(page.locator(".row-menu, .row-sheet"));
 
-const settled = (page: Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+const settled = (page: Page) => waitFrames(page);
 
 const agentRowsOn = (page: Page, machine: string) => page.locator(`.agents-sidebar .agent-item[data-machine="${machine}"]`).count();
 
@@ -143,53 +139,53 @@ async function expectFades(page: Page, list: string, at: number | null, want: { 
   }
 }
 
-await withDemoBrowser({ tempPrefix: "ovis-sidebar-heads-", prefix: "/", afterTransport: '<script src="./two-pcs.js"></script>' }, async ({ app, browser, baseUrl }) => {
-  writeFileSync(join(app, "two-pcs.js"), TWO_PCS);
-  let hybridBrowser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+await withSidebarDemoBrowser({ tempPrefix: "ovis-sidebar-heads-", prefix: "/", fixtureScripts: { "two-pcs.js": TWO_PCS } }, async ({ browser, baseUrl, shot: saveShot }) => {
+  let hybridBrowser: Browser | null = null;
   try {
     const check = async (name: string, scene: Scene, run: (page: Page, label: string) => Promise<void>) => {
       if (only !== undefined && !name.includes(only)) return;
       const phone = scene.width <= 768;
       const label = `${name} ${scene.width}/${scene.mode}${scene.twoPcs ? "/two-pcs" : ""}${scene.grouped ? "/agents-first" : ""}${scene.forcedColors ? "/forced-colors" : ""}${scene.hybrid ? "/hybrid" : ""}`;
-      if (scene.hybrid) hybridBrowser ??= await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", HYBRID] });
-      const context = await appContext(scene.hybrid ? hybridBrowser! : browser, { viewport: { width: scene.width, height: scene.height ?? 844 }, colorScheme: scene.mode, hasTouch: phone && !scene.hybrid, isMobile: phone && !scene.hybrid, deviceScaleFactor: 1, forcedColors: scene.forcedColors ? "active" : "none" });
-      try {
+      if (scene.hybrid) hybridBrowser ??= await launchBrowser(["--no-sandbox", HYBRID]);
+      await withBrowserPage(scene.hybrid ? hybridBrowser! : browser, {
+        width: scene.width,
+        height: scene.height ?? 844,
+        phone: phone && !scene.hybrid,
+        theme: scene.mode,
+        settings: false,
         // the demo ends its opening turn 4.5 s in, and that turn's droplet drops over the open drawer's first PC:
         // a press or a tap on that PC's header would land on the droplet instead
-        await context.addInitScript(() => Reflect.set(window, "__ovisDemoHoldTurn", true));
-        await context.addInitScript((scene) => {
-          if (localStorage.getItem("heads-fixture:ready") === "1") return;
-          localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: scene.mode, palette: "codex", defaultView: "chat" }));
-          localStorage.setItem("ovis:agents-collapsed", "0");
-          localStorage.setItem("ovis:agent-groups", String(scene.grouped === true));
-          if (scene.twoPcs) localStorage.setItem("heads-fixture:two-pcs", "1");
-          if (scene.workOffline) localStorage.setItem("heads-fixture:work-offline", "1");
-          for (const [key, value] of Object.entries(scene.storage ?? {})) localStorage.setItem(key, value);
-          localStorage.setItem("heads-fixture:ready", "1");
-        }, scene);
-        const page = await context.newPage();
-        page.setDefaultTimeout(10_000);
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.goto(`${baseUrl}`);
+        holdTurn: true,
+        contextOptions: { deviceScaleFactor: 1, forcedColors: scene.forcedColors ? "active" : "none" },
+        timeoutMs: 10_000,
+        url: baseUrl,
+        beforeGoto: async (_page, context) => {
+          await context.addInitScript((scene) => {
+            if (localStorage.getItem("heads-fixture:ready") === "1") return;
+            localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: scene.mode, palette: "codex", defaultView: "chat" }));
+            localStorage.setItem("ovis:agents-collapsed", "0");
+            localStorage.setItem("ovis:agent-groups", String(scene.grouped === true));
+            if (scene.twoPcs) localStorage.setItem("heads-fixture:two-pcs", "1");
+            if (scene.workOffline) localStorage.setItem("heads-fixture:work-offline", "1");
+            for (const [key, value] of Object.entries(scene.storage ?? {})) localStorage.setItem(key, value);
+            localStorage.setItem("heads-fixture:ready", "1");
+          }, scene);
+        },
+        checkErrors: label,
+      }, async ({ page }) => {
         await page.locator(".agents-sidebar .agent-item").first().waitFor({ state: "attached" });
         if (phone) {
-          await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
           // CDP touch dispatch has no actionability wait: wait for the drawer's slide to reach the screen
-          await page.waitForFunction(() => (document.querySelector(".sidebar.is-open")?.getBoundingClientRect().left ?? -1) >= -0.5);
+          await openSidebarDrawer(page, { waitSlide: true });
         }
         if (scene.twoPcs) await page.waitForFunction((offline) => document.querySelectorAll(".machine-list .machine-group .machine-workspaces").length === 2 && document.querySelectorAll(".machine-list .machine-group.is-offline").length === offline, scene.workOffline ? 1 : 0);
         await page.evaluate(() => document.fonts.ready);
         await run(page, label);
-        assert.deepEqual(errors, [], `${label}: no browser errors`);
         console.log(`PASS ${label}`);
-      } finally { await context.close(); }
+      });
     };
-    const shot = async (page: Page, name: string, scene: Scene) => {
-      if (!evidence) return;
-      mkdirSync(evidence, { recursive: true });
-      await page.screenshot({ path: join(evidence, `heads-${scene.width}-${scene.mode}-${name}.png`), animations: "disabled" });
-    };
+    const shot = (page: Page, name: string, scene: Scene) =>
+      saveShot(page, `heads-${scene.width}-${scene.mode}-${name}.png`, { animations: "disabled" });
 
     for (const width of [1280, 390]) for (const mode of ["light", "dark"] as const) {
       for (const grouped of [false, true]) {
@@ -370,8 +366,7 @@ await withDemoBrowser({ tempPrefix: "ovis-sidebar-heads-", prefix: "/", afterTra
         assert.ok((await dialog.getByRole("heading").first().innerText()).includes(pc), `${label}: ${pc}'s menu opens New workspace for ${pc}`);
         await page.keyboard.press("Escape");
         await dialog.waitFor({ state: "detached" });
-        await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-        await page.waitForFunction(() => (document.querySelector(".sidebar.is-open")?.getBoundingClientRect().left ?? -1) >= -0.5);
+        await openSidebarDrawer(page, { waitSlide: true });
       }
     });
     for (const mode of ["light", "dark"] as const) await check("a hybrid device shows a PC's agent count and opens its menu on a right click", { width: 1280, mode, twoPcs: true, hybrid: true }, async (page, label) => {

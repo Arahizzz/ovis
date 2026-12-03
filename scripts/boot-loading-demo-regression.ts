@@ -6,14 +6,9 @@
  * directory, removed at the end.
  */
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import { devices, type BrowserContextOptions } from "playwright-core";
 import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
-
-const PREFIX = "/herdr-web-ui/demo/app/";
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
 
 interface Case { name: string; context: BrowserContextOptions; reducedMotion?: boolean; settings?: Record<string, string> }
 // an unsaved device boots on the OS scheme: the phone on a dark one, the desktop and the reduced-motion
@@ -27,38 +22,32 @@ const CASES: Case[] = [
 const themeOf = (item: Case): "dark" | "light" => item.settings?.["theme"] === "light" ? "light" : item.settings?.["theme"] === "dark" || item.context.colorScheme === "dark" ? "dark" : "light";
 
 const rings = new Map<string, string>();
-const serve = (app: string) => Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-  const csp = { "content-security-policy": CONTENT_SECURITY_POLICY };
-  const path = new URL(request.url).pathname;
-  if (!path.startsWith(PREFIX)) return new Response("not found", { status: 404, headers: csp });
-  let file = decodeURIComponent(path.slice(PREFIX.length));
-  if (!file || file.endsWith("/")) file += "index.html";
-  if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400, headers: csp });
-  const body = Bun.file(join(app, file));
-  return (await body.exists()) ? new Response(body, { headers: { ...csp, "content-type": body.type } }) : new Response("not found", { status: 404, headers: csp });
-} });
-
-await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ newContext, baseUrl: url }) => {
+await withDemoBrowser({
+  tempPrefix: "herdr-boot-loading-",
+  serveOptions: { headers: { "content-security-policy": CONTENT_SECURITY_POLICY } },
+}, async ({ openPage, shot }) => {
   for (const item of CASES) {
-    const context = await newContext({ ...item.context, reducedMotion: item.reducedMotion ? "reduce" : "no-preference" });
-    try {
-      await context.addInitScript((settings) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", ...settings }));
-        const seen = { violations: [] as string[] };
-        (window as unknown as { __seen: typeof seen }).__seen = seen;
-        document.addEventListener("securitypolicyviolation", (event) => seen.violations.push(`${event.violatedDirective} ${event.blockedURI}`));
-      }, item.settings ?? {});
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      let release = (): void => undefined;
-      const gate = new Promise<void>((resolve) => { release = resolve; });
-      await page.route((address) => /\/assets\/index-[\w-]+\.js$/.test(address.pathname), async (route) => { await gate; await route.continue(); });
-      const heldFonts: string[] = [];
-      let held = true;
-      page.on("request", (request) => { if (held && request.resourceType() === "font") heldFonts.push(request.url()); });
-      await page.goto(url, { waitUntil: "commit" });
-
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const heldFonts: string[] = [];
+    let held = true;
+    await openPage({
+      viewport: null,
+      contextOptions: { ...item.context, locale: "en-US", serviceWorkers: "block", reducedMotion: item.reducedMotion ? "reduce" : "no-preference" },
+      language: "en",
+      settings: item.settings ?? {},
+      waitUntil: "commit",
+      beforeGoto: async (page, context) => {
+        await context.addInitScript(() => {
+          const seen = { violations: [] as string[] };
+          (window as unknown as { __seen: typeof seen }).__seen = seen;
+          document.addEventListener("securitypolicyviolation", (event) => seen.violations.push(`${event.violatedDirective} ${event.blockedURI}`));
+        });
+        await page.route((address) => /\/assets\/index-[\w-]+\.js$/.test(address.pathname), async (route) => { await gate; await route.continue(); });
+        page.on("request", (request) => { if (held && request.resourceType() === "font") heldFonts.push(request.url()); });
+      },
+      checkErrors: item.name,
+    }, async ({ page }) => {
       const status = page.locator("#root > [role='status']");
       await status.waitFor({ state: "attached", timeout: 10_000 }).catch(() => {
         throw new Error(`${item.name}: nothing on the page says it is loading while the app's script is on its way`);
@@ -93,10 +82,7 @@ await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ new
         assert.equal(shown.spinner.iterations, "infinite", `${item.name}: the spinner turns until the app comes`);
         assert.match(shown.spinner.timing, /^steps\(/, `${item.name}: the spinner turns in steps, not at every display refresh`);
       }
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, `boot-loading-${item.name.replace(/\W+/g, "-")}.png`) });
-      }
+      await shot(page, `boot-loading-${item.name.replace(/\W+/g, "-")}.png`);
 
       assert.deepEqual(heldFonts, [], `${item.name}: the status asks for no font while the app's script is on its way`);
 
@@ -106,11 +92,8 @@ await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ new
       assert.equal(await page.locator("#root > [role='status']").count(), 0, `${item.name}: the loading status is gone once the app draws`);
       const seen = await page.evaluate(() => (window as unknown as { __seen: { violations: string[] } }).__seen);
       assert.deepEqual(seen.violations, [], `${item.name}: no CSP violation`);
-      assert.deepEqual(errors, [], `${item.name}: no page error`);
-      console.log(`PASS ${item.name}: a loading status while the app's script is held, gone once the app draws`);
-    } finally {
-      await context.close();
-    }
+    });
+    console.log(`PASS ${item.name}: a loading status while the app's script is held, gone once the app draws`);
   }
 });
 assert.notEqual(rings.get("phone, saved light theme"), rings.get("phone"), "the ring takes the saved theme's colors, not the OS scheme's");

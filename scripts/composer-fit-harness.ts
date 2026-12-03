@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
+import { appContext } from "./app-context.ts";
+import { launchBrowser } from "./browser-page.ts";
 import panes from "../site/demo/fixtures/panes.json";
 import type { PaneModelChoice } from "../shared/pane-model.ts";
 import { buildDemoApp } from "./demo-build.ts";
@@ -185,7 +188,7 @@ export async function composerFitDemo(app: string) {
 
   const withCard = async (browser: Browser, width: number, state: Case, run: (page: Page) => Promise<void>): Promise<void> => {
     const touch = width <= 480;
-    const context = await browser.newContext({ viewport: { width, height: state.height ?? 844 }, hasTouch: touch, isMobile: touch, locale: state.language ?? "en-US", ...(state.scale ? { deviceScaleFactor: state.scale } : {}) });
+    const context = await appContext(browser, { viewport: { width, height: state.height ?? 844 }, hasTouch: touch, isMobile: touch, locale: state.language ?? "en-US", ...(state.scale ? { deviceScaleFactor: state.scale } : {}) });
     try {
       await context.addInitScript((fitCase) => {
         if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: fitCase.language ?? "en", voiceInput: fitCase.mic ? "on" : "off", suggestionChip: fitCase.suggestionChip ?? false, chatFontSize: fitCase.chatFontSize ?? null, showUsage: fitCase.showUsage ?? false, usageCount: "used", ...(fitCase.theme ? { theme: fitCase.theme } : {}), ...(fitCase.uiFontSize ? { uiFontSize: fitCase.uiFontSize } : {}), ...(fitCase.autoSend === undefined ? {} : { autoSendQueued: fitCase.autoSend }) }));
@@ -207,6 +210,27 @@ export async function composerFitDemo(app: string) {
     }
   };
   return { server, url, withCard };
+}
+
+export async function withComposerFitDemo(
+  run: (ctx: { app: string; browser: Browser; url: string; withCard: (browser: Browser, width: number, state: Case, fn: (page: Page) => Promise<void>) => Promise<void> }) => Promise<void>,
+): Promise<void> {
+  const app = mkdtempSync(join(tmpdir(), "herdr-composer-fit-demo-"));
+  try {
+    const { server, url, withCard } = await composerFitDemo(app);
+    try {
+      const browser = await launchBrowser();
+      try {
+        await run({ app, browser, url, withCard });
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    rmSync(app, { recursive: true, force: true });
+  }
 }
 
 export { LONG_MODEL, draft, drawn, measure, upload, type Case, type ComposerScrollGeometry, type Draw };

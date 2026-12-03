@@ -1,22 +1,23 @@
 import assert from "node:assert/strict";
 import type { Browser, Locator } from "playwright-core";
+import { withBrowserPage } from "./browser-page.ts";
 
 export async function checkTextareaDrafts(browser: Browser, origin: string, pane: string, otherPane: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  try {
-    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
-    await context.addInitScript((ids) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "line" }));
-      for (const id of ids) localStorage.setItem(`ovis:view:${id}`, "chat");
-    }, [pane, otherPane]);
-    const page = await context.newPage();
-    const sent: string[] = [];
-    page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
-      const message = JSON.parse(String(payload));
-      if (["input", "insert", "submit"].includes(message.type)) sent.push(message.type);
-    }));
-    await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
-    await page.locator(".conn-live").waitFor();
+  const sent: string[] = [];
+  await withBrowserPage(browser, {
+    viewport: { width: 1280, height: 800 },
+    settings: { language: "en", terminalInputMode: "line" },
+    storage: { [`ovis:view:${pane}`]: "chat", [`ovis:view:${otherPane}`]: "chat" },
+    url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+    waitForLive: true,
+    beforeGoto: async (page, context) => {
+      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+      page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+        const message = JSON.parse(String(payload));
+        if (["input", "insert", "submit"].includes(message.type)) sent.push(message.type);
+      }));
+    },
+  }, async ({ context, page }) => {
     const chat = page.getByRole("textbox", { name: "Message", exact: true });
     const line = page.getByRole("textbox", { name: "Terminal input line", exact: true });
     const view = (name: string) => page.locator(".view-switch").getByRole("button", { name, exact: true }).click();
@@ -107,7 +108,5 @@ export async function checkTextareaDrafts(browser: Browser, origin: string, pane
       console.log(`PASS ${name} preserves typing, paste, IME commit/cancel, caret and pane ownership`);
     }
     assert.deepEqual(sent, [], "editing an unsent draft never sends input");
-  } finally {
-    await context.close();
-  }
+  });
 }

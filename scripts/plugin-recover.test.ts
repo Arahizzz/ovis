@@ -1,10 +1,50 @@
 /**
- * The `ovis recover` command (device-row-states rows T70, R11, N6, E41, E46): it lists the rows that wait for a whole
- * read, releases the ones its user names one at a time at a terminal, and undoes releases.
+ * The `ovis recover` command (device-row-states rows T70, R11, N6, E41, E46): lists rows waiting for a whole read,
+ * releases named ones at a terminal, undoes releases, and runs `ovis logout`.
  */
 import { describe, expect, test } from "bun:test";
 import type { RecoveryAction } from "../shared/account-devices-api.ts";
 import { runLogout, runRecover, type RecoverIo } from "./plugin-recover.ts";
+
+const PENDING_ID = "0123456789abcdef0123456789abcdef";
+const rows = [
+  { id: "a1", label: "Phone", origin: { from: "remote", how: "list" }, waiting: "catching_up", last_seen_at: "2026-11-19T10:00:00Z", refusal: null },
+  { id: "b2", label: "Old laptop", origin: { from: "legacy", how: "legacy" }, waiting: "catching_up", last_seen_at: null, refusal: "frozen" },
+];
+
+type IoOpts = {
+  terminal?: boolean; answers?: readonly string[]; platform?: NodeJS.Platform; unreachable?: boolean; undoWarning?: string;
+  writeError?: string; liftedBeforeError?: readonly string[]; releaseRows?: typeof rows; admitError?: string;
+  pendingLabel?: string; pendingFingerprint?: string;
+  standing?: readonly { kind: "block" | "freeze"; id: string; target: string; account: string; signer: string }[];
+};
+
+function io(opts: IoOpts = {}) {
+  const sent: RecoveryAction[] = [];
+  const prompts: string[] = [];
+  const out: string[] = [];
+  const answers = [...(opts.answers ?? [])];
+  const value: RecoverIo = {
+    out: (text) => { out.push(text); },
+    terminal: opts.terminal ?? true,
+    platform: opts.platform ?? "linux",
+    ask: async (q) => { prompts.push(q); out.push(q); return answers.shift() ?? ""; },
+    send: async (req) => {
+      if (opts.unreachable) throw new Error("ENOENT");
+      sent.push(req);
+      switch (req.act) {
+        case "list": return { rows: opts.releaseRows ?? rows, standing: opts.standing, pending: [{ id: PENDING_ID, label: opts.pendingLabel ?? "New phone", fingerprint: opts.pendingFingerprint ?? "AB12-CD34" }] };
+        case "release": return { released: req.rows };
+        case "undo": return { releases: ["r1"], ...(opts.undoWarning ? { warning: opts.undoWarning } : {}) };
+        case "admit": return opts.admitError ? { error: opts.admitError } : { admitted: "fedcba9876543210" };
+        case "remove": return opts.writeError ? { error: opts.writeError } : { removed: ["a1"] };
+        case "lift": return opts.writeError ? { error: opts.writeError, lifted: opts.liftedBeforeError } : { lifted: req.blocks };
+        case "revoke_all": return opts.writeError ? { error: opts.writeError } : { revoked: 2 };
+      }
+    },
+  };
+  return { value, sent, prompts, text: () => out.join("") };
+}
 
 test.each([
   ["linux", false, "yes", "other", 1, 0, /terminal/i],
@@ -16,25 +56,19 @@ test.each([
 ] as const)("restamp 9: %s terminal=%p answer=%s install=%s", async (platform, terminal, answer, install, exit, requests, wording) => {
   const transcript: string[] = [];
   const sent: RecoveryAction[] = [];
-  const old = "2026-10-17T12:00:00.000Z";
-  const next = "2026-10-15T12:00:00.001Z";
+  const old = "2026-10-17T12:00:00.000Z", next = "2026-10-15T12:00:00.001Z";
   const status = await runRecover(["--restamp"], {
     platform, terminal,
     out: (text) => { transcript.push(text); },
-    ask: async (prompt) => {
-      expect(transcript.join("")).toContain(`${old} -> ${next}`);
-      expect(prompt).toContain("[y/N]");
-      return answer;
-    },
-    send: async (request) => {
-      sent.push(request);
+    ask: async (prompt) => { expect(transcript.join("")).toContain(`${old} -> ${next}`); expect(prompt).toContain("[y/N]"); return answer; },
+    send: async (req) => {
+      sent.push(req);
       if (sent.length === 1) return { confirm: "test-plan", moves: [{ old, new: next }] };
-      expect(request).toEqual({ act: "restamp", confirm: "test-plan" });
+      expect(req).toEqual({ act: "restamp", confirm: "test-plan" });
       return { queued: true, install };
     },
   });
-  expect(status).toBe(exit);
-  expect(sent).toHaveLength(requests);
+  expect([status, sent.length]).toEqual([exit, requests]);
   expect(transcript.join("")).toMatch(wording);
 });
 
@@ -42,65 +76,36 @@ test("restamp explicitly confirms retaining independently changed times with no 
   const sent: RecoveryAction[] = [];
   const status = await runRecover(["--restamp"], {
     terminal: true, platform: "linux", out: () => {},
-    ask: async prompt => {
-      expect(prompt).toMatch(/keep.*current.*times/i);
-      return "yes";
-    },
-    send: async request => {
-      sent.push(request);
-      return sent.length === 1 ? { confirm: "reconcile", moves: [], reconcile: true } : { queued: true };
-    },
+    ask: async (prompt) => { expect(prompt).toMatch(/keep.*current.*times/i); return "yes"; },
+    send: async (req) => { sent.push(req); return sent.length === 1 ? { confirm: "reconcile", moves: [], reconcile: true } : { queued: true }; },
   });
   expect(status).toBe(0);
   expect(sent).toEqual([{ act: "restamp" }, { act: "restamp", confirm: "reconcile" }]);
 });
 
-const rows = [
-  { id: "a1", label: "Phone", origin: { from: "remote", how: "list" }, waiting: "catching_up", last_seen_at: "2026-11-19T10:00:00Z", refusal: null },
-  { id: "b2", label: "Old laptop", origin: { from: "legacy", how: "legacy" }, waiting: "catching_up", last_seen_at: null, refusal: "frozen" },
-];
-
-function io(options: { terminal?: boolean; answers?: string[]; platform?: NodeJS.Platform; unreachable?: boolean; undoWarning?: string; writeError?: string; liftedBeforeError?: readonly string[]; releaseRows?: typeof rows; admitError?: string; pendingLabel?: string; standing?: readonly { kind: "block" | "freeze"; id: string; target: string; account: string; signer: string }[] } = {}) {
-  const sent: RecoveryAction[] = [];
-  const prompts: string[] = [];
-  const out: string[] = [];
-  const answers = [...(options.answers ?? [])];
-  const value: RecoverIo = {
-    out: (text) => { out.push(text); },
-    terminal: options.terminal ?? true,
-    platform: options.platform ?? "linux",
-    ask: async (question) => { prompts.push(question); out.push(question); return answers.shift() ?? ""; },
-    send: async (request) => {
-      if (options.unreachable) throw new Error("ENOENT");
-      sent.push(request);
-      switch (request.act) {
-        case "list": return { rows: options.releaseRows ?? rows, standing: options.standing, pending: [{ id: "0123456789abcdef0123456789abcdef", label: options.pendingLabel ?? "New phone", fingerprint: "AB12-CD34" }] };
-        case "release": return { released: request.rows };
-        case "undo": return { releases: ["r1"], ...(options.undoWarning ? { warning: options.undoWarning } : {}) };
-        case "admit": return options.admitError ? { error: options.admitError } : { admitted: "fedcba9876543210" };
-        case "remove": return options.writeError ? { error: options.writeError } : { removed: ["a1"] };
-        case "lift": return options.writeError ? { error: options.writeError, lifted: options.liftedBeforeError } : { lifted: request.blocks };
-        case "revoke_all": return options.writeError ? { error: options.writeError } : { revoked: 2 };
-      }
-    },
-  };
-  return { value, sent, prompts, text: () => out.join("") };
-}
-
-test("T70: recover lists the rows that wait, how each came in, and whether it can be released", async () => {
-  const run = io();
-  expect(await runRecover([], run.value)).toBe(0);
-  expect(run.sent).toEqual([{ act: "list" }]);
-  expect(run.text()).toContain("Phone");
-  expect(run.text()).toContain("a1");
-  expect(run.text()).toContain("remote/list");
-  expect(run.text()).toContain("Old laptop");
-  expect(run.text()).toContain("frozen");
+test.each([
+  ["T70: lists waiting rows, origins, and refusal", [], {}, 0, [{ act: "list" }], ["Phone", "a1", "remote/list", "Old laptop", "frozen"]],
+  ["T70: release confirms per row and reports missing/frozen", ["--release", "a1", "b2", "zz"], { answers: ["y"] }, 1, [{ act: "list" }, { act: "release", rows: ["a1"] }], ["b2", "zz"]],
+  ["T70: release declined sends nothing", ["--release", "a1"], { answers: ["n"] }, 0, [{ act: "list" }], []],
+  ["T70: release without terminal answers nothing", ["--release", "a1"], { terminal: false, answers: ["y"] }, 1, [], ["terminal"]],
+  ["T70: undo named row", ["--undo", "a1"], {}, 0, [{ act: "undo", rows: ["a1"] }], []],
+  ["T70: undo all rows", ["--undo"], {}, 0, [{ act: "undo", rows: null }], []],
+  ["R11: Windows names the desktop app", [], { platform: "win32" }, 1, [], ["desktop app"]],
+  ["R11: unreachable recovery socket", [], { unreachable: true }, 1, [], ["recovery socket"]],
+  ["T70: undo journal warning fails", ["--undo"], { undoWarning: "The undo was not journalled: disk full" }, 1, [{ act: "undo", rows: null }], ["The undo was not journalled: disk full"]],
+  ["P22/T70: admit confirms fingerprint", ["--admit", PENDING_ID], { answers: ["y"] }, 0, [{ act: "list" }, { act: "admit", pending: PENDING_ID, fingerprint: "AB12-CD34" }], ["AB12-CD34", "New phone"]],
+  ["P22: admit declined sends no admit", ["--admit", PENDING_ID], { answers: ["n"] }, 0, [{ act: "list" }], []],
+  ["P22: admit without terminal sends nothing", ["--admit", PENDING_ID], { terminal: false, answers: ["y"] }, 1, [], []],
+  ["T69: lift reports blocks lifted before refusal", ["--lift", "block-a", "block-b"], { answers: ["y", "y"], liftedBeforeError: ["block-a"], writeError: "block-b was not lifted" }, 1, [{ act: "lift", blocks: ["block-a", "block-b"] }], ["Lifted: block-a\n", "block-b was not lifted\n"]],
+] as const)("%s", async (_name, args, opts, exit, expectedSent, contains) => {
+  const run = io(opts);
+  expect(await runRecover([...args], run.value)).toBe(exit);
+  expect(run.sent).toEqual([...expectedSent]);
+  for (const part of contains) expect(run.text()).toContain(part);
 });
 
 test("T70/E48: bare recover prints standing blocks and freezes with copyable lift commands", async () => {
-  const block = "a".repeat(64);
-  const freeze = `f:${"b".repeat(64)}`;
+  const block = "a".repeat(64), freeze = `f:${"b".repeat(64)}`;
   const run = io({ terminal: false, releaseRows: [], standing: [
     { kind: "block", id: block, target: "MFkwEwYHKoZIsame--blocked-key1", account: "acct_1", signer: "older-key" },
     { kind: "freeze", id: freeze, target: "MFkwEwYHKoZIsame---frozen-key2", account: "acct_1", signer: "service" },
@@ -111,270 +116,152 @@ test("T70/E48: bare recover prints standing blocks and freezes with copyable lif
   expect(run.sent).toEqual([{ act: "list" }]);
 });
 
-test("T70: release asks for each named row at a terminal and releases only the ones confirmed", async () => {
-  const run = io({ answers: ["y"] });
-  expect(await runRecover(["--release", "a1", "b2", "zz"], run.value)).toBe(1);
-  expect(run.sent).toEqual([{ act: "list" }, { act: "release", rows: ["a1"] }]);
-  expect(run.text()).toContain("b2");
-  expect(run.text()).toContain("zz");
+test.each([
+  ["terminal controls", "\x1b[2K\rFAKE-FAKE", "\\x1b[2K\\x0dFAKE-FAKE"],
+  ["a bidi override", "Phone\u202eFAKE-FAKE", "Phone\\u202eFAKE-FAKE"],
+] as const)("P22/T70: admit renders %s visibly before the real fingerprint line", async (_name, label, escaped) => {
+  const run = io({ pendingLabel: label, answers: ["y"] });
+  expect(await runRecover(["--admit", PENDING_ID], run.value)).toBe(0);
+  expect(run.text()).not.toMatch(/[\x1b\r\u202e]/);
+  expect(run.prompts[0]).toMatch(/(?:^|\n)AB12-CD34\n[^\n]*\[y\/N\] $/);
+  expect(run.prompts[0]?.split("\n").slice(0, -2).join("\n")).toContain(escaped);
+  expect(run.text()).toContain(`Admitted ${escaped}.`);
 });
 
-test("T70: an answer other than yes releases nothing", async () => {
-  const run = io({ answers: ["n"] });
-  expect(await runRecover(["--release", "a1"], run.value)).toBe(0);
-  expect(run.sent).toEqual([{ act: "list" }]);
-});
+test("T70/E48: release and listing escape control, bidi, and line-separator characters", async () => {
+  const rel = io({ releaseRows: rows.map((row) => row.id === "a1" ? { ...row, label: "Phone\nfake row" } : row) });
+  expect(await runRecover(["--release", "a1"], rel.value)).toBe(0);
+  expect(rel.prompts[0]).toMatch(/Phone\\x0afake row[^\n]*\n[^\n]*a1\n[^\n]*\[y\/N\] $/);
 
-test("T70: input that is not a terminal answers nothing", async () => {
-  const run = io({ terminal: false, answers: ["y"] });
-  expect(await runRecover(["--release", "a1"], run.value)).toBe(1);
-  expect(run.sent).toEqual([]);
-  expect(run.text()).toContain("terminal");
-});
-
-test("T70: undo ends the named releases, or every release", async () => {
-  const named = io();
-  expect(await runRecover(["--undo", "a1"], named.value)).toBe(0);
-  expect(named.sent).toEqual([{ act: "undo", rows: ["a1"] }]);
-  const every = io();
-  expect(await runRecover(["--undo"], every.value)).toBe(0);
-  expect(every.sent).toEqual([{ act: "undo", rows: null }]);
-});
-
-test("R11: on Windows recover opens nothing and names the desktop app's screen", async () => {
-  const run = io({ platform: "win32" });
-  expect(await runRecover([], run.value)).toBe(1);
-  expect(run.sent).toEqual([]);
-  expect(run.text()).toContain("desktop app");
-});
-
-test("R11: a server that does not answer on its recovery socket is said to", async () => {
-  const run = io({ unreachable: true });
-  expect(await runRecover([], run.value)).toBe(1);
-  expect(run.text()).toContain("recovery socket");
-});
-
-test("T70: an undo whose journal entry could not be written says so, and fails", async () => {
-  const run = io({ undoWarning: "The undo was not journalled: disk full" });
-  expect(await runRecover(["--undo"], run.value)).toBe(1);
-  expect(run.text()).toContain("The undo was not journalled: disk full");
-});
-
-test("P22/T70: admit shows the waiting device's fingerprint and sends it only after the terminal confirms it", async () => {
-  const run = io({ answers: ["y"] });
-  expect(await runRecover(["--admit", "0123456789abcdef0123456789abcdef"], run.value)).toBe(0);
-  expect(run.text()).toContain("AB12-CD34");
-  expect(run.text()).toContain("New phone");
-  expect(run.sent.at(-1)).toEqual({ act: "admit", pending: "0123456789abcdef0123456789abcdef", fingerprint: "AB12-CD34" });
-});
-
-for (const { name, label, escaped } of [
-  { name: "terminal controls", label: "\x1b[2K\rFAKE-FAKE", escaped: "\\x1b[2K\\x0dFAKE-FAKE" },
-  { name: "a bidi override", label: "Phone\u202eFAKE-FAKE", escaped: "Phone\\u202eFAKE-FAKE" },
-]) {
-  test(`P22/T70: admit renders ${name} visibly before the real fingerprint line`, async () => {
-    const run = io({ pendingLabel: label, answers: ["y"] });
-    expect(await runRecover(["--admit", "0123456789abcdef0123456789abcdef"], run.value)).toBe(0);
-    expect(run.text()).not.toMatch(/[\x1b\r\u202e]/);
-    expect(run.prompts[0]).toMatch(/(?:^|\n)AB12-CD34\n[^\n]*\[y\/N\] $/);
-    expect(run.prompts[0]?.split("\n").slice(0, -2).join("\n")).toContain(escaped);
-    expect(run.text()).toContain(`Admitted ${escaped}.`);
+  const list = io({
+    pendingLabel: "Phone\u061c\u200e\u200f\u2066\u2069",
+    standing: [{ kind: "block", id: "block\x7f", target: "key\x9b", account: "acct_1", signer: "signer\x00" }],
+    releaseRows: rows.map((row) => ({ ...row, label: `${row.label}\x1b` })),
   });
-}
+  expect(await runRecover([], list.value)).toBe(0);
+  expect(list.text()).toContain("Phone\\u061c\\u200e\\u200f\\u2066\\u2069");
+  expect(list.text()).toContain("block\\x7f  key key\\x9b  signed by signer\\x00");
+  expect(list.text()).toContain("Old laptop\\x1b");
+  expect(list.text()).not.toMatch(/[\x00\x1b\x7f\x9b\u061c\u200e\u200f\u2066\u2069]/);
 
-test("T70: release escapes the label and puts the actual row ID on its own confirmation line", async () => {
-  const run = io({ releaseRows: rows.map((row) => row.id === "a1" ? { ...row, label: "Phone\nfake row" } : row) });
-  expect(await runRecover(["--release", "a1"], run.value)).toBe(0);
-  expect(run.prompts[0]).toMatch(/Phone\\x0afake row[^\n]*\n[^\n]*a1\n[^\n]*\[y\/N\] $/);
+  const sep = io({ releaseRows: [], pendingLabel: "Phone\u2028AB12-CD34\u2029\u200b\ufeff", pendingFingerprint: "ZZ99-YY88", answers: ["n"] });
+  await runRecover(["--admit", PENDING_ID], sep.value);
+  for (const ch of ["\u2028", "\u2029", "\u200b", "\ufeff"]) expect(sep.text().includes(ch)).toBe(false);
+
+  const plain = io({ releaseRows: [], pendingLabel: "Phone AB12-CD34", pendingFingerprint: "ZZ99-YY88" });
+  await runRecover([], plain.value);
+  const lines = plain.text().split("\n");
+  const at = lines.findIndex((line) => line.includes("Phone AB12-CD34"));
+  expect(lines[at]!.includes("ZZ99-YY88")).toBe(false);
+  expect(lines.slice(at + 1).some((line) => line.trim().startsWith("key ZZ99-YY88"))).toBe(true);
 });
 
-test("T70/E48: listing renders controls in device rows, pending labels, and standing blocks visibly", async () => {
-  const run = io({ pendingLabel: "Phone\u061c\u200e\u200f\u2066\u2069", standing: [
-    { kind: "block", id: "block\x7f", target: "key\x9b", account: "acct_1", signer: "signer\x00" },
-  ], releaseRows: rows.map((row) => ({ ...row, label: `${row.label}\x1b` })) });
-  expect(await runRecover([], run.value)).toBe(0);
-  expect(run.text()).toContain("Phone\\u061c\\u200e\\u200f\\u2066\\u2069");
-  expect(run.text()).toContain("block\\x7f  key key\\x9b  signed by signer\\x00");
-  expect(run.text()).toContain("Old laptop\\x1b");
-  expect(run.text()).not.toMatch(/[\x00\x1b\x7f\x9b\u061c\u200e\u200f\u2066\u2069]/);
-});
-
-test("P22: admit answered with anything but yes sends nothing, and needs a terminal", async () => {
-  const declined = io({ answers: ["n"] });
-  expect(await runRecover(["--admit", "0123456789abcdef0123456789abcdef"], declined.value)).toBe(0);
-  expect(declined.sent.some((request) => (request as { act: string }).act === "admit")).toBe(false);
-  const piped = io({ terminal: false, answers: ["y"] });
-  expect(await runRecover(["--admit", "0123456789abcdef0123456789abcdef"], piped.value)).toBe(1);
-  expect(piped.sent).toEqual([]);
-});
-
-test("P22: an admission refusal tells a revoked device to pair again at this PC's screen", async () => {
-  const refusal = "This PC refused to admit the key (locked, frozen, or its log cannot be read)";
+test.each([
+  ["P22: admission refusal tells revoked device to pair again", "This PC refused to admit the key (locked, frozen, or its log cannot be read)", /revoked here.*pair it again at this PC's screen/i, null],
+  ["P23/T70: standing safety refusal prints lift command without claiming admission", `New phone cannot be admitted while block ${"a".repeat(64)} stands: lift it first with ovis recover --lift ${"a".repeat(64)}`, null, "Admitted New phone."],
+] as const)("%s", async (_name, refusal, match, absent) => {
   const run = io({ answers: ["y"], admitError: refusal });
-  expect(await runRecover(["--admit", "0123456789abcdef0123456789abcdef"], run.value)).toBe(1);
+  expect(await runRecover(["--admit", PENDING_ID], run.value)).toBe(1);
   expect(run.text()).toContain(refusal);
-  expect(run.text()).toMatch(/revoked here.*pair it again at this PC's screen/i);
+  if (match) expect(run.text()).toMatch(match);
+  if (absent) expect(run.text()).not.toContain(absent);
 });
 
-test("P23/T70: a standing safety refusal prints the lift command and exits without claiming admission", async () => {
-  const id = "a".repeat(64);
-  const refusal = `New phone cannot be admitted while block ${id} stands: lift it first with ovis recover --lift ${id}`;
-  const run = io({ answers: ["y"], admitError: refusal });
-  expect(await runRecover(["--admit", "0123456789abcdef0123456789abcdef"], run.value)).toBe(1);
-  expect(run.text()).toContain(`${refusal}\n`);
-  expect(run.text()).not.toContain("Admitted New phone.");
+test.each([[[] as const, 0], [["--admit"] as const, 2]] as const)("P22: recover %j lists pending devices even with no release rows", async (args, exit) => {
+  const run = io({ terminal: false, releaseRows: [] });
+  expect(await runRecover([...args], run.value)).toBe(exit);
+  expect(run.sent).toEqual([{ act: "list" }]);
+  expect(run.text()).toMatch(new RegExp(`${PENDING_ID}.*New phone.*AB12-CD34.*ovis recover --admit ${PENDING_ID}`, "s"));
+  if (exit === 2) expect(run.text()).toContain("usage: ovis recover");
 });
 
-test("T69: recover reports the blocks lifted before a refusal, and still fails", async () => {
-  const run = io({ answers: ["y", "y"], liftedBeforeError: ["block-a"], writeError: "block-b was not lifted" });
-  expect(await runRecover(["--lift", "block-a", "block-b"], run.value)).toBe(1);
-  expect(run.text()).toContain("Lifted: block-a\n");
-  expect(run.text()).toContain("block-b was not lifted\n");
-});
-
-for (const { args, exit } of [{ args: [], exit: 0 }, { args: ["--admit"], exit: 2 }]) {
-  test(`P22: recover${args.length ? " --admit without an id" : ""} lists pending devices even with no release rows`, async () => {
-    const run = io({ terminal: false, releaseRows: [] });
-    expect(await runRecover(args, run.value)).toBe(exit);
-    expect(run.sent).toEqual([{ act: "list" }]);
-    expect(run.text()).toMatch(/0123456789abcdef0123456789abcdef.*New phone.*AB12-CD34.*ovis recover --admit 0123456789abcdef0123456789abcdef/s);
-    if (exit === 2) expect(run.text()).toContain("usage: ovis recover");
-  });
-}
-
-for (const { row, args, confirmed, answers, result } of [
+describe.each([
   { row: "T37", args: ["--remove", "key-a", "a1"], answers: ["", "y"], confirmed: { act: "remove", targets: ["a1"] }, result: /removed.*a1/i },
   { row: "T69", args: ["--lift", "block-a", "block-b"], answers: ["n", "yes"], confirmed: { act: "lift", blocks: ["block-b"] }, result: /lifted.*block-b/i },
   { row: "T70", args: ["--revoke-all"], answers: ["y"], confirmed: { act: "revoke_all" }, result: /revoked.*2/i },
-] as const) {
-  test(`${row}: ${args[0]} asks before sending only confirmed targets and shows the reply`, async () => {
+] as const)("$row: $args", ({ args, answers, confirmed, result }) => {
+  test("asks before sending only confirmed targets and shows the reply", async () => {
     const run = io({ answers: [...answers] });
-    expect(await runRecover(args, run.value)).toBe(0);
+    expect(await runRecover([...args], run.value)).toBe(0);
     expect(run.sent).toEqual([confirmed]);
-    const prompts = run.prompts.filter((prompt) => prompt.includes("[y/N]"));
+    const prompts = run.prompts.filter((p) => p.includes("[y/N]"));
     expect(prompts).toHaveLength(answers.length);
     if (args[0] === "--revoke-all") expect(prompts[0]).toMatch(/every device.*this PC.*signed out/i);
     else for (const [index, target] of args.slice(1).entries()) expect(prompts[index]).toContain(target);
     expect(run.text()).toMatch(result);
   });
 
-  test(`${row}: ${args[0]} does not write without a terminal or confirmation`, async () => {
+  test("does not write without a terminal or confirmation, and fails on server error", async () => {
     const piped = io({ terminal: false, answers: ["y", "y"] });
-    expect(await runRecover(args, piped.value)).toBe(1);
+    expect(await runRecover([...args], piped.value)).toBe(1);
     expect(piped.sent).toEqual([]);
     expect(piped.text()).toContain("not run in a terminal");
     expect(piped.text()).not.toContain("[y/N]");
 
     const declined = io();
-    expect(await runRecover(args, declined.value)).toBe(0);
+    expect(await runRecover([...args], declined.value)).toBe(0);
     expect(declined.sent).toEqual([]);
+
+    const errored = io({ answers: [...answers], writeError: "log_unreadable" });
+    expect(await runRecover([...args], errored.value)).toBe(1);
+    expect(errored.text()).toContain("log_unreadable");
+    expect(errored.text()).not.toMatch(result);
   });
-
-  test(`${row}: ${args[0]} prints a server error and exits 1`, async () => {
-    const run = io({ answers: [...answers], writeError: "log_unreadable" });
-    expect(await runRecover(args, run.value)).toBe(1);
-    expect(run.text()).toContain("log_unreadable");
-    expect(run.text()).not.toMatch(result);
-  });
-}
-
-test("P22/T70: line and paragraph separators, zero-width space and BOM in a label are shown escaped", async () => {
-  const label = "Phone\u2028AB12-CD34\u2029\u200b\ufeff";
-  const sent: unknown[] = [];
-  const out: string[] = [];
-  const io: RecoverIo = {
-    out: (text) => { out.push(text); }, terminal: true, platform: "linux",
-    ask: async (question) => { out.push(question); return "n"; },
-    send: async (request) => { sent.push(request); return request.act === "list" ? { rows: [], pending: [{ id: "0123456789abcdef0123456789abcdef", label, fingerprint: "ZZ99-YY88" }] } : {}; },
-  };
-  await runRecover(["--admit", "0123456789abcdef0123456789abcdef"], io);
-  const text = out.join("");
-  for (const char of ["\u2028", "\u2029", "\u200b", "\ufeff"]) expect(text.includes(char)).toBe(false);
-});
-
-test("P22/T70: in the plain list, a waiting device's fingerprint stands on its own line after its label", async () => {
-  const out: string[] = [];
-  const io: RecoverIo = {
-    out: (text) => { out.push(text); }, terminal: true, platform: "linux", ask: async () => "",
-    send: async (request) => request.act === "list" ? { rows: [], pending: [{ id: "0123456789abcdef0123456789abcdef", label: "Phone AB12-CD34", fingerprint: "ZZ99-YY88" }] } : {},
-  };
-  await runRecover([], io);
-  const lines = out.join("").split("\n");
-  const at = lines.findIndex((line) => line.includes("Phone AB12-CD34"));
-  expect(lines[at]!.includes("ZZ99-YY88")).toBe(false);
-  expect(lines.slice(at + 1).some((line) => line.trim().startsWith("key ZZ99-YY88"))).toBe(true);
 });
 
 describe("ovis logout", () => {
   const inAccount = async () => ({ account: "acct_1", members: 2 });
+  const logout = (opts: IoOpts = {}, extra: Partial<Parameters<typeof runLogout>[0]> = {}) => {
+    const at = io(opts);
+    return runLogout({ ...at.value, label: "desk", account: inAccount, leave: async () => false, ...extra }).then((code) => ({ code, at }));
+  };
 
-  test("Revoke all, after a typed yes at a terminal, said as leaving the account", async () => {
-    const at = io({ answers: ["yes"] });
-    expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async () => false })).toBe(0);
-    expect(at.sent).toEqual([{ act: "revoke_all" }]);
-    expect(at.prompts).toEqual(["Leave the account? Type yes: "]);
-    expect(at.text()).toContain("This PC (desk) is in Ovis account acct_1, with 2 devices of it.");
-    expect(at.text()).toContain("Left. This PC is in no account; 2 devices were revoked.");
+  test("revokes all after typed yes, names short account id, and handles PC in no account", async () => {
+    const ok = await logout({ answers: ["yes"] });
+    expect(ok.code).toBe(0);
+    expect(ok.at.sent).toEqual([{ act: "revoke_all" }]);
+    expect(ok.at.prompts).toEqual(["Leave the account? Type yes: "]);
+    expect(ok.at.text()).toContain("This PC (desk) is in Ovis account acct_1, with 2 devices of it.");
+    expect(ok.at.text()).toContain("Left. This PC is in no account; 2 devices were revoked.");
+
+    const short = await logout({ answers: ["no"] }, { account: async () => ({ account: "acct_0123456789abcdef", members: 1 }) });
+    expect(short.at.text()).toContain("This PC (desk) is in Ovis account acct_0123456, with 1 device of it.");
+    expect(short.at.text()).not.toContain("789abcdef");
+
+    const none = await logout({}, { account: async () => ({ account: null, members: 0 }) });
+    expect([none.code, none.at.text(), none.at.sent]).toEqual([0, "This PC is in no Ovis account.\n", []]);
   });
 
-  test("names the account in the short form ovis login uses, never its whole id", async () => {
-    const at = io({ answers: ["no"] });
-    await runLogout({ ...at.value, label: "desk", account: async () => ({ account: "acct_0123456789abcdef", members: 1 }), leave: async () => false });
-    expect(at.text()).toContain("This PC (desk) is in Ovis account acct_0123456, with 1 device of it.");
-    expect(at.text()).not.toContain("789abcdef");
+  test.each([
+    ["not yes: y", { answers: ["y"] }, [], "Nothing was changed."],
+    ["not yes: empty", { answers: [""] }, [], "Nothing was changed."],
+    ["not yes: YES please", { answers: ["YES please"] }, [], "Nothing was changed."],
+    ["no terminal", { terminal: false }, [], ""],
+    ["Windows", { platform: "win32" }, [], ""],
+    ["refusal", { answers: ["yes"], writeError: "log_unreadable" }, [{ act: "revoke_all" }], "Could not leave the account: log_unreadable"],
+    ["unreachable", { answers: ["yes"], unreachable: true }, [], "recovery socket"],
+  ] as const)("fails on %s", async (_label, opts, sent, contains) => {
+    const { code, at } = await logout(opts);
+    expect([code, at.sent]).toEqual([1, [...sent]]);
+    if ("terminal" in opts && opts.terminal === false) expect(at.prompts).toEqual([]);
+    if (contains) expect(at.text()).toContain(contains);
   });
 
-  test.each(["y", "", "YES please"])("%j is not yes: nothing is sent", async (answer) => {
-    const at = io({ answers: [answer] });
-    expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async () => false })).toBe(1);
-    expect(at.sent).toEqual([]);
-    expect(at.text()).toContain("Nothing was changed.");
-  });
-
-  test("without a terminal nothing is asked or sent", async () => {
-    const at = io({ terminal: false });
-    expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async () => false })).toBe(1);
-    expect([at.sent, at.prompts]).toEqual([[], []]);
-  });
-
-  test("takes the PC off the account's list after the local leave, and says when that did not happen", async () => {
+  test("takes PC off account list only after local leave succeeds, and reports when list removal fails", async () => {
     const left: string[] = [];
     const at = io({ answers: ["yes"] });
     expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async (account) => { left.push(account); return at.sent.length === 1; } })).toBe(0);
     expect(left).toEqual(["acct_1"]);
     expect(at.text()).toContain("Taken off your account's list of PCs.");
-    const kept = io({ answers: ["yes"] });
-    expect(await runLogout({ ...kept.value, label: "desk", account: inAccount, leave: async () => false })).toBe(0);
-    expect(kept.text()).toContain("Your account may still list this PC");
-  });
 
-  test("leaves the list only once the local leave went through", async () => {
-    const left: string[] = [];
-    for (const at of [io({ answers: ["no"] }), io({ answers: ["yes"], writeError: "log_unreadable" })]) {
-      await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async (account) => { left.push(account); return true; } });
+    const kept = await logout({ answers: ["yes"] });
+    expect(kept.code).toBe(0);
+    expect(kept.at.text()).toContain("Your account may still list this PC");
+
+    left.length = 0;
+    for (const opts of [{ answers: ["no"] }, { answers: ["yes"], writeError: "log_unreadable" }]) {
+      await logout(opts, { leave: async (account) => { left.push(account); return true; } });
     }
     expect(left).toEqual([]);
-  });
-
-  test("a PC in no account has nothing to leave", async () => {
-    const at = io();
-    expect(await runLogout({ ...at.value, label: "desk", account: async () => ({ account: null, members: 0 }), leave: async () => false })).toBe(0);
-    expect(at.text()).toBe("This PC is in no Ovis account.\n");
-    expect(at.sent).toEqual([]);
-  });
-
-  test("a refusal and an unanswered socket are failures", async () => {
-    const refused = io({ answers: ["yes"], writeError: "log_unreadable" });
-    expect(await runLogout({ ...refused.value, label: "desk", account: inAccount, leave: async () => false })).toBe(1);
-    expect(refused.text()).toContain("Could not leave the account: log_unreadable");
-    const away = io({ answers: ["yes"], unreachable: true });
-    expect(await runLogout({ ...away.value, label: "desk", account: inAccount, leave: async () => false })).toBe(1);
-    expect(away.text()).toContain("recovery socket");
-  });
-
-  test("Windows is sent to the app's Revoke all", async () => {
-    const at = io({ platform: "win32" });
-    expect(await runLogout({ ...at.value, label: "desk", account: inAccount, leave: async () => false })).toBe(1);
-    expect(at.sent).toEqual([]);
   });
 });

@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { appContext } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { contextMenuKey } from "./context-menu-key.ts";
 import type { Machine } from "../shared/machines.ts";
 import type { AgentStatus, ConversationResponse, ConversationTurn, ServerMessage } from "../shared/protocol.ts";
 import { openLens } from "./header-lens.ts";
+import { waitFrames, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 declare global {
   interface Window {
@@ -246,42 +244,32 @@ const drawerAtRest = (page: Page) => page.waitForFunction(() => {
   return drawer !== null && drawer.getBoundingClientRect().left === 0 && drawer.getAnimations().length === 0;
 });
 
-async function withPage(browser: Browser, settings: object, run: (page: Page) => Promise<void>, mobile = false): Promise<void> {
-  const context = await appContext(browser, {
-    viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
-    isMobile: mobile, hasTouch: mobile,
-  });
-  try {
-    await context.addInitScript((stored) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "chat", ...stored }));
-      localStorage.setItem("ovis:agents-resting-open", "1");
-    }, settings);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+async function withPage(browser: Browser, settings: Record<string, unknown>, run: (page: Page) => Promise<void>, mobile = false): Promise<void> {
+  await withBrowserPage(browser, {
+    width: mobile ? 390 : 1280,
+    height: mobile ? 844 : 900,
+    phone: mobile,
+    language: "en",
+    settings: { defaultView: "chat", ...settings },
+    storage: { "ovis:agents-resting-open": "1" },
+    contextOptions: mobile ? { deviceScaleFactor: 1 } : undefined,
+    url: `${url}?pane=${encodeURIComponent(panes.shell)}`,
+  }, async ({ page, errors }) => {
     try {
-      await page.goto(`${url}?pane=${encodeURIComponent(panes.shell)}`);
       await page.locator(".conn-live").waitFor({ state: "attached" });
       await agents(page).first().waitFor({ state: "attached" });
       await run(page);
       assert.deepEqual(errors, []);
     } catch (error) {
       console.error("BROWSER_FIXTURE", errors, await page.locator("body").innerText());
-      const evidence = process.env["UI_EVIDENCE_DIR"];
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, "sidebar-failure.png") });
-      }
+      await saveEvidence(page, ensureEvidenceDir(), "sidebar-failure.png");
       throw error;
     }
-  } finally {
-    await context.close();
-  }
+  });
 }
 
 let url = "";
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTransport: '\n    <script src="./sidebar-fixture.js"></script>' }, async ({ app, browser, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-fixture.js"), `(${installSidebarFixture.toString()})();`);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", fixtureScripts: { "sidebar-fixture.js": `(${installSidebarFixture.toString()})();` } }, async ({ browser, baseUrl, evidence, shot }) => {
   url = baseUrl;
   const finishCase = process.env["SIDEBAR_FINISH_CASE"];
   if (!finishCase || finishCase === "announcements") {
@@ -619,8 +607,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTranspo
       assert.equal(await page.evaluate((id) => Object.keys(localStorage).some((key) =>
         key.startsWith("ovis:finish:") && key.endsWith(`:${encodeURIComponent(id)}`)), panes.omp), false,
       `${kind}: content not presented must leave no seen record`);
-      const evidence = process.env["UI_EVIDENCE_DIR"];
-      if (evidence) { mkdirSync(evidence, { recursive: true }); await page.screenshot({ path: join(evidence, `finish-${kind}.png`) }); }
+      await shot(page, `finish-${kind}.png`);
       if (kind === "loading" || kind === "failed" || kind === "refresh") {
         await page.evaluate(() => window.sidebarFixture.unblock());
         if (kind === "failed") await page.locator(".chat-failure-retry").click();
@@ -648,8 +635,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTranspo
       await agent(page, INFRA).locator('.sidebar-status[data-status="done"]').waitFor({ state: "attached" });
       assert.equal(await page.evaluate((id) => Object.keys(localStorage).some((key) =>
         key.startsWith("ovis:finish:") && key.endsWith(`:${encodeURIComponent(id)}`)), panes.omp), false);
-      const evidence = process.env["UI_EVIDENCE_DIR"];
-      if (evidence) { mkdirSync(evidence, { recursive: true }); await page.screenshot({ path: join(evidence, `finish-${kind}-phone.png`) }); }
+      await shot(page, `finish-${kind}-phone.png`);
       await input.fill("");
       await page.locator(".menu.composer-menu").waitFor({ state: "detached" });
       await agent(page, INFRA).locator('.sidebar-status[data-status="idle"]').waitFor({ state: "attached" });
@@ -668,11 +654,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTranspo
       assert.equal(await page.locator(`.workspace-select[data-pane="${panes.omp}"] .sidebar-status`).getAttribute("data-status"), "done",
         "a finish behind the phone drawer stays unread in the workspace roll-up");
       assert.equal(await page.locator(".sidebar.is-open").count(), 1);
-      const evidence = process.env["UI_EVIDENCE_DIR"];
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, "finish-drawer-phone.png") });
-      }
+      await shot(page, "finish-drawer-phone.png");
       const scrim = page.locator(".scrim.is-open");
       const outside = await scrim.evaluate((node) => {
         const rect = node.getBoundingClientRect();
@@ -712,12 +694,10 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTranspo
       }), panes.api);
       await agent(page, API).locator('.sidebar-status[data-status="idle"]').waitFor({ state: "attached", timeout: 10_000 });
       assert.equal(await hidden.locator(".menu.composer-menu").count(), 1, "the retained invisible popup cannot block its visible sibling");
-      const evidence = process.env["UI_EVIDENCE_DIR"];
       if (evidence) {
-        mkdirSync(evidence, { recursive: true });
         for (const theme of ["dark", "light"]) {
           await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
-          await page.screenshot({ path: join(evidence, `finish-hidden-sibling-phone-${theme}.png`) });
+          await shot(page, `finish-hidden-sibling-phone-${theme}.png`);
         }
       }
     }, true);
@@ -787,11 +767,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTranspo
       const key = `ovis:finish:local:${encodeURIComponent("sidebar-fixture:local:1")}:${encodeURIComponent(panes.omp)}`;
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), key), null,
         "a phone file viewer does not acknowledge the finish underneath");
-      const evidence = process.env["UI_EVIDENCE_DIR"];
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, "finish-file-viewer-phone.png") });
-      }
+      await shot(page, "finish-file-viewer-phone.png");
       await page.locator(".file-viewer").getByRole("button", { name: "Close file", exact: true }).click();
       await page.locator(".file-viewer").waitFor({ state: "detached" });
       await agent(page, INFRA).locator('.sidebar-status[data-status="idle"]').waitFor({ state: "attached" });
@@ -877,25 +853,21 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTranspo
         `the pending jump must still be away: ${JSON.stringify(pendingPosition)}`);
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), key), null,
         "a pending jump cannot acknowledge an answer still outside the viewport");
-      const evidence = process.env["UI_EVIDENCE_DIR"];
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, "finish-deferred-jump-desktop.png") });
-      }
+      await shot(page, "finish-deferred-jump-desktop.png");
       await page.locator(".chat-minimap-tick").first().click();
       await log.evaluate((node) => {
         Reflect.deleteProperty(node, "scrollTo");
         node.style.overflow = node.dataset.scrollOverflow ?? "";
         delete node.dataset.scrollOverflow;
       });
-      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await waitFrames(page);
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), key), null,
         "a superseded jump leaves the finish unread");
       await page.getByRole("button", { name: "New messages", exact: true }).click();
       await statusIs("idle");
       assert.ok(await log.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 1),
         "READY requires the real endpoint, not just following intent");
-      if (evidence) await page.screenshot({ path: join(evidence, "finish-presented-end-desktop.png") });
+      await shot(page, "finish-presented-end-desktop.png");
     }, arrival !== "jump");
     console.log(`PASS ${arrival}: finish acknowledgement follows actual end geometry`);
     }
@@ -969,11 +941,9 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-activity-demo-", afterTranspo
       assert.equal(await head.getAttribute("aria-keyshortcuts"), "Alt+ArrowUp Alt+ArrowDown", "the pinned repository keeps its within-card reorder shortcuts");
       assert.equal(await head.getAttribute("draggable"), mobile ? "false" : "true", "the pinned repository supports desktop drag while touch uses long-press");
       assert.deepEqual(await titles(), [headName, ...groupedOrder.filter((name) => name !== headName)], "worktrees keep the repository's position and their order");
-      const evidence = process.env["UI_EVIDENCE_DIR"];
       if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-        await page.screenshot({ path: join(evidence, `pin-repository-${mobile ? "phone" : "desktop"}.png`) });
+        await waitFrames(page);
+        await shot(page, `pin-repository-${mobile ? "phone" : "desktop"}.png`);
       }
       for (const { workspace_id, pane_id } of worktrees) {
         const row = page.locator(`.workspace-select[data-pane="${pane_id}"]`);

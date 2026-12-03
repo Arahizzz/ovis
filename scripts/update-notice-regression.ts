@@ -4,49 +4,49 @@ import { join } from "node:path";
 import type { Browser } from "playwright-core";
 import type { Machine } from "../shared/machines.ts";
 import type { UpdateStatus } from "../shared/update.ts";
+import { withBrowserPage } from "./browser-page.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { rosterRead, rosterStream } from "./drained-route.ts";
 
 /** The update status and the waiting PC are answered here; nothing is installed. */
 export async function checkUpdateNotice(browser: Browser, origin: string, shots?: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "en-US" });
-  try {
-    await context.addInitScript(() => {
-      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    });
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+  let status: UpdateStatus = {
+    managed: true, auto_update: false, phase: "idle", current_revision: null, latest_revision: "b".repeat(40),
+    current_version: "0.0.1", latest_version: "9.9.9", available: true, checked_at: new Date().toISOString(), blocked_reason: null, error: null, step: null,
+    revision_bound_install: true,
+  };
+  let installs = 0;
+  let checks = 0;
+  const pc: Machine = { id: "qa-pc", name: "QA PC", kind: "ssh", target: { destination: "qa@example.invalid" }, enabled: true, state: "error", error: null, action_required: "update_bridge", snapshot: null };
+  let remote: Machine | null = null;
+  await withBrowserPage(browser, {
+    viewport: { width: 390, height: 844 },
+    contextOptions: { isMobile: true, hasTouch: true, locale: "en-US" },
+    settings: { language: "en" },
+    preserveSettings: true,
+    url: origin,
+    checkErrors: true,
+    beforeGoto: async (page, context) => {
+      await page.route("**/api/updates", (route) => route.fulfill({ json: status }));
+      await page.route("**/api/updates/install", async (route) => {
+        installs += 1;
+        status = { ...status, phase: "checking", available: false };
+        await route.fulfill({ status: 202, json: { accepted: true } });
+      });
+      await page.route("**/api/updates/check", async (route) => {
+        checks += 1;
+        status = { ...status, phase: "idle", available: true, error: null };
+        await route.fulfill({ status: 202, json: { accepted: true } });
+      });
+      // The real SSE roster would remove the synthetic PC between these polled snapshots.
+      await context.route(rosterStream, (route) => route.abort());
+      await page.route(rosterRead, async (route) => {
+        const body = await (await route.fetch()).json() as { machines: Machine[] };
+        await route.fulfill({ json: { ...body, machines: remote ? [...body.machines, remote] : body.machines } });
+      });
+    },
+  }, async ({ context, page, errors }) => {
     const shot = async (name: string) => { if (shots) await page.screenshot({ path: join(shots, `${name}.png`) }); };
-
-    let status: UpdateStatus = {
-      managed: true, auto_update: false, phase: "idle", current_revision: null, latest_revision: "b".repeat(40),
-      current_version: "0.0.1", latest_version: "9.9.9", available: true, checked_at: new Date().toISOString(), blocked_reason: null, error: null, step: null,
-      revision_bound_install: true,
-    };
-    let installs = 0;
-    let checks = 0;
-    await page.route("**/api/updates", (route) => route.fulfill({ json: status }));
-    await page.route("**/api/updates/install", async (route) => {
-      installs += 1;
-      status = { ...status, phase: "checking", available: false };
-      await route.fulfill({ status: 202, json: { accepted: true } });
-    });
-    await page.route("**/api/updates/check", async (route) => {
-      checks += 1;
-      status = { ...status, phase: "idle", available: true, error: null };
-      await route.fulfill({ status: 202, json: { accepted: true } });
-    });
-    const pc: Machine = { id: "qa-pc", name: "QA PC", kind: "ssh", target: { destination: "qa@example.invalid" }, enabled: true, state: "error", error: null, action_required: "update_bridge", snapshot: null };
-    let remote: Machine | null = null;
-    // The real SSE roster would remove the synthetic PC between these polled snapshots.
-    await context.route(rosterStream, (route) => route.abort());
-    await page.route(rosterRead, async (route) => {
-      const body = await (await route.fetch()).json() as { machines: Machine[] };
-      await route.fulfill({ json: { ...body, machines: remote ? [...body.machines, remote] : body.machines } });
-    });
-
-    await page.goto(origin);
     const notice = page.locator(".update-notice").filter({ hasText: /Ovis|update|Step|Starting/i }).first();
     const fits = async (label: string) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${label}: nothing overflows sideways`);
     const oneLine = async (label: string) => assert.equal(await page.evaluate(() => {
@@ -225,9 +225,6 @@ export async function checkUpdateNotice(browser: Browser, origin: string, shots?
     await page.locator(".conn-live").waitFor();
     await page.getByText(updated, { exact: true }).waitFor({ state: "hidden" });
     assert.equal(await page.getByText(restart, { exact: true }).count(), 0, "a restarted server ends the restart line");
-    assert.deepEqual(errors, []);
     console.log("PASS a replaced checkout asks for a restart on the line and in Settings, and a reload does not clear it");
-  } finally {
-    await context.close();
-  }
+  });
 }

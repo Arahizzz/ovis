@@ -5,15 +5,15 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chromium } from "playwright-core";
 import type { APIResponse, BrowserContext, Route } from "playwright-core";
-import { chromePath } from "./chrome-path.ts";
+import { appContext } from "./app-context.ts";
+import { launchBrowser } from "./browser-page.ts";
 import { closeMarked, whileOpen } from "./relay-qa-teardown.ts";
 
 const DEADLINE_MS = 20_000;
 
 const shell = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("<p>shell</p>", { headers: { "content-type": "text/html" } }) });
-const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+const browser = await launchBrowser();
 
 async function within<T>(signal: Promise<T>, what: string): Promise<T> {
   const timeout = AbortSignal.timeout(DEADLINE_MS);
@@ -24,7 +24,7 @@ async function within<T>(signal: Promise<T>, what: string): Promise<T> {
 }
 
 async function proxied(origin: string, fetched: (response: APIResponse) => Promise<APIResponse>): Promise<{ context: BrowserContext; outcome: Promise<unknown>; navigation: Promise<unknown> }> {
-  const context = await browser.newContext();
+  const context = await appContext(browser);
   const outcome = Promise.withResolvers<unknown>();
   const proxy = whileOpen(context, async (route: Route) => {
     const url = new URL(route.request().url());

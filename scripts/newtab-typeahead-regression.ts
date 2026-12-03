@@ -7,9 +7,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser, Page, Route, WebSocketRoute } from "playwright-core";
+import type { Browser, BrowserContext, Page, Route, WebSocketRoute } from "playwright-core";
 import { paneRead, sessionSnapshot, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { chromePath } from "./chrome-path.ts";
+import { waitUntil, withBrowserPage } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 
 type Way = "plus" | "sheet" | "dialog";
 type Sent = { type: string; pane_id: string; text?: string; keys?: string[] };
@@ -28,14 +29,6 @@ interface Case {
 const desktop = { width: 1280, height: 800 };
 const phone = { width: 390, height: 844 };
 const MOUSE_REPORT = /^\x1b\[[<M]/;
-
-async function until(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (!(await check())) {
-    assert.ok(Date.now() < deadline, `timed out: ${label}`);
-    await Bun.sleep(25);
-  }
-}
 
 /**
  * What the page sends a pane, as the browser's frame events report it (they can come later than the shell's output on a
@@ -106,61 +99,66 @@ async function typeAhead(browser: Browser, origin: string, item: Case): Promise<
   const created = await workspaceCreate({ cwd: root, label: `ovis-test-newtab-${item.name}` });
   const workspaceId = created.workspace.workspace_id;
   const first = created.root_pane.pane_id;
-  const context = await browser.newContext({ viewport: item.viewport, hasTouch: item.touch === true, isMobile: item.touch === true, locale: "en-US" });
-  await context.addInitScript(() => { localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "terminal", alertsOn: false })); localStorage.setItem("ovis:sidebar-filter-shown", "true"); localStorage.setItem("ovis:phone-tabs", JSON.stringify("header")); });
   try {
-    const page = await context.newPage();
-    page.setDefaultTimeout(10_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    const { sent, ready, heard } = await watch(page);
+    let watched!: Awaited<ReturnType<typeof watch>>;
     let held: Route | null = null;
-    if (item.holdCreate) await page.route("**/api/**tab/create", (route) => { held = route; });
-    await page.goto(`${origin}/?pane=${encodeURIComponent(first)}`);
-    await page.locator(".conn-live").waitFor();
-    await until(() => ready.has(first), "the first terminal accepts input");
-    await choose(page, first, item, sent);
-    await item.type(page);
-    if (item.holdCreate) {
-      await until(() => held !== null, "the page asked herdr for the tab");
-      await held!.continue();
-    }
-    let second: string | undefined;
-    await until(async () => (second = (await sessionSnapshot()).panes.find((pane) => pane.workspace_id === workspaceId && pane.pane_id !== first)?.pane_id) !== undefined, "herdr has the new tab");
-    await until(() => ready.has(second!), "the new terminal accepts input");
-    if (item.typeOn) await item.typeOn(page);
-    const lines = async () => (await paneRead({ paneId: second!, source: "recent", lines: 30, stripAnsi: true })).text.split("\n").map((line) => line.trim());
-    if (item.ran !== null) {
-      const ran = item.ran;
-      await until(async () => (await lines()).includes(ran), `${item.name}: the new tab ran the command typed ahead`).catch(async (error: unknown) => {
-        const held = await page.getByRole("button", { name: "Discard held input", exact: true }).count();
-        throw new Error(`${(error as Error).message}; sent to it: ${JSON.stringify(textOf(sent, second!))}, held for review: ${held > 0}, its last lines: ${JSON.stringify((await lines()).filter(Boolean).slice(-4))}`);
-      });
-      if (item.sent !== undefined) {
-        // the shell's line is read through herdr, the page's frames through the browser's own events, which can come
-        // later on a busy machine: what the page sent is read once every frame it has sent by now has been heard
-        const expected = item.sent;
-        const sentByPage = await page.evaluate(() => (window as unknown as { sentByPage?: number }).sentByPage);
-        // without the counter the wait below could never end: say so at once
-        assert.ok(typeof sentByPage === "number", `${item.name}: the page has no frame counter (window.sentByPage is ${String(sentByPage)}): watch() must install it before the page loads`);
-        await until(() => heard.count >= sentByPage, `${item.name}: the page's frames for the new tab are all heard`).catch((error: unknown) => {
-          throw new Error(`${(error as Error).message}; expected ${JSON.stringify(expected)}, heard ${JSON.stringify(textOf(sent, second!))}`);
-        });
-        assert.equal(textOf(sent, second!), expected, `${item.name}: every key reaches the new tab, in order`);
+    await withBrowserPage(browser, {
+      viewport: item.viewport,
+      contextOptions: { hasTouch: item.touch === true, isMobile: item.touch === true },
+      settings: { language: "en", defaultView: "terminal", alertsOn: false },
+      storage: { "ovis:sidebar-filter-shown": "true", "ovis:phone-tabs": JSON.stringify("header") },
+      timeoutMs: 10_000,
+      beforeGoto: async (page) => {
+        watched = await watch(page);
+        if (item.holdCreate) await page.route("**/api/**tab/create", (route) => { held = route; });
+      },
+      url: `${origin}/?pane=${encodeURIComponent(first)}`,
+      waitForLive: true,
+      checkErrors: true,
+    }, async ({ page }) => {
+      const { sent, ready, heard } = watched;
+      await waitUntil(() => ready.has(first), "the first terminal accepts input");
+      await choose(page, first, item, sent);
+      await item.type(page);
+      if (item.holdCreate) {
+        await waitUntil(() => held !== null, "the page asked herdr for the tab");
+        await held!.continue();
       }
-    } else {
-      const frame = page.locator(`[data-layout-pane=${JSON.stringify(second!)}]`);
-      await frame.getByRole("button", { name: "Discard held input", exact: true }).waitFor();
-      assert.match(await frame.innerText(), /echo ahead-/, `${item.name}: what was typed is held for review`);
-      if (item.name === "paste") assert.match(await frame.innerText(), /Not sent: the terminal is not ready for keys\./, "the refused paste is told");
-      assert.equal(textOf(sent, second!), "", `${item.name}: nothing held is sent by itself`);
-    }
-    assert.equal(textOf(sent, first), "", `${item.name}: no key goes to the old tab`);
-    const tabs = (await sessionSnapshot()).panes.filter((pane) => pane.workspace_id === workspaceId).length;
-    assert.equal(tabs, 2, `${item.name}: a Space or Enter typed ahead opens no other tab`);
-    assert.deepEqual(errors, []);
+      let second: string | undefined;
+      await waitUntil(async () => (second = (await sessionSnapshot()).panes.find((pane) => pane.workspace_id === workspaceId && pane.pane_id !== first)?.pane_id) !== undefined, "herdr has the new tab");
+      await waitUntil(() => ready.has(second!), "the new terminal accepts input");
+      if (item.typeOn) await item.typeOn(page);
+      const lines = async () => (await paneRead({ paneId: second!, source: "recent", lines: 30, stripAnsi: true })).text.split("\n").map((line) => line.trim());
+      if (item.ran !== null) {
+        const ran = item.ran;
+        await waitUntil(async () => (await lines()).includes(ran), `${item.name}: the new tab ran the command typed ahead`).catch(async (error: unknown) => {
+          const held = await page.getByRole("button", { name: "Discard held input", exact: true }).count();
+          throw new Error(`${(error as Error).message}; sent to it: ${JSON.stringify(textOf(sent, second!))}, held for review: ${held > 0}, its last lines: ${JSON.stringify((await lines()).filter(Boolean).slice(-4))}`);
+        });
+        if (item.sent !== undefined) {
+          // the shell's line is read through herdr, the page's frames through the browser's own events, which can come
+          // later on a busy machine: what the page sent is read once every frame it has sent by now has been heard
+          const expected = item.sent;
+          const sentByPage = await page.evaluate(() => (window as unknown as { sentByPage?: number }).sentByPage);
+          // without the counter the wait below could never end: say so at once
+          assert.ok(typeof sentByPage === "number", `${item.name}: the page has no frame counter (window.sentByPage is ${String(sentByPage)}): watch() must install it before the page loads`);
+          await waitUntil(() => heard.count >= sentByPage, `${item.name}: the page's frames for the new tab are all heard`).catch((error: unknown) => {
+            throw new Error(`${(error as Error).message}; expected ${JSON.stringify(expected)}, heard ${JSON.stringify(textOf(sent, second!))}`);
+          });
+          assert.equal(textOf(sent, second!), expected, `${item.name}: every key reaches the new tab, in order`);
+        }
+      } else {
+        const frame = page.locator(`[data-layout-pane=${JSON.stringify(second!)}]`);
+        await frame.getByRole("button", { name: "Discard held input", exact: true }).waitFor();
+        assert.match(await frame.innerText(), /echo ahead-/, `${item.name}: what was typed is held for review`);
+        if (item.name === "paste") assert.match(await frame.innerText(), /Not sent: the terminal is not ready for keys\./, "the refused paste is told");
+        assert.equal(textOf(sent, second!), "", `${item.name}: nothing held is sent by itself`);
+      }
+      assert.equal(textOf(sent, first), "", `${item.name}: no key goes to the old tab`);
+      const tabs = (await sessionSnapshot()).panes.filter((pane) => pane.workspace_id === workspaceId).length;
+      assert.equal(tabs, 2, `${item.name}: a Space or Enter typed ahead opens no other tab`);
+    });
   } finally {
-    await context.close();
     await workspaceClose(workspaceId).catch(() => undefined);
     rmSync(root, { recursive: true, force: true });
   }
@@ -225,88 +223,84 @@ const CASES: Case[] = [
   },
 ];
 
-async function composingAcrossHandOver(browser: Browser, origin: string): Promise<void> {
+interface OwnedSession {
+  page: Page;
+  context: BrowserContext;
+  sent: Sent[];
+  ready: Set<string>;
+  held: Route[];
+  first: string;
+  added: (known: string[]) => Promise<string | undefined>;
+}
+
+async function withOwnedPage(
+  browser: Browser,
+  origin: string,
+  label: string,
+  run: (owned: OwnedSession) => Promise<void>,
+  receipts?: { held: boolean; socket: WebSocketRoute | null },
+  secretField = false,
+): Promise<void> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ovis-newtab-typeahead-")));
-  const created = await workspaceCreate({ cwd: root, label: "ovis-test-newtab-ime" });
+  const created = await workspaceCreate({ cwd: root, label });
   const workspaceId = created.workspace.workspace_id;
   const first = created.root_pane.pane_id;
-  const context = await browser.newContext({ viewport: desktop, locale: "en-US" });
-  await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "terminal", alertsOn: false })));
   try {
-    const page = await context.newPage();
-    page.setDefaultTimeout(10_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    const { sent, ready } = await watch(page);
-    let held: Route | null = null;
-    await page.route("**/api/**tab/create", (route) => { held = route; });
-    await page.goto(`${origin}/?pane=${encodeURIComponent(first)}`);
-    await page.locator(".conn-live").waitFor();
-    await until(() => ready.has(first), "the first terminal accepts input");
-    await choose(page, first, { name: "ime", way: "plus", viewport: desktop, type: async () => {}, ran: null }, sent);
-    await page.keyboard.type("echo ");
-    const cdp = await context.newCDPSession(page);
-    await cdp.send("Input.imeSetComposition", { text: "하", selectionStart: 1, selectionEnd: 1 });
-    await until(() => held !== null, "the page asked herdr for the tab");
-    await held!.continue();
-    let second: string | undefined;
-    await until(async () => (second = (await sessionSnapshot()).panes.find((pane) => pane.workspace_id === workspaceId && pane.pane_id !== first)?.pane_id) !== undefined, "herdr has the new tab");
-    await until(() => ready.has(second!), "the new terminal accepts input");
-    await until(() => textOf(sent, second!) === "echo ", "what came before the composition reaches the new tab");
-    assert.equal(await page.evaluate(() => document.activeElement?.className), "type-ahead", "the composition keeps its field across the hand-over");
-    await cdp.send("Input.insertText", { text: "한" });
-    await page.keyboard.press("Enter");
-    await until(() => textOf(sent, second!) === "echo 한\r", "the composed syllable, then Enter, follow in order");
-    assert.equal(textOf(sent, first), "", "no key goes to the old tab");
-    assert.deepEqual(errors, []);
+    let watched!: Awaited<ReturnType<typeof watch>>;
+    const held: Route[] = [];
+    await withBrowserPage(browser, {
+      viewport: desktop,
+      settings: { language: "en", defaultView: "terminal", alertsOn: false },
+      ...(secretField ? { storage: { "ovis:terminal-password-field": "true" } } : {}),
+      timeoutMs: 10_000,
+      beforeGoto: async (page) => {
+        watched = await watch(page);
+        await page.route("**/api/**tab/create", (route) => { held.push(route); });
+        if (receipts) await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+          receipts.socket = socket;
+          const server = socket.connectToServer();
+          server.onMessage((raw) => {
+            try { if (receipts.held && (JSON.parse(String(raw)) as { type?: string }).type === "input-result") return; } catch {}
+            socket.send(raw);
+          });
+        });
+      },
+      url: `${origin}/?pane=${encodeURIComponent(first)}`,
+      waitForLive: true,
+      checkErrors: true,
+    }, async ({ page, context }) => {
+      await waitUntil(() => watched.ready.has(first), "the first terminal accepts input");
+      const added = async (known: string[]) => (await sessionSnapshot()).panes.find((pane) => pane.workspace_id === workspaceId && pane.pane_id !== first && !known.includes(pane.pane_id))?.pane_id;
+      await run({ page, context, sent: watched.sent, ready: watched.ready, held, first, added });
+    });
   } finally {
-    await context.close();
     await workspaceClose(workspaceId).catch(() => undefined);
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-async function ownedPage(browser: Browser, origin: string, label: string, receipts?: { held: boolean; socket: WebSocketRoute | null }, secretField = false) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "ovis-newtab-typeahead-")));
-  const created = await workspaceCreate({ cwd: root, label });
-  const context = await browser.newContext({ viewport: desktop, locale: "en-US" });
-  await context.addInitScript((secretField) => {
-    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "terminal", alertsOn: false }));
-    if (secretField) localStorage.setItem("ovis:terminal-password-field", "true");
-  }, secretField);
-  const page = await context.newPage();
-  page.setDefaultTimeout(10_000);
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  const { sent, ready } = await watch(page);
-  const held: Route[] = [];
-  await page.route("**/api/**tab/create", (route) => { held.push(route); });
-  if (receipts) await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
-    receipts.socket = socket;
-    const server = socket.connectToServer();
-    server.onMessage((raw) => {
-      try { if (receipts.held && (JSON.parse(String(raw)) as { type?: string }).type === "input-result") return; } catch {}
-      socket.send(raw);
-    });
+async function composingAcrossHandOver(browser: Browser, origin: string): Promise<void> {
+  await withOwnedPage(browser, origin, "ovis-test-newtab-ime", async ({ page, context, sent, ready, held, first, added }) => {
+    await choose(page, first, { name: "ime", way: "plus", viewport: desktop, type: async () => {}, ran: null }, sent);
+    await page.keyboard.type("echo ");
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Input.imeSetComposition", { text: "하", selectionStart: 1, selectionEnd: 1 });
+    await waitUntil(() => held.length === 1, "the page asked herdr for the tab");
+    await held[0]!.continue();
+    let second: string | undefined;
+    await waitUntil(async () => (second = await added([])) !== undefined, "herdr has the new tab");
+    await waitUntil(() => ready.has(second!), "the new terminal accepts input");
+    await waitUntil(() => textOf(sent, second!) === "echo ", "what came before the composition reaches the new tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.className), "type-ahead", "the composition keeps its field across the hand-over");
+    await cdp.send("Input.insertText", { text: "한" });
+    await page.keyboard.press("Enter");
+    await waitUntil(() => textOf(sent, second!) === "echo 한\r", "the composed syllable, then Enter, follow in order");
+    assert.equal(textOf(sent, first), "", "no key goes to the old tab");
   });
-  const first = created.root_pane.pane_id;
-  await page.goto(`${origin}/?pane=${encodeURIComponent(first)}`);
-  await page.locator(".conn-live").waitFor();
-  await until(() => ready.has(first), "the first terminal accepts input");
-  const workspaceId = created.workspace.workspace_id;
-  const added = async (known: string[]) => (await sessionSnapshot()).panes.find((pane) => pane.workspace_id === workspaceId && pane.pane_id !== first && !known.includes(pane.pane_id))?.pane_id;
-  const close = async () => {
-    await context.close();
-    await workspaceClose(workspaceId).catch(() => undefined);
-    rmSync(root, { recursive: true, force: true });
-  };
-  return { page, context, errors, sent, ready, held, first, added, close };
 }
 
 async function twoCatches(browser: Browser, origin: string): Promise<void> {
-  const owned = await ownedPage(browser, origin, "ovis-test-newtab-two");
-  const { page, sent, ready, held, first, added, errors } = owned;
-  try {
+  await withOwnedPage(browser, origin, "ovis-test-newtab-two", async ({ page, sent, ready, held, first, added }) => {
     await screenOf(page, first).click();
     sent.length = 0;
     await page.locator(".tab-strip-add").click();
@@ -314,15 +308,15 @@ async function twoCatches(browser: Browser, origin: string): Promise<void> {
     await page.locator(".tab-strip-add").click();
     await page.keyboard.type("echo ahead-two");
     await page.keyboard.press("Enter");
-    await until(() => held.length === 2, "the page asked herdr for both tabs");
+    await waitUntil(() => held.length === 2, "the page asked herdr for both tabs");
     await held[1]!.continue();
     let second: string | undefined;
-    await until(async () => (second = await added([])) !== undefined, "herdr has the second tab");
-    await until(() => ready.has(second!), "the second tab accepts input");
-    await until(() => textOf(sent, second!) === "echo ahead-two\r", "the second tab gets what was typed for it");
+    await waitUntil(async () => (second = await added([])) !== undefined, "herdr has the second tab");
+    await waitUntil(() => ready.has(second!), "the second tab accepts input");
+    await waitUntil(() => textOf(sent, second!) === "echo ahead-two\r", "the second tab gets what was typed for it");
     await held[0]!.continue();
     let other: string | undefined;
-    await until(async () => (other = await added([second!])) !== undefined, "herdr has the first tab");
+    await waitUntil(async () => (other = await added([second!])) !== undefined, "herdr has the first tab");
     assert.equal(textOf(sent, other!), "", "the first tab, not shown, is sent nothing");
     const tab = (await sessionSnapshot()).panes.find((pane) => pane.pane_id === other)!.tab_id;
     await page.locator(`[data-tab-id=${JSON.stringify(tab)}]`).click();
@@ -331,17 +325,13 @@ async function twoCatches(browser: Browser, origin: string): Promise<void> {
     assert.match(await frame.innerText(), /echo ahead-one/, "the first tab holds what was typed for it, for review");
     assert.equal(textOf(sent, other!), "", "held, never sent by itself");
     assert.equal(textOf(sent, first), "", "no key goes to the old tab");
-    assert.deepEqual(errors, []);
-  } finally { await owned.close(); }
+  });
 }
 
 /** What an open composition commits after the new tab shows a masked prompt goes as a secret: no receipt keeps it. */
 async function secretAfterComposition(browser: Browser, origin: string): Promise<void> {
   const receipts: { held: boolean; socket: WebSocketRoute | null } = { held: false, socket: null };
-  // the masked field, chosen on for this desktop, says when the page has read the prompt
-  const owned = await ownedPage(browser, origin, "ovis-test-newtab-secret", receipts, true);
-  const { page, context, sent, ready, held, first, added, errors } = owned;
-  try {
+  await withOwnedPage(browser, origin, "ovis-test-newtab-secret", async ({ page, context, sent, ready, held, first, added }) => {
     await screenOf(page, first).click();
     sent.length = 0;
     await page.locator(".tab-strip-add").click();
@@ -349,17 +339,16 @@ async function secretAfterComposition(browser: Browser, origin: string): Promise
     await page.keyboard.press("Enter");
     const cdp = await context.newCDPSession(page);
     await cdp.send("Input.imeSetComposition", { text: "하", selectionStart: 1, selectionEnd: 1 });
-    await until(() => held.length === 1, "the page asked herdr for the tab");
+    await waitUntil(() => held.length === 1, "the page asked herdr for the tab");
     await held[0]!.continue();
     let second: string | undefined;
-    await until(async () => (second = await added([])) !== undefined, "herdr has the new tab");
-    await until(() => ready.has(second!), "the new tab accepts input");
-    await until(async () => /Password:\s*$/.test((await paneRead({ paneId: second!, source: "visible", stripAnsi: true })).text.trimEnd()), "the new tab shows the masked prompt");
+    await waitUntil(async () => (second = await added([])) !== undefined, "herdr has the new tab");
+    await waitUntil(() => ready.has(second!), "the new tab accepts input");
+    await waitUntil(async () => /Password:\s*$/.test((await paneRead({ paneId: second!, source: "visible", stripAnsi: true })).text.trimEnd()), "the new tab shows the masked prompt");
     await page.locator(`[data-layout-pane=${JSON.stringify(second!)}] .secret-input`).waitFor();
     receipts.held = true;
     if (await page.evaluate(() => document.activeElement?.className) === "type-ahead") await cdp.send("Input.insertText", { text: "한" });
-    let composed: Sent | undefined;
-    await until(() => (composed = sent.find((message) => message.pane_id === second && /[하한]/.test(message.text ?? ""))) !== undefined, "the composed text reaches the prompt");
+    await waitUntil(() => sent.find((message) => message.pane_id === second && /[하한]/.test(message.text ?? "")) !== undefined, "the composed text reaches the prompt");
     // typed into a masked prompt it goes as a password: the connection ends before its receipt, and the terminal says a
     // key may not have arrived and keeps nothing of it, where a key typed as usual would come back in a draft
     await receipts.socket!.close();
@@ -370,8 +359,7 @@ async function secretAfterComposition(browser: Browser, origin: string): Promise
     "typed into a masked prompt, it is kept in no draft");
     assert.equal(await page.locator(".draft-text").count(), 0, "typed into a masked prompt, it is never held in a draft");
     assert.equal(textOf(sent, first), "", "no key goes to the old tab");
-    assert.deepEqual(errors, []);
-  } finally { await owned.close(); }
+  }, receipts, true);
 }
 
 export async function checkNewTabTypeAhead(browser: Browser, origin: string): Promise<void> {
@@ -383,13 +371,5 @@ export async function checkNewTabTypeAhead(browser: Browser, origin: string): Pr
 }
 
 if (import.meta.main) {
-  await import("./test-herdr.ts");
-  const { chromium } = await import("playwright-core");
-  const { createServer } = await import("../server/index.ts");
-  const { UsageService } = await import("../server/usage.ts");
-  const state = mkdtempSync(join(tmpdir(), "ovis-newtab-typeahead-state-"));
-  const server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []) });
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try { await checkNewTabTypeAhead(browser, `http://127.0.0.1:${server.port}`); }
-  finally { await browser.close(); server.stop(); rmSync(state, { recursive: true, force: true }); }
+  await withLiveBrowser({ tempPrefix: "ovis-newtab-typeahead-state-" }, ({ browser, origin }) => checkNewTabTypeAhead(browser, origin));
 }

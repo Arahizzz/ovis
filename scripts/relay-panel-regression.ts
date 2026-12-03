@@ -28,6 +28,13 @@ import type { PairedDevice, PairingCode, RelayStatus, RemoteAccess } from "../sh
 import { decodeOffer } from "../shared/relay-offer.ts";
 import { appContext } from "./app-context.ts";
 import { routeDrained } from "./drained-route.ts";
+import {
+  ACCOUNT_SERVICE_ORIGIN,
+  addPcAccountServiceMeta,
+  localRelayAddress,
+  routeFakeAccountService,
+  seedAccountSession,
+} from "./relay-browser-helpers.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 export interface RelayFixture {
@@ -46,10 +53,7 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
     stateDir,
     relay: `wss://127.0.0.1:${relay.port}`,
     pairCodeRelay: `wss://127.0.0.1:${relay.port}`,
-    connect: (url) => {
-      const target = new URL(url);
-      return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
-    },
+    connect: (url) => new WebSocket(localRelayAddress(relay.port, url)),
   });
   const server = createServer({
     port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false,
@@ -82,7 +86,7 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
 const NO_TAILSCALE: RemoteAccess = { port: 0, tailscale: { state: "missing", dns_name: null, serving_url: null, serve_command: null, serve_url: null } };
 const TAILNET: RemoteAccess = { port: 0, tailscale: { state: "running", dns_name: "pc.tail0000.ts.net", serving_url: "https://pc.tail0000.ts.net", serve_command: null, serve_url: null } };
 
-const ACCOUNT_SERVICE = "https://account.ovis.sh";
+const ACCOUNT_SERVICE = ACCOUNT_SERVICE_ORIGIN;
 
 const englishContext = async (browser: Browser, access: RemoteAccess = NO_TAILSCALE, { account = false, ownWindow = true } = {}): Promise<BrowserContext> => {
   // no service worker (#4357): a reopened page whose module preload the worker was answering stayed on "Loading Ovis"
@@ -100,46 +104,33 @@ const englishContext = async (browser: Browser, access: RemoteAccess = NO_TAILSC
     service.offerLinkPage(["github", "google"]);
     // added by an init script, not by rewriting the page in a route: Chrome treats a page a route fulfilled as public,
     // and its local-network check then blocks the app's WebSocket to 127.0.0.1.
-    await context.addInitScript((service) => document.addEventListener("DOMContentLoaded", () => {
-      const meta = document.createElement("meta");
-      meta.name = "ovis-pc-account-service";
-      meta.content = service;
-      document.head.append(meta);
-    }), ACCOUNT_SERVICE);
-    await context.route(`${ACCOUNT_SERVICE}/**`, async (route) => {
-      const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
-      if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
-      const path = new URL(route.request().url()).pathname;
-      if (path === "/v1/pcs") return route.fulfill({ headers: cors, json: { pcs: [] } });
-      if (path === "/link") return route.fulfill({ contentType: "text/html", body: '<!doctype html><title>Sign-in fixture</title><p>Sign-in fixture</p><button onclick="fetch(`/approve${location.search}`, {method: \'POST\'})">Approve</button>' });
-      if (path === "/approve") {
-        const code = new URL(route.request().url()).searchParams.get("code");
-        assert.ok(code);
-        service.approveOnLinkPage(code, "acct_fixture", "github");
-        return route.fulfill({ status: 204 });
-      }
-      if (!["/v1/providers", "/v1/signin/ovis/device", "/v1/token"].includes(path)) return route.fulfill({ status: 404, headers: cors, json: { error: { code: "not_found" } } });
-      const body = route.request().postData();
-      const response = await service.fetch(route.request().url(), {
-        method: route.request().method(), headers: route.request().headers(), ...(body === null ? {} : { body }),
-      });
-      return route.fulfill({ status: response.status, headers: { ...Object.fromEntries(response.headers), ...cors }, body: await response.text() });
+    await addPcAccountServiceMeta(context, ACCOUNT_SERVICE);
+    await routeFakeAccountService(context, service, {
+      pattern: `${ACCOUNT_SERVICE}/**`,
+      allowOrigin: "*",
+      redirectAppPrefix: null,
+      onRequest: async ({ route, url, pathname, cors }) => {
+        if (pathname === "/v1/pcs") { await route.fulfill({ headers: cors, json: { pcs: [] } }); return true; }
+        if (pathname === "/link") { await route.fulfill({ contentType: "text/html", body: '<!doctype html><title>Sign-in fixture</title><p>Sign-in fixture</p><button onclick="fetch(`/approve${location.search}`, {method: \'POST\'})">Approve</button>' }); return true; }
+        if (pathname === "/approve") {
+          const code = url.searchParams.get("code");
+          assert.ok(code);
+          service.approveOnLinkPage(code, "acct_fixture", "github");
+          await route.fulfill({ status: 204 });
+          return true;
+        }
+        if (!["/v1/providers", "/v1/signin/ovis/device", "/v1/token"].includes(pathname)) {
+          await route.fulfill({ status: 404, headers: cors, json: { error: { code: "not_found" } } });
+          return true;
+        }
+        return false;
+      },
     });
   }
   return context;
 };
 
-const signIn = (page: Page): Promise<void> => page.evaluate((service) => new Promise<void>((resolve, reject) => {
-  const request = indexedDB.open("ovis-account", 1);
-  request.onupgradeneeded = () => { request.result.createObjectStore("account"); };
-  request.onerror = () => reject(request.error);
-  request.onsuccess = () => {
-    const tx = request.result.transaction("account", "readwrite");
-    tx.objectStore("account").put({ service, account: "fixture", provider: "github", access_token: "fixture-access", refresh_token: "fixture-refresh", expires_at: Date.now() + 3_600_000 }, "session");
-    tx.oncomplete = () => { request.result.close(); resolve(); };
-    tx.onabort = () => reject(tx.error);
-  };
-}), ACCOUNT_SERVICE);
+const signIn = (page: Page): Promise<void> => seedAccountSession(page, { service: ACCOUNT_SERVICE, account: "fixture", accessToken: "fixture-access" });
 
 export async function openPhoneSettings(page: Page, origin: string): Promise<void> {
   // #4357: the reopened page once never showed .conn-live; on a timeout, name the stage it stopped at

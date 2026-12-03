@@ -4,30 +4,20 @@
  * only travel beyond 64 waiting reports dropped (the terminal's `data-touch-wheel-dropped` counts
  * them), nothing sent after any boundary, no observer input and no takeover.
  */
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadavg, tmpdir } from "node:os";
-import { chromium, type BrowserContext, type CDPSession, type Page } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { UsageService } from "../server/usage.ts";
-import { herdrRpc, paneRead, paneScrollInfo, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { chromePath } from "./chrome-path.ts";
+import { loadavg } from "node:os";
+import type { BrowserContext, CDPSession, Page } from "playwright-core";
+import { herdrRpc, paneRead, paneScrollInfo } from "../server/herdr/client.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
 import { finalStep, HERDR_MOUSE_SCROLL_LINES, wheelSteps } from "../src/lib/wheelSteps.ts";
 import { TOUCH_WHEEL_QUEUE_LIMIT, TOUCH_WHEEL_REPORTS_PER_FRAME } from "../src/lib/touchWheelPacer.ts";
 import { FLING_STOPPED_MS } from "../src/lib/touchFling.ts";
 
 const REPS = Number(process.env["TOUCH_BURST_REPS"] ?? 2);
-const state = mkdtempSync(join(tmpdir(), "herdr-touch-burst-"));
-const evidence = process.env["UI_EVIDENCE_DIR"] || join(state, "evidence");
-const frames = join(evidence, "measure-frames");
-mkdirSync(frames, { recursive: true });
-const workspaces: string[] = [];
-let server: ReturnType<typeof createServer> | undefined;
-let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const waitOutput = (pane: string, value: string) => herdrRpc("pane.wait_for_output", {
   pane_id: pane, source: "recent", match: { type: "substring", value }, timeout_ms: 90000,
@@ -180,11 +170,19 @@ async function instrument(context: BrowserContext): Promise<void> {
 const wheelsSent = (events: ProbeEvent[]) => events.filter((event) => event.k === "send").reduce((sum, event) => sum + (event.wheels ?? 0), 0);
 
 export async function runTouchBurst(part: "application" | "history"): Promise<void> {
-  const receipts = new EventEmitter();
-  let receivedReports = 0;
-  // The attach stream sends screen diffs, where unchanged marker characters can be omitted.
-  // Use a private byte stream with one byte per complete wheel report, independent of rendering.
-  let receiptListener: Bun.TCPSocketListener<undefined> | undefined;
+  await withLiveBrowser({
+    tempPrefix: "herdr-touch-burst-",
+    server: (root) => ({ stateDir: join(root, "server") }),
+  }, async ({ root: state, origin, newContext, createWorkspace }) => {
+    const evidence = process.env["UI_EVIDENCE_DIR"] || join(state, "evidence");
+    const frames = join(evidence, "measure-frames");
+    mkdirSync(frames, { recursive: true });
+    const receipts = new EventEmitter();
+    let receivedReports = 0;
+    // The attach stream sends screen diffs, where unchanged marker characters can be omitted.
+    // Use a private byte stream with one byte per complete wheel report, independent of rendering.
+    let receiptListener: Bun.TCPSocketListener<undefined> | undefined;
+    let context: BrowserContext | undefined;
 try {
   // bound inside the cleanup scope, so a listen that throws still removes the temporary directory
   receiptListener = part === "history" ? Bun.listen({
@@ -220,24 +218,19 @@ process.stdin.on("data", data => {
 });
 process.stdout.write(Array.from({ length: 400 }, (_, n) => "app history " + n + "\\r\\n").join("") + "\\x1b[?1000h\\x1b[?1002h\\x1b[?1006hAPP_READY\\r\\n");
 `);
-  const appMade = await workspaceCreate({ cwd: state, label: `herdr-web-ui-test-touch-burst-${part}-app` });
-  workspaces.push(appMade.workspace.workspace_id);
+  const appMade = await createWorkspace({ cwd: state, label: `herdr-web-ui-test-touch-burst-${part}-app` });
   const appPane = appMade.root_pane.pane_id;
   const appReady = waitOutput(appPane, "APP_READY");
   await herdrRpc("pane.send_input", { pane_id: appPane, text: `exec ${quote(process.execPath)} ${quote(program)}`, keys: ["enter"] });
   await appReady;
-  const shellMade = await workspaceCreate({ cwd: state, label: `herdr-web-ui-test-touch-burst-${part}-shell` });
-  workspaces.push(shellMade.workspace.workspace_id);
+  const shellMade = await createWorkspace({ cwd: state, label: `herdr-web-ui-test-touch-burst-${part}-shell` });
   const shellPane = shellMade.root_pane.pane_id;
   const shellReady = waitOutput(shellPane, "shell_ready");
   await herdrRpc("pane.send_input", { pane_id: shellPane, text: "for n in $(seq 1 3000); do printf 'history %04d\\n' $n; done; printf 'shell_%s\\n' ready; exec cat", keys: ["enter"] });
   await shellReady;
 
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(state, "server"), tailscaleOwner: null, usage: new UsageService(undefined, []) });
-  const origin = `http://127.0.0.1:${server.port}`;
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   const phone = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en-US" };
-  const context = await browser.newContext(phone);
+  context = await newContext(phone);
   await instrument(context);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
@@ -612,35 +605,38 @@ process.stdout.write(Array.from({ length: 400 }, (_, n) => "app history " + n + 
   // of the grid and sends the pane nothing.
   let concurrent: { observerInputFrames: number; applicationReceivedSteps: number } | null = null;
   if (part === "history") {
-    const observerContext = await browser.newContext(phone);
-    await instrument(observerContext);
-    const observer = await observerContext.newPage();
-    observer.setDefaultTimeout(15000);
-    observer.on("pageerror", (error) => errors.push(`observer: ${error.message}`));
-    const observerCdp = await observerContext.newCDPSession(observer);
-    concurrent = await (async () => {
-      await open(appPane);
-      const logBefore = readFileSync(log, "latin1").length;
-      await observer.goto(`${origin}/?pane=${encodeURIComponent(appPane)}`);
-      await observer.locator(".conn-live").waitFor();
-      await observer.waitForFunction(() => window.__socket !== undefined);
-      await observer.evaluate(() => window.__socket!.send(JSON.stringify({ type: "role", mode: "observe" })));
-      await observer.waitForFunction(() => window.__burst.events.some((event) => event.k === "role-observe"));
-      const box = (await observer.locator(".xterm-screen").first().boundingBox())!;
-      const x = box.x + box.width / 2;
-      await observer.evaluate(() => { window.__burst.events.length = 0; });
-      await observerCdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: box.y + 4 }] });
-      for (let n = 1; n <= 6; n++) await observerCdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: box.y + 4 + (box.height * n) / 6 }] });
-      await observerCdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-      for (let n = 0; n < 4; n++) await observer.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-      await mark();
-      const sent = await observer.evaluate(() => window.__burst.events.filter((event) => event.k === "send" || event.k === "keys").length);
-      const bytes = readFileSync(log, "latin1").slice(logBefore);
-      const record = { observerInputFrames: sent, applicationReceivedSteps: reported(bytes).length };
-      console.log(JSON.stringify({ concurrentObserver: record }));
-      return record;
-    })();
-    await observerContext.close();
+    const observerContext = await newContext(phone);
+    try {
+      await instrument(observerContext);
+      const observer = await observerContext.newPage();
+      observer.setDefaultTimeout(15000);
+      observer.on("pageerror", (error) => errors.push(`observer: ${error.message}`));
+      const observerCdp = await observerContext.newCDPSession(observer);
+      concurrent = await (async () => {
+        await open(appPane);
+        const logBefore = readFileSync(log, "latin1").length;
+        await observer.goto(`${origin}/?pane=${encodeURIComponent(appPane)}`);
+        await observer.locator(".conn-live").waitFor();
+        await observer.waitForFunction(() => window.__socket !== undefined);
+        await observer.evaluate(() => window.__socket!.send(JSON.stringify({ type: "role", mode: "observe" })));
+        await observer.waitForFunction(() => window.__burst.events.some((event) => event.k === "role-observe"));
+        const box = (await observer.locator(".xterm-screen").first().boundingBox())!;
+        const x = box.x + box.width / 2;
+        await observer.evaluate(() => { window.__burst.events.length = 0; });
+        await observerCdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: box.y + 4 }] });
+        for (let n = 1; n <= 6; n++) await observerCdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: box.y + 4 + (box.height * n) / 6 }] });
+        await observerCdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        for (let n = 0; n < 4; n++) await observer.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+        await mark();
+        const sent = await observer.evaluate(() => window.__burst.events.filter((event) => event.k === "send" || event.k === "keys").length);
+        const bytes = readFileSync(log, "latin1").slice(logBefore);
+        const record = { observerInputFrames: sent, applicationReceivedSteps: reported(bytes).length };
+        console.log(JSON.stringify({ concurrentObserver: record }));
+        return record;
+      })();
+    } finally {
+      await observerContext.close();
+    }
   }
 
   const measured = results.filter((result) => !result.recorded);
@@ -720,13 +716,11 @@ process.stdout.write(Array.from({ length: 400 }, (_, n) => "app history " + n + 
   }
   assert.deepEqual(takeovers, [], "nothing takes the pane over");
   assert.ok(!summary.predicatesMet.a && !summary.predicatesMet.b && !summary.predicatesMet.c, "no predicate holds with the repair");
-  await context.close();
   if (part === "application") { console.log("PASS attached touch scrolling in an application: every step arrives, paced and bounded, and a quick swipe glides until a touch stops it"); return; }
   console.log("PASS attached touch scrolling: every step arrives, paced and bounded, and every boundary cancels the rest");
 } finally {
   receiptListener?.stop(true);
-  await browser?.close();
-  server?.stop();
-  for (const workspace of workspaces) await workspaceClose(workspace).catch(() => {});
-  rmSync(state, { recursive: true, force: true });
-} }
+  await context?.close();
+}
+  });
+}

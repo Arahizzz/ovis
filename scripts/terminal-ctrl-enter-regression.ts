@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paneSendKeys, paneSendText } from "../server/herdr/client.ts";
+import { withBrowserPage } from "./browser-page.ts";
 import { shownRows } from "./shown-rows.ts";
 
 const MODIFIED_CTRL_ENTER = "\x1b[27;5;13~";
@@ -29,12 +30,6 @@ type Sent = { type: "input"; pane_id: string; text: string } | { type: "keys"; p
  * as ESC before the character otherwise; a mirrored pane keeps the latter.
  */
 export async function checkCtrlEnter(browser: Browser, origin: string, paneId: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1100, height: 650 } });
-  await context.addInitScript((id) => {
-    Object.defineProperty(navigator, "platform", { get: () => "Linux x86_64" });
-    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    localStorage.setItem(`ovis:view:${id}`, "terminal");
-  }, paneId);
   const fixture = mkdtempSync(join(tmpdir(), "herdr-ctrl-enter-"));
   const received = join(fixture, "received.txt");
   const script = join(fixture, "keys.cjs");
@@ -52,24 +47,33 @@ process.stdin.on("data", (data) => {
 `);
   appendFileSync(received, "");
   try {
-    const page = await context.newPage();
     const inputs: Sent[] = [];
     let mirrored = false;
     let inputReady = false;
-    page.on("websocket", (socket) => {
-      socket.on("framesent", ({ payload }) => {
-        const { id: _receipt, ...message } = JSON.parse(String(payload));
-        if (message.type === "input" || message.type === "keys") inputs.push(message);
-      });
-      socket.on("framereceived", ({ payload }) => {
-        const message = JSON.parse(String(payload));
-        if (message.pane_id !== paneId) return;
-        if (message.type === "pane-geometry" && message.fixed) mirrored = true;
-        if (message.type === "input-ready") inputReady = message.ready !== false;
-      });
-    });
-    await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
-    await page.locator(".conn-live").waitFor();
+    await withBrowserPage(browser, {
+      viewport: { width: 1100, height: 650 },
+      settings: { language: "en" },
+      storage: { [`ovis:view:${paneId}`]: "terminal" },
+      url: `${origin}/?pane=${encodeURIComponent(paneId)}`,
+      waitForLive: true,
+      beforeGoto: async (page, context) => {
+        await context.addInitScript(() => {
+          Object.defineProperty(navigator, "platform", { get: () => "Linux x86_64" });
+        });
+        page.on("websocket", (socket) => {
+          socket.on("framesent", ({ payload }) => {
+            const { id: _receipt, ...message } = JSON.parse(String(payload));
+            if (message.type === "input" || message.type === "keys") inputs.push(message);
+          });
+          socket.on("framereceived", ({ payload }) => {
+            const message = JSON.parse(String(payload));
+            if (message.pane_id !== paneId) return;
+            if (message.type === "pane-geometry" && message.fixed) mirrored = true;
+            if (message.type === "input-ready") inputReady = message.ready !== false;
+          });
+        });
+      },
+    }, async ({ page }) => {
     const input = page.locator(".xterm-helper-textarea");
     await input.waitFor();
     await until(() => inputReady, "input-ready");
@@ -145,9 +149,9 @@ process.stdin.on("data", (data) => {
     console.log(`PASS Ctrl+Enter stays Enter until the pane asks for modifyOtherKeys, then reaches it as CSI 27;5;13~${mirrored ? " (mirrored pane, herdr's key)" : ""}`);
     console.log(`PASS Alt+K reaches the pane as ${mirrored ? "ESC k (mirrored pane)" : "CSI 27;3;107~ under modifyOtherKeys 2"} and as ESC k once it is off`);
     console.log("PASS Enter, Shift+Enter and Alt+Enter keep their sequences; IME text precedes Ctrl+Enter");
+    });
   } finally {
     await paneSendKeys(paneId, ["ctrl+c"]).catch(() => {});
-    await context.close();
     if (existsSync(fixture)) rmSync(fixture, { recursive: true, force: true });
   }
 }

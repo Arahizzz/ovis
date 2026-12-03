@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { openSidebarDrawer, pressTarget, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // Only this disposable demo fixture is rewritten; no live session is read.
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const REVIEW = "w1C:p2";
 const MOVED = ["w1J", "w1K", "w1L"];
 const patch = `(() => {
@@ -57,21 +54,22 @@ const tree = (page: Page, machine: string) => group(page, machine).evaluate((sec
     [row.dataset.workspace!, ...[...row.querySelectorAll<HTMLElement>(":scope > .workspace-agents > .workspace-agent")].map((agent) => agent.dataset.agentPane!)]));
 const agent = (page: Page, machine: string, pane: string) => group(page, machine).locator(`.workspace-agent[data-agent-pane="${pane}"]`);
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-agent-tree-", prefix: "/", afterTransport: '<script src="./sidebar-agent-tree.js"></script>' }, async ({ app, newContext, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-agent-tree.js"), patch);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-agent-tree-", prefix: "/", fixtureScripts: { "sidebar-agent-tree.js": patch } }, async ({ openSidebarPage, baseUrl, shot }) => {
   for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
     const label = `${phone ? "phone" : "desktop"} ${theme}`;
-    const context = await newContext(phone
-      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme }
-      : { viewport: { width: 1280, height: 900 }, colorScheme: theme });
-    try {
-      await context.addInitScript((value) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value })), theme);
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
+    await openSidebarPage({
+      width: phone ? 390 : 1280,
+      height: phone ? 844 : 900,
+      phone,
+      theme,
+      language: "en",
+      contextOptions: phone ? { deviceScaleFactor: 1 } : undefined,
+      url: null,
+      checkErrors: true,
+    }, async ({ page }) => {
       const open = async () => {
         await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}`);
-        if (phone) await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+        if (phone) await openSidebarDrawer(page);
         await group(page, "build-box").locator(".workspace-group").first().waitFor();
       };
 
@@ -100,7 +98,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-agent-tree-", prefix: "/", af
       assert.deepEqual(fit.heights, [fit.header], "an agent row is a one-line workspace row's height");
 
       await agent(page, "workstation", panes.web).locator(".workspace-agent-select").click();
-      if (phone) await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+      if (phone) await openSidebarDrawer(page);
       await page.waitForFunction((pane) => document.querySelector(`.workspace-agent[data-agent-pane="${pane}"]`)?.classList.contains("is-selected"), panes.web);
       const fills = await page.evaluate((pane) => {
         const row = document.querySelector<HTMLElement>(`.workspace-agent[data-agent-pane="${pane}"]`)!;
@@ -113,24 +111,21 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-agent-tree-", prefix: "/", af
 
       const checkout = group(page, "workstation").locator('.workspace-group[data-workspace="w1C"] > .workspace-header .workspace-select');
       const where = await page.evaluate(() => sessionStorage.getItem("ovis:selection"));
-      if (phone) await checkout.tap(); else await checkout.click();
+      await pressTarget(checkout, phone);
       await page.waitForFunction(() => document.querySelector('.workspace-group[data-workspace="w1C"] > .workspace-agents') === null);
       assert.deepEqual((await tree(page, "workstation"))[0], ["w1C"], "the agents are put away");
       assert.equal(await checkout.getAttribute("aria-expanded"), "false");
       assert.equal((await group(page, "workstation").locator('.workspace-group[data-workspace="w1C"] .workspace-fold-count').textContent())?.trim(), "+3", "the row counts what it put away: its two agents and the worktree not selected, one fold for both");
       assert.equal(await page.evaluate(() => sessionStorage.getItem("ovis:selection")), where, "folding opened nothing");
       if (phone) assert.equal(await page.locator('#drawer-toggle').getAttribute("aria-expanded"), "true", "the drawer stays open");
-      if (evidence) await page.locator(".sidebar-shell").screenshot({ path: join(evidence, `agent-tree-folded-${phone ? "390" : "1280"}-${theme}.png`) });
+      await shot(page.locator(".sidebar-shell"), `agent-tree-folded-${phone ? "390" : "1280"}-${theme}.png`);
       await open();
       assert.deepEqual((await tree(page, "workstation"))[0], ["w1C"], "the fold is kept on this device");
       await checkout.focus();
       await page.keyboard.press("ArrowRight");
       await agent(page, "workstation", panes.api).waitFor();
       assert.equal(await checkout.getAttribute("aria-expanded"), "true", "Right unfolds");
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.locator(".sidebar-shell").screenshot({ path: join(evidence, `agent-tree-${phone ? "390" : "1280"}-${theme}.png`) });
-      }
+      await shot(page.locator(".sidebar-shell"), `agent-tree-${phone ? "390" : "1280"}-${theme}.png`);
       if (!phone) {
         await page.evaluate(() => { localStorage.setItem("ovis:sidebar-width", "240"); localStorage.setItem("ovis:sidebar-context", "true"); });
         await open();
@@ -148,11 +143,10 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-agent-tree-", prefix: "/", af
           assert.ok(row.title >= 40, `${row.pane}: the title keeps some width at 240 px (${row.title})`);
           assert.ok(row.clear, `${row.pane}: nothing reaches the state cell at 240 px`);
         }
-        if (evidence) await page.locator(".machine-list").screenshot({ path: join(evidence, `agent-tree-240-${theme}.png`) });
+        await shot(page.locator(".machine-list"), `agent-tree-240-${theme}.png`);
         await page.evaluate(() => { localStorage.removeItem("ovis:sidebar-width"); localStorage.removeItem("ovis:sidebar-context"); });
       }
-      assert.deepEqual(errors, []);
       console.log(`PASS ${label}: off by default; on, each PC lists its workspaces and their agents, opens one in place, folds a row's agents from the row and keeps the Agents list`);
-    } finally { await context.close(); }
+    });
   }
 });

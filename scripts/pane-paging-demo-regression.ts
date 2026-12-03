@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { appContext } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
-import { openSettingsPage } from "./settings-page.ts";
 import { appFaces } from "./app-faces.ts";
-import { checkChromeTmpdir } from "./chrome-path.ts";
+import { withBrowser, withBrowserPage } from "./browser-page.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
+import { openSettingsPage } from "./settings-page.ts";
 
-const evidence = process.env.UI_EVIDENCE_DIR;
 const settled = (page: Page) => page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 const returnControl = (page: Page) => page.locator(".pane-frame.is-current .chat-new-messages");
 const inputs = (page: Page): Promise<unknown[]> => page.evaluate(() => (window as unknown as { pagingInputs: unknown[] }).pagingInputs);
@@ -24,6 +20,7 @@ const scrollGeometry = (page: Page) => page.evaluate(() => {
     returnControls: [...document.querySelectorAll<HTMLElement>(".pane-frame.is-current .chat-new-messages")].map((button) => ({ label: button.getAttribute("aria-label"), text: button.textContent, className: button.className, height: button.getBoundingClientRect().height })),
     loading: node.querySelector(".chat-inline-state")?.textContent ?? null };
 });
+
 // The demo's api pane opens mid-turn and ends that turn 4.5 s later (site/demo/transport.ts): the
 // answer lands and the work block folds, so the transcript's height changes under the reader. Paging
 // asserts exact scroll positions, so it starts only once that turn has ended and its fold has settled.
@@ -35,7 +32,8 @@ async function demoTurnEnded(page: Page): Promise<void> {
   }, undefined, { timeout: 20000 });
   await settled(page);
 }
-async function followedBottom(page: Page, phase: string): Promise<void> {
+
+async function followedBottom(page: Page, shot: DemoBrowserSession["shot"], phase: string): Promise<void> {
   try {
     await page.waitForFunction(() => {
       const node = document.querySelector(".pane-frame.is-current .chat-view");
@@ -43,10 +41,8 @@ async function followedBottom(page: Page, phase: string): Promise<void> {
     }, undefined, { timeout: 10000 });
   } catch (cause) {
     console.error("Paging follow failed", JSON.stringify({ phase, geometry: await scrollGeometry(page) }, null, 2));
-    if (evidence) {
-      try { mkdirSync(evidence, { recursive: true }); await page.screenshot({ path: join(evidence, `paging-${phase}-failure.png`), timeout: 5000 }); }
-      catch (capture) { console.error("Paging failure capture failed", String(capture)); }
-    }
+    try { await shot(page, `paging-${phase}-failure.png`, { timeout: 5000 }); }
+    catch (capture) { console.error("Paging failure capture failed", String(capture)); }
     throw new Error(`Paging did not restore following at ${phase}`, { cause });
   }
 }
@@ -67,99 +63,110 @@ const record = `<script>(() => {
   for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) Object.defineProperty(window.WebSocket, name, { value: Demo[name] });
 })();</script>`;
 
-await withDemoBrowser({ tempPrefix: "herdr-pane-paging-demo-", afterTransport: `\n${record}\n` }, async ({ newContext, baseUrl }) => {
-  checkChromeTmpdir();
-  const fractionalBrowser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox", "--force-device-scale-factor=1.25"] });
-  const fractional = await appContext(fractionalBrowser, { viewport: { width: 1024, height: 600 }, deviceScaleFactor: 1.25 });
-  try {
-    await fractional.addInitScript(() => {
+await withDemoBrowser({
+  tempPrefix: "herdr-pane-paging-demo-",
+  transformIndex: (html) => html.replace('<script type="module"', `${record}\n<script type="module"`),
+}, async ({ baseUrl, openPage, shot }) => {
+  const paneUrl = `${baseUrl}?pane=${encodeURIComponent(panes.api)}&view=chat`;
+  const ipadPlatform = async (_page: Page, context: { addInitScript: Page["addInitScript"] }) => {
+    await context.addInitScript(() => {
       Object.defineProperty(navigator, "platform", { configurable: true, value: "iPad" });
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "chat", alertsOn: false }));
     });
-    const page = await fractional.newPage();
-    page.setDefaultTimeout(10000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}&view=chat`);
-    await page.locator(".conn-live").waitFor();
-    await appFaces(page);
-    const transcript = page.locator(".pane-frame.is-current .chat-view");
-    await transcript.locator(".chat-turn-agent").first().waitFor();
-    await demoTurnEnded(page);
-    await page.locator(".pane-frame.is-current .composer-text").focus();
-    await transcript.evaluate((node: HTMLElement) => {
-      node.dataset.fractionalPaging = "";
-      node.style.height = "100.25px"; node.style.bottom = "auto"; node.style.padding = "0";
-      const content = node.firstElementChild as HTMLElement;
-      content.style.minHeight = "0"; content.style.height = "200.75px"; content.style.overflow = "hidden";
-      const style = document.createElement("style");
-      style.textContent = "[data-fractional-paging]::before { display: none; } [data-fractional-paging] :is(.chat-turn-agent > .markdown, .chat-bubble) { line-height: 1000px; }";
-      document.head.append(style);
-      node.scrollTop = node.scrollHeight;
-      node.dispatchEvent(new Event("scroll", { bubbles: true }));
-    });
-    await settled(page);
-    const beforeInput = await inputs(page);
-    const geometry = await transcript.evaluate((node) => ({ scale: devicePixelRatio, height: node.getBoundingClientRect().height, gap: node.scrollHeight - node.clientHeight - node.scrollTop }));
-    assert.equal(geometry.scale, 1.25);
-    assert.ok(geometry.height % 1 !== 0, "the owned fixture has a fractional viewport height");
-    assert.ok(geometry.gap > 0 && geometry.gap < 1, "the physically clamped end still has a positive rounded-DOM gap");
-    await page.keyboard.press("Meta+Shift+PageUp");
-    await settled(page);
-    const paged = await transcript.evaluate((node) => node.scrollTop);
-    await returnControl(page).waitFor();
-    await transcript.evaluate((node: HTMLElement) => { node.style.height = "99.25px"; });
-    await settled(page);
-    assert.ok(Math.abs(await transcript.evaluate((node) => node.scrollTop) - paged) < 0.5, "one-pixel upward intent survives deferred scroll and fractional resize");
-    await transcript.evaluate((node: HTMLElement) => { node.style.height = "100.25px"; });
-    await settled(page);
-    const clamped = await transcript.evaluate((node) => {
-      node.scrollTop = node.scrollHeight;
-      const before = node.scrollTop;
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown", code: "PageDown", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
-      return { before, after: node.scrollTop, gap: node.scrollHeight - node.clientHeight - node.scrollTop };
-    });
-    assert.equal(clamped.after, clamped.before, "the explicit downward page has no available movement at the physical end");
-    assert.ok(clamped.gap > 0 && clamped.gap < 1, "the clamped downward page keeps the rounded gap");
-    await settled(page);
-    await returnControl(page).waitFor({ state: "hidden" });
-    await transcript.evaluate((node: HTMLElement) => { node.style.height = "99.25px"; });
-    await settled(page);
-    await followedBottom(page, "fractional-clamped-down");
-    await page.keyboard.press("Meta+Shift+PageUp");
-    await settled(page);
-    await returnControl(page).waitFor();
-    await transcript.evaluate((node) => { node.scrollTop = node.scrollHeight; });
-    await settled(page);
-    await returnControl(page).waitFor({ state: "hidden" });
-    await page.keyboard.press("Meta+Shift+PageUp");
-    await settled(page);
-    await returnControl(page).waitFor();
-    for (let pages = 0; await returnControl(page).count() > 0; pages++) {
-      assert.ok(pages < 128, "repeated downward pages reach a fractional end within a bound");
-      await page.keyboard.press("Meta+Shift+PageDown");
-      await settled(page);
-    }
-    await transcript.evaluate((node: HTMLElement) => { node.style.height = "98.25px"; });
-    await settled(page);
-    await followedBottom(page, "fractional-repeat-down");
-    assert.deepEqual(await inputs(page), beforeInput, "fractional paging never sends terminal input");
-    assert.deepEqual(errors, []);
-    console.log("PASS pane paging: fractional scale, upward intent, clamped PageDown, manual end, repeated downward pages");
-  } finally { await fractional.close(); await fractionalBrowser.close(); }
-  for (const touch of [false, true]) {
-    const context = await newContext({ viewport: { width: 1024, height: 600 }, hasTouch: touch });
-    try {
-      await context.addInitScript(() => {
-        Object.defineProperty(navigator, "platform", { configurable: true, value: "iPad" });
-        if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "chat", alertsOn: false, chatFontSize: 19 }));
+  };
+
+  await withBrowser(["--no-sandbox", "--force-device-scale-factor=1.25"], (fractionalBrowser) =>
+    withBrowserPage(fractionalBrowser, {
+      width: 1024,
+      height: 600,
+      language: "en",
+      settings: { defaultView: "chat", alertsOn: false },
+      contextOptions: { deviceScaleFactor: 1.25 },
+      timeoutMs: 10000,
+      url: paneUrl,
+      waitForLive: true,
+      checkErrors: true,
+      beforeGoto: ipadPlatform,
+    }, async ({ page }) => {
+      await appFaces(page);
+      const transcript = page.locator(".pane-frame.is-current .chat-view");
+      await transcript.locator(".chat-turn-agent").first().waitFor();
+      await demoTurnEnded(page);
+      await page.locator(".pane-frame.is-current .composer-text").focus();
+      await transcript.evaluate((node: HTMLElement) => {
+        node.dataset.fractionalPaging = "";
+        node.style.height = "100.25px"; node.style.bottom = "auto"; node.style.padding = "0";
+        const content = node.firstElementChild as HTMLElement;
+        content.style.minHeight = "0"; content.style.height = "200.75px"; content.style.overflow = "hidden";
+        const style = document.createElement("style");
+        style.textContent = "[data-fractional-paging]::before { display: none; } [data-fractional-paging] :is(.chat-turn-agent > .markdown, .chat-bubble) { line-height: 1000px; }";
+        document.head.append(style);
+        node.scrollTop = node.scrollHeight;
+        node.dispatchEvent(new Event("scroll", { bubbles: true }));
       });
-      const page = await context.newPage();
-      page.setDefaultTimeout(10000);
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}&view=chat`);
-      await page.locator(".conn-live").waitFor();
+      await settled(page);
+      const beforeInput = await inputs(page);
+      const geometry = await transcript.evaluate((node) => ({ scale: devicePixelRatio, height: node.getBoundingClientRect().height, gap: node.scrollHeight - node.clientHeight - node.scrollTop }));
+      assert.equal(geometry.scale, 1.25);
+      assert.ok(geometry.height % 1 !== 0, "the owned fixture has a fractional viewport height");
+      assert.ok(geometry.gap > 0 && geometry.gap < 1, "the physically clamped end still has a positive rounded-DOM gap");
+      await page.keyboard.press("Meta+Shift+PageUp");
+      await settled(page);
+      const paged = await transcript.evaluate((node) => node.scrollTop);
+      await returnControl(page).waitFor();
+      await transcript.evaluate((node: HTMLElement) => { node.style.height = "99.25px"; });
+      await settled(page);
+      assert.ok(Math.abs(await transcript.evaluate((node) => node.scrollTop) - paged) < 0.5, "one-pixel upward intent survives deferred scroll and fractional resize");
+      await transcript.evaluate((node: HTMLElement) => { node.style.height = "100.25px"; });
+      await settled(page);
+      const clamped = await transcript.evaluate((node) => {
+        node.scrollTop = node.scrollHeight;
+        const before = node.scrollTop;
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown", code: "PageDown", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+        return { before, after: node.scrollTop, gap: node.scrollHeight - node.clientHeight - node.scrollTop };
+      });
+      assert.equal(clamped.after, clamped.before, "the explicit downward page has no available movement at the physical end");
+      assert.ok(clamped.gap > 0 && clamped.gap < 1, "the clamped downward page keeps the rounded gap");
+      await settled(page);
+      await returnControl(page).waitFor({ state: "hidden" });
+      await transcript.evaluate((node: HTMLElement) => { node.style.height = "99.25px"; });
+      await settled(page);
+      await followedBottom(page, shot, "fractional-clamped-down");
+      await page.keyboard.press("Meta+Shift+PageUp");
+      await settled(page);
+      await returnControl(page).waitFor();
+      await transcript.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+      await settled(page);
+      await returnControl(page).waitFor({ state: "hidden" });
+      await page.keyboard.press("Meta+Shift+PageUp");
+      await settled(page);
+      await returnControl(page).waitFor();
+      for (let pages = 0; await returnControl(page).count() > 0; pages++) {
+        assert.ok(pages < 128, "repeated downward pages reach a fractional end within a bound");
+        await page.keyboard.press("Meta+Shift+PageDown");
+        await settled(page);
+      }
+      await transcript.evaluate((node: HTMLElement) => { node.style.height = "98.25px"; });
+      await settled(page);
+      await followedBottom(page, shot, "fractional-repeat-down");
+      assert.deepEqual(await inputs(page), beforeInput, "fractional paging never sends terminal input");
+      console.log("PASS pane paging: fractional scale, upward intent, clamped PageDown, manual end, repeated downward pages");
+    }),
+  );
+
+  for (const touch of [false, true]) {
+    await openPage({
+      width: 1024,
+      height: 600,
+      language: "en",
+      preserveSettings: true,
+      settings: { defaultView: "chat", alertsOn: false, chatFontSize: 19 },
+      contextOptions: { hasTouch: touch },
+      timeoutMs: 10000,
+      url: paneUrl,
+      waitForLive: true,
+      checkErrors: true,
+      beforeGoto: ipadPlatform,
+    }, async ({ page }) => {
       await appFaces(page);
       const transcript = page.locator(".pane-frame.is-current .chat-view");
       const composer = page.locator(".pane-frame.is-current .composer-text");
@@ -221,10 +228,7 @@ await withDemoBrowser({ tempPrefix: "herdr-pane-paging-demo-", afterTransport: `
         assert.equal(await composer.inputValue(), "Keep this draft\nand its selection");
         assert.deepEqual(await composer.evaluate((node: HTMLTextAreaElement) => [node.selectionStart, node.selectionEnd]), beforeSelection);
         assert.ok(await composer.evaluate((node) => document.activeElement === node), "paging leaves the composer focused");
-        if (touch && evidence) {
-          mkdirSync(evidence, { recursive: true });
-          await page.screenshot({ path: join(evidence, "ipad-chat-paging.png") });
-        }
+        if (touch) await shot(page, "ipad-chat-paging.png");
         await page.keyboard.press("Meta+Shift+PageDown");
         assert.ok(Math.abs(await transcript.evaluate((node) => node.scrollTop) - bottom) <= 1, "opposite page returns to the same bottom");
         await settled(page);
@@ -291,8 +295,7 @@ await withDemoBrowser({ tempPrefix: "herdr-pane-paging-demo-", afterTransport: `
       await page.keyboard.press("Meta+Shift+D");
       await settled(page);
       assert.equal(await returnControl(page).count(), 0, "paging without available movement does not mark the chat away");
-      assert.deepEqual(errors, []);
       console.log(`PASS pane paging: ${touch ? "iPad keyboard" : "desktop"}, overlap, caret, selection, modal gate, override, reload`);
-    } finally { await context.close(); }
+    });
   }
 });

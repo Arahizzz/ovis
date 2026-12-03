@@ -4,13 +4,10 @@
  * window and both section orders.
  */
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
-import { withDemoBrowser } from "./demo-browser.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { openSidebarDrawer, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const metrics = (page: Page) => page.evaluate(() => {
   const box = (selector: string) => {
     const r = document.querySelector(selector)!.getBoundingClientRect();
@@ -43,34 +40,38 @@ const pcListLayout = (page: Page) => page.evaluate(() => {
   };
 });
 
-await withDemoBrowser({ tempPrefix: "ovis-sidebar-split-", prefix: "/" }, async ({ newContext, baseUrl }) => {
+await withSidebarDemoBrowser({ tempPrefix: "ovis-sidebar-split-", prefix: "/" }, async ({ openSidebarPage, shot: saveShot }) => {
   for (const width of [1280, 390]) for (const mode of ["light", "dark"] as const) for (const grouped of [false, true]) {
     const phone = width === 390;
     const label = `${width}/${mode}/${grouped ? "agents-first" : "pcs-first"}`;
     const key = grouped ? "ovis:sidebar-split-agents-first" : "ovis:sidebar-split";
-    const context = await newContext({ viewport: { width, height: 844 }, colorScheme: mode, hasTouch: phone, isMobile: phone, deviceScaleFactor: 1 });
-    try {
-      await context.addInitScript(({ mode, grouped }) => {
-        if (localStorage.getItem("split-fixture-initialized") !== "1") {
-          localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: mode, palette: "codex", defaultView: "chat" }));
-          localStorage.setItem("ovis:agents-collapsed", "0");
-          localStorage.setItem("ovis:agent-groups", String(grouped));
-          localStorage.setItem("split-fixture-initialized", "1");
-        }
-      }, { mode, grouped });
-      const page = await context.newPage();
-      page.setDefaultTimeout(10_000);
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
+    await openSidebarPage({
+      width,
+      height: 844,
+      phone,
+      theme: mode,
+      settings: false,
+      contextOptions: { deviceScaleFactor: 1 },
+      timeoutMs: 10_000,
+      beforeGoto: async (_page, context) => {
+        await context.addInitScript(({ mode, grouped }) => {
+          if (localStorage.getItem("split-fixture-initialized") !== "1") {
+            localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: mode, palette: "codex", defaultView: "chat" }));
+            localStorage.setItem("ovis:agents-collapsed", "0");
+            localStorage.setItem("ovis:agent-groups", String(grouped));
+            localStorage.setItem("split-fixture-initialized", "1");
+          }
+        }, { mode, grouped });
+      },
+      checkErrors: `${label} no browser errors`,
+    }, async ({ context, page }) => {
       const open = async () => {
         await page.locator(".conn-live").waitFor({ state: "attached" });
-        if (phone && await page.locator(".sidebar.is-open").count() === 0) await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-        // CDP touch dispatch has no actionability wait: wait for the drawer's slide to reach the screen.
-        if (phone) await page.waitForFunction(() => (document.querySelector(".sidebar.is-open")?.getBoundingClientRect().left ?? -1) >= -0.5);
+        if (phone && await page.locator(".sidebar.is-open").count() === 0) await openSidebarDrawer(page, { waitSlide: true });
+        else if (phone) await page.waitForFunction(() => (document.querySelector(".sidebar.is-open")?.getBoundingClientRect().left ?? -1) >= -0.5);
         await page.locator(".sidebar-split").waitFor();
         await page.evaluate(() => document.fonts.ready);
       };
-      await page.goto(`${baseUrl}`);
       await open();
       const line = page.getByRole("separator", { name: "Resize PCs and Agents", exact: true });
       const original = await metrics(page);
@@ -88,11 +89,8 @@ await withDemoBrowser({ tempPrefix: "ovis-sidebar-split-", prefix: "/" }, async 
         assert.ok(m.footer.bottom <= m.shell.bottom + 1 && m.footer.top >= m.shell.top, `${label} footer stays reachable`);
         assert.ok(m.bottom.bottom <= m.footer.top + 1, `${label} the lower list does not run under the footer`);
       };
-      const shot = async (name: string) => {
-        if (!evidence) return;
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, `split-${width}-${mode}-${grouped ? "agents" : "pcs"}-${name}.png`), animations: "disabled" });
-      };
+      const shot = (name: string) =>
+        saveShot(page, `split-${width}-${mode}-${grouped ? "agents" : "pcs"}-${name}.png`, { animations: "disabled" });
       await shot("default");
       const drag = async (to: number, beforeRelease?: () => Promise<void>) => {
         const box = (await line.boundingBox())!;
@@ -230,8 +228,7 @@ await withDemoBrowser({ tempPrefix: "ovis-sidebar-split-", prefix: "/" }, async 
       const clamped = await metrics(page);
       assert.ok(clamped.top.height < 2000, `${label} a short window clamps a tall saved height`);
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), key), "2000", `${label} clamping does not discard the saved allocation`);
-      assert.deepEqual(errors, [], `${label} no browser errors`);
       console.log(`PASS ${label}: default, drag, persistence, scroll, keys, folds, reset, touch and short window`);
-    } finally { await context.close(); }
+    });
   }
 });

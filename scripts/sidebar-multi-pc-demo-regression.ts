@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { openSidebarDrawer, pressTarget, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 import { desktopBridge, desktopTransport, offlinePcs, onlinePcs, seedDesktopAccount } from "./sidebar-multi-pc-fixture.ts";
 
 const before = process.argv.includes("--before");
@@ -14,7 +14,7 @@ const pcGroup = (page: Page, name: string) => page.locator(`.machine-group[aria-
 const foldButton = (group: Locator) => group.locator("button.machine-title[aria-expanded]");
 const workspaceRows = (group: Locator) => group.locator(".workspace-select");
 const offSummary = (page: Page) => page.locator(".machine-list").getByRole("button", { name: "2 PCs off", exact: true });
-const press = (locator: Locator, touch: boolean) => touch ? locator.tap() : locator.click();
+const press = (locator: Locator, touch: boolean) => pressTarget(locator, touch);
 
 async function baselineReady(page: Page): Promise<void> {
   for (const { name } of onlinePcs) {
@@ -86,25 +86,28 @@ async function checkTree(page: Page, touch: boolean): Promise<void> {
   assert.equal(failures.length, 0, failures.join("\n"));
 }
 
-const checks = await withDemoBrowser({
+const checks = await withSidebarDemoBrowser({
   tempPrefix: "ovis-sidebar-multi-pc-",
   prefix: "/",
   beforeTransport: desktopBridge,
   afterTransport: desktopTransport,
-}, async ({ newContext, baseUrl, origin, evidence }) => {
+}, async ({ openSidebarPage, origin, evidence, shot }) => {
   const failures: Error[] = [];
   for (const { width, height, touch } of scenarios) {
-    const context = await newContext({ viewport: { width, height }, isMobile: touch, hasTouch: touch, colorScheme: "light", reducedMotion: "reduce", deviceScaleFactor: 1 });
-    try {
-      const page = await context.newPage();
-      page.setDefaultTimeout(15_000);
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await seedDesktopAccount(page, origin);
-      await page.goto(baseUrl);
-      await page.locator(".conn-live").waitFor({ state: "attached" });
+    await openSidebarPage({
+      width,
+      height,
+      phone: touch,
+      theme: "light",
+      settings: false,
+      contextOptions: { reducedMotion: "reduce", deviceScaleFactor: 1 },
+      timeoutMs: 15_000,
+      beforeGoto: async (page) => { await seedDesktopAccount(page, origin); },
+      waitForAttached: ".conn-live",
+      checkErrors: `${width}px: no uncaught browser errors after selecting a workspace`,
+    }, async ({ page, errors }) => {
       if (touch) {
-        await page.locator(".drawer-toggle").tap();
+        await openSidebarDrawer(page, { touch: true, useToggleSelector: true });
         await page.locator(".sidebar.is-open").waitFor();
       }
       if (before) await baselineReady(page);
@@ -115,9 +118,9 @@ const checks = await withDemoBrowser({
       // the desktop shot shows a PC's + as the pointer finds it
       if (!before && !touch) await pcGroup(page, "Windows PC").locator(".machine-header").hover();
       if (evidence !== null) {
-        const path = join(evidence, `${before ? "before" : "after"}-${width}.png`);
-        await page.screenshot({ path, animations: "disabled" });
-        console.log(`SHOT ${path}`);
+        const filename = `${before ? "before" : "after"}-${width}.png`;
+        await shot(page, filename, { animations: "disabled" });
+        console.log(`SHOT ${join(evidence, filename)}`);
       }
       assert.deepEqual(errors, [], `${width}px: no uncaught browser errors`);
       try {
@@ -128,10 +131,7 @@ const checks = await withDemoBrowser({
         failures.push(error);
         console.error(`FAIL ${width}px sidebar multi-PC tree:\n${error.message}`);
       }
-      assert.deepEqual(errors, [], `${width}px: no uncaught browser errors after selecting a workspace`);
-    } finally {
-      await context.close();
-    }
+    });
   }
   return failures;
 });

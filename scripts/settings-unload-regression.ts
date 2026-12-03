@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
-import { chromePath } from "./chrome-path.ts";
+import { withBrowser, withBrowserPage } from "./browser-page.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 async function serverHolds(origin: string, value: boolean, timeoutMs: number): Promise<void> {
@@ -30,18 +30,17 @@ async function serverHolds(origin: string, value: boolean, timeoutMs: number): P
 }
 
 export async function checkSettingSurvivesReload(browser: Browser, origin: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-  try {
-    await context.addInitScript(() => {
-      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    });
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
+  await withBrowserPage(browser, {
+    width: 1280,
+    height: 800,
+    language: "en",
+    preserveSettings: true,
+    url: origin,
+    waitForLive: true,
+    checkErrors: true,
+  }, async ({ page }) => {
     const served = async (): Promise<unknown> => ((await (await fetch(`${origin}/api/preferences`)).json()) as { settings: { showUsage?: unknown } }).settings.showUsage;
     const shown = (target: Page) => target.evaluate(() => (JSON.parse(localStorage.getItem("ovis:settings") ?? "{}") as { showUsage?: boolean }).showUsage);
-    await page.goto(origin);
-    await page.locator(".conn-live").waitFor();
     await page.keyboard.press("ControlOrMeta+Shift+Comma");
     await openSettingsPage(page, "Usage");
     const limits = page.locator('.segmented[aria-label="Plan limits"]');
@@ -62,34 +61,25 @@ export async function checkSettingSurvivesReload(browser: Browser, origin: strin
     await page.waitForFunction((last) => (JSON.parse(localStorage.getItem("ovis:settings") ?? "{}") as { showUsage?: boolean }).showUsage === last, !first, { timeout: 5_000 });
     assert.equal(await served(), !first, "the server took the last value");
     assert.equal(await shown(page), !first, "the reloaded page keeps the last value");
-    assert.deepEqual(errors, []);
     console.log("PASS a setting changed just before a reload is kept");
-  } finally {
-    await context.close();
-  }
+  });
 }
 
 // Also runnable on its own through `bun run check run --build bun scripts/settings-unload-regression.ts`.
 if (import.meta.main) {
-  const { chromium } = await import("playwright-core");
   const { createServer } = await import("../server/index.ts");
   const { UsageService } = await import("../server/usage.ts");
   const stateDir = mkdtempSync(join(tmpdir(), "ovis-settings-unload-"));
   let server: ReturnType<typeof createServer> | undefined;
-  let browser: Browser | undefined;
   try {
     server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir, usage: new UsageService(undefined, []) });
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", "--accept-lang=en-US"] });
-    await checkSettingSurvivesReload(browser, `http://127.0.0.1:${server.port}`);
+    const origin = `http://127.0.0.1:${server.port}`;
+    await withBrowser(["--no-sandbox", "--accept-lang=en-US"], (browser) => checkSettingSurvivesReload(browser, origin));
   } finally {
     try {
-      await browser?.close();
+      server?.stop();
     } finally {
-      try {
-        server?.stop();
-      } finally {
-        rmSync(stateDir, { recursive: true, force: true });
-      }
+      rmSync(stateDir, { recursive: true, force: true });
     }
   }
 }

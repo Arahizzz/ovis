@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext, type BrowserContextOptions } from "playwright-core";
+import type { Browser, BrowserContext, BrowserContextOptions, Locator, Page, PageScreenshotOptions } from "playwright-core";
 import { appContext } from "./app-context.ts";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { DEMO_PREFIX, serveDemo } from "./demo-server.ts";
+import { ensureEvidenceDir, launchBrowser, saveEvidence, withBrowserPage, type BrowserPageOptions, type BrowserPageSession } from "./browser-page.ts";
+import { buildDemoApp, buildDevelopmentDemoApp } from "./demo-build.ts";
+import { DEMO_PREFIX, serveDemo, type ServeDemoOptions } from "./demo-server.ts";
 
 export interface DemoBrowserOptions {
   /** Temporary directory prefix under `os.tmpdir()`. */
@@ -18,10 +18,18 @@ export interface DemoBrowserOptions {
    * app, an API stand-in). It serves the app under `prefix`, which then only names where `baseUrl` points.
    */
   readonly serve?: (app: string) => ReturnType<typeof Bun.serve>;
+  /** Extra options forwarded to `serveDemo` (e.g. `extraRoots`, `headers`, `handle`, `transform`). */
+  readonly serveOptions?: Omit<ServeDemoOptions, "prefix"> | ((app: string) => Omit<ServeDemoOptions, "prefix">);
   /** Optional HTML/script snippet injected directly before `./demo-transport.js`. */
   readonly beforeTransport?: string;
   /** Optional HTML/script snippet injected directly after `./demo-transport.js`, before the app's own module. */
   readonly afterTransport?: string;
+  /** Use React's development build (`buildDevelopmentDemoApp`) instead of the shared production build. */
+  readonly development?: boolean;
+  /** Optional callback to modify the built `index.html` after injecting `./demo-transport.js`. */
+  readonly transformIndex?: (html: string) => string;
+  /** Optional hook to mutate files inside `app` before serving. */
+  readonly prepareApp?: (app: string) => void | Promise<void>;
   /** Chromium launch args (default: `["--no-sandbox"]`). */
   readonly args?: string[];
   /** Playwright's own launch args to leave out, such as `--hide-scrollbars` (default: none). */
@@ -37,35 +45,68 @@ export interface DemoBrowserSession {
   readonly baseUrl: string;
   readonly port: number;
   readonly evidence: string | null;
+  openPage<T>(options: BrowserPageOptions, run: (session: BrowserPageSession) => Promise<T>): Promise<T>;
+  shot(target: Page | Locator, filename: string, options?: Omit<PageScreenshotOptions, "path">): Promise<void>;
 }
 
 /**
  * Builds the disposable demo app, injects `./demo-transport.js`, serves it over loopback via
  * `serveDemo` (or the script's own `serve`), launches headless Chromium with `chromePath()`, and tears everything down in
  * `finally` (browser, server, temp dir). Creates `UI_EVIDENCE_DIR` when non-empty. A script opens its
- * contexts with the session's `newContext`, so every demo script starts from the same one.
+ * contexts with `openPage` or `newContext`, so every demo script starts from the same context.
  */
 export async function withDemoBrowser<T>(
   options: DemoBrowserOptions,
   run: (session: DemoBrowserSession) => Promise<T>,
 ): Promise<T> {
-  const { tempPrefix, prefix = DEMO_PREFIX, beforeTransport = "", afterTransport = "", args = ["--no-sandbox"], ignoreDefaultArgs = [], serve = (dir: string) => serveDemo(dir, { prefix }) } = options;
+  const {
+    tempPrefix,
+    prefix = DEMO_PREFIX,
+    beforeTransport = "",
+    afterTransport = "",
+    development = false,
+    transformIndex,
+    prepareApp,
+    serveOptions,
+    args = ["--no-sandbox"],
+    ignoreDefaultArgs = [],
+  } = options;
   const app = mkdtempSync(join(tmpdir(), tempPrefix));
-  const evidence = process.env["UI_EVIDENCE_DIR"] || null;
+  const evidence = ensureEvidenceDir();
   try {
-    await buildDemoApp(app);
+    if (development) await buildDevelopmentDemoApp(app);
+    else await buildDemoApp(app);
     const index = join(app, "index.html");
     const html = readFileSync(index, "utf8");
     assert.match(html, /<script type="module"/);
-    writeFileSync(index, html.replace(/<script type="module"/, () => `${beforeTransport}<script src="./demo-transport.js"></script>${afterTransport}\n    <script type="module"`));
-    const server = serve(app);
+    let patched = html.replace(/<script type="module"/, () => `${beforeTransport}<script src="./demo-transport.js"></script>${afterTransport}\n    <script type="module"`);
+    if (transformIndex) patched = transformIndex(patched);
+    writeFileSync(index, patched);
+    if (prepareApp) await prepareApp(app);
+    const server = options.serve
+      ? options.serve(app)
+      : serveDemo(app, { ...(typeof serveOptions === "function" ? serveOptions(app) : (serveOptions ?? {})), prefix });
     try {
-      if (evidence !== null) mkdirSync(evidence, { recursive: true });
-      const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args, ignoreDefaultArgs });
+      const browser = await launchBrowser(args, ignoreDefaultArgs);
       try {
         const port = server.port!;
         const origin = `http://127.0.0.1:${port}`;
-        return await run({ app, browser, newContext: (overrides) => appContext(browser, overrides), origin, baseUrl: `${origin}${prefix}`, port, evidence });
+        const baseUrl = `${origin}${prefix}`;
+        const openPage: DemoBrowserSession["openPage"] = (pageOptions, fn) =>
+          withBrowserPage(browser, { url: baseUrl, ...pageOptions }, fn);
+        const shot: DemoBrowserSession["shot"] = (target, filename, shotOptions) =>
+          saveEvidence(target, evidence, filename, shotOptions);
+        return await run({
+          app,
+          browser,
+          newContext: (overrides) => appContext(browser, overrides),
+          origin,
+          baseUrl,
+          port,
+          evidence,
+          openPage,
+          shot,
+        });
       } finally {
         await browser.close();
       }

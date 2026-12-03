@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { withDemoBrowser, type DemoBrowserSession } from "./demo-browser.ts";
 import { openMoreGroup } from "./header-more.ts";
 import { openLens } from "./header-lens.ts";
 
@@ -22,45 +20,37 @@ function recordSockets(): void {
   window.WebSocket = Recorded as unknown as typeof WebSocket;
 }
 
-const evidence = process.env.UI_EVIDENCE_DIR;
-const serve = (app: string) => Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-  const path = new URL(request.url).pathname;
-  if (!path.startsWith("/herdr-web-ui/demo/app/")) return new Response("not found", { status: 404 });
-  let file: string;
-  try { file = decodeURIComponent(path.slice("/herdr-web-ui/demo/app/".length)); }
-  catch { return new Response("bad path", { status: 400 }); }
-  if (!file || file.endsWith("/")) file += "index.html";
-  if (file.split("/").includes("..") || file.includes("\\")) return new Response("bad path", { status: 400 });
-  const body = Bun.file(join(app, file));
-  if (!(await body.exists())) return new Response("not found", { status: 404 });
-  // Chromium on Linux has no phone status bar: give the header a phone's top inset, as the
-  // installed app has, so the header's height under glass is the one a phone draws.
-  if (file.endsWith(".css")) return new Response((await body.text()).replace(/env\(safe-area-inset-top(?:,\s*0px)?\)/g, "32px"), { headers: { "content-type": "text/css" } });
-  return new Response(body);
-} });
-
-await withDemoBrowser({ tempPrefix: "ovis-glass-header-demo-", serve, afterTransport: `\n<script>(${recordSockets.toString()})()</script>` }, async ({ newContext, baseUrl }) => {
-  const context = await newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  try {
-    await context.addInitScript(() => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-  localStorage.setItem("ovis:phone-tabs", JSON.stringify("header"));
-      const viewport = window.visualViewport!;
-      let height = 795;
-      Object.defineProperty(viewport, "height", { get: () => height });
-      (window as Window & { glassViewport?: (value: number) => void }).glassViewport = (value) => {
-        height = value;
-        viewport.dispatchEvent(new Event("resize"));
-      };
-    });
+await withDemoBrowser({
+  tempPrefix: "ovis-glass-header-demo-",
+  transformIndex: (html) => html.replace(/<script type="module"/, () => `<script>(${recordSockets.toString()})()</script>\n<script type="module"`),
+  serveOptions: {
+    // Chromium on Linux has no phone status bar: give the header a phone's top inset, as the
+    // installed app has, so the header's height under glass is the one a phone draws.
+    transform: (file, text) => file.endsWith(".css") ? text.replace(/env\(safe-area-inset-top(?:,\s*0px)?\)/g, "32px") : null,
+  },
+}, async ({ baseUrl, openPage, shot }) => {
+  await openPage({
+    url: `${baseUrl}?pane=${encodeURIComponent(panes.api)}`,
+    phone: true,
+    language: "en",
     // the running session below is the Claude pane's turn: it stays at work, or on a slow runner the
     // demo ends it (4.5s in) before the header is read
-    await context.addInitScript(() => Reflect.set(window, "__ovisDemoHoldTurn", true));
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}`);
-    await page.locator(".conn-live").waitFor();
+    holdTurn: true,
+    storage: { "ovis:phone-tabs": JSON.stringify("header") },
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript(() => {
+        const viewport = window.visualViewport!;
+        let height = 795;
+        Object.defineProperty(viewport, "height", { get: () => height });
+        (window as Window & { glassViewport?: (value: number) => void }).glassViewport = (value) => {
+          height = value;
+          viewport.dispatchEvent(new Event("resize"));
+        };
+      });
+    },
+    waitForLive: true,
+    checkErrors: true,
+  }, async ({ page }) => {
     const closed = await page.evaluate(async (id) => {
       const { snapshot } = await (await fetch("/api/session")).json() as { snapshot: { panes: { pane_id: string; tab_id: string; workspace_id: string }[]; tabs: { tab_id: string; workspace_id: string }[] } };
       const own = snapshot.panes.find((pane) => pane.pane_id === id)!;
@@ -93,7 +83,7 @@ await withDemoBrowser({ tempPrefix: "ovis-glass-header-demo-", serve, afterTrans
     await page.locator(".pane-slot .tab-strip").waitFor({ state: "detached" });
     assert.notEqual(await page.locator(".app-header").evaluate((node) => getComputedStyle(node).backdropFilter), "none",
       "the Duo outer display gives a lone-tab chat its glass header");
-    await checkMenus(page, "duo-outer");
+    await checkMenus(page, shot, "duo-outer");
     const sheet = page.locator(".row-sheet, .row-menu");
     await page.locator(".app-header .header-tabs-sheet").click();
     await sheet.getByText("New tab with agent\u2026", { exact: true }).click();
@@ -161,7 +151,7 @@ await withDemoBrowser({ tempPrefix: "ovis-glass-header-demo-", serve, afterTrans
     await tabRowShown(page);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator(".pane-slot .tab-strip").waitFor({ state: "detached" });
-    await checkMenus(page, "phone");
+    await checkMenus(page, shot, "phone");
 
     // Android shrinks the layout viewport with the keyboard up
     await message.click();
@@ -171,12 +161,12 @@ await withDemoBrowser({ tempPrefix: "ovis-glass-header-demo-", serve, afterTrans
     await page.locator(".pane-slot .tab-strip").waitFor({ state: "detached" });
     assert.notEqual(await page.locator(".app-header").evaluate((node) => getComputedStyle(node).backdropFilter), "none",
       "the chat of a lone tab with no row puts the glass header over the pane");
-    await checkMenus(page, "chat-keyboard");
+    await checkMenus(page, shot, "chat-keyboard");
 
     await page.evaluate(() => (window as SocketsWindow).glassSockets.at(-1)!.send(JSON.stringify({ type: "role", mode: "observe" })));
     await page.locator(".terminal-banner-observe").waitFor();
     await page.locator(".pane-slot .tab-strip").waitFor({ state: "detached" });
-    await checkMenus(page, "chat-keyboard-view-only");
+    await checkMenus(page, shot, "chat-keyboard-view-only");
     const header = await page.locator(".app-header").boundingBox();
     if (!header) throw new Error("the glass header has a box");
     const banners = await page.locator(".terminal-banners > :not(.visually-hidden)").evaluateAll((nodes) => nodes.map((node) => {
@@ -196,10 +186,9 @@ await withDemoBrowser({ tempPrefix: "ovis-glass-header-demo-", serve, afterTrans
     await page.locator(".app-header .header-tabs-sheet").click();
     await sheet.getByText("Duo tab", { exact: true }).waitFor();
     await closeMenu(page);
-    assert.deepEqual(errors, []);
-  } finally { await context.close(); }
+  });
+  console.log("PASS phone glass header: with no tab row the header's More menu carries the pane's and the tab's actions, and no banner starts under the header");
 });
-console.log("PASS phone glass header: with no tab row the header's More menu carries the pane's and the tab's actions, and no banner starts under the header");
 
 // The row's own inputs (App.tsx and TabStrip.tsx read them): when it does not come back after a resize, the
 // failure says which one still holds it away.
@@ -242,7 +231,7 @@ async function closeMenu(page: Page): Promise<void> {
   await page.locator(".row-sheet, .row-menu").waitFor({ state: "detached" });
 }
 
-async function checkMenus(page: Page, label: string): Promise<void> {
+async function checkMenus(page: Page, shot: DemoBrowserSession["shot"], label: string): Promise<void> {
   assert.equal(await page.locator(".pane-frame.is-single .pane-frame-menu").count(), 0, `${label}: the lone pane draws no second ellipsis under the header's`);
   const listed = await page.locator(".app-header .header-tabs-sheet").isVisible();
   const sheet = page.locator(".row-sheet, .row-menu");
@@ -264,9 +253,6 @@ async function checkMenus(page: Page, label: string): Promise<void> {
   for (const item of listed ? newTab : []) assert.equal(await sheet.getByText(item, { exact: true }).count(), 0, `${label}: More leaves ${item} to the title's list`);
   assert.equal(await sheet.getByText("Split right", { exact: true }).count(), 0,
     `${label}: a canvas showing one pane at a time offers no split, as the row's menu does`);
-  if (evidence) {
-    mkdirSync(evidence, { recursive: true });
-    await page.screenshot({ path: join(evidence, `phone-glass-header-${label}.png`) });
-  }
+  await shot(page, `phone-glass-header-${label}.png`);
   await closeMenu(page);
 }

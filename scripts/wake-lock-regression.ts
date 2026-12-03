@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
+import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { rosterRead, rosterStream } from "./drained-route.ts";
 
@@ -11,29 +10,31 @@ async function openMoreSettings(page: Page): Promise<void> {
 }
 
 export async function checkWakeLock(browser: Browser, origin: string, paneId: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
-  try {
-    await context.route("**/api/access", (route) => route.fulfill({ json: {
-      port: 7317,
-      tailscale: { state: "running", dns_name: "demo.example.ts.net", serving_url: null, serve_command: "tailscale serve -bg --https=7317 http://127.0.0.1:7317", serve_url: "https://demo.example.ts.net:7317" },
-    } }));
-    await context.addInitScript(() => {
-      const stats = { requests: 0, releases: 0, refuse: false };
-      Object.assign(window, { wakeLockStats: stats });
-      Object.defineProperty(navigator, "wakeLock", { configurable: true, value: {
-        request: async (type: string) => {
-          if (type !== "screen") throw new Error("Only screen locks are allowed");
-          stats.requests++;
-          if (stats.refuse) throw new DOMException("Refused by browser", "NotAllowedError");
-          return { release: async () => { stats.releases++; } };
-        },
-      } });
-    });
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
-    await page.locator(".conn-live").waitFor();
+  const evidence = ensureEvidenceDir();
+  await withBrowserPage(browser, {
+    viewport: { width: 390, height: 844 },
+    url: `${origin}/?pane=${encodeURIComponent(paneId)}`,
+    waitForLive: true,
+    checkErrors: true,
+    beforeGoto: async (_page, context) => {
+      await context.route("**/api/access", (route) => route.fulfill({ json: {
+        port: 7317,
+        tailscale: { state: "running", dns_name: "demo.example.ts.net", serving_url: null, serve_command: "tailscale serve -bg --https=7317 http://127.0.0.1:7317", serve_url: "https://demo.example.ts.net:7317" },
+      } }));
+      await context.addInitScript(() => {
+        const stats = { requests: 0, releases: 0, refuse: false };
+        Object.assign(window, { wakeLockStats: stats });
+        Object.defineProperty(navigator, "wakeLock", { configurable: true, value: {
+          request: async (type: string) => {
+            if (type !== "screen") throw new Error("Only screen locks are allowed");
+            stats.requests++;
+            if (stats.refuse) throw new DOMException("Refused by browser", "NotAllowedError");
+            return { release: async () => { stats.releases++; } };
+          },
+        } });
+      });
+    },
+  }, async ({ context, page }) => {
     await page.keyboard.press("ControlOrMeta+Shift+Comma");
     await openSettingsPage(page, "PCs & devices");
     await openMoreSettings(page);
@@ -42,10 +43,9 @@ export async function checkWakeLock(browser: Browser, origin: string, paneId: st
     assert.equal(await page.evaluate(() => (window as any).wakeLockStats.requests), 0);
     await toggle.click();
     await page.waitForFunction(() => (window as any).wakeLockStats.requests === 1);
-    if (process.env.UI_EVIDENCE_DIR) {
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
+    if (evidence) {
       await page.getByRole("heading", { name: "This device", exact: true }).evaluate((el) => el.scrollIntoView({ block: "start" }));
-      await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "keep-screen-on-mobile.png") });
+      await saveEvidence(page, evidence, "keep-screen-on-mobile.png");
     }
 
     await page.evaluate(() => {
@@ -109,9 +109,6 @@ export async function checkWakeLock(browser: Browser, origin: string, paneId: st
     assert.equal(await toggle.getAttribute("aria-checked"), "true");
     assert.equal(await page.locator(".pane-frame[data-layout-pane]").count(), 0, "the fixture has no panes");
     assert.equal(await page.evaluate(() => (window as any).wakeLockStats.requests), 0, "no pane, no screen lock");
-    assert.deepEqual(errors, []);
     console.log("PASS screen wake lock: opt-in, hide/return, off, persistence, refusal, unsupported, no pane");
-  } finally {
-    await context.close();
-  }
+  });
 }

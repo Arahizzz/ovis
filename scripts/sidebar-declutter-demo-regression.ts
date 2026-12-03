@@ -4,10 +4,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { appContext } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
 import { openPcMenu, pcHeaderOf, pcMenuItems } from "./pc-menu.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { closeSettings } from "./settings-pages-harness.ts";
+import { openSidebarDrawer, waitFrames, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // No herdr session is opened, and nothing leaves the loopback.
 const evidence = process.env["UI_EVIDENCE_DIR"];
@@ -75,7 +75,7 @@ async function newPage(browser: Browser, scene: Scene, search: string, stored: R
   await page.locator(".conn-live").waitFor({ state: "attached" });
   await page.locator(".machine-list .machine-group").first().waitFor({ state: "attached" });
   if (scene.phone && openSidebar) {
-    await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+    await openSidebarDrawer(page);
     await page.locator(".sidebar.is-open").waitFor();
   }
   await page.evaluate(() => document.fonts.ready);
@@ -91,7 +91,7 @@ async function capture(page: Page, scene: Scene, state: string, wholePage = fals
   const style = ".droplet { visibility: hidden !important; }";
   if (scene.phone || wholePage) {
     await page.mouse.move(-50, -50);
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await waitFrames(page);
     await page.screenshot({ path: join(evidence, file), style });
   } else await page.locator(".sidebar").screenshot({ path: join(evidence, file), style });
   manifest.push({ file, state, viewport: scene.phone ? 390 : 1440, theme: scene.theme });
@@ -449,8 +449,7 @@ async function filterSetting(browser: Browser, scene: Scene): Promise<void> {
   } finally { await context.close(); }
 }
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-declutter-", prefix: "/", afterTransport: '<script src="./sidebar-declutter.js"></script>' }, async ({ app, browser, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-declutter.js"), patch);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-declutter-", prefix: "/", fixtureScripts: { "sidebar-declutter.js": patch } }, async ({ browser, baseUrl }) => {
   url = baseUrl;
   for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
     const scene: Scene = { phone, theme };

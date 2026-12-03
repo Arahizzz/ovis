@@ -4,12 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import type { Browser, Page, Response } from "playwright-core";
+import { appContext } from "./app-context.ts";
 
 const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 const unbracket = (text: string): string => text.replace(/^\x1b\[200~/, "").replace(/\x1b\[201~$/, "");
 
 async function openPhone(browser: Browser, origin: string, pane: string, attach: boolean) {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const context = await appContext(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   await context.addInitScript(([id, on]) => {
     // a Custom bar: it keeps the Input line switch while typing goes straight to the terminal (Basic does not)
     localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", keyBarItems: [{ type: "key", key: "Escape" }] }));

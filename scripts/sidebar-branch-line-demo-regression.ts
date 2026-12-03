@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // Only this disposable demo fixture is rewritten; no live session is read.
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const patch = `(() => {
   const fetchDemo = window.fetch.bind(window), EventSourceDemo = window.EventSource;
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
@@ -68,19 +65,19 @@ const patch = `(() => {
 const row = (page: Page, id: string) => page.locator(`.workspace-group[data-workspace="${id}"]`);
 const height = (page: Page, id: string) => row(page, id).locator(":scope > .workspace-header").evaluate((header) => header.getBoundingClientRect().height);
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-branch-line-", prefix: "/", afterTransport: '<script src="./sidebar-branch-line.js"></script>' }, async ({ app, newContext, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-branch-line.js"), patch);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-branch-line-", prefix: "/", fixtureScripts: { "sidebar-branch-line.js": patch } }, async ({ openSidebarPage, shot }) => {
   for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
-    const context = await newContext(phone
-      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme }
-      : { viewport: { width: 1280, height: 900 }, colorScheme: theme });
-    try {
-      await context.addInitScript((value) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value })), theme);
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}`);
-      if (phone) await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+    await openSidebarPage({
+      width: phone ? 390 : 1280,
+      height: phone ? 844 : 900,
+      phone,
+      theme,
+      language: "en",
+      contextOptions: phone ? { deviceScaleFactor: 1 } : undefined,
+      pane: panes.api,
+      openDrawer: phone,
+      checkErrors: true,
+    }, async ({ page }) => {
       const branchOf = (id: string) => row(page, id).locator(":scope > .workspace-header .workspace-branch-tail");
       const shown = async (id: string) => {
         if (!phone) {
@@ -176,21 +173,19 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-branch-line-", prefix: "/", a
       assert.equal(tee.stem, tee.height, "a worktree with a sibling below draws its branch the row's full height");
       assert.equal(elbow.stem, elbow.height / 2, "the last worktree's branch stops at its middle");
       assert.ok(tee.arm > 0 && elbow.arm > 0, "each worktree's branch reaches toward its row");
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.locator(".machine-workspaces").first().screenshot({ path: join(evidence, `branch-line-${phone ? "phone" : "desktop"}-${theme}.png`) });
-      }
-      assert.deepEqual(errors, []);
+      await shot(page.locator(".machine-workspaces").first(), `branch-line-${phone ? "phone" : "desktop"}-${theme}.png`);
       console.log(`PASS ${phone ? "phone" : "desktop"} ${theme}: every row is one line, a non-default branch dim right after its name, the state at its end with the ⋯ just before it under a pointer`);
-    } finally { await context.close(); }
+    });
   }
-  const context = await newContext({ viewport: { width: 1280, height: 900 } });
-  try {
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", sidebarRows: "two" })));
-    const page = await context.newPage();
-    await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}`);
+  await openSidebarPage({
+    width: 1280,
+    height: 900,
+    language: "en",
+    settings: { sidebarRows: "two" },
+    pane: panes.api,
+  }, async ({ page }) => {
     await page.locator(".workspace-copy.is-two-line").first().waitFor();
     assert.equal(await page.locator(".workspace-branch-tail").count(), 0, "Two lines keeps its own task rows");
     console.log("PASS Two lines keeps its task rows and draws no branch at the row's end");
-  } finally { await context.close(); }
+  });
 });

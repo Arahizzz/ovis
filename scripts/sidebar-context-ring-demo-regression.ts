@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { openSidebarDrawer, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // Only this disposable demo fixture is rewritten; no live session is read.
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const patch = `(() => {
   const EventSourceDemo = window.EventSource;
   const contexts = {
@@ -44,24 +41,25 @@ const patch = `(() => {
 const row = (page: Page, pane: string) => page.locator(`.agent-list .agent-item[data-pane="${pane}"]`);
 const ring = (page: Page, pane: string) => row(page, pane).locator(".context-count");
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-context-", prefix: "/", afterTransport: '<script src="./sidebar-context.js"></script>' }, async ({ app, newContext, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-context.js"), patch);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-context-", prefix: "/", fixtureScripts: { "sidebar-context.js": patch } }, async ({ openSidebarPage, baseUrl, shot }) => {
   for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
     const label = `${phone ? "phone" : "desktop"} ${theme}`;
-    const context = await newContext(phone
-      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme }
-      : { viewport: { width: 1280, height: 900 }, colorScheme: theme });
-    try {
-      await context.addInitScript((value) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: value })), theme);
+    await openSidebarPage({
+      width: phone ? 390 : 1280,
+      height: phone ? 844 : 900,
+      phone,
+      theme,
+      language: "en",
       // the demo's opening turn would finish the api agent on its own timer, and a resting agent folds under +N resting
-      await context.addInitScript(() => Reflect.set(window, "__ovisDemoHoldTurn", true));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
+      holdTurn: true,
+      contextOptions: phone ? { deviceScaleFactor: 1 } : undefined,
+      url: null,
+      checkErrors: true,
+    }, async ({ page }) => {
       const open = async () => {
         await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}`);
         if (phone) {
-          await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+          await openSidebarDrawer(page);
           const toggle = page.locator(".agent-section-toggle");
           if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
         }
@@ -119,18 +117,14 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-context-", prefix: "/", after
         }
         await page.mouse.move(1270, 890);
       }
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.locator(".agents-sidebar").screenshot({ path: join(evidence, `context-ring-${phone ? "390" : "1280"}-${theme}.png`) });
-      }
+      await shot(page.locator(".agents-sidebar"), `context-ring-${phone ? "390" : "1280"}-${theme}.png`);
 
       await page.evaluate((pane) => (window as unknown as { __context: { report(paneId: string, context: object | null): void } }).__context.report(pane, { used: 190000, window: 200000 }), panes.api);
       await page.waitForFunction((pane) => document.querySelector(`.agent-list .agent-item[data-pane="${pane}"] .context-count`)?.className === "context-count is-low", panes.api);
       assert.equal((await ring(page, panes.api).textContent())?.trim(), "5%");
       await page.evaluate((pane) => (window as unknown as { __context: { report(paneId: string, context: object | null): void } }).__context.report(pane, null), panes.api);
       await page.waitForFunction((pane) => document.querySelector(`.agent-list .agent-item[data-pane="${pane}"] .context-count`) === null, panes.api);
-      assert.deepEqual(errors, []);
       console.log(`PASS ${label}: the ring is off by default; on, it draws the composer's words and threshold where a window is known, keeps the row's height and follows the roster`);
-    } finally { await context.close(); }
+    });
   }
 });

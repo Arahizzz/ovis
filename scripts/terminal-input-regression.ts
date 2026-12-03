@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import { openSettingsPage } from "./settings-page.ts";
-import { chromePath } from "./chrome-path.ts";
-import { shownRows } from "./shown-rows.ts";
+import { createServer } from "../server/index.ts";
+import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import { KEY_BAR_FULL_ITEMS } from "../src/lib/keyBar.ts";
+import { ensureEvidenceDir, saveEvidence, waitUntil, withBrowserPage } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
+import { openSettingsPage } from "./settings-page.ts";
+import { shownRows } from "./shown-rows.ts";
 
 export async function checkTerminalInput(browser: Browser, origin: string, pane: string, otherPane: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  const page = await context.newPage();
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.setDefaultTimeout(10_000);
-  await context.addInitScript(() => {
-    if (!localStorage.getItem("ovis:settings")) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "line" }));
-  });
   const sent: any[] = [];
   const resizes: any[] = [];
   let acknowledge: (() => void) | undefined;
@@ -28,49 +26,55 @@ export async function checkTerminalInput(browser: Browser, origin: string, pane:
   const heldPings: string[] = [];
   let toServer: ((raw: string) => void) | undefined;
   let snapshotSent = false;
-  await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
-    if (refuseConnections) { void socket.close(); return; }
-    currentSocket = socket;
-    toPage = (frame) => socket.send(JSON.stringify(frame));
-    const server = socket.connectToServer();
-    toServer = (raw) => server.send(raw);
-    server.onMessage((raw) => {
-      const frame = JSON.parse(String(raw));
-      if (delayReady && frame.type === "input-ready") ready = () => socket.send(raw);
-      else socket.send(raw);
-      if (frame.type === "snapshot") snapshotSent = true;
-    });
-    socket.onMessage((raw) => {
-      const frame = JSON.parse(String(raw));
-      if (frame.type === "submit") {
-        sent.push(frame);
-        acknowledge = () => socket.send(JSON.stringify({ type: "submit-result", id: frame.id, pane_id: frame.pane_id, ok: true }));
-        refuse = () => socket.send(JSON.stringify({ type: "submit-result", id: frame.id, pane_id: frame.pane_id, ok: false, code: "agent_blocked", message: "" }));
-      } else if (frame.type === "insert") {
-        sent.push(frame);
-        acknowledgeInsert = () => socket.send(JSON.stringify({ type: "insert-result", id: frame.id, pane_id: frame.pane_id, ok: true }));
-      } else if (frame.type === "input") sent.push(frame);
-      else if (frame.type === "ping" && holdPings) heldPings.push(String(raw));
-      else {
-        if (frame.type === "resize") resizes.push(frame);
-        server.send(raw);
-      }
-    });
-  });
-  const line = page.getByRole("textbox", { name: "Terminal input line", exact: true });
-  const setMode = async (mode: "line" | "direct") => {
-    await page.keyboard.press("ControlOrMeta+Shift+Comma");
-    await openSettingsPage(page, "Terminal");
-    await page.getByRole("combobox", { name: "Terminal input mode", exact: true }).selectOption(mode);
-    await page.getByRole("button", { name: "Close settings", exact: true }).click();
-  };
-  const remountLine = async () => { await setMode("direct"); await setMode("line"); };
-  const until = async (check: () => boolean | Promise<boolean>) => {
-    const deadline = Date.now() + 10_000;
-    while (!(await check())) { assert(Date.now() < deadline, "input regression timed out"); await new Promise((r) => setTimeout(r, 25)); }
-  };
-  try {
-    await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+  const until = (check: () => boolean | Promise<boolean>) => waitUntil(check, "input regression", 10_000);
+  await withBrowserPage(browser, {
+    viewport: { width: 1280, height: 800 },
+    language: "en",
+    settings: { terminalInputMode: "line" },
+    preserveSettings: true,
+    timeoutMs: 10_000,
+    url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+    checkErrors: true,
+    beforeGoto: async (page) => {
+      await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+        if (refuseConnections) { void socket.close(); return; }
+        currentSocket = socket;
+        toPage = (frame) => socket.send(JSON.stringify(frame));
+        const server = socket.connectToServer();
+        toServer = (raw) => server.send(raw);
+        server.onMessage((raw) => {
+          const frame = JSON.parse(String(raw));
+          if (delayReady && frame.type === "input-ready") ready = () => socket.send(raw);
+          else socket.send(raw);
+          if (frame.type === "snapshot") snapshotSent = true;
+        });
+        socket.onMessage((raw) => {
+          const frame = JSON.parse(String(raw));
+          if (frame.type === "submit") {
+            sent.push(frame);
+            acknowledge = () => socket.send(JSON.stringify({ type: "submit-result", id: frame.id, pane_id: frame.pane_id, ok: true }));
+            refuse = () => socket.send(JSON.stringify({ type: "submit-result", id: frame.id, pane_id: frame.pane_id, ok: false, code: "agent_blocked", message: "" }));
+          } else if (frame.type === "insert") {
+            sent.push(frame);
+            acknowledgeInsert = () => socket.send(JSON.stringify({ type: "insert-result", id: frame.id, pane_id: frame.pane_id, ok: true }));
+          } else if (frame.type === "input") sent.push(frame);
+          else if (frame.type === "ping" && holdPings) heldPings.push(String(raw));
+          else {
+            if (frame.type === "resize") resizes.push(frame);
+            server.send(raw);
+          }
+        });
+      });
+    },
+  }, async ({ page }) => {
+    const line = page.getByRole("textbox", { name: "Terminal input line", exact: true });
+    const setMode = async (mode: "line" | "direct") => {
+      await page.keyboard.press("ControlOrMeta+Shift+Comma");
+      await openSettingsPage(page, "Terminal");
+      await page.getByRole("combobox", { name: "Terminal input mode", exact: true }).selectOption(mode);
+      await page.getByRole("button", { name: "Close settings", exact: true }).click();
+    };
+    const remountLine = async () => { await setMode("direct"); await setMode("line"); };
     await page.locator(".view-switch").getByRole("button", { name: "Terminal", exact: true }).click();
     assert.equal(await page.locator(".key-bar").isVisible(), false, "a desktop shows no key bar under the terminal");
     // a phone keyboard's autocorrect would swap a flag or path for a dictionary word before Send
@@ -119,11 +123,7 @@ export async function checkTerminalInput(browser: Browser, origin: string, pane:
     await until(async () => (await line.getAttribute("rows")) === "3");
     await frame();
     assert(await height(".terminal-input") > restingLine + 20, "three lines grow the line");
-    if (process.env.UI_EVIDENCE_DIR) {
-      const { mkdirSync } = await import("node:fs");
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
-      await page.screenshot({ path: `${process.env.UI_EVIDENCE_DIR}/terminal-input-grown.png` });
-    }
+    await saveEvidence(page, ensureEvidenceDir(), "terminal-input-grown.png");
     assert.equal(await gridHeight(), restingGrid, "a growing input line keeps the grid's height");
     const submitsBefore = sent.length;
     await page.getByRole("button", { name: "Send to the terminal", exact: true }).click();
@@ -379,13 +379,12 @@ export async function checkTerminalInput(browser: Browser, origin: string, pane:
     await page.keyboard.press("ControlOrMeta+Shift+Comma");
     await openSettingsPage(page, "Shortcuts");
     await page.getByRole("button", { name: "Reset shortcuts", exact: true }).click();
-    if (process.env.UI_EVIDENCE_DIR) {
-      const { mkdirSync } = await import("node:fs");
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
+    const evidence = ensureEvidenceDir();
+    if (evidence) {
       await shortcut.scrollIntoViewIfNeeded();
-      await page.screenshot({ path: `${process.env.UI_EVIDENCE_DIR}/terminal-input-settings-desktop.png` });
+      await saveEvidence(page, evidence, "terminal-input-settings-desktop.png");
       await page.setViewportSize({ width: 390, height: 844 });
-      await page.screenshot({ path: `${process.env.UI_EVIDENCE_DIR}/terminal-input-settings-phone.png` });
+      await saveEvidence(page, evidence, "terminal-input-settings-phone.png");
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "settings must fit phone width");
       await page.setViewportSize({ width: 1280, height: 800 });
     }
@@ -583,9 +582,8 @@ export async function checkTerminalInput(browser: Browser, origin: string, pane:
     await page.waitForTimeout(75); // fixed wait: a late compositionend after the reset may send nothing
     assert.equal(sent.length, switchBefore);
     console.log("PASS xterm composition: local preedit, delayed multi-commit burst, punctuation order, Korean final-consonant movement, pane-reset cancellation");
-    assert.deepEqual(errors, []);
     console.log("PASS terminal input: desktop mode, owner drafts, reload, IME button, late ack, shortcuts, readiness, explicit send");
-  } finally { await context.close(); }
+  });
   await checkKeyBarWhileLineComposes(browser, origin, pane);
   await checkLineImagePaste(browser, origin, pane);
   await checkCanonicalSubmit(browser);
@@ -596,33 +594,34 @@ export async function checkTerminalInput(browser: Browser, origin: string, pane:
  * file-only clipboard, and the key bar's Paste reads one with clipboard.read().
  */
 export async function checkLineImagePaste(browser: Browser, origin: string, pane: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  const page = await context.newPage();
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.setDefaultTimeout(10_000);
-  await context.addInitScript((pane) => {
-    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "line" }));
-    localStorage.setItem(`ovis:view:${pane}`, "terminal");
-  }, pane);
   const uploads: { pane_id?: string; content_type?: string }[] = [];
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/api/pane/image") uploads.push(JSON.parse(request.postData() ?? "{}"));
-  });
-  const uploaded = () => page.waitForResponse((response) => new URL(response.url()).pathname === "/api/pane/image")
-    .then(async (response) => { assert.equal(response.status(), 200, "the upload is stored"); return ((await response.json()) as { path: string }).path; });
   const quoted = (path: string) => `'${path.replaceAll("'", "'\\''")}' `;
-  // a paste lands in two steps: the path is written, then the next frame puts the caret behind it
-  // (TerminalInput's place). The line's frame was asked for before the path showed, so one frame
-  // asked for after it runs later: past it, the next fill's select-all is not collapsed to the end
-  // (under load the fill then added to the line instead of replacing it)
-  const landed = async (value: string): Promise<void> => {
-    await page.waitForFunction((expected) => document.querySelector<HTMLTextAreaElement>(".terminal-input-text")?.value === expected, value);
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-  };
   const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-  try {
-    await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+  await withBrowserPage(browser, {
+    viewport: { width: 390, height: 844 },
+    contextOptions: { isMobile: true, hasTouch: true },
+    language: "en",
+    settings: { terminalInputMode: "line" },
+    storage: { [`ovis:view:${pane}`]: "terminal" },
+    timeoutMs: 10_000,
+    url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+    checkErrors: true,
+    beforeGoto: async (page) => {
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/api/pane/image") uploads.push(JSON.parse(request.postData() ?? "{}"));
+      });
+    },
+  }, async ({ page }) => {
+    const uploaded = () => page.waitForResponse((response) => new URL(response.url()).pathname === "/api/pane/image")
+      .then(async (response) => { assert.equal(response.status(), 200, "the upload is stored"); return ((await response.json()) as { path: string }).path; });
+    // a paste lands in two steps: the path is written, then the next frame puts the caret behind it
+    // (TerminalInput's place). The line's frame was asked for before the path showed, so one frame
+    // asked for after it runs later: past it, the next fill's select-all is not collapsed to the end
+    // (under load the fill then added to the line instead of replacing it)
+    const landed = async (value: string): Promise<void> => {
+      await page.waitForFunction((expected) => document.querySelector<HTMLTextAreaElement>(".terminal-input-text")?.value === expected, value);
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    };
     const line = page.locator(".terminal-input-text");
     const note = page.locator(".terminal-input-note[role=alert]");
     const paste = page.locator('.key-bar [data-key="paste"]');
@@ -715,9 +714,8 @@ export async function checkLineImagePaste(browser: Browser, origin: string, pane
     await third;
     await page.waitForFunction(() => document.querySelector(".terminal-input-note[role=alert]")?.textContent?.startsWith("Not pasted: the line has no room") === true);
     assert.equal(await line.inputValue(), full, "no half path in the line");
-    assert.deepEqual(errors, []);
     console.log("PASS input line: a path that would not fit whole is not cut into the line");
-  } finally { await context.close(); }
+  });
 }
 
 /**
@@ -727,11 +725,6 @@ export async function checkLineImagePaste(browser: Browser, origin: string, pane
  * one Enter of the bridge's own after them.
  */
 async function checkCanonicalSubmit(browser: Browser): Promise<void> {
-  const { createServer } = await import("../server/index.ts");
-  const { herdrRpc, workspaceCreate, workspaceClose } = await import("../server/herdr/client.ts");
-  const { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
   const root = mkdtempSync(join(tmpdir(), "herdr-canonical-submit-"));
   const script = join(root, "record.cjs");
   writeFileSync(script, `const fs=require("node:fs");const [out,mode]=process.argv.slice(2);const seq=mode==="on"?"\\x1b[?2004h":"\\x1b[?2004l";process.stdin.setRawMode(true);process.stdin.resume();process.on("SIGUSR2",()=>process.stdout.write(seq+"\\r\\nready$ "));process.stdin.on("data",c=>fs.appendFileSync(out,JSON.stringify(c.toString("utf8"))+"\\n"));process.stdout.write(seq+"$ ",()=>{fs.writeFileSync(out,"");fs.writeFileSync(out+".pid",String(process.pid))});`);
@@ -773,37 +766,39 @@ async function checkCanonicalSubmit(browser: Browser): Promise<void> {
       const recorder = Number(readFileSync(pidFile, "utf8"));
       if (item.agent) await herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "claude", state: "idle" });
       const bytes = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string).join("");
-      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-      await context.addInitScript((pane) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "line" }));
-        localStorage.setItem(`ovis:view:${pane}`, "terminal");
-      }, pane);
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      page.setDefaultTimeout(10_000);
       const submits: Array<{ text: string; payload: string; typed?: boolean }> = [];
-      page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
-        const frame = JSON.parse(String(payload));
-        if (frame.type === "submit") submits.push(frame);
-      }));
       const results: Array<{ ok: boolean; code?: string }> = [];
       let resultArrived = () => {};
       const resultSeen = new Promise<void>((resolve) => { resultArrived = resolve; });
       let drawn = "";
-      page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
-        const frame = JSON.parse(String(payload));
-        if (frame.type === "submit-result") { results.push(frame); resultArrived(); }
-        if (frame.type === "pty-data" && frame.pane_id === pane) drawn += frame.data;
-      }));
       const browserMode = () => {
         const on = drawn.lastIndexOf("\u001b[?2004h");
         const off = drawn.lastIndexOf("\u001b[?2004l");
         return on < 0 && off < 0 ? "none" : on > off ? "on" : "off";
       };
-      try {
-        await page.goto(`http://127.0.0.1:${servers[item.server].port}/?pane=${encodeURIComponent(pane)}`);
-        await page.locator(".conn-live").waitFor();
+      await withBrowserPage(browser, {
+        viewport: { width: 1280, height: 800 },
+        language: "en",
+        settings: { terminalInputMode: "line" },
+        storage: { [`ovis:view:${pane}`]: "terminal" },
+        timeoutMs: 10_000,
+        url: `http://127.0.0.1:${servers[item.server].port}/?pane=${encodeURIComponent(pane)}`,
+        waitForLive: true,
+        checkErrors: true,
+        beforeGoto: async (page) => {
+          page.on("websocket", (socket) => {
+            socket.on("framesent", ({ payload }) => {
+              const frame = JSON.parse(String(payload));
+              if (frame.type === "submit") submits.push(frame);
+            });
+            socket.on("framereceived", ({ payload }) => {
+              const frame = JSON.parse(String(payload));
+              if (frame.type === "submit-result") { results.push(frame); resultArrived(); }
+              if (frame.type === "pty-data" && frame.pane_id === pane) drawn += frame.data;
+            });
+          });
+        },
+      }, async ({ page }) => {
         const line = page.getByRole("textbox", { name: "Terminal input line", exact: true });
         await line.waitFor();
         await page.locator(shownRows(), { hasText: "$" }).waitFor();
@@ -815,8 +810,7 @@ async function checkCanonicalSubmit(browser: Browser): Promise<void> {
           if (mode !== item.mode) {
             assert.equal(item.mode, "off", `${item.name}: the browser holds bracketed paste ${mode}`);
             console.log(`BLOCKED canonical multiline submit, ${item.name}: the program asked for bracketed paste off after the attach, but the attach stream left the browser's terminal ${mode} (requests seen: ${JSON.stringify(drawn.match(/\u001b\[\?2004[hl]/g) ?? [])}); nothing was sent`);
-            assert.deepEqual(errors, []);
-            continue;
+            return;
           }
         }
         const expected = `${item.bytes}\r`;
@@ -837,9 +831,8 @@ async function checkCanonicalSubmit(browser: Browser): Promise<void> {
         assert.equal(submits[0]!.text, text, `${item.name}: the text as written`);
         assert.equal(submits[0]!.payload, item.server === "attached" && item.mode === "on" ? paste : lines, `${item.name}: the canonical payload for the mode`);
         await landed;
-        assert.deepEqual(errors, []);
         console.log(`PASS canonical multiline submit, ${item.name}: browser mode ${item.server === "attached" ? browserMode() : "n/a (mirror)"}, frame ${JSON.stringify({ text: submits[0]!.text, payload: submits[0]!.payload })} -> pane ${JSON.stringify(bytes())}`);
-      } finally { await context.close(); }
+      });
     }
   } finally {
     servers.attached.stop(); servers.mirror.stop();
@@ -849,38 +842,37 @@ async function checkCanonicalSubmit(browser: Browser): Promise<void> {
 }
 
 async function checkKeyBarWhileLineComposes(browser: Browser, origin: string, pane: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  const page = await context.newPage();
-  const errors: string[] = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  page.setDefaultTimeout(10_000);
-  // Basic's row, which carries Esc, ^C and Ctrl, with the Input line switch the person added
-  await context.addInitScript(({ pane, items }) => {
-    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "line" }));
-    localStorage.setItem("ovis:key-bar", JSON.stringify({ items, custom: null, history: true, controls: true }));
-    localStorage.setItem(`ovis:view:${pane}`, "terminal");
-  }, { pane, items: [{ type: "control", control: "direct" }, ...KEY_BAR_FULL_ITEMS] });
   const frames: any[] = [];
-  await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
-    const server = socket.connectToServer();
-    server.onMessage((raw) => socket.send(raw));
-    socket.onMessage((raw) => {
-      const frame = JSON.parse(String(raw));
-      if (frame.type === "input" || frame.type === "keys" || frame.type === "submit") frames.push(frame);
-      else server.send(raw);
-    });
-  });
-  const until = async (check: () => boolean | Promise<boolean>, label: string) => {
-    const deadline = Date.now() + 10_000;
-    while (!(await check())) { assert(Date.now() < deadline, `timed out: ${label}`); await new Promise((r) => setTimeout(r, 25)); }
-  };
-  try {
-    await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+  await withBrowserPage(browser, {
+    viewport: { width: 390, height: 844 },
+    contextOptions: { isMobile: true, hasTouch: true },
+    language: "en",
+    settings: { terminalInputMode: "line" },
+    // Basic's row, which carries Esc, ^C and Ctrl, with the Input line switch the person added
+    storage: {
+      "ovis:key-bar": JSON.stringify({ items: [{ type: "control", control: "direct" }, ...KEY_BAR_FULL_ITEMS], custom: null, history: true, controls: true }),
+      [`ovis:view:${pane}`]: "terminal",
+    },
+    timeoutMs: 10_000,
+    url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+    checkErrors: true,
+    beforeGoto: async (page) => {
+      await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+        const server = socket.connectToServer();
+        server.onMessage((raw) => socket.send(raw));
+        socket.onMessage((raw) => {
+          const frame = JSON.parse(String(raw));
+          if (frame.type === "input" || frame.type === "keys" || frame.type === "submit") frames.push(frame);
+          else server.send(raw);
+        });
+      });
+    },
+  }, async ({ page }) => {
     const line = page.locator(".terminal-input-text");
     const esc = page.locator('.key-bar [data-key="Escape"]');
     const interrupt = page.locator('.key-bar [data-key="ctrl-c"]');
     await line.waitFor();
-    await until(async () => !(await esc.isDisabled()), "key bar ready");
+    await waitUntil(async () => !(await esc.isDisabled()), "key bar ready", 10_000);
     await line.fill("fix the");
     await line.dispatchEvent("compositionstart", { data: "" });
     await line.dispatchEvent("compositionupdate", { data: "the" });
@@ -890,9 +882,9 @@ async function checkKeyBarWhileLineComposes(browser: Browser, origin: string, pa
     assert.equal(await page.locator('.key-bar [data-key="Control"]').isDisabled(), false, "Ctrl stays live while the input line composes");
     const before = frames.length;
     await esc.tap();
-    await until(() => frames.length > before, "Esc frame");
+    await waitUntil(() => frames.length > before, "Esc frame", 10_000);
     await interrupt.tap();
-    await until(() => frames.length > before + 1, "^C frame");
+    await waitUntil(() => frames.length > before + 1, "^C frame", 10_000);
     assert.deepEqual(frames.slice(before).map((frame) => [frame.type, frame.text ?? frame.keys]), [["input", "\x1b"], ["input", "\x03"]]);
     assert.equal(await line.inputValue(), "fix the", "the composing line keeps its text");
     // the switch to direct typing would unmount the line mid-composition: it waits
@@ -905,35 +897,19 @@ async function checkKeyBarWhileLineComposes(browser: Browser, origin: string, pa
     assert.equal(await line.inputValue(), "fix the", "the composing line keeps its text after the direct tap");
     assert.equal(frames.length, sent, "nothing reaches the pane from the direct tap");
     await line.dispatchEvent("compositionend", { data: "the" });
-    await until(async () => !(await direct.isDisabled()), "direct toggle live after the composition");
-    assert.deepEqual(errors, []);
+    await waitUntil(async () => !(await direct.isDisabled()), "direct toggle live after the composition", 10_000);
     console.log("PASS key bar while the input line composes: Esc and ^C sent, direct toggle waits, line text kept");
-  } finally { await context.close(); }
+  });
 }
 
 
 if (import.meta.main) {
-  await import("./test-herdr.ts");
-  const { createServer } = await import("../server/index.ts");
-  const { workspaceCreate, workspaceClose } = await import("../server/herdr/client.ts");
-  const { chromium } = await import("playwright-core");
-  const { mkdtempSync, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = mkdtempSync(join(tmpdir(), "herdr-input-qa-"));
-  const owned: string[] = [];
-  const server = createServer({ port: 0, stateDir: root, token: "" });
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  try {
-    const panes: string[] = [];
-    for (let i = 0; i < 2; i++) {
-      const made = await workspaceCreate({ cwd: root, label: "ovis-test-input" });
-      owned.push(made.workspace.workspace_id); panes.push(made.root_pane.pane_id);
-    }
-    await checkTerminalInput(browser, `http://127.0.0.1:${server.port}`, panes[0]!, panes[1]!);
-  } finally {
-    await browser.close(); server.stop();
-    for (const id of owned) await workspaceClose(id);
-    rmSync(root, { recursive: true, force: true });
-  }
+  await withLiveBrowser({
+    tempPrefix: "herdr-input-qa-",
+    server: (root) => ({ stateDir: root }),
+  }, async ({ root, browser, origin, createWorkspace }) => {
+    const first = await createWorkspace({ cwd: root, label: "ovis-test-input" });
+    const second = await createWorkspace({ cwd: root, label: "ovis-test-input" });
+    await checkTerminalInput(browser, origin, first.root_pane.pane_id, second.root_pane.pane_id);
+  });
 }

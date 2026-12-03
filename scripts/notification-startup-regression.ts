@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
+import { appContext } from "./app-context.ts";
+import { ensureEvidenceDir, saveEvidence } from "./browser-page.ts";
 
 type ProbeWindow = Window & { ready: boolean; messages: Array<{ type?: string; pane?: string; url?: string; error?: string }>; selections: unknown[] };
 
@@ -10,7 +12,7 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
   const jsGate = new Promise<void>((resolve) => { releaseJS = resolve; });
   let requestedJS!: () => void;
   const jsRequested = new Promise<void>((resolve) => { requestedJS = resolve; });
-  const context = await browser.newContext({ locale: "en-US" });
+  const context = await appContext(browser, { serviceWorkers: "allow" });
   // The shipped click handler uses a real WindowClient returned by the driver.
   // Controlling open/focus avoids OS notification and transient-activation policy.
   const worker = `
@@ -130,10 +132,7 @@ export async function checkNotificationStartup(browser: Browser, upstream: strin
     assert.deepEqual(result.selection, { machine_id: "local", pane_id: newerPane });
     assert.deepEqual(result.selections.at(-1), { type: "select-pane", machine_id: "local", pane_id: newerPane, view: "chat" });
     assert.deepEqual(errors, []);
-    if (process.env.UI_EVIDENCE_DIR) {
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
-      await app.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "notification-cold-start.png") });
-    }
+    await saveEvidence(app, ensureEvidenceDir(), "notification-cold-start.png");
     console.log("PASS notification startup: real worker messages retain the newest pane before App subscribes");
   } finally {
     releaseJS();

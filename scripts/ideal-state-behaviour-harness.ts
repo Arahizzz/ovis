@@ -1,14 +1,15 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
+import type { Browser, BrowserContext, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { chromePath } from "./chrome-path.ts";
 import { appContext, installClock } from "./app-context.ts";
+import { launchBrowser } from "./browser-page.ts";
 import { buildDemoApp } from "./demo-build.ts";
+import { DEMO_PREFIX, serveDemo } from "./demo-server.ts";
 
 export { panes };
-export const PREFIX = "/herdr-web-ui/demo/app/";
+export const PREFIX = DEMO_PREFIX;
 
 const HOLD_TURN = `<script>(() => {
   const later = window.setTimeout;
@@ -65,16 +66,9 @@ export async function startDemo(): Promise<Demo> {
     await buildDemoApp(app);
     const index = join(app, "index.html");
     writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `${HOLD_TURN}<script src="./demo-transport.js"></script>${BRIDGE}${STAGE}\n    <script type="module"`));
-    server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (!path.startsWith(PREFIX)) return new Response("not found", { status: 404 });
-      const file = path.slice(PREFIX.length) || "index.html";
-      if (file.split("/").includes("..")) return new Response("bad path", { status: 400 });
-      const body = Bun.file(join(app, file));
-      return (await body.exists()) ? new Response(body) : new Response("not found", { status: 404 });
-    } });
+    server = serveDemo(app, { prefix: PREFIX });
     const origin = `http://127.0.0.1:${server.port}`;
-    const own = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+    const own = await launchBrowser();
     browser = own;
     const open = async ({ pane, phone = false, stage = {}, query = "", clock = false, ready = ".conn-live" }: OpenOptions): Promise<Visit> => {
       const context = await appContext(own, { viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 900 }, locale: "ko-KR", ...(phone ? { isMobile: true, hasTouch: true } : {}) });

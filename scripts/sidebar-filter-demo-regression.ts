@@ -12,8 +12,8 @@ import { join } from "node:path";
 import type { Browser, BrowserContext, Locator, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
 import { sheetRisen } from "./settings-page.ts";
+import { waitFrames, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // No live session is read, and nothing leaves the loopback server below.
 const evidence = process.env["UI_EVIDENCE_DIR"];
@@ -272,7 +272,7 @@ async function capture(page: Page, scene: Scene, state: string): Promise<void> {
   // (a held button keeps its :active state), and the shot waits for the frame that draws it gone
   if (scene.phone) {
     await page.mouse.move(-50, -50);
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await waitFrames(page);
     await page.screenshot({ path, style: DROPLET_HIDDEN });
   }
   else await page.locator(".sidebar").screenshot({ path, style: DROPLET_HIDDEN });
@@ -874,8 +874,7 @@ async function koreanShots(browser: Browser): Promise<void> {
 }
 
 let url = "";
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-filter-", prefix: "/", afterTransport: '<script src="./sidebar-filter.js"></script>' }, async ({ app, browser, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-filter.js"), patch);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-filter-", prefix: "/", fixtureScripts: { "sidebar-filter.js": patch } }, async ({ browser, baseUrl }) => {
   url = baseUrl;
   const only = process.env["SIDEBAR_FILTER_CASE"];
   if (!only || only === "en") for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {

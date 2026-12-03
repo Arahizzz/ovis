@@ -1,14 +1,17 @@
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright-core";
 import { herdrRpc, paneRead, paneSendText, workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
+import { appContext } from "./app-context.ts";
+import { ensureEvidenceDir, saveEvidence, withBrowserPage } from "./browser-page.ts";
 import { shownRow } from "./shown-rows.ts";
 
 export async function checkTerminalCopy(browser: Browser, origin: string): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "herdr-copy-ui-"));
+  const evidence = ensureEvidenceDir();
   const prompt = "copy-fixture$ ";
   const created = await workspaceCreate({ cwd: root, label: "ovis-test-copy-ui" });
   const pane = created.root_pane.pane_id;
@@ -20,7 +23,7 @@ process.stdout.write("DRAGCOPY-second-line\\r\\n");
 process.stdout.write("LONG-" + "x".repeat(${300}) + "-END\\r\\n");
 setInterval(() => {}, 1000);
 `);
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const context = await appContext(browser, { viewport: { width: 1280, height: 800 } });
   try {
     // Set in the shell, not the pane's env: where /bin/sh is bash (Arch, Fedora), the test shell's #!/bin/sh
     // wrapper runs non-interactive and drops PS1 before bash starts. The split quotes keep the typed
@@ -123,10 +126,7 @@ setInterval(() => {}, 1000);
     const box = (await first.boundingBox())!;
     const dragged = await drag({ x: box.x + 1, y: box.y + box.height / 2 }, { x: box.x + 400, y: box.y + box.height / 2 });
     await page.locator(".terminal-banner", { hasText: "copied to clipboard" }).waitFor();
-    if (process.env.UI_EVIDENCE_DIR) {
-      mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
-      await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "terminal-drag-copy.png") });
-    }
+    await saveEvidence(page, evidence, "terminal-drag-copy.png");
     assert.match(await clipboard(page), /^DRAGCOPY-first-line/, "a plain drag must copy the selected text");
     assert.deepEqual(dragged, [], "a selecting drag must not reach the pane as mouse reports");
     assert.deepEqual(await page.evaluate(() => (window as any).clipboardGesture.writes), [true],
@@ -171,9 +171,7 @@ setInterval(() => {}, 1000);
     await drag({ x: secondBox.x + 1, y: secondBox.y + secondBox.height / 2 }, { x: secondBox.x + 400, y: secondBox.y + secondBox.height / 2 });
     await settled();
     assert.match(await clipboard(page), /^DRAGCOPY-second-line/, "drag still copies when the async clipboard is denied");
-    if (process.env.UI_EVIDENCE_DIR) {
-      await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "terminal-copy-permission-blocked.png") });
-    }
+    await saveEvidence(page, evidence, "terminal-copy-permission-blocked.png");
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
 
     let releaseOld!: () => void;
@@ -228,17 +226,19 @@ setInterval(() => {}, 1000);
     assert.equal(await clipboard(page), `LONG-${"x".repeat(300)}-END`, "a soft-wrapped line must copy without line breaks");
 
     // plain HTTP (no navigator.clipboard): the copy command takes over
-    const insecure = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    try {
-      await insecure.addInitScript((id) => {
-        localStorage.setItem(`ovis:view:${id}`, "terminal");
-        Object.defineProperty(Navigator.prototype, "clipboard", { get: () => undefined });
-        document.addEventListener("copy", (event) => {
-          (window as any).copied = event.clipboardData?.getData("text/plain");
+    await withBrowserPage(browser, {
+      viewport: { width: 1280, height: 800 },
+      storage: { [`ovis:view:${pane}`]: "terminal" },
+      timeoutMs: 10_000,
+      beforeGoto: async (_page, insecure) => {
+        await insecure.addInitScript(() => {
+          Object.defineProperty(Navigator.prototype, "clipboard", { get: () => undefined });
+          document.addEventListener("copy", (event) => {
+            (window as any).copied = event.clipboardData?.getData("text/plain");
+          });
         });
-      }, pane);
-      const plain = await insecure.newPage();
-      plain.setDefaultTimeout(10_000);
+      },
+    }, async ({ page: plain }) => {
       const sent: string[] = [];
       plain.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
         const message = JSON.parse(String(payload));
@@ -263,9 +263,7 @@ setInterval(() => {}, 1000);
       await plain.waitForTimeout(300);
       assert.equal(await plain.evaluate(() => (window as any).copied as string), "DRAGCOPY-first-line", "plain HTTP Ctrl+C must copy");
       assert.equal(sent.length, beforeKey, "plain HTTP Ctrl+C with a selection must not send ^C");
-    } finally {
-      await insecure.close();
-    }
+    });
 
     const numbered = join(root, "numbered.cjs");
     writeFileSync(numbered, `
@@ -328,7 +326,7 @@ setInterval(() => {}, 1000);
       await page.waitForTimeout(80);
     }
     await page.mouse.move(screen.x + 1, pressAt.y + lineHeight * 2, { steps: 3 });
-    if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "terminal-scroll-select.png") });
+    await saveEvidence(page, evidence, "terminal-scroll-select.png");
     await page.mouse.up();
     let copied = lines(await filled());
     assert.ok(copied.length > 1 && consecutive(copied), `a wheel-scrolled drag copies whole consecutive lines: ${copied.slice(0, 3)}`);

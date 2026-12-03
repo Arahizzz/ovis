@@ -1,9 +1,7 @@
 /** Usage: bun scripts/sidebar-spacing-demo-regression.ts */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { openSidebarDrawer, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 const spacing = 16;
 
@@ -76,22 +74,21 @@ const layout = (page: Page) => page.evaluate(() => {
   };
 });
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-spacing-demo-", prefix: "/app/", afterTransport: '\n    <script src="./two-pcs.js"></script>' }, async ({ app, newContext, baseUrl }) => {
-  writeFileSync(join(app, "two-pcs.js"), twoPcs);
-
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-spacing-demo-", prefix: "/app/", fixtureScripts: { "two-pcs.js": twoPcs } }, async ({ openSidebarPage }) => {
   for (const [mobile, empty] of [[false, false], [true, false], [false, true], [true, true]] as const) {
     const label = `${mobile ? "390px" : "desktop"}${empty ? " with no agents" : ""}`;
-    const context = await newContext({
-      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
-      isMobile: mobile,
-      hasTouch: mobile,
-    });
-    await context.addInitScript(() => { localStorage.removeItem("ovis:pc-collapsed:local"); localStorage.removeItem("ovis:pc-collapsed:work"); });
-    const page = await context.newPage();
-    await page.goto(baseUrl);
-    await page.locator(".conn-live").waitFor({ state: "attached" });
+    await openSidebarPage({
+      width: mobile ? 390 : 1280,
+      height: mobile ? 844 : 900,
+      phone: mobile,
+      contextOptions: mobile ? { deviceScaleFactor: 1 } : undefined,
+      beforeGoto: async (_page, context) => {
+        await context.addInitScript(() => { localStorage.removeItem("ovis:pc-collapsed:local"); localStorage.removeItem("ovis:pc-collapsed:work"); });
+      },
+      waitForAttached: ".conn-live",
+    }, async ({ page }) => {
     if (empty) assert.ok(await closeAgentWorkspaces(page) > 0, `${label} closed the demo's agent workspaces`);
-    if (mobile) await page.locator(".drawer-toggle").tap();
+    if (mobile) await openSidebarDrawer(page, { touch: true, useToggleSelector: true });
     // a PC folds by its title, the header's one button
     const machineToggles = page.locator(".machine-header button.machine-title");
     const machineToggle = machineToggles.first();
@@ -169,6 +166,6 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-spacing-demo-", prefix: "/app
     assert.equal(await agentToggle.getAttribute("aria-expanded"), "false");
     assert.equal(await page.locator(".agent-list-contents").getAttribute("hidden"), "");
     console.log(`PASS ${label} sidebar spacing after folding the PC section`);
-    await context.close();
+    });
   }
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 interface Scene {
   storage?: Record<string, string>;
@@ -9,29 +9,28 @@ interface Scene {
   touch?: boolean;
   forcedColors?: boolean;
 }
-await withDemoBrowser({ tempPrefix: "ovis-sidebar-split-access-", prefix: "/" }, async ({ newContext, baseUrl }) => {
+await withSidebarDemoBrowser({ tempPrefix: "ovis-sidebar-split-access-", prefix: "/" }, async ({ openSidebarPage }) => {
   const check = async (name: string, scene: Scene, run: (page: Page) => Promise<void>) => {
-    const context = await newContext({ viewport: scene.viewport ?? { width: 1280, height: 844 }, hasTouch: scene.touch, isMobile: scene.touch, forcedColors: scene.forcedColors ? "active" : "none" });
-    try {
-      await context.addInitScript(({ storage, settings }) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "light", defaultView: "chat", ...settings }));
-        localStorage.setItem("ovis:agents-collapsed", "0");
-        for (const [key, value] of Object.entries(storage ?? {})) localStorage.setItem(key, value);
-      }, scene);
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`${baseUrl}`);
-      await page.locator(".conn-live").waitFor({ state: "attached" });
-      if ((scene.viewport?.width ?? 1280) <= 768) {
-        await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
-        await page.waitForFunction(() => (document.querySelector(".sidebar.is-open")?.getBoundingClientRect().left ?? -1) >= -0.5);
-      }
+    const viewport = scene.viewport ?? { width: 1280, height: 844 };
+    await openSidebarPage({
+      viewport,
+      phone: scene.touch === true,
+      language: "en",
+      theme: "light",
+      settings: { defaultView: "chat", ...scene.settings },
+      storage: { "ovis:agents-collapsed": "0", ...(scene.storage ?? {}) },
+      contextOptions: {
+        ...(scene.touch ? { deviceScaleFactor: 1 } : {}),
+        forcedColors: scene.forcedColors ? "active" : "none",
+      },
+      waitForAttached: ".conn-live",
+      openDrawer: viewport.width <= 768 ? { waitSlide: true } : false,
+      checkErrors: `${name}: no browser errors`,
+    }, async ({ page }) => {
       await page.evaluate(() => document.fonts.ready);
       await run(page);
-      assert.deepEqual(errors, [], `${name}: no browser errors`);
       console.log(`PASS ${name}`);
-    } finally { await context.close(); }
+    });
   };
 
   await check("a no-match filter reveals selection context", { storage: { "ovis:sidebar-filter-shown": "true" } }, async (page) => {

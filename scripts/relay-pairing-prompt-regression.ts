@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
-import { chromium, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import type { Machine, RelayPairingRequest } from "../shared/machines.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withBrowser, withBrowserPage } from "./browser-page.ts";
 import { sheetRisen } from "./settings-page.ts";
 
 // A built client with an in-memory API; no relay, no herdr and no user session. The PC's prompt for a
@@ -80,18 +80,22 @@ const clock = {
   run: (page: Page) => page.evaluate(() => { (globalThis as unknown as { qaClock: { at: number | null } }).qaClock.at = null; }),
 };
 
-const browser = await chromium.launch({ headless: true, executablePath: chromePath(), args: ["--no-sandbox"] }).catch((error: unknown) => { server.stop(true); throw error; });
 try {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const errors: string[] = []; page.on("pageerror", (error) => errors.push(error.message));
-  await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
-  await page.addInitScript(() => {
-    const real = Date.now.bind(Date);
-    const qa = { at: null as number | null };
-    (globalThis as unknown as { qaClock: typeof qa }).qaClock = qa;
-    Date.now = () => qa.at ?? real();
-  });
-  await page.goto(server.url.href);
+  await withBrowser(undefined, async (browser) => {
+    await withBrowserPage(browser, {
+      viewport: { width: 1280, height: 900 },
+      language: "en",
+      url: server.url.href,
+      checkErrors: true,
+      beforeGoto: async (page) => {
+        await page.addInitScript(() => {
+          const real = Date.now.bind(Date);
+          const qa = { at: null as number | null };
+          (globalThis as unknown as { qaClock: typeof qa }).qaClock = qa;
+          Date.now = () => qa.at ?? real();
+        });
+      },
+    }, async ({ page }) => {
   const prompt = page.locator('[data-testid="relay-pairing-prompt"]');
   const sentence = prompt.locator(":scope > span > span").first();
   const settings = page.locator(".settings-dialog");
@@ -353,6 +357,7 @@ try {
   await page.setViewportSize({ width: 1280, height: 900 });
   await clock.run(page);
 
-  assert.deepEqual(errors, []);
   console.log("PASS: the PC's approval prompt takes the focus over Settings on its own surface, Tab reaches Approve and Decline and returns to Settings, a field in Settings keeps the focus and Tab still reaches the prompt from it, Escape leaves it waiting, keys typed as it arrives or in a field approve nothing, it is no dialog to the page, its seconds follow the PC, a hostile label keeps the sentence whole, a prompt handed the focus or moved under the pointer is not approved by the keys or the second click that follow, and in a stack that scrolls the prompt with the focus is in view");
-} finally { await browser.close(); server.stop(true); }
+    });
+  });
+} finally { server.stop(true); }

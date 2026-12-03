@@ -31,23 +31,33 @@
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { $ } from "bun";
-import { chromium } from "playwright-core";
-import type { Browser, BrowserContext, Page } from "playwright-core";
+import type { BrowserContext, Page } from "playwright-core";
 import { startBunRelay } from "../relay/bun.ts";
 import type { BunRelay } from "../relay/bun.ts";
-import { paneRead, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { decodeOffer, encodeOffer } from "../shared/relay-offer.ts";
+import { paneRead } from "../server/herdr/client.ts";
+import { encodeOffer } from "../shared/relay-offer.ts";
 import type { RelayOffer } from "../shared/relay-offer.ts";
-import { chromePath } from "./chrome-path.ts";
 import { assertCspClean, watchCsp } from "./csp-violations.ts";
 import type { CspWatch } from "./csp-violations.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { servePagesSite } from "./pages-static.ts";
 import { shownRow } from "./shown-rows.ts";
 import { relayBrowserSocket, relayServerTree } from "./relay-browser-bridge.ts";
+import {
+  bounded,
+  createSyncedRelayService,
+  fetchPcOffer,
+  localRelayAddress,
+  postRelayApi,
+  requireShellDir,
+  startPcRelay,
+  TEST_RELAY_LIMITS,
+  TEST_RELAY_URL,
+} from "./relay-browser-helpers.ts";
 import { relayMediaQa } from "./relay-media-browser-qa.ts";
 import { relayShellQa } from "./relay-shell-browser-qa.ts";
 
@@ -71,114 +81,93 @@ if (skewAt !== -1) {
 }
 
 async function main(): Promise<void> {
-  if (!existsSync(join(repo, "dist-shell/index.html"))) throw new Error("dist-shell/ is missing: run `bun run build:shell` first");
+  const shellDir = requireShellDir(join(repo, "dist-shell"));
   const tree = await relayServerTree();
   const { createServer, RelayService } = tree;
   const serverDir = tree.dir;
 
-  const evidence = process.env["UI_EVIDENCE_DIR"] || null;
-  if (evidence) mkdirSync(evidence, { recursive: true });
-  const keep = (name: string, text: string): void => { if (evidence) writeFileSync(join(evidence, `task-23-${name}`), text); };
-  const shot = async (page: Page, name: string): Promise<void> => { if (evidence) await page.screenshot({ path: join(evidence, `task-23-${name}.png`), animations: "disabled" }); };
   const report: string[] = [`server tree: ${serverDir}${serverDir === repo ? " (this checkout)" : ""}`];
   const note = (line: string): void => { report.push(line); console.log(line); };
 
-  const RELAY = "wss://relay.test";
+  const RELAY = TEST_RELAY_URL;
   const T0 = new Date("2026-10-30T00:00:00Z");
 
-  async function bounded<T>(promise: Promise<T>, what: string, ms = 30_000): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: not within ${ms} ms`)), ms); })]); }
-    finally { clearTimeout(timer); }
-  }
+  await withLiveBrowser({ tempPrefix: "ovis-relay-e2e-", server: false }, async ({ root, newContext, evidence, createWorkspace, shot: saveShot }) => {
+    const keep = (name: string, text: string): void => { if (evidence) writeFileSync(join(evidence, `task-23-${name}`), text); };
+    const shot = (page: Page, name: string): Promise<void> => saveShot(page, `task-23-${name}.png`, { animations: "disabled" });
 
-  const root = mkdtempSync(join(tmpdir(), "ovis-relay-e2e-"));
-  const relayOptions = { port: 0, limits: { perAddressPerMinute: 10_000, globalPerMinute: 10_000 } };
-  let relay: BunRelay | null = startBunRelay(relayOptions);
-  let relayPort = relay.port;
-  const relayAddress = (url: string): string => { const target = new URL(url); return `ws://127.0.0.1:${relayPort}${target.pathname}${target.search}`; };
+    const relayOptions = { port: 0, limits: TEST_RELAY_LIMITS };
+    let relay: BunRelay | null = startBunRelay(relayOptions);
+    let relayPort = relay.port;
+    const relayAddress = (url: string): string => localRelayAddress(() => relayPort, url);
 
-  const pcs: Awaited<ReturnType<typeof startPc>>[] = [];
-  const workspaces: string[] = [];
-  const csp: CspWatch[] = [];
-  const contexts: BrowserContext[] = [];
-  const network: string[] = [];
-  let browser: Browser | undefined;
-  const site = servePagesSite(join(repo, "dist-shell"), 0);
-  const origin = `http://127.0.0.1:${site.port}`;
+    const pcs: Awaited<ReturnType<typeof startPc>>[] = [];
+    const csp: CspWatch[] = [];
+    const contexts: BrowserContext[] = [];
+    const network: string[] = [];
+    const site = servePagesSite(shellDir, 0);
+    const origin = `http://127.0.0.1:${site.port}`;
 
-  async function startPc(name: string) {
-    const stateDir = mkdtempSync(join(root, `${name}-state-`));
-    const dir = mkdtempSync(join(root, `${name}-files-`));
-    let synced = Promise.withResolvers<void>();
-    const service = new RelayService({ stateDir, relay: RELAY, connect: (url) => {
-      const socket = new WebSocket(relayAddress(url));
-      socket.addEventListener("message", (event) => { if (typeof event.data === "string" && event.data.includes('"sync"')) synced.resolve(); });
-      return socket;
-    } });
-    const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, relay: service, pushLoopbackHttp: true, accountOpensAll: false });
-    const base = `http://127.0.0.1:${app.port}`;
-    const post = (path: string) => fetch(`${base}/api/relay${path}`, { method: "POST", headers: { origin: base, "x-herdr-update": "1" } });
-    const pc = {
-      name, stateDir, dir, service, app, base,
-      devices: app.context.services.devices,
-      push: app.context.services.core.push,
-      async start(): Promise<void> {
-        synced = Promise.withResolvers<void>();
-        const response = await post("/start");
-        assert.equal(response.status, 200, `${name} relay start: ${await response.text()}`);
-        await bounded(synced.promise, `${name} synced with the relay`);
-      },
-      async stop(): Promise<void> { assert.equal((await post("/stop")).status, 200); },
-      resynced(): Promise<void> { synced = Promise.withResolvers<void>(); return synced.promise; },
-      async offer(): Promise<RelayOffer> {
-        const response = await post("/offer");
-        const body = await response.text();
-        assert.equal(response.status, 200, `${name} offer: ${body}`);
-        const offer = decodeOffer((JSON.parse(body) as { url: string }).url);
-        assert.ok(offer, `${name} gave no offer`);
-        return { ...offer, name };
-      },
-    };
-    return pc;
-  }
-
-  interface Opened { context: BrowserContext; page: Page }
-
-  /**
-   * `blob` takes the service worker away, as a
-   * native WebView has none, so resources load as blobs.
-   */
-  async function open(options: { width?: number; blob?: boolean; trace?: boolean } = {}): Promise<Opened> {
-    assert.ok(browser);
-    const width = options.width ?? 1440;
-    const context = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1, colorScheme: "dark" });
-    contexts.push(context);
-    if (options.trace && evidence) await context.tracing.start({ screenshots: true, snapshots: true });
-    await context.routeWebSocket(/^wss:\/\/relay\.test\//, (ws) => {
-      network.push(`WS ${ws.url()}`);
-      relayBrowserSocket(ws, () => relayAddress(ws.url()));
-    });
-    context.on("request", (request) => network.push(`${request.method()} ${request.url()}`));
-    await context.addInitScript(({ blob }) => {
-      if (window !== window.top) return;
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", ...JSON.parse(localStorage.getItem("ovis:settings") ?? "{}") as object }));
-      if (blob) Reflect.deleteProperty(Navigator.prototype, "serviceWorker");
-      const results: unknown[] = [];
-      Object.defineProperty(window, "isolationResults", { value: results });
-      addEventListener("message", (event) => {
-        if ((event.data as { type?: string } | null)?.type === "isolation") { results.push((event.data as { result: unknown }).result); dispatchEvent(new Event("isolation-result")); }
+    async function startPc(name: string) {
+      const stateDir = mkdtempSync(join(root, `${name}-state-`));
+      const dir = mkdtempSync(join(root, `${name}-files-`));
+      const { service, resetSynced } = createSyncedRelayService({
+        stateDir,
+        relay: RELAY,
+        relayPort: () => relayPort,
+        RelayServiceClass: RelayService,
       });
-    }, { blob: options.blob === true });
-    const page = await context.newPage();
-    page.setDefaultTimeout(30_000);
-    page.on("pageerror", (error) => console.error("page error", error.stack));
-    page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") console.error(`page ${message.type()}: ${message.text()}`); });
-    await page.clock.install({ time: T0 });
-    await page.clock.pauseAt(new Date(T0.getTime() + 1000));
-    csp.push(await watchCsp(page));
-    return { context, page };
-  }
+      const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, relay: service, pushLoopbackHttp: true, accountOpensAll: false });
+      const base = `http://127.0.0.1:${app.port}`;
+      const pc = {
+        name, stateDir, dir, service, app, base,
+        devices: app.context.services.devices,
+        push: app.context.services.core.push,
+        async start(): Promise<void> {
+          await startPcRelay(base, resetSynced(), `${name} synced with the relay`, 30_000);
+        },
+        async stop(): Promise<void> { assert.equal((await postRelayApi(base, "/stop")).status, 200); },
+        resynced(): Promise<void> { return resetSynced(); },
+        offer(): Promise<RelayOffer> { return fetchPcOffer(base, name); },
+      };
+      return pc;
+    }
+
+    interface Opened { context: BrowserContext; page: Page }
+
+    /**
+     * `blob` takes the service worker away, as a
+     * native WebView has none, so resources load as blobs.
+     */
+    async function open(options: { width?: number; blob?: boolean; trace?: boolean } = {}): Promise<Opened> {
+      const width = options.width ?? 1440;
+      const context = await newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1, colorScheme: "dark", serviceWorkers: "allow" });
+      contexts.push(context);
+      if (options.trace && evidence) await context.tracing.start({ screenshots: true, snapshots: true });
+      await context.routeWebSocket(/^wss:\/\/relay\.test\//, (ws) => {
+        network.push(`WS ${ws.url()}`);
+        relayBrowserSocket(ws, () => relayAddress(ws.url()));
+      });
+      context.on("request", (request) => network.push(`${request.method()} ${request.url()}`));
+      await context.addInitScript(({ blob }) => {
+        if (window !== window.top) return;
+        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", ...JSON.parse(localStorage.getItem("ovis:settings") ?? "{}") as object }));
+        if (blob) Reflect.deleteProperty(Navigator.prototype, "serviceWorker");
+        const results: unknown[] = [];
+        Object.defineProperty(window, "isolationResults", { value: results });
+        addEventListener("message", (event) => {
+          if ((event.data as { type?: string } | null)?.type === "isolation") { results.push((event.data as { result: unknown }).result); dispatchEvent(new Event("isolation-result")); }
+        });
+      }, { blob: options.blob === true });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30_000);
+      page.on("pageerror", (error) => console.error("page error", error.stack));
+      page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") console.error(`page ${message.type()}: ${message.text()}`); });
+      await page.clock.install({ time: T0 });
+      await page.clock.pauseAt(new Date(T0.getTime() + 1000));
+      csp.push(await watchCsp(page));
+      return { context, page };
+    }
   async function tab(context: BrowserContext): Promise<Page> {
     const page = await context.newPage();
     page.setDefaultTimeout(30_000);
@@ -255,7 +244,6 @@ async function main(): Promise<void> {
   const terminalText = (page: Page, pane: string): Promise<string> => page.evaluate((rows) => [...document.querySelectorAll(rows)].map((row) => (row.textContent ?? "").replaceAll("\u00a0", " ")).join("\n"), shownRow(`.terminal-stack[data-pane-owner="${pane}"]`));
 
   try {
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
     pcs.push(await startPc("Desk PC"), await startPc("Laptop"));
     const [desk, laptop] = pcs as [Awaited<ReturnType<typeof startPc>>, Awaited<ReturnType<typeof startPc>>];
     for (const pc of pcs) {
@@ -272,8 +260,7 @@ async function main(): Promise<void> {
     const main = await open({ trace: true });
     const { page } = main;
     const deskScope = scopeOf(deskOffer.server_id);
-    const workspace = await workspaceCreate({ cwd: desk.dir, label: "relay-e2e" });
-    workspaces.push(workspace.workspace.workspace_id);
+    const workspace = await createWorkspace({ cwd: desk.dir, label: "relay-e2e" });
     const pane = workspace.root_pane.pane_id;
     await pair(page, deskOffer);
     const deskDevice = await saved(page, deskOffer.server_id);
@@ -301,8 +288,7 @@ async function main(): Promise<void> {
     await shot(page, "terminal");
     note(`terminal: workspace opened from the sidebar, pane ${pane} attached, typed "echo relay-ok" + Enter -> relay-ok in xterm and in herdr's pane.read`);
 
-    const roster = await workspaceCreate({ cwd: desk.dir, label: "relay-e2e-roster" });
-    workspaces.push(roster.workspace.workspace_id);
+    const roster = await createWorkspace({ cwd: desk.dir, label: "relay-e2e-roster" });
     await page.locator(`.workspace-group[data-workspace=${JSON.stringify(roster.workspace.workspace_id)}]`).waitFor();
     note(`roster: workspace ${roster.workspace.workspace_id} created in herdr -> its sidebar row arrived over the relay's event stream`);
 
@@ -403,13 +389,11 @@ async function main(): Promise<void> {
     throw error;
   } finally {
     for (const context of contexts) await context.close().catch(() => undefined);
-    await browser?.close();
     site.stop(true);
     for (const pc of pcs) { await pc.service.shutdown(); pc.app.stop(); }
     await relay?.stop();
-    for (const id of workspaces) await workspaceClose(id).catch(() => undefined);
-    rmSync(root, { recursive: true, force: true });
   }
+  });
 
   if (resolve(tree.dir) !== resolve(repo)) {
     note("relay e2e: shell states, push and its rotation");

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { Browser, WebSocketRoute } from "playwright-core";
+import { withBrowserPage } from "./browser-page.ts";
 
 /**
  * A phone's dictation keyboard (Typeless, Wispr Flow, ...) opens its own app to start the
@@ -8,24 +9,24 @@ import type { Browser, WebSocketRoute } from "playwright-core";
  * socket reconnects: a disabled box loses focus, and the keyboard's text goes nowhere.
  */
 export async function checkComposerReconnect(browser: Browser, origin: string, paneId: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "en-US" });
-  try {
-    await context.addInitScript((pane) => {
-      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-      localStorage.setItem(`ovis:view:${pane}`, "chat");
-    }, paneId);
-    const page = await context.newPage();
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    let live: WebSocketRoute | null = null;
-    let admit = true;
-    await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
-      if (!admit) { void socket.close(); return; }
-      socket.connectToServer();
-      live = socket;
-    });
-    await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
-    await page.locator(".conn-live").waitFor();
+  let live: WebSocketRoute | null = null;
+  let admit = true;
+  await withBrowserPage(browser, {
+    viewport: { width: 390, height: 844 },
+    contextOptions: { isMobile: true, hasTouch: true },
+    language: "en",
+    storage: { [`ovis:view:${paneId}`]: "chat" },
+    url: `${origin}/?pane=${encodeURIComponent(paneId)}`,
+    waitForLive: true,
+    checkErrors: true,
+    beforeGoto: async (page) => {
+      await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+        if (!admit) { void socket.close(); return; }
+        socket.connectToServer();
+        live = socket;
+      });
+    },
+  }, async ({ page }) => {
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     await composer.tap();
     await composer.fill("dictated ");
@@ -53,9 +54,6 @@ export async function checkComposerReconnect(browser: Browser, origin: string, p
     assert.equal(await composer.inputValue(), "dictated while reconnecting", "the draft survives the reconnect");
     await hint.waitFor({ state: "detached" });
     await composer.fill("");
-    assert.deepEqual(errors, []);
     console.log("PASS the message box keeps its focus and takes dictated text while the socket reconnects");
-  } finally {
-    await context.close();
-  }
+  });
 }

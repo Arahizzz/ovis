@@ -1,18 +1,18 @@
 import "./test-herdr.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
 import { paneSendText, tabCreate, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { chromePath } from "./chrome-path.ts";
+import { appContext } from "./app-context.ts";
+import { ensureEvidenceDir, launchBrowser, saveEvidence } from "./browser-page.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
 import { pickTab } from "./tab-pick.ts";
 import { gridTestServer, terminalGrid } from "./terminal-grid.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "ovis-switch-resize-")));
-const evidence = process.env["UI_EVIDENCE_DIR"];
-if (evidence) mkdirSync(evidence, { recursive: true });
+const evidence = ensureEvidenceDir();
 const draw = join(root, "draw.sh");
 writeFileSync(draw, [
   "label=$1; set -- $(stty size); c=$2",
@@ -28,10 +28,10 @@ let workspace: string | null = null;
 
 async function viewer(origin: string, width: number, pane: string, panes: string[], allowReplay = false) {
   // Separate browsers: each viewer keeps its own window focus, as two devices do.
-  const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
+  const browser = await launchBrowser();
   browsers.push(browser);
   const phone = width < 600;
-  const context = await browser.newContext({ viewport: { width, height: phone ? 800 : 900 }, isMobile: phone, hasTouch: phone, colorScheme: "dark" });
+  const context = await appContext(browser, { viewport: { width, height: phone ? 800 : 900 }, isMobile: phone, hasTouch: phone, colorScheme: "dark" });
   await context.addInitScript(({ panes }) => {
     localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", releasePaneAway: false }));
     for (const id of panes) localStorage.setItem(`ovis:view:${id}`, "terminal");
@@ -52,7 +52,7 @@ const shows = async (page: Page, pane: string, text: string): Promise<void> => {
   try {
     await page.locator(shownRows(`[data-layout-pane="${pane}"]`), { hasText: text }).waitFor({ state: "attached", timeout: 15_000 });
   } catch (error) {
-    if (evidence) await page.screenshot({ path: join(evidence, `missing-${text}.png`) });
+    await saveEvidence(page, evidence, `missing-${text}.png`);
     throw new Error(`${text} never drawn; rows:\n${(await rows(page, pane)).join("\n")}`, { cause: error });
   }
 };
@@ -127,10 +127,8 @@ try {
       const torn = settled.painted.find((lines) => lines.some((line) => line.split("#").length > 2) || lines.join("\n").split("LONG0014").length > 2);
       if (torn) failures.push(`${round}: a frame painted on return mixes two grids\n${torn.join("\n")}`);
     }
-    if (evidence) {
-      await cached.page.screenshot({ path: join(evidence, `returned-${round}.png`) });
-      await truth.page.screenshot({ path: join(evidence, `fresh-${round}.png`) });
-    }
+    await saveEvidence(cached.page, evidence, `returned-${round}.png`);
+    await saveEvidence(truth.page, evidence, `fresh-${round}.png`);
     console.log(JSON.stringify({ round, match: settled.matched }));
     await truth.close();
     await cached.close();

@@ -3,22 +3,29 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "references": [{ "path": "./shared/vendor/paseo-e2ee" }],
-  "include": ["scripts", "integrations", "site", "app/scripts"],
+  "references": [
+    {
+      "path": "./shared/vendor/paseo-e2ee"
+    }
+  ],
+  "include": [
+    "scripts",
+    "integrations",
+    "site",
+    "app/scripts"
+  ],
   "exclude": [
     "scripts/*.tmp.ts",
     "scripts/agent-lock-demo-regression.ts",
     "scripts/agents-sign-in-demo-regression.ts",
     "scripts/agy-chat-browser-qa.ts",
     "scripts/alert-sound-regression.ts",
-    "scripts/bench-file-access.ts",
     "scripts/browser-evidence.test.ts",
     "scripts/build-cache.test.ts",
     "scripts/chat-greeting-demo-regression.ts",
     "scripts/chat-history-browser-qa.ts",
     "scripts/chat-history-fixture.tsx",
     "scripts/chat-request-details-demo-regression.ts",
-    "scripts/chat-unanswered-send-qa.ts",
     "scripts/check.test.ts",
     "scripts/ci-runner-route.test.ts",
     "scripts/composer-draft-demo-regression.ts",
@@ -40,7 +47,6 @@
     "scripts/files-documents-demo-regression.ts",
     "scripts/files-panel-demo-regression.ts",
     "scripts/folder-filter-regression.ts",
-    "scripts/font-swap-demo-regression.ts",
     "scripts/generate-protocol-types.ts",
     "scripts/header-lens-switch-regression.ts",
     "scripts/held-rows-demo-regression.ts",
@@ -56,7 +62,6 @@
     "scripts/newtab-typeahead-regression.ts",
     "scripts/notification-startup-regression.ts",
     "scripts/omo-plan-browser-regression.ts",
-    "scripts/omp-store-layout-probe.ts",
     "scripts/ovis-site-platform.test.ts",
     "scripts/ovis-site.test.ts",
     "scripts/pages-gate.test.ts",
@@ -73,7 +78,6 @@
     "scripts/portal-regression.ts",
     "scripts/preferences-sync-regression.ts",
     "scripts/prompt-dock-demo-regression.ts",
-    "scripts/pty-compare.ts",
     "scripts/push-health-demo-regression.ts",
     "scripts/recent-folders-regression.ts",
     "scripts/relay-e2e-regression.ts",
@@ -84,7 +88,6 @@
     "scripts/render-crash-demo-regression.ts",
     "scripts/replay-clipboard-demo-regression.ts",
     "scripts/revision-bound-update-demo-regression.ts",
-    "scripts/roster-bench.ts",
     "scripts/security-summary-demo-regression.ts",
     "scripts/security-summary-demo-run.ts",
     "scripts/self-hosted-runner.test.ts",
@@ -99,7 +102,6 @@
     "scripts/shell-preview-workflow.test.ts",
     "scripts/sidebar-declutter-demo-regression.ts",
     "scripts/sidebar-heads-demo-regression.ts",
-    "scripts/skill-activity-browser-qa.ts",
     "scripts/sticky-modifiers-regression.ts",
     "scripts/sw-navigation.test.ts",
     "scripts/tab-overflow-regression.ts",

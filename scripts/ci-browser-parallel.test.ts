@@ -1,22 +1,21 @@
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { processStart } from "./check.ts";
-import { parseLaneLog } from "./ci-flakes.ts";
-import { demoOnlyScripts, programName, processName, failureSite, longestFirst, quarantineNote, quarantineStatus, scriptTimeoutSeconds, serialBrowserScripts, shardScripts, stopReport, stopRun } from "./ci-browser-parallel.ts";
+import {
+  demoOnlyScripts, failureSite, longestFirst, processName, programName, quarantineNote, quarantineStatus,
+  scriptTimeoutSeconds, serialBrowserScripts, shardScripts, stopReport, stopRun, type StopIo,
+} from "./ci-browser-parallel.ts";
 import { QUARANTINE, QUARANTINE_MAX_DAYS } from "./ci-browser-quarantine.ts";
-import type { StopIo } from "./ci-browser-parallel.ts";
+import { parseLaneLog } from "./ci-flakes.ts";
+import { spawnText, withTempDir, withTempDirSync, writeFiles, writeStub } from "./ci-workflow.test-helpers.ts";
 
-/** A killed process that its parent (a subreaper, say) has not reaped yet is a zombie: not alive. */
 const alive = (pid: number): boolean => {
   try { process.kill(pid, 0); } catch { return false; }
   try { return readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "")[0] !== "Z"; } catch { return true; }
 };
-
 const STAND_IN = ["sleep", "1000"];
-
 const commandLine = (pid: number): string[] | null => {
   if (process.platform === "linux") {
     try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1); } catch { return null; }
@@ -25,366 +24,218 @@ const commandLine = (pid: number): string[] | null => {
   return ps.status === 0 ? ps.stdout.trim().split(/\s+/) : null;
 };
 
-/**
- * The stand-in a record names, while that very process still runs, else null. The stub writes the
- * record, "<pid> <start>", as soon as it has started the stand-in: its own child, which it has not
- * reaped, so that pid cannot belong to anything else yet. A pid alone proves nothing later: once the
- * stand-in has ended, its number may be given to any other process of this user. So the process
- * must still have started when the record says (processStart: the boot and clock tick on Linux),
- * not be a zombie, and run the stand-in's command.
- */
 function standIn(record: string): number | null {
   const match = /^(\d+) (.+)\n$/.exec(record);
   if (!match) throw new Error(`not a stand-in record: ${JSON.stringify(record)}`);
   const pid = Number(match[1]);
-  // the start last: it is what tells this process from a later one, so it is read nearest the signal
   return alive(pid) && commandLine(pid)?.join(" ") === STAND_IN.join(" ") && processStart(pid) === match[2] ? pid : null;
 }
-
-/** Ends the stand-in a record names, only when standIn proves it is still that process. */
 function stopStandIn(record: string): void {
   const pid = standIn(record);
   if (pid !== null) process.kill(pid, "SIGKILL");
 }
 
-/**
- * The stub's shell function that prints what processStart says of pid $1 (here a child of the
- * stub's own): on Linux the boot id and the start in clock ticks, /proc/<pid>/stat's field 22,
- * read after the command name in parentheses; on macOS ps's start, in its clock and words.
- */
 const STARTED = [
   "started() {",
-  "  if [ -r /proc/$1/stat ]; then printf '%s:%s\\n' \"$(cat /proc/sys/kernel/random/boot_id)\" \"$(sed 's/.*) //' /proc/$1/stat | cut -d' ' -f20)\"",
+  '  if [ -r /proc/$1/stat ]; then printf \'%s:%s\\n\' "$(cat /proc/sys/kernel/random/boot_id)" "$(sed \'s/.*) //\' /proc/$1/stat | cut -d\' \' -f20)"',
   "  else LC_ALL=C TZ=UTC ps -o lstart= -p $1 | sed 's/^ *//;s/ *$//'; fi",
   "}",
 ].join("\n");
 
-async function runStub(end: string, timeoutSeconds: string) {
-  const dir = mkdtempSync(join(tmpdir(), "browser-parallel-test-"));
-  const bin = join(dir, "bin");
-  const logs = join(dir, "browser-logs");
-  const leftover = join(dir, "leftover.pid");
-  const stubborn = join(dir, "stubborn.pid");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "bash"), '#!/bin/sh\nprintf "/stub/chrome\\\\n"\n', { mode: 0o755 });
-  writeFileSync(join(bin, "bun"), `#!/bin/sh\nif [ "$1" = scripts/demo-build.ts ]; then exit 0; fi\n${STARTED}\n(exec ${STAND_IN.join(" ")}) &\necho "$! $(started $!)" > ${leftover}\n(trap '' TERM; exec ${STAND_IN.join(" ")}) >/dev/null 2>&1 &\necho "$! $(started $!)" > ${stubborn}\necho "PASS a step before the end"\necho "the last line it wrote"\n${end}\n`, { mode: 0o755 });
-  try {
-    const child = Bun.spawn([process.execPath, "scripts/ci-browser-parallel.ts"], {
+async function runParallelStub<T>(
+  bunBody: (dir: string) => string,
+  env: Record<string, string>,
+  inspect: (dir: string, res: { stdout: string; stderr: string; code: number; signal: string | null }) => T,
+  timeout = 15_000,
+): Promise<T> {
+  return withTempDir("browser-parallel-test-", async (dir) => {
+    const bin = join(dir, "bin");
+    writeStub(bin, "bash", 'printf "/stub/chrome\\n"\n');
+    writeStub(bin, "bun", `if [ "$1" = scripts/demo-build.ts ]; then exit 0; fi\n${bunBody(dir)}\n`);
+    const res = await spawnText([process.execPath, "scripts/ci-browser-parallel.ts"], {
       cwd: join(import.meta.dir, ".."),
-      env: {
-        ...process.env,
-        PATH: `${bin}:${process.env.PATH}`,
-        BROWSER_SCRIPTS: "scripts/ui-regression.ts",
-        BROWSER_SCRIPT_TIMEOUT_SECONDS: timeoutSeconds,
-        CHECK_DIR: dir,
-      },
-      stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15_000,
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CHECK_DIR: dir, ...env },
+      timeout,
     });
-    const [text, , code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    return {
-      text, code, signal: child.signalCode,
-      retried: existsSync(join(logs, "ui-regression.attempt-1.log")),
-      summary: JSON.parse(readFileSync(join(logs, "summary.json"), "utf8")),
-      leftAlive: [leftover, stubborn].map((file) => standIn(readFileSync(file, "utf8"))).filter((pid) => pid !== null),
-    };
-  } finally {
-    try {
-      for (const file of [leftover, stubborn]) {
-        // a record that cannot be read proves nothing: it is left alone, and the error the run raised for it stands
-        try { if (existsSync(file)) stopStandIn(readFileSync(file, "utf8")); } catch { /* unproven: left alone */ }
+    return inspect(dir, res);
+  });
+}
+
+async function runStandInStub(end: string, timeoutSeconds: string) {
+  let records: string[] = [];
+  return runParallelStub(
+    (dir) => {
+      const [leftover, stubborn] = [join(dir, "leftover.pid"), join(dir, "stubborn.pid")];
+      records = [leftover, stubborn];
+      return `${STARTED}\n(exec ${STAND_IN.join(" ")}) &\necho "$! $(started $!)" > ${leftover}\n(trap '' TERM; exec ${STAND_IN.join(" ")}) >/dev/null 2>&1 &\necho "$! $(started $!)" > ${stubborn}\necho "PASS a step before the end"\necho "the last line it wrote"\n${end}`;
+    },
+    { BROWSER_SCRIPTS: "scripts/ui-regression.ts", BROWSER_SCRIPT_TIMEOUT_SECONDS: timeoutSeconds },
+    (dir, res) => {
+      const logs = join(dir, "browser-logs");
+      try {
+        return {
+          text: res.stdout, code: res.code, signal: res.signal,
+          retried: existsSync(join(logs, "ui-regression.attempt-1.log")),
+          summary: JSON.parse(readFileSync(join(logs, "summary.json"), "utf8")),
+          leftAlive: records.map((f) => standIn(readFileSync(f, "utf8"))).filter((p) => p !== null),
+        };
+      } finally {
+        for (const f of records) { try { if (existsSync(f)) stopStandIn(readFileSync(f, "utf8")); } catch { /* unproven */ } }
       }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
+    },
+  );
 }
 
 const ran = Promise.resolve();
-
-function stubIo(parts: Omit<StopIo, "marked" | "now" | "graceMs"> & { marked?: StopIo["marked"] }, graceMs: number): StopIo {
+function stubIo(parts: Omit<StopIo, "marked" | "now" | "graceMs" | "command"> & { marked?: StopIo["marked"]; command?: StopIo["command"] }, graceMs = 50): StopIo {
   let clock = 0;
-  return { ...parts, processes: async () => { clock += 10; return parts.processes(); }, marked: parts.marked ?? (() => true), now: () => clock, graceMs };
+  return {
+    ...parts,
+    processes: async () => { clock += 10; return parts.processes(); },
+    marked: parts.marked ?? (() => true),
+    command: parts.command ?? ((pid) => `stub-${pid}`),
+    now: () => clock,
+    graceMs,
+  };
 }
 
 describe("parallel browser script deadline", () => {
   it("stops a hung script and what it started at the bound, names it with its last lines, and does not run it again", async () => {
-    const run = await runStub("exec sleep 1000", "1");
-    expect(run.signal).toBeNull();
-    expect(run.code).toBe(1);
+    const run = await runStandInStub("exec sleep 1000", "1");
+    expect([run.signal, run.code, run.retried, run.leftAlive]).toEqual([null, 1, false, []]);
     expect(run.text).toMatch(/\[worker-0\] TIMEOUT scripts\/ui-regression\.ts: Timed out after 1s; stopped \d+ processes\. Last/);
     expect(run.text).toMatch(/^\[[^\]]+\] the last line it wrote$/m);
     expect(run.text.match(/START scripts\/ui-regression\.ts/g)).toHaveLength(1);
-    expect(run.retried).toBe(false);
     expect(run.summary.scripts).toEqual([expect.objectContaining({ script: "scripts/ui-regression.ts", code: 124, message: "Timed out after 1s" })]);
-    expect(run.leftAlive).toEqual([]);
   }, 20_000);
 
-  // A process whose parent has exited is found through /proc: Linux only, as CI's runners are.
   it.skipIf(process.platform !== "linux")("fails a script that exits but leaves a process holding its output, without waiting for the bound", async () => {
-    // the bound is past the stub run's own 15 s limit: only the exit can end this run in time
-    const run = await runStub("exit 0", "60");
-    expect(run.signal).toBeNull();
-    expect(run.code).toBe(1);
+    const run = await runStandInStub("exit 0", "60");
+    expect([run.signal, run.code, run.retried, run.leftAlive]).toEqual([null, 1, false, []]);
     expect(run.text).toMatch(/\[worker-0\] STOPPED scripts\/ui-regression\.ts: Exited 0, but a process it started still held its output; stopped \d+ processes\. Last/);
     expect(run.text).toMatch(/^\[[^\]]+\] the last line it wrote$/m);
-    expect(run.retried).toBe(false);
     expect(run.summary.scripts).toEqual([expect.objectContaining({ code: 1, message: "Exited 0, but a process it started still held its output" })]);
-    expect(run.leftAlive).toEqual([]);
   }, 20_000);
 
-  it("names what SIGKILL did not end within the grace, and says it was NOT stopped", async () => {
-    const alive = new Set([11, 12, 13]);
-    const sent: string[] = [];
-    const io = stubIo({
-      processes: async () => [...alive],
-      signal: (pids, name) => {
-        for (const pid of pids) {
-          sent.push(`${name} ${pid}`);
-          if (pid === 11 || (pid === 12 && name === "SIGKILL")) alive.delete(pid);
-        }
-        return [];
-      },
-      running: (pid) => alive.has(pid),
-      command: (pid) => `stub-${pid}`,
-    }, 50);
-    const stop = await stopRun(io, ran);
-    expect(sent).toEqual(["SIGTERM 11", "SIGTERM 12", "SIGTERM 13", "SIGKILL 12", "SIGKILL 13"]);
-    expect(stop).toEqual({ stopped: 2, survivors: ["13 (stub-13)"], unsure: false });
-    expect(stopReport("Timed out after 5s", stop)).toBe("Timed out after 5s; stopped 2 processes; could NOT stop: 13 (stub-13).");
-    // one that ends on SIGKILL only once the kernel runs it again: waited for, and not named
-    const late = new Set([21]);
-    let killed = false;
-    const lateIo = stubIo({
+  it("handles SIGKILL survivors, late exits, forked children, reused PIDs, EPERM, lost marks, and truncation", async () => {
+    // survivors + slow exit
+    const alive1 = new Set([11, 12, 13]);
+    const sent1: string[] = [];
+    const s1 = await stopRun(stubIo({
+      processes: async () => [...alive1],
+      signal: (pids, name) => { for (const p of pids) { sent1.push(`${name} ${p}`); if (p === 11 || (p === 12 && name === "SIGKILL")) alive1.delete(p); } return []; },
+      running: (p) => alive1.has(p),
+    }), ran);
+    expect(sent1).toEqual(["SIGTERM 11", "SIGTERM 12", "SIGTERM 13", "SIGKILL 12", "SIGKILL 13"]);
+    expect(s1).toEqual({ stopped: 2, survivors: ["13 (stub-13)"], unsure: false });
+    expect(stopReport("Timed out after 5s", s1)).toBe("Timed out after 5s; stopped 2 processes; could NOT stop: 13 (stub-13).");
+
+    const late = new Set([21]); let killed = false; let looks = 0;
+    const sLate = await stopRun(stubIo({
       processes: async () => [...late],
-      signal: (_pids, name) => { if (name === "SIGKILL") killed = true; return []; },
-      running: (() => { let looks = 0; return (pid: number) => !(killed && ++looks > 1) && late.has(pid); })(),
+      signal: (_p, n) => { if (n === "SIGKILL") killed = true; return []; },
+      running: (p) => !(killed && ++looks > 1) && late.has(p),
       command: () => "slow",
-    }, 50);
-    const lateStop = await stopRun(lateIo, ran);
-    expect(lateStop).toEqual({ stopped: 1, survivors: [], unsure: false });
-    expect(stopReport("Timed out after 5s", lateStop)).toBe("Timed out after 5s; stopped 1 process.");
-  });
+    }), ran);
+    expect(sLate).toEqual({ stopped: 1, survivors: [], unsure: false });
+    expect(stopReport("Timed out after 5s", sLate)).toBe("Timed out after 5s; stopped 1 process.");
 
-  it("kills and names a process the run forks after the first look, and not a pid that was reused", async () => {
-    const alive = new Set([12]);
-    const marked = new Set([12]);
-    const sent: string[] = [];
-    const io = stubIo({
-      processes: async () => [...marked].filter((pid) => alive.has(pid)),
-      signal: (pids, name) => {
-        for (const pid of pids) {
-          sent.push(`${name} ${pid}`);
-          if (name !== "SIGKILL") continue;
-          if (pid === 12) { alive.delete(12); alive.add(14); marked.add(14); }
-          if (pid === 14) { alive.delete(14); alive.add(15); marked.add(15); }
-        }
-        return [];
-      },
-      running: (pid) => alive.has(pid),
-      command: (pid) => `stub-${pid}`,
-    }, 50);
-    const stop = await stopRun(io, ran);
-    expect(sent).toEqual(["SIGTERM 12", "SIGKILL 12", "SIGKILL 14", "SIGKILL 15"]);
-    expect(stop).toEqual({ stopped: 2, survivors: ["15 (stub-15)"], unsure: false });
-    // 31 ends on SIGKILL and its pid is taken by an unrelated process, which is not the run's (no mark)
+    // forked children + pid reuse
+    const a2 = new Set([12]), m2 = new Set([12]), sent2: string[] = [];
+    const s2 = await stopRun(stubIo({
+      processes: async () => [...m2].filter((p) => a2.has(p)),
+      signal: (pids, n) => { for (const p of pids) { sent2.push(`${n} ${p}`); if (n === "SIGKILL") { if (p === 12) { a2.delete(12); a2.add(14); m2.add(14); } if (p === 14) { a2.delete(14); a2.add(15); m2.add(15); } } } return []; },
+      running: (p) => a2.has(p),
+    }), ran);
+    expect(sent2).toEqual(["SIGTERM 12", "SIGKILL 12", "SIGKILL 14", "SIGKILL 15"]);
+    expect(s2).toEqual({ stopped: 2, survivors: ["15 (stub-15)"], unsure: false });
+
     let ended = false;
-    const reuseIo = stubIo({
-      processes: async () => (ended ? [] : [31]),
-      signal: (_pids, name) => { if (name === "SIGKILL") ended = true; return []; },
-      running: (pid) => pid === 31,
-      command: () => "unrelated-daemon",
-    }, 50);
-    expect(await stopRun(reuseIo, ran)).toEqual({ stopped: 1, survivors: [], unsure: false });
+    expect(await stopRun(stubIo({ processes: async () => (ended ? [] : [31]), signal: (_p, n) => { if (n === "SIGKILL") ended = true; return []; }, running: (p) => p === 31, command: () => "unrelated-daemon" }), ran))
+      .toEqual({ stopped: 1, survivors: [], unsure: false });
+
+    // EPERM refused signal + disappearing EPERM + unnamed process
+    const a3 = new Set([41, 42]);
+    expect(await stopRun(stubIo({ processes: async () => [...a3], signal: (pids, n) => { if (n === "SIGTERM" && pids.includes(42)) a3.delete(42); return pids.filter((p) => p === 41); }, running: () => false }), ran))
+      .toEqual({ stopped: 1, survivors: ["41 (stub-41)"], unsure: true });
+
+    let found61 = [61, 62];
+    const s61 = await stopRun(stubIo({ processes: async () => found61, signal: (pids, n) => { if (n === "SIGTERM") found61 = []; return pids.filter((p) => p === 61); }, running: () => false }), ran);
+    expect(s61).toEqual({ stopped: 1, survivors: ["61 (stub-61)"], unsure: true });
+    expect(stopReport("Timed out after 5s", s61)).toBe("Timed out after 5s; stopped 1 process; could NOT stop: 61 (stub-61); processes started at the last moment may not be listed.");
+
+    const s71 = await stopRun(stubIo({ processes: async () => [71], signal: (p) => p, running: () => false, command: () => "" }), ran);
+    expect(s71.survivors).toEqual(["71"]);
+    expect(stopReport("Timed out after 5s", s71)).toContain("could NOT stop: 71;");
+
+    // mark gone before signal, and process exited between scan and mark check
+    const a4 = new Set([12]), f4 = new Set([12]), sent4: string[] = [];
+    const s4 = await stopRun(stubIo({
+      processes: async () => [...f4].filter((p) => a4.has(p)),
+      signal: (pids, n) => { for (const p of pids) { sent4.push(`${n} ${p}`); if (n === "SIGKILL" && p === 12) { a4.delete(12); a4.add(14); f4.add(14); } } return []; },
+      running: (p) => a4.has(p), marked: (p) => p !== 14,
+    }), ran);
+    expect([sent4, s4]).toEqual([["SIGTERM 12", "SIGKILL 12"], { stopped: 1, survivors: ["14 (stub-14)"], unsure: true }]);
+
+    const a5 = new Set([12]), f5 = new Set([12]), sent5: string[] = [];
+    const s5 = await stopRun(stubIo({
+      processes: async () => [...f5].filter((p) => a5.has(p) || p === 14),
+      signal: (pids, n) => { for (const p of pids) { sent5.push(`${n} ${p}`); if (n === "SIGKILL" && p === 12) { a5.delete(12); a5.add(15); f5.add(14); f5.add(15); } } return []; },
+      running: (p) => a5.has(p), marked: () => false,
+    }), ran);
+    expect([sent5, s5.survivors]).toEqual([["SIGTERM 12", "SIGKILL 12"], ["15 (stub-15)"]]);
+
+    // >20 survivors capped
+    const s27 = await stopRun(stubIo({ processes: async () => Array.from({ length: 27 }, (_, i) => 100 + i), signal: () => [], running: () => true, command: (p) => `p${p}` }), ran);
+    expect([s27.survivors.length, s27.survivors[0], s27.survivors[19], s27.survivors[20], s27.stopped]).toEqual([21, "100 (p100)", "119 (p119)", "and 7 more", 0]);
+
+    // forked at last kill with 0 grace -> unsure
+    const a6 = new Set([12]), m6 = new Set([12]);
+    const s6 = await stopRun(stubIo({
+      processes: async () => [...m6].filter((p) => a6.has(p)),
+      signal: (pids, n) => { for (const p of pids) if (n === "SIGKILL") { a6.delete(p); if (p === 12 || p === 14) { a6.add(p + (p === 12 ? 2 : 1)); m6.add(p + (p === 12 ? 2 : 1)); } } return []; },
+      running: (p) => a6.has(p),
+    }, 0), ran);
+    expect([a6.has(15), s6, stopReport("Timed out after 5s", s6)]).toEqual([true, { stopped: 2, survivors: [], unsure: true }, "Timed out after 5s; stopped 2 processes; processes started at the last moment may not be listed."]);
   });
 
-  it("does not take a signal the system refused (EPERM) for a stop", async () => {
-    // 41 is refused every signal and its liveness check is refused too, so it reads as not running; 42 ends on SIGTERM
-    const alive = new Set([41, 42]);
-    const io = stubIo({
-      processes: async () => [...alive],
-      signal: (pids, name) => {
-        if (name === "SIGTERM" && pids.includes(42)) alive.delete(42);
-        return pids.filter((pid) => pid === 41);
-      },
-      running: () => false,
-      command: (pid) => `stub-${pid}`,
-    }, 50);
-    expect(await stopRun(io, ran)).toEqual({ stopped: 1, survivors: ["41 (stub-41)"], unsure: true });
+  it("sanitizes programName, isolates flake parser from command text, and validates scriptTimeoutSeconds", () => {
+    expect([
+      programName("/usr/bin/curl"), programName("/usr/bin/curl (deleted)"), programName("/opt/x y:z@h/tool"),
+      programName("/opt/user:SECRET@h"), programName(`/opt/${"x".repeat(100)}`), programName(""),
+    ]).toEqual(["curl", "curl", "tool", "user?SECRET?h", "x".repeat(64), ""]);
+
+    for (const name of ["Timed out after 600s", "(exit 124", "FAILED scripts/injected.ts (exit 1)", "x\nFAILED scripts/injected.ts (exit 124)", "/w/ovis/scripts/other.ts:9:1"]) {
+      const detail = stopReport("Exited 1, but a process it started still held its output", { stopped: 1, survivors: [`9 (${programName(`/bin/${name}`)})`], unsure: false });
+      expect(parseLaneLog(`FAILED scripts/c-regression.ts (exit 1), full log: /tmp/c.log; ${detail}\nTypeError: closed\n    at end (/w/ovis/scripts/c-regression.ts:9:1)\n`))
+        .toEqual([{ script: "scripts/c-regression.ts", outcome: "failed", site: "scripts/c-regression.ts:9", message: "TypeError: closed" }]);
+    }
+
+    expect([scriptTimeoutSeconds(undefined), scriptTimeoutSeconds(""), scriptTimeoutSeconds("1.5"), scriptTimeoutSeconds("2147483")]).toEqual([600, 600, 1.5, 2147483]);
+    for (const bad of ["0", "-3", "soon", "Infinity", "2147484"]) expect(() => scriptTimeoutSeconds(bad)).toThrow("BROWSER_SCRIPT_TIMEOUT_SECONDS");
   });
 
-  it("does not signal a process whose mark is gone by the signal, and names it as not stopped", async () => {
-    // 12 forks 14 on SIGKILL; by the next signal 14's pid belongs to an unrelated process (its mark is gone)
-    const alive = new Set([12]);
-    const found = new Set([12]);
-    const sent: string[] = [];
-    const io = stubIo({
-      processes: async () => [...found].filter((pid) => alive.has(pid)),
-      signal: (pids, name) => {
-        for (const pid of pids) {
-          sent.push(`${name} ${pid}`);
-          if (name === "SIGKILL" && pid === 12) { alive.delete(12); alive.add(14); found.add(14); }
-        }
-        return [];
-      },
-      running: (pid) => alive.has(pid),
-      marked: (pid) => pid !== 14,
-      command: (pid) => `stub-${pid}`,
-    }, 50);
-    const stop = await stopRun(io, ran);
-    expect(sent).toEqual(["SIGTERM 12", "SIGKILL 12"]);
-    expect(stop).toEqual({ stopped: 1, survivors: ["14 (stub-14)"], unsure: true });
-  });
-
-  it("does not name a process that ended by itself between the scan and the mark check", async () => {
-    const alive = new Set([12]);
-    const found = new Set([12]);
-    const sent: string[] = [];
-    const io = stubIo({
-      processes: async () => [...found].filter((pid) => alive.has(pid) || pid === 14),
-      signal: (pids, name) => {
-        for (const pid of pids) {
-          sent.push(`${name} ${pid}`);
-          if (name === "SIGKILL" && pid === 12) { alive.delete(12); alive.add(15); found.add(14); found.add(15); }
-        }
-        return [];
-      },
-      running: (pid) => alive.has(pid),
-      marked: () => false,
-      command: (pid) => `stub-${pid}`,
-    }, 50);
-    const stop = await stopRun(io, ran);
-    expect(sent).toEqual(["SIGTERM 12", "SIGKILL 12"]);
-    expect(stop.survivors).toEqual(["15 (stub-15)"]);
-  });
-
-  it("names at most 20 survivors, then how many more", async () => {
-    const pids = Array.from({ length: 27 }, (_, i) => 100 + i);
-    const io = stubIo({
-      processes: async () => pids,
-      signal: () => [],
-      running: () => true,
-      command: (pid) => `p${pid}`,
-    }, 50);
-    const stop = await stopRun(io, ran);
-    expect(stop.survivors).toHaveLength(21);
-    expect(stop.survivors[0]).toBe("100 (p100)");
-    expect(stop.survivors[19]).toBe("119 (p119)");
-    expect(stop.survivors[20]).toBe("and 7 more");
-    expect(stop.stopped).toBe(0);
-  });
-
-  it("names a program by its executable's file alone, in plain characters and a short length", () => {
-    expect(programName("/usr/bin/curl")).toBe("curl");
-    expect(programName("/usr/bin/curl (deleted)")).toBe("curl");
-    expect(programName("/opt/x y:z@h/tool")).toBe("tool");
-    expect(programName("/opt/user:SECRET@h")).toBe("user?SECRET?h");
-    expect(programName(`/opt/${"x".repeat(100)}`)).toBe("x".repeat(64));
-    expect(programName("")).toBe("");
-  });
-
-  it.skipIf(process.platform !== "linux")("takes a process's name from its executable, never from the argv[0] it sets", async () => {
-    // a process this test starts, which calls itself by a credential
+  it.skipIf(process.platform !== "linux")("takes a process's name from its executable, never from argv[0]", async () => {
     for (const argv0 of ["user:SECRET@host", "curl https://user:SECRET@h", "https://x-access-token:SECRET@h/x"]) {
       const child = Bun.spawn(["cat"], { argv0, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
       try {
-        // Spawn can return before /proc/<pid>/exe changes. Only cat can echo the byte after exec.
         const ready = child.stdout.getReader().read();
-        child.stdin.write(Uint8Array.of(1));
-        child.stdin.flush();
+        child.stdin.write(Uint8Array.of(1)); child.stdin.flush();
         expect((await ready).value).toEqual(Uint8Array.of(1));
-        const name = processName(child.pid);
-        expect(name).toBe("cat");
-        expect(name).not.toContain("SECRET");
-      } finally {
-        child.kill("SIGKILL");
-        await child.exited;
-      }
+        expect(processName(child.pid)).toBe("cat");
+        expect(processName(child.pid)).not.toContain("SECRET");
+      } finally { child.kill("SIGKILL"); await child.exited; }
     }
-    // no /proc/<pid>/exe to read (no such process): the pid stands alone
     expect(processName(2 ** 22 + 1)).toBe("");
   });
 
-  it("names a process it cannot read by its pid alone", async () => {
-    const io = stubIo({
-      processes: async () => [71],
-      signal: (pids) => pids,
-      running: () => false,
-      command: () => "",
-    }, 50);
-    const stop = await stopRun(io, ran);
-    expect(stop.survivors).toEqual(["71"]);
-    expect(stopReport("Timed out after 5s", stop)).toContain("could NOT stop: 71;");
-  });
-
-  it("lets no command text reach the flake issue's parser, so a stopped row keeps its own failure", () => {
-    // hostile program names: the words the parser reads a timeout from, a FAILED header, a path in a stack frame
-    const hostile = ["Timed out after 600s", "(exit 124", "FAILED scripts/injected.ts (exit 1)", "x\nFAILED scripts/injected.ts (exit 124)", "/w/ovis/scripts/other.ts:9:1"];
-    for (const name of hostile) {
-      const detail = stopReport("Exited 1, but a process it started still held its output", { stopped: 1, survivors: [`9 (${programName(`/bin/${name}`)})`], unsure: false });
-      const rows = parseLaneLog(`FAILED scripts/c-regression.ts (exit 1), full log: /tmp/c.log; ${detail}
-TypeError: closed
-    at end (/w/ovis/scripts/c-regression.ts:9:1)
-`);
-      expect(rows).toEqual([{ script: "scripts/c-regression.ts", outcome: "failed", site: "scripts/c-regression.ts:9", message: "TypeError: closed" }]);
-    }
-  });
-
-  it("keeps naming a process that refused a signal after a later scan no longer finds it", async () => {
-    // 61 is another user's and refuses SIGTERM; 62 ends on it. The script then ends, and no scan finds 61's tree again
-    let found = [61, 62];
-    const io = stubIo({
-      processes: async () => found,
-      signal: (pids, name) => {
-        if (name === "SIGTERM") found = [];
-        return pids.filter((pid) => pid === 61);
-      },
-      running: () => false,
-      command: (pid) => `stub-${pid}`,
-    }, 50);
-    const stop = await stopRun(io, ran);
-    expect(stop).toEqual({ stopped: 1, survivors: ["61 (stub-61)"], unsure: true });
-    expect(stopReport("Timed out after 5s", stop)).toBe("Timed out after 5s; stopped 1 process; could NOT stop: 61 (stub-61); processes started at the last moment may not be listed.");
-  });
-
-  it("does not say a run was stopped cleanly when a process was forked as the last kill landed", async () => {
-    const alive = new Set([12]);
-    const marked = new Set([12]);
-    const io = stubIo({
-      processes: async () => [...marked].filter((pid) => alive.has(pid)),
-      signal: (pids, name) => {
-        for (const pid of pids) {
-          if (name !== "SIGKILL") continue;
-          alive.delete(pid);
-          if (pid === 12 || pid === 14) { alive.add(pid + (pid === 12 ? 2 : 1)); marked.add(pid + (pid === 12 ? 2 : 1)); }
-        }
-        return [];
-      },
-      running: (pid) => alive.has(pid),
-      command: (pid) => `stub-${pid}`,
-    }, 0);
-    const stop = await stopRun(io, ran);
-    expect(alive.has(15)).toBe(true);
-    expect(stop).toEqual({ stopped: 2, survivors: [], unsure: true });
-    expect(stopReport("Timed out after 5s", stop)).toBe("Timed out after 5s; stopped 2 processes; processes started at the last moment may not be listed.");
-  });
-
-  // A stand-in the stub records that standIn could never prove would read as gone, and leftAlive would pass unchecked.
-  it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("records a start exactly as processStart names it", () => {
+  it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("matches processStart and ends only the recorded stand-in", async () => {
     const own = processStart(process.pid);
     expect(own).not.toBeNull();
     expect(spawnSync("sh", ["-c", `${STARTED}\nstarted ${process.pid}`], { encoding: "utf8" }).stdout).toBe(`${own}\n`);
-  });
 
-  // Every process here is one this test started for the purpose, its handle kept: nothing else is signalled.
-  it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("ends a recorded stand-in only, never another process its pid names", async () => {
-    const start = (command: string[]) => Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-    const recorded = start(STAND_IN);
-    const later = start(STAND_IN);
-    const other = start(["sleep", "999"]);
+    const start = (cmd: string[]) => Bun.spawn(cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const [recorded, later, other] = [start(STAND_IN), start(STAND_IN), start(["sleep", "999"])];
     const startOf = (pid: number) => processStart(pid) ?? "";
     const records = [
       `${recorded.pid} ${startOf(recorded.pid)}\n`,
@@ -393,166 +244,84 @@ TypeError: closed
     ];
     try {
       expect(standIn(records[0]!)).toBe(recorded.pid);
-      for (const record of records) stopStandIn(record);
-      // a SIGKILL sent above would end them before the SIGTERM sent here
-      later.kill("SIGTERM");
-      other.kill("SIGTERM");
+      for (const r of records) stopStandIn(r);
+      later.kill("SIGTERM"); other.kill("SIGTERM");
       await Promise.all([recorded.exited, later.exited, other.exited]);
       expect([recorded.signalCode, later.signalCode, other.signalCode]).toEqual(["SIGKILL", "SIGTERM", "SIGTERM"]);
-    } finally {
-      for (const child of [recorded, later, other]) child.kill("SIGKILL");
-    }
-  });
-
-  it("reads its bound as positive seconds and refuses anything else", () => {
-    expect(scriptTimeoutSeconds(undefined)).toBe(600);
-    expect(scriptTimeoutSeconds("")).toBe(600);
-    expect(scriptTimeoutSeconds("1.5")).toBe(1.5);
-    expect(scriptTimeoutSeconds("2147483")).toBe(2147483);
-    for (const bad of ["0", "-3", "soon", "Infinity", "2147484"]) expect(() => scriptTimeoutSeconds(bad)).toThrow("BROWSER_SCRIPT_TIMEOUT_SECONDS");
+    } finally { for (const c of [recorded, later, other]) c.kill("SIGKILL"); }
   });
 });
 
-describe("parallel browser script order", () => {
-  it("starts the longest scripts first and keeps the listed order on a tie", () => {
-    const timings = { "a.ts": 10, "b.ts": 300, "c.ts": 50, "d.ts": 50, "e.ts": 0 };
-    expect(longestFirst(["e.ts", "a.ts", "d.ts", "b.ts", "c.ts"], timings)).toEqual(["b.ts", "d.ts", "c.ts", "a.ts", "e.ts"]);
+describe("parallel browser order, shards, timestamps, and quarantine", () => {
+  it("orders longest first (unknowns first), validates timings table, and shards deterministically", () => {
+    expect(longestFirst(["e.ts", "a.ts", "d.ts", "b.ts", "c.ts"], { "a.ts": 10, "b.ts": 300, "c.ts": 50, "d.ts": 50, "e.ts": 0 })).toEqual(["b.ts", "d.ts", "c.ts", "a.ts", "e.ts"]);
     expect(longestFirst(["a.ts", "b.ts"], {})).toEqual(["a.ts", "b.ts"]);
-  });
+    const base = { "a.ts": 10, "b.ts": 300, "c.ts": 50 };
+    expect(longestFirst(["a.ts", "new.ts", "c.ts", "b.ts"], base)).toEqual(["new.ts", "b.ts", "c.ts", "a.ts"]);
+    expect(longestFirst(["a.ts", "new-1.ts", "b.ts", "new-2.ts", "c.ts", "new-3.ts"], base)).toEqual(["new-1.ts", "new-2.ts", "new-3.ts", "b.ts", "c.ts", "a.ts"]);
+    expect(longestFirst(["a.ts", "odd.ts", "b.ts"], { ...base, "odd.ts": Number.NaN })).toEqual(["odd.ts", "b.ts", "a.ts"]);
 
-  // Nobody has measured it: counted as a typical script, relay-e2e (300 s) started 124th of 184
-  // and ran on alone for four minutes after every other script had ended.
-  it("starts a script the table does not hold before the longest one it does", () => {
-    const timings = { "a.ts": 10, "b.ts": 300, "c.ts": 50 };
-    expect(longestFirst(["a.ts", "new.ts", "c.ts", "b.ts"], timings)).toEqual(["new.ts", "b.ts", "c.ts", "a.ts"]);
-    expect(longestFirst(["a.ts", "new-1.ts", "b.ts", "new-2.ts", "c.ts", "new-3.ts"], timings))
-      .toEqual(["new-1.ts", "new-2.ts", "new-3.ts", "b.ts", "c.ts", "a.ts"]);
-    expect(longestFirst(["a.ts", "odd.ts", "b.ts"], { ...timings, "odd.ts": Number.NaN })).toEqual(["odd.ts", "b.ts", "a.ts"]);
-  });
-
-  it("times only scripts the serial lane runs", () => {
     const timings = JSON.parse(readFileSync(join(import.meta.dir, "ci-browser-timings.json"), "utf8")) as Record<string, number>;
     const listed = serialBrowserScripts();
-    expect(Object.keys(timings).filter((script) => !listed.includes(script))).toEqual([]);
-    expect(Object.values(timings).every((seconds) => Number.isFinite(seconds) && seconds >= 0)).toBe(true);
-  });
-});
+    expect(Object.keys(timings).filter((s) => !listed.includes(s))).toEqual([]);
+    expect(Object.values(timings).every((s) => Number.isFinite(s) && s >= 0)).toBe(true);
 
-describe("parallel browser shards", () => {
-  it("splits the scripts by estimated time into disjoint shards that together hold every script once", () => {
-    const scripts = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"];
-    const timings = { "a.ts": 200, "b.ts": 100, "c.ts": 100, "d.ts": 90, "e.ts": 10 };
-    expect(shardScripts(scripts, timings, "1/2")).toEqual(["a.ts", "d.ts"]);
-    expect(shardScripts(scripts, timings, "2/2")).toEqual(["b.ts", "c.ts", "e.ts"]);
-    const listed = serialBrowserScripts();
-    const table = JSON.parse(readFileSync(join(import.meta.dir, "ci-browser-timings.json"), "utf8")) as Record<string, number>;
-    const shards = [1, 2, 3, 4].map((k) => shardScripts(listed, table, `${k}/4`));
-    expect(shards.flat().sort()).toEqual([...listed].sort());
-  });
+    const t5 = { "a.ts": 200, "b.ts": 100, "c.ts": 100, "d.ts": 90, "e.ts": 10 };
+    expect(shardScripts(["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"], t5, "1/2")).toEqual(["a.ts", "d.ts"]);
+    expect(shardScripts(["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"], t5, "2/2")).toEqual(["b.ts", "c.ts", "e.ts"]);
+    expect([1, 2, 3, 4].map((k) => shardScripts(listed, timings, `${k}/4`)).flat().sort()).toEqual([...listed].sort());
 
-  it("counts a script the table does not hold as the median in a shard's load, and deals it out in that place", () => {
-    const timings = { "a.ts": 300, "b.ts": 100, "c.ts": 20 };
-    expect(shardScripts(["new.ts", "a.ts", "b.ts", "c.ts"], timings, "1/2")).toEqual(["a.ts"]);
-    expect(shardScripts(["new.ts", "a.ts", "b.ts", "c.ts"], timings, "2/2")).toEqual(["new.ts", "b.ts", "c.ts"]);
-    const even = { "a.ts": 100, "b.ts": 100, "c.ts": 100 };
-    expect(shardScripts(["new-1.ts", "new-2.ts", "a.ts"], even, "1/2")).toEqual(["new-1.ts", "a.ts"]);
-    expect(shardScripts(["new-1.ts", "new-2.ts", "a.ts"], even, "2/2")).toEqual(["new-2.ts"]);
-  });
+    expect(shardScripts(["new.ts", "a.ts", "b.ts", "c.ts"], { "a.ts": 300, "b.ts": 100, "c.ts": 20 }, "1/2")).toEqual(["a.ts"]);
+    expect(shardScripts(["new.ts", "a.ts", "b.ts", "c.ts"], { "a.ts": 300, "b.ts": 100, "c.ts": 20 }, "2/2")).toEqual(["new.ts", "b.ts", "c.ts"]);
+    expect(shardScripts(["new-1.ts", "new-2.ts", "a.ts"], { "a.ts": 100, "b.ts": 100, "c.ts": 100 }, "1/2")).toEqual(["new-1.ts", "a.ts"]);
+    expect(shardScripts(["new-1.ts", "new-2.ts", "a.ts"], { "a.ts": 100, "b.ts": 100, "c.ts": 100 }, "2/2")).toEqual(["new-2.ts"]);
 
-  it("still deals every script to one shard, in the listed order, when the table holds only some of them", () => {
-    const listed = serialBrowserScripts();
-    const table = JSON.parse(readFileSync(join(import.meta.dir, "ci-browser-timings.json"), "utf8")) as Record<string, number>;
-    const half = Object.fromEntries(Object.entries(table).filter((_, index) => index % 2 === 0));
+    const half = Object.fromEntries(Object.entries(timings).filter((_, i) => i % 2 === 0));
     for (const total of [1, 2, 3, 4, 7]) {
       const shards = Array.from({ length: total }, (_, k) => shardScripts(listed, half, `${k + 1}/${total}`));
       expect(shards.flat().sort()).toEqual([...listed].sort());
-      for (const shard of shards) expect(shard).toEqual(listed.filter((script) => shard.includes(script)));
+      for (const s of shards) expect(s).toEqual(listed.filter((x) => s.includes(x)));
       expect(shards).toEqual(Array.from({ length: total }, (_, k) => shardScripts(listed, half, `${k + 1}/${total}`)));
     }
-  });
-
-  it("deals the scripts out in turn without timings, and keeps every script without a shard", () => {
     expect(shardScripts(["a.ts", "b.ts", "c.ts"], {}, "2/2")).toEqual(["b.ts"]);
-    expect(shardScripts(["a.ts", "b.ts"], {}, "1/1")).toEqual(["a.ts", "b.ts"]);
-    expect(shardScripts(["a.ts", "b.ts"], {}, undefined)).toEqual(["a.ts", "b.ts"]);
-    expect(shardScripts(["a.ts", "b.ts"], {}, " ")).toEqual(["a.ts", "b.ts"]);
+    for (const shard of ["1/1", undefined, " "]) expect(shardScripts(["a.ts", "b.ts"], {}, shard)).toEqual(["a.ts", "b.ts"]);
+    for (const bad of ["0/2", "3/2", "1/0", "2", "a/b", "1/2/3"]) expect(() => shardScripts(["a.ts"], {}, bad)).toThrow("BROWSER_SHARD");
   });
 
-  it("refuses a shard that is not k/n with 1 <= k <= n", () => {
-    for (const shard of ["0/2", "3/2", "1/0", "2", "a/b", "1/2/3"]) expect(() => shardScripts(["a.ts"], {}, shard)).toThrow("BROWSER_SHARD");
-  });
-});
-
-describe("parallel browser output timestamps", () => {
   it("timestamps script log lines without changing status output or summary JSON", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "browser-parallel-test-"));
-    const bin = join(dir, "bin");
-    const logs = join(dir, "browser-logs");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "bash"), '#!/bin/sh\nprintf "/stub/chrome\\\\n"\n', { mode: 0o755 });
-    writeFileSync(join(bin, "bun"), '#!/bin/sh\nif [ "$1" = scripts/demo-build.ts ]; then exit 0; fi\nprintf "PASS stubbed browser step\\\\nFAIL stubbed failure marker\\\\nSERVER listening on 127.0.0.1:4321"\n', { mode: 0o755 });
-    try {
-      const child = Bun.spawn([process.execPath, "scripts/ci-browser-parallel.ts"], {
-        cwd: join(import.meta.dir, ".."),
-        env: {
-          ...process.env,
-          PATH: `${bin}:${process.env.PATH}`,
-          BROWSER_SCRIPTS: "scripts/ui-regression.ts",
-          BROWSER_RETRY: "0",
-          CHECK_DIR: dir,
-        },
-        stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10_000,
-      });
-      const [text, error, code] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      expect(error).toBe("");
-      expect(code).toBe(0);
-      expect(text).toContain("[worker-0] PASS scripts/ui-regression.ts");
-      const log = readFileSync(join(logs, "ui-regression.log"), "utf8");
-      expect(log).toMatch(/^\[\d{4}-\d\d-\d\dT[^\]]+\] PASS stubbed browser step$/m);
-      expect(log).toMatch(/^\[\d{4}-\d\d-\d\dT[^\]]+\] FAIL stubbed failure marker$/m);
-      expect(log).toMatch(/^\[\d{4}-\d\d-\d\dT[^\]]+\] SERVER listening on 127\.0\.0\.1:4321$/m);
-      expect(failureSite(`${log}[2026-10-23T00:00:00.000Z] AssertionError: stub failure\n[2026-10-23T00:00:00.000Z]     at run (/repo/scripts/ui-regression.ts:1:1)`)).toEqual({
-        site: "scripts/ui-regression.ts:1",
-        message: "AssertionError: stub failure",
-      });
-      expect(text).toContain("Total: 1/1 passed");
-      const summary = readFileSync(join(logs, "summary.json"), "utf8");
-      expect(summary).toContain('"workers": 1');
-      expect(summary).toContain('"passed": 1');
-      expect(summary).toContain('"total": 1');
-      expect(summary).toContain('"flaky": []');
-      expect(summary).toContain('"script": "scripts/ui-regression.ts"');
-      expect(summary).toContain('"code": 0');
-      expect(summary).not.toContain("timestamp");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    await runParallelStub(
+      () => 'printf "PASS stubbed browser step\\nFAIL stubbed failure marker\\nSERVER listening on 127.0.0.1:4321"',
+      { BROWSER_SCRIPTS: "scripts/ui-regression.ts", BROWSER_RETRY: "0" },
+      (dir, { stdout, stderr, code }) => {
+        expect([stderr, code]).toEqual(["", 0]);
+        expect(stdout).toContain("[worker-0] PASS scripts/ui-regression.ts");
+        expect(stdout).toContain("Total: 1/1 passed");
+        const log = readFileSync(join(dir, "browser-logs/ui-regression.log"), "utf8");
+        for (const line of ["PASS stubbed browser step", "FAIL stubbed failure marker", "SERVER listening on 127\\.0\\.0\\.1:4321"]) {
+          expect(log).toMatch(new RegExp(`^\\[\\d{4}-\\d\\d-\\d\\dT[^\\]]+\\] ${line}$`, "m"));
+        }
+        expect(failureSite(`${log}[2026-10-23T00:00:00.000Z] AssertionError: stub failure\n[2026-10-23T00:00:00.000Z]     at run (/repo/scripts/ui-regression.ts:1:1)`))
+          .toEqual({ site: "scripts/ui-regression.ts:1", message: "AssertionError: stub failure" });
+        const summary = readFileSync(join(dir, "browser-logs/summary.json"), "utf8");
+        for (const needle of ['"workers": 1', '"passed": 1', '"total": 1', '"flaky": []', '"script": "scripts/ui-regression.ts"', '"code": 0']) expect(summary).toContain(needle);
+        expect(summary).not.toContain("timestamp");
+      },
+      10_000,
+    );
   });
-});
 
-describe("browser flake quarantine", () => {
-  const entry = { until: "2026-12-02", issue: 4026 };
-
-  it("excuses a listed script through its end date, and no longer after it", () => {
+  it("validates quarantine status, notes, table entries, and fails unquarantined flakes", async () => {
+    const entry = { until: "2026-12-02", issue: 4026 };
     expect(quarantineStatus("scripts/a.ts", {}, "2026-11-18")).toEqual({ state: "unlisted" });
     expect(quarantineStatus("scripts/a.ts", { "scripts/a.ts": entry }, "2026-12-02")).toEqual({ state: "quarantined", entry });
     expect(quarantineStatus("scripts/a.ts", { "scripts/a.ts": entry }, "2026-12-03")).toEqual({ state: "ended", entry });
-  });
-
-  it("names the issue of a quarantined script, and the fix for one that fails the lane", () => {
     expect(quarantineNote({ state: "quarantined", entry })).toContain("until 2026-12-02 (#4026)");
     for (const status of [{ state: "unlisted" } as const, { state: "ended", entry } as const]) {
       expect(quarantineNote(status)).toContain("fails the lane");
       expect(quarantineNote(status)).toContain("scripts/ci-browser-quarantine.ts");
     }
     expect(quarantineNote({ state: "ended", entry })).toContain("ran out after 2026-12-02");
-  });
 
-  it("lists only scripts the lane runs, each with its issue and an end date at most the limit ahead", () => {
     const lane = serialBrowserScripts();
     const today = new Date().toISOString().slice(0, 10);
     const limit = new Date(Date.parse(`${today}T00:00:00Z`) + QUARANTINE_MAX_DAYS * 86_400_000).toISOString().slice(0, 10);
@@ -563,54 +332,35 @@ describe("browser flake quarantine", () => {
       ...(Number.isInteger(issue) && issue > 0 ? [] : [`${script}: issue ${issue} is not an issue number`]),
     ]);
     expect(wrong).toEqual([]);
-  });
 
-  it("fails the lane when a script that is not quarantined passes only on its second run", async () => {
-    const script = serialBrowserScripts().find((name) => !(name in QUARANTINE))!;
+    const script = lane.find((name) => !(name in QUARANTINE))!;
     const name = script.replace(/^scripts\//, "").replace(/\.ts$/, "");
-    const dir = mkdtempSync(join(tmpdir(), "browser-parallel-test-"));
-    const bin = join(dir, "bin");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "bash"), '#!/bin/sh\nprintf "/stub/chrome\\\\n"\n', { mode: 0o755 });
-    writeFileSync(join(bin, "bun"), `#!/bin/sh\nif [ "$1" = scripts/demo-build.ts ]; then exit 0; fi\nif [ -e ${dir}/ran ]; then echo "PASS on the second run"; exit 0; fi\ntouch ${dir}/ran\necho "AssertionError: a stub race"\nexit 1\n`, { mode: 0o755 });
-    try {
-      const child = Bun.spawn([process.execPath, "scripts/ci-browser-parallel.ts"], {
-        cwd: join(import.meta.dir, ".."),
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, BROWSER_SCRIPTS: script, BROWSER_EXCLUDE: "", BROWSER_SHARD: "", BROWSER_RETRY: "", CHECK_DIR: dir, GITHUB_ACTIONS: "", GITHUB_STEP_SUMMARY: "" },
-        stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15_000,
-      });
-      const [text, , code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      expect(code).toBe(1);
-      expect(text).toContain(`FLAKY ${script} (`);
-      expect(text).toContain("It is not quarantined, so it fails the lane");
-      expect(parseLaneLog(text)).toEqual([{ script, outcome: "flaky", site: null, message: "AssertionError: a stub race" }]);
-      const summary = JSON.parse(readFileSync(join(dir, "browser-logs", "summary.json"), "utf8"));
-      expect(summary.flaky).toEqual([script]);
-      expect(summary.notQuarantined).toEqual([script]);
-      expect(existsSync(join(dir, "browser-logs", `${name}.attempt-1.log`))).toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    await runParallelStub(
+      (dir) => `if [ -e ${dir}/ran ]; then echo "PASS on the second run"; exit 0; fi\ntouch ${dir}/ran\necho "AssertionError: a stub race"\nexit 1`,
+      { BROWSER_SCRIPTS: script, BROWSER_EXCLUDE: "", BROWSER_SHARD: "", BROWSER_RETRY: "", GITHUB_ACTIONS: "", GITHUB_STEP_SUMMARY: "" },
+      (dir, { stdout, code }) => {
+        expect(code).toBe(1);
+        expect(stdout).toContain(`FLAKY ${script} (`);
+        expect(stdout).toContain("It is not quarantined, so it fails the lane");
+        expect(parseLaneLog(stdout)).toEqual([{ script, outcome: "flaky", site: null, message: "AssertionError: a stub race" }]);
+        const summary = JSON.parse(readFileSync(join(dir, "browser-logs/summary.json"), "utf8"));
+        expect([summary.flaky, summary.notQuarantined]).toEqual([[script], [script]]);
+        expect(existsSync(join(dir, "browser-logs", `${name}.attempt-1.log`))).toBe(true);
+      },
+    );
   });
 });
 
 describe("the scripts a change to the server alone leaves out", () => {
-  /** A repository of `files`, with the demo app's entries unless `files` names them. */
-  const repoOf = (files: Record<string, string>): string => {
-    const root = mkdtempSync(join(tmpdir(), "demo-only-"));
-    const app = { "scripts/demo-build.ts": "", "vite.config.ts": "import './scripts/plugin.ts';", "scripts/plugin.ts": "", "src/main.tsx": "import '../shared/protocol.ts';", "src/pwa.ts": "", "site/demo/transport.ts": "import '../../src/lib/api';", "src/lib/api.ts": "", "shared/protocol.ts": "" };
-    for (const [file, text] of Object.entries({ ...app, ...files })) {
-      mkdirSync(join(root, file, ".."), { recursive: true });
-      writeFileSync(join(root, file), text);
-    }
-    return root;
+  const BASE_APP = {
+    "scripts/demo-build.ts": "", "vite.config.ts": "import './scripts/plugin.ts';", "scripts/plugin.ts": "",
+    "src/main.tsx": "import '../shared/protocol.ts';", "src/pwa.ts": "",
+    "site/demo/transport.ts": "import '../../src/lib/api';", "src/lib/api.ts": "", "shared/protocol.ts": "",
   };
-  const withRepo = (files: Record<string, string>, check: (root: string) => void): void => {
-    const root = repoOf(files);
-    try { check(root); } finally { rmSync(root, { recursive: true, force: true }); }
-  };
+  const withRepo = (files: Record<string, string>, check: (root: string) => void) =>
+    withTempDirSync("demo-only-", (root) => { writeFiles(root, { ...BASE_APP, ...files }); check(root); });
 
-  it("are the demo scripts that load no file of the server through any chain", () => {
+  it("finds pure demo scripts and excludes any server chain or dynamic load", () => {
     withRepo({
       "scripts/pure-demo-regression.ts": "import { x } from './lib/page.ts'; import '../shared/protocol.ts';",
       "scripts/lib/page.ts": "import '../../src/lib/api';",
@@ -628,50 +378,35 @@ describe("the scripts a change to the server alone leaves out", () => {
       "scripts/shell-demo-regression.ts": "Bun.spawnSync(['sh', '-c', 'cat server/http.ts']);",
       "scripts/broken-demo-regression.ts": "import { x } from './lib/page.ts'; const = ;",
       "scripts/typed-demo-regression.ts": "const page: typeof import('./lib/page.ts') = await import('./lib/page.ts'); await import(`data:text/javascript;base64,${code}`);",
-      "scripts/pure-regression.ts": "",
-      "server/http.ts": "", "server/index.ts": "",
+      "scripts/pure-regression.ts": "", "server/http.ts": "", "server/index.ts": "",
     }, (root) => {
-      const all = ["pure-demo", "deep-demo", "direct-demo", "spawn-demo", "path-demo", "missing-demo", "computed-demo", "spaced-demo", "template-demo", "rooted-demo", "glob-demo", "shell-demo", "broken-demo", "typed-demo", "pure"].map((name) => `scripts/${name}-regression.ts`);
+      const all = ["pure-demo", "deep-demo", "direct-demo", "spawn-demo", "path-demo", "missing-demo", "computed-demo", "spaced-demo", "template-demo", "rooted-demo", "glob-demo", "shell-demo", "broken-demo", "typed-demo", "pure"].map((n) => `scripts/${n}-regression.ts`);
       expect(demoOnlyScripts(all, root)).toEqual(["scripts/pure-demo-regression.ts", "scripts/typed-demo-regression.ts"]);
     });
+
+    for (const files of [
+      { "site/demo/transport.ts": "import { x } from '../../server/entries';", "server/entries.ts": "" },
+      { "src/pwa.ts": "const worker = './sw.ts'; void import(worker);" },
+      { "scripts/plugin.ts": "const entry = new URL('../src/boot.ts', import.meta.url);", "src/boot.ts": "import { on } from '../server/flags';", "server/flags.ts": "" },
+      { "scripts/plugin.ts": "const name = '../src/boot.ts'; const entry = new URL(name, import.meta.url);", "src/boot.ts": "" },
+      { "vite.config.ts": "const revision = readFileSync('server/app-revision.ts', 'utf8');" },
+    ] as Record<string, string>[]) {
+      withRepo({ "scripts/pure-demo-regression.ts": "", ...files }, (root) => expect(demoOnlyScripts(["scripts/pure-demo-regression.ts"], root)).toEqual([]));
+    }
   });
 
-  it("are none when the demo app itself loads a file of the server, or one it names as it runs", () => {
-    withRepo({ "scripts/pure-demo-regression.ts": "", "site/demo/transport.ts": "import { x } from '../../server/entries';", "server/entries.ts": "" }, (root) => {
-      expect(demoOnlyScripts(["scripts/pure-demo-regression.ts"], root)).toEqual([]);
+  it("lets a part emptied by BROWSER_LIVE_ONLY pass without a browser, and fails empty shards otherwise", () => {
+    const lane = (env: Record<string, string>) => spawnSync("bun", ["scripts/ci-browser-parallel.ts"], {
+      cwd: join(import.meta.dir, ".."), encoding: "utf8", timeout: 30_000,
+      env: { ...process.env, BROWSER_SCRIPTS: "scripts/sidebar-filter-demo-regression.ts,scripts/sidebar-spacing-demo-regression.ts", BROWSER_SHARD: "2/2", BROWSER_LIVE_ONLY: "", ...env },
     });
-    withRepo({ "scripts/pure-demo-regression.ts": "", "src/pwa.ts": "const worker = './sw.ts'; void import(worker);" }, (root) => {
-      expect(demoOnlyScripts(["scripts/pure-demo-regression.ts"], root)).toEqual([]);
-    });
-    // an entry vite.config.ts's plugin bundles, and a config that reads a server file as it builds
-    withRepo({ "scripts/pure-demo-regression.ts": "", "scripts/plugin.ts": "const entry = new URL('../src/boot.ts', import.meta.url);", "src/boot.ts": "import { on } from '../server/flags';", "server/flags.ts": "" }, (root) => {
-      expect(demoOnlyScripts(["scripts/pure-demo-regression.ts"], root)).toEqual([]);
-    });
-    withRepo({ "scripts/pure-demo-regression.ts": "", "scripts/plugin.ts": "const name = '../src/boot.ts'; const entry = new URL(name, import.meta.url);", "src/boot.ts": "" }, (root) => {
-      expect(demoOnlyScripts(["scripts/pure-demo-regression.ts"], root)).toEqual([]);
-    });
-    withRepo({ "scripts/pure-demo-regression.ts": "", "vite.config.ts": "const revision = readFileSync('server/app-revision.ts', 'utf8');" }, (root) => {
-      expect(demoOnlyScripts(["scripts/pure-demo-regression.ts"], root)).toEqual([]);
-    });
-  });
-
-  const lane = (env: Record<string, string>) => spawnSync("bun", ["scripts/ci-browser-parallel.ts"], {
-    cwd: join(import.meta.dir, ".."),
-    encoding: "utf8",
-    timeout: 30_000,
-    env: { ...process.env, BROWSER_SCRIPTS: "scripts/sidebar-filter-demo-regression.ts,scripts/sidebar-spacing-demo-regression.ts", BROWSER_SHARD: "2/2", BROWSER_LIVE_ONLY: "", ...env },
-  });
-
-  it("let a part they leave empty pass without starting a browser, and a part empty before them fail", () => {
     const empty = lane({ BROWSER_LIVE_ONLY: "true" });
     expect(empty.status, empty.stderr).toBe(0);
     expect(empty.stdout).toContain("no script left for this part (shard 2/2)");
     expect(empty.stdout).not.toContain("Building demo app");
     const unexplained = lane({ BROWSER_SCRIPTS: "scripts/sidebar-filter-demo-regression.ts" });
-    expect(unexplained.status).toBe(1);
-    expect(unexplained.stderr).toContain("No browser scripts selected for shard 2/2");
+    expect([unexplained.status, unexplained.stderr.includes("No browser scripts selected for shard 2/2")]).toEqual([1, true]);
     const emptyAnyway = lane({ BROWSER_LIVE_ONLY: "true", BROWSER_SHARD: "3/3", BROWSER_SCRIPTS: "scripts/sidebar-filter-demo-regression.ts,scripts/ui-regression.ts" });
-    expect(emptyAnyway.status).toBe(1);
-    expect(emptyAnyway.stderr).toContain("No browser scripts selected for shard 3/3");
+    expect([emptyAnyway.status, emptyAnyway.stderr.includes("No browser scripts selected for shard 3/3")]).toEqual([1, true]);
   });
 });

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Browser, BrowserContext, Page, Route, WebSocket } from "playwright-core";
 import { herdrRpc, paneFocus, paneRead, paneSplit, sessionSnapshot, tabCreate, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import type { TabMovedToWorkspace } from "../shared/protocol.ts";
+import { appContext } from "./app-context.ts";
 import { shownRows } from "./shown-rows.ts";
 
 export async function checkSplitView(browser: Browser, origin: string): Promise<void> {
@@ -24,7 +25,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
     return ids;
   };
   const open = async (panes: string[], view: "chat" | "terminal", before?: (context: BrowserContext) => Promise<unknown>, options: { blockViewWrites?: boolean; platform?: string } = {}): Promise<{ page: Page; errors: string[] }> => {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
+    const context = await appContext(browser, { viewport: { width: 1280, height: 800 }, locale: "en-US" });
     contexts.push(context);
     await context.addInitScript(([ids, lens, blockViewWrites, platform]) => {
       if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", alertDone: "off" }));

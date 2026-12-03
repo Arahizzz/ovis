@@ -1,15 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import { appContext } from "./app-context.ts";
-import { withDemoBrowser } from "./demo-browser.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
-import { sheetRisen } from "./settings-page.ts";
-import { PAGES, SETTINGS, openPalette, openSettings } from "./settings-pages-harness.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
-import { JA } from "../src/lib/i18n.ja.ts";
-import { ZH } from "../src/lib/i18n.zh.ts";
+import { closeSettingsLocalized, SETTINGS_LANGUAGES, withSettingsDemoBrowser, type SettingsDemoBrowserSession } from "./settings-browser-helpers.ts";
+import { PAGES, openPalette, openSettings } from "./settings-pages-harness.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
 
@@ -89,28 +84,20 @@ const sideways = (page: Page): Promise<string[]> => page.evaluate(() => [...docu
   .filter((node) => node.scrollWidth > node.clientWidth + 1 || node.getBoundingClientRect().right > window.innerWidth + 0.5)
   .map((node) => `${node.className} ${node.scrollWidth}>${node.clientWidth}`));
 
-async function settingsSearch(browser: import("playwright-core").Browser, url: string): Promise<void> {
+async function settingsSearch({ openSettingsSession, evidence }: SettingsDemoBrowserSession): Promise<void> {
   const results: SearchResult[] = [];
   const stale: { width: number; language: string; query: string; settingsRows: number; page: string | null; section: string | null; overflow: string[]; pass: boolean }[] = [];
   for (const width of [1440, 390] as const) {
-    for (const language of ["en", "ko", "ja", "zh"] as const) {
-      const strings: Record<string, string> = language === "ko" ? KO : language === "ja" ? JA : language === "zh" ? ZH : {};
-      const label = (name: string): string => strings[name] ?? name;
-      const context = await appContext(browser, width === 390 ? { viewport: { width, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: language } : { viewport: { width, height: 900 }, locale: language });
-      try {
-        await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify({ ...SETTINGS, language }));
-        const page = await context.newPage();
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.goto(url);
+    for (const language of SETTINGS_LANGUAGES) {
+      await openSettingsSession({
+        width,
+        height: width === 390 ? 844 : 900,
+        language,
+        checkErrors: `no page errors (${width}px, ${language})`,
+      }, async ({ page, label }) => {
         await page.locator(".conn-live").waitFor({ state: "attached" });
         await page.locator(".composer-text").focus();
-        const close = async (): Promise<void> => {
-          await sheetRisen(page);
-          await page.getByRole("button", { name: label("Close settings"), exact: true }).click();
-          await page.locator(".settings-dialog").waitFor({ state: "detached" });
-          await page.waitForFunction(() => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
-        };
+        const close = () => closeSettingsLocalized(page, language);
         for (const [rowLanguage, query, matrixPage, expectedSection] of MATRIX) {
           if (rowLanguage !== language) continue;
           // a phone lists no Shortcuts page, so the palette offers none
@@ -167,20 +154,14 @@ async function settingsSearch(browser: import("playwright-core").Browser, url: s
           const expectedRows = query.startsWith("zzq") || query.length === 200 ? 0 : 1;
           stale.push({ width, language, query, settingsRows, page: opened.page, section: steps.find((step) => step.section !== null)?.section ?? null, overflow, pass: quiet && overflow.length === 0 && (expectedRows === 0 ? settingsRows === 0 : settingsRows > 0) });
         }
-        assert.deepEqual(errors, [], `no page errors (${width}px, ${language})`);
-      } finally {
-        await context.close();
-      }
+      });
     }
   }
-  if (process.env.UI_EVIDENCE_DIR) writeFileSync(join(process.env.UI_EVIDENCE_DIR, "settings-search.json"), `${JSON.stringify({ rows: results, stale }, null, 1)}\n`);
+  if (evidence) writeFileSync(join(evidence, "settings-search.json"), `${JSON.stringify({ rows: results, stale }, null, 1)}\n`);
   assert.equal(results.length, MATRIX.length * 2, "every matrix row ran at both widths");
   assert.deepEqual(results.filter((result) => !result.pass), [], "every matrix row opens its page and group from the first Settings result");
   assert.deepEqual(stale.filter((result) => !result.pass), [], "no search steers a later opening of Settings");
   console.log(`PASS ${MATRIX.length} settings searches at 1440 and 390px land on their page and group; no stale request in en, ko, ja, zh`);
 }
 
-await withDemoBrowser({ tempPrefix: "herdr-settings-demo-", afterTransport: DEMO_FILE_PREVIEW_SCRIPT }, async ({ browser, baseUrl: url }) => {
-  if (process.env.UI_EVIDENCE_DIR) mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
-  await settingsSearch(browser, url);
-});
+await withSettingsDemoBrowser({ tempPrefix: "herdr-settings-demo-", afterTransport: DEMO_FILE_PREVIEW_SCRIPT }, (session) => settingsSearch(session));

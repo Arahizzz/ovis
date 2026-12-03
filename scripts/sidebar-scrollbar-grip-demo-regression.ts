@@ -1,14 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // Chromium runs with its scrollbars drawn (Playwright's headless default hides them), as a desktop
 // browser draws them: a press on the list's scrollbar drags that scrollbar, a press on the strip
 // beside it resizes the sidebar, and nothing moves meanwhile.
-const evidence = process.env["UI_EVIDENCE_DIR"] || null;
 
 interface Edge { list: { top: number; right: number; height: number; clientWidth: number }; bar: number; sidebar: number; grip: { left: number; right: number; width: number } }
 const edge = (page: Page): Promise<Edge> => page.evaluate(() => {
@@ -27,19 +24,18 @@ const HIT = `(([x, y]) => { const element = document.elementFromPoint(x, y); ret
 const hit = (page: Page, x: number, y: number): Promise<string> => page.evaluate(`${HIT}([${x}, ${y}])`);
 const waitForHit = (page: Page, x: number, y: number, want: "grip" | "list"): Promise<unknown> => page.waitForFunction(`${HIT}([${x}, ${y}]) === "${want}"`, undefined, { timeout: 5000 });
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-scrollbar-grip-", prefix: "/", ignoreDefaultArgs: ["--hide-scrollbars"] }, async ({ newContext, baseUrl }) => {
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-scrollbar-grip-", prefix: "/", ignoreDefaultArgs: ["--hide-scrollbars"] }, async ({ openSidebarPage, shot }) => {
   for (const theme of ["dark", "light"] as const) {
-    const context = await newContext({ viewport: { width: 1440, height: 380 }, colorScheme: theme });
-    try {
-      await context.addInitScript((settings) => {
-        localStorage.setItem("ovis:settings", settings);
-        localStorage.setItem("ovis:pane-lifetime:local", "demo-local");
-      }, JSON.stringify({ language: "en", theme }));
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.api)}`);
-      await page.locator(".conn-live").waitFor({ state: "attached" });
+    await openSidebarPage({
+      width: 1440,
+      height: 380,
+      theme,
+      language: "en",
+      storage: { "ovis:pane-lifetime:local": "demo-local" },
+      pane: panes.api,
+      waitForAttached: ".conn-live",
+      checkErrors: true,
+    }, async ({ page }) => {
       await page.locator(".sidebar-resizer").waitFor();
       await page.waitForFunction(() => { const list = document.querySelector<HTMLElement>(".sidebar .machine-list"); return list !== null && list.scrollHeight > list.clientHeight; });
 
@@ -59,10 +55,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-scrollbar-grip-", prefix: "/"
       const scrolled = await edge(page);
       assert.equal(scrolled.sidebar, start.sidebar, `${theme}: dragging the scrollbar leaves the sidebar's width`);
       assert.deepEqual([scrolled.grip, scrolled.list.clientWidth], [start.grip, start.list.clientWidth], `${theme}: the grip and the list keep their boxes`);
-      if (evidence) {
-        mkdirSync(evidence, { recursive: true });
-        await page.screenshot({ path: join(evidence, `sidebar-scrollbar-grip-${theme}.png`), clip: { x: start.list.right - 160, y: 0, width: 240, height: 380 } });
-      }
+      await shot(page, `sidebar-scrollbar-grip-${theme}.png`, { clip: { x: start.list.right - 160, y: 0, width: 240, height: 380 } });
 
       const stripX = start.list.right + (start.grip.right - start.list.right) / 2;
       await page.mouse.move(stripX, barY, { steps: 3 });
@@ -76,8 +69,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-scrollbar-grip-", prefix: "/"
 
       const below = start.list.top + start.list.height + 40;
       assert.equal(await hit(page, resized.grip.left + 2, below), "grip", `${theme}: away from a scrollbar the grip takes its sidebar side too`);
-      assert.deepEqual(errors, []);
       console.log(`PASS ${theme}: the PCs list's ${start.bar}px scrollbar under the grip scrolls the list (sidebar stays ${start.sidebar}px); the strip beside it resizes to ${resized.sidebar}px`);
-    } finally { await context.close(); }
+    });
   }
 });

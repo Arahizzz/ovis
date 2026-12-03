@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paneRead, paneSendKeys, paneSendText } from "../server/herdr/client.ts";
+import { withBrowserPage } from "./browser-page.ts";
 
 /**
  * The returned wait settles once that frame has come (at once if it already has), or fails
@@ -41,22 +42,25 @@ function watchInputReady(page: Page, paneId: string): () => Promise<void> {
 }
 
 export async function checkCommandBackspace(browser: Browser, origin: string, paneId: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 1100, height: 650 } });
-  await context.addInitScript((id) => {
-    Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
-    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    localStorage.setItem(`ovis:view:${id}`, "terminal");
-  }, paneId);
-  try {
-    const page = await context.newPage();
-    const inputs: Array<{ pane_id: string; text: string }> = [];
-    page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
-      const message = JSON.parse(String(payload));
-      if (message.type === "input") inputs.push(message);
-    }));
-    const ready = watchInputReady(page, paneId);
-    await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
-    await page.locator(".conn-live").waitFor();
+  const inputs: Array<{ pane_id: string; text: string }> = [];
+  let ready!: () => Promise<void>;
+  await withBrowserPage(browser, {
+    viewport: { width: 1100, height: 650 },
+    settings: { language: "en" },
+    storage: { [`ovis:view:${paneId}`]: "terminal" },
+    url: `${origin}/?pane=${encodeURIComponent(paneId)}`,
+    waitForLive: true,
+    beforeGoto: async (page, context) => {
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
+      });
+      page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+        const message = JSON.parse(String(payload));
+        if (message.type === "input") inputs.push(message);
+      }));
+      ready = watchInputReady(page, paneId);
+    },
+  }, async ({ page }) => {
     await ready();
     const input = page.locator(".xterm-helper-textarea");
     await input.waitFor();
@@ -144,37 +148,36 @@ process.stdin.on("data", (data) => {
     console.log("PASS Cmd+Backspace clears the entire input in a real owned readline PTY");
     console.log("PASS macOS Cmd+Backspace sends Ctrl+U once and preserves other Backspace combinations");
     console.log("PASS pending IME text precedes Cmd+Backspace without duplicates; active composition stays native");
-  } finally {
-    await context.close();
-  }
-  const nonMac = await browser.newContext();
-  await nonMac.addInitScript((id) => {
-    Object.defineProperty(navigator, "platform", { get: () => "Linux x86_64" });
-    localStorage.setItem(`ovis:view:${id}`, "terminal");
-  }, paneId);
-  try {
-    const page = await nonMac.newPage();
-    const inputs: string[] = [];
-    page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
-      const message = JSON.parse(String(payload));
-      if (message.type === "input") inputs.push(message.text);
-    }));
-    const ready = watchInputReady(page, paneId);
-    await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
-    await page.locator(".conn-live").waitFor();
-    await ready();
+  });
+  const nonMacInputs: string[] = [];
+  let nonMacReady!: () => Promise<void>;
+  await withBrowserPage(browser, {
+    viewport: null,
+    storage: { [`ovis:view:${paneId}`]: "terminal" },
+    url: `${origin}/?pane=${encodeURIComponent(paneId)}`,
+    waitForLive: true,
+    beforeGoto: async (page, context) => {
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, "platform", { get: () => "Linux x86_64" });
+      });
+      page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+        const message = JSON.parse(String(payload));
+        if (message.type === "input") nonMacInputs.push(message.text);
+      }));
+      nonMacReady = watchInputReady(page, paneId);
+    },
+  }, async ({ page }) => {
+    await nonMacReady();
     await page.locator(".xterm-helper-textarea").press("Meta+Backspace");
     await page.waitForTimeout(300);
-    assert.deepEqual(inputs, ["\x7f"], "non-macOS Meta+Backspace keeps its native sequence");
+    assert.deepEqual(nonMacInputs, ["\x7f"], "non-macOS Meta+Backspace keeps its native sequence");
     await page.locator(".xterm-helper-textarea").press("Control+Backspace");
     const deadline = Date.now() + 5_000;
-    while (inputs.length < 2) {
+    while (nonMacInputs.length < 2) {
       if (Date.now() > deadline) throw new Error("Ctrl+Backspace sent nothing");
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    assert.deepEqual(inputs, ["\x7f", "\x17"], "non-macOS Ctrl+Backspace erases a word with Ctrl+W");
+    assert.deepEqual(nonMacInputs, ["\x7f", "\x17"], "non-macOS Ctrl+Backspace erases a word with Ctrl+W");
     console.log("PASS non-macOS Meta+Backspace keeps native DEL; Ctrl+Backspace sends Ctrl+W");
-  } finally {
-    await nonMac.close();
-  }
+  });
 }

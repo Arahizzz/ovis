@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { withDemoBrowser } from "./demo-browser.ts";
+import { openSidebarDrawer, withSidebarDemoBrowser } from "./sidebar-browser-helpers.ts";
 
 // Only this disposable demo fixture is rewritten; no live session is read.
-const evidence = process.env["UI_EVIDENCE_DIR"];
 const TAGGED = ["w1J", "w1H"];
 const patch = `(() => {
   const EventSourceDemo = window.EventSource;
@@ -35,18 +32,20 @@ const patch = `(() => {
 const rows = (page: Page) => page.locator(".machine-workspaces li.workspace-group").evaluateAll((items) => items.map((item) => (item as HTMLElement).dataset.workspace));
 const heading = (page: Page) => page.locator(".workspace-background-toggle");
 
-await withDemoBrowser({ tempPrefix: "herdr-sidebar-background-", prefix: "/", afterTransport: '<script src="./sidebar-background.js"></script>' }, async ({ app, newContext, baseUrl }) => {
-  writeFileSync(join(app, "sidebar-background.js"), patch);
+await withSidebarDemoBrowser({ tempPrefix: "herdr-sidebar-background-", prefix: "/", fixtureScripts: { "sidebar-background.js": patch } }, async ({ openSidebarPage, baseUrl, shot: saveShot }) => {
   for (const phone of [false, true]) for (const theme of ["dark", "light"] as const) {
     const label = `${phone ? "phone" : "desktop"} ${theme}`;
     const width = phone ? 390 : 1280;
-    const context = await newContext(phone
-      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme }
-      : { viewport: { width: 1280, height: 900 }, colorScheme: theme });
-    try {
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
+    await openSidebarPage({
+      width,
+      height: phone ? 844 : 900,
+      phone,
+      theme,
+      settings: false,
+      contextOptions: phone ? { deviceScaleFactor: 1 } : undefined,
+      url: null,
+      checkErrors: true,
+    }, async ({ page }) => {
       const open = async (apart: boolean, pane = panes.shell, blocked = false) => {
         await page.goto(`${baseUrl}`);
         await page.evaluate(([value, on, block]) => {
@@ -54,14 +53,10 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-background-", prefix: "/", af
           localStorage.setItem("test:blocked", block ? "1" : "0");
         }, [theme, apart, blocked] as const);
         await page.goto(`${baseUrl}?pane=${encodeURIComponent(pane)}`);
-        if (phone) await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
+        if (phone) await openSidebarDrawer(page);
         await page.locator(`.machine-workspaces li.workspace-group[data-workspace="w1C"]`).waitFor();
       };
-      const shot = async (name: string) => {
-        if (!evidence) return;
-        mkdirSync(evidence, { recursive: true });
-        await page.locator(".machine-workspaces").first().screenshot({ path: join(evidence, `background-workspaces-${name}-${width}-${theme}.png`) });
-      };
+      const shot = (name: string) => saveShot(page.locator(".machine-workspaces").first(), `background-workspaces-${name}-${width}-${theme}.png`);
 
       await open(false);
       assert.deepEqual(await rows(page), ["w1C", "w1D", "w1H", "w1J", "w1K", "w1L"], "off by default, the list keeps herdr's order");
@@ -93,8 +88,7 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-background-", prefix: "/", af
       assert.deepEqual(await rows(page), ["w1C", "w1D", "w1H", "w1J", "w1K", "w1L"], "the open tagged workspace stays in sight");
       await open(true, panes.shell, true);
       assert.deepEqual(await rows(page), ["w1C", "w1D", "w1H", "w1J", "w1K", "w1L"], "a question is never folded away");
-      assert.deepEqual(errors, []);
       console.log(`PASS ${label}: off keeps herdr's order; on, tagged workspaces stand after the others under a folded heading with their count, the open one and a question in sight`);
-    } finally { await context.close(); }
+    });
   }
 });
