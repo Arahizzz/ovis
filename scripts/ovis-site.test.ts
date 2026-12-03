@@ -323,8 +323,7 @@ describe("ovis.sh download links", () => {
   const desktopYml = read(".github/workflows/desktop.yml");
   const checked = /for name in (latest-linux\.yml [\s\S]*?); do/.exec(desktopYml)?.[1] ?? "";
   const desktop = checked.replace(/\\\n/g, " ").split(/\s+/).filter((name) => /^Ovis-[\w-]+\.(dmg|exe|deb|AppImage)$/.test(name));
-  const older = ["mac-dmg.yml", "windows-app.yml"].flatMap((file) => [...read(`.github/workflows/${file}`).matchAll(/\bOvis\.(?:dmg|exe)\b/g)].map(([name]) => name));
-  const released = new Set([...desktop, ...older]);
+  const released = new Set(desktop);
   const rules = new Map(read("ovis-site/_redirects").split("\n").filter((line) => line.trim() && !line.startsWith("#")).map((line) => line.trim().split(/\s+/) as [string, string]));
   const sources = [...PAGES, "ovis-site/assets/platform.js", "README.md", "README.ko.md", "README.ja.md", "README.zh-CN.md"];
   const linked = new Map<string, string>();

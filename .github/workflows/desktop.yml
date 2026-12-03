@@ -114,7 +114,7 @@ jobs:
         run: bun run typecheck
       # The hook for a signed and notarized Mac build: off until the repository variable
       # DESKTOP_MAC_SIGN is 'true', then it takes the Developer ID and notary key Ovis for Mac uses
-      # (app/mac/README.md): electron-builder signs with them (scripts/sign-mac.mjs) and
+      # electron-builder signs with them (scripts/sign-mac.mjs) and
       # scripts/notarize-dmg.mjs notarizes and staples, failing rather than shipping an unnotarized dmg.
       - name: Mac signing
         id: sign
@@ -272,3 +272,8 @@ jobs:
           cd "$RUNNER_TEMP/release"
           find . -maxdepth 1 -type f ! -name 'latest*.yml' -print0 | xargs -0 gh release upload "$RELEASE_TAG" --clobber
           gh release upload "$RELEASE_TAG" latest*.yml --clobber
+          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [ "$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease)" = false ] &&
+             { [ -z "$latest" ] || [ "$(printf '%s\n%s\n' "$latest" "$RELEASE_TAG" | sort -V | tail -n 1)" = "$RELEASE_TAG" ]; }; then
+            gh release edit "$RELEASE_TAG" --latest
+          fi

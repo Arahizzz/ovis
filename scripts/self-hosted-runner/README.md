@@ -717,8 +717,6 @@ the rules.
 | desktop.yml | attach | `ubuntu-24.04` | yes | contents write | none |
 | growth-snapshot.yml | snapshot | `ubuntu-24.04` | yes | secrets GROWTH_METRICS_TOKEN, GROWTH_SNAPSHOT_KEY | none |
 | hook-kill-tests.yml | hook-kill-tests | `ubuntu-24.04` | yes | - | setup-ci restore |
-| mac-dmg.yml | gate | `ubuntu-24.04` | yes | secrets MAC_DEVELOPER_ID_P12, MAC_DEVELOPER_ID_P12_PASSWORD, MAC_NOTARY_KEY_P8, MAC_NOTARY_KEY_ID, MAC_NOTARY_ISSUER | none |
-| mac-dmg.yml | dmg | `macos-latest` | yes | contents write; secrets MAC_DEVELOPER_ID_P12, MAC_DEVELOPER_ID_P12_PASSWORD, MAC_NOTARY_KEY_P8, MAC_NOTARY_KEY_ID, MAC_NOTARY_ISSUER | none |
 | omp-question-compat.yml | native-questions | `ubuntu-24.04` | yes | - | setup-ci restore |
 | ovis-tui.yml | check | `ubuntu-24.04` | yes | - | none |
 | pages.yml | validate | calls `ci.yml` with hosted_only: true | (its jobs) | - | (its jobs) |
@@ -748,9 +746,7 @@ the rules.
 | release.yml | shell-build | `ubuntu-24.04` | yes | - | none |
 | release.yml | shell-deploy | `ubuntu-24.04` | yes | environment production; secrets: a deploy token and an account id for the host it deploys to | none |
 | release.yml | shell-attach | `ubuntu-24.04` | yes | contents write | none |
-| release.yml | windows-app | calls `windows-app.yml` | (its jobs) | contents write | (its jobs) |
 | release.yml | desktop | calls `desktop.yml` | (its jobs) | contents write; passes 7 secrets | (its jobs) |
-| release.yml | mac-dmg | calls `mac-dmg.yml` | (its jobs) | contents write; passes secrets: inherit | (its jobs) |
 | remote-bundles-platforms.yml | bundle | MACPR over matrix: ubuntu-24.04-arm, macos-15, macos-15-intel | yes unless a same-repository pull request while CI_MAC_LABELS is set | - | none |
 | remote-bundles.yml | bundle | MACPR over matrix: ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel | yes: it no longer runs for a pull request | - | none |
 | remote-bundles.yml | bundle-linux | `ubuntu-24.04` | yes | - | none |
@@ -760,9 +756,6 @@ the rules.
 | remote-bundles.yml | release | `ubuntu-24.04` | yes | contents write | none |
 | shell-preview.yml | shell-build | `ubuntu-24.04` | yes | - | none |
 | shell-preview.yml | shell-deploy | `ubuntu-24.04` | yes | environment production; secrets: a deploy token and an account id for the host it deploys to | none |
-| windows-app.yml | gate | `ubuntu-24.04` | yes | - | none |
-| windows-app.yml | build | `windows-latest` | yes | - | none |
-| windows-app.yml | attach | `ubuntu-24.04` | yes | contents write | none |
 | windows-install.yml | install | `windows-latest` | yes | - | none |
 | windows-terminal-qa.yml | qa | `windows-latest` | yes | - | setup-ci save; actions/cache (Cache Playwright browser) |
 

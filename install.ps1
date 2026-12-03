@@ -690,6 +690,28 @@ function Start-HerdrForOvis {
     $result
 }
 # What runs now and what starts herdr again, as install.sh's closing lines say it; $Ovis is the command that runs Ovis
+function Start-OvisPluginAndWait($Herdr, [scriptblock]$CheckStatus, [switch]$IncludePluginLog) {
+    # a herdr started just now starts the app itself (the plugin's startup hook)
+    if (-not $Herdr.Started) { Run-Tool herdr @('plugin', 'action', 'invoke', "$pluginId.start-windows") | Out-Null }
+    $status = $null
+    for ($attempt = 0; $attempt -lt $Herdr.Wait; $attempt++) {
+        $lines = & $CheckStatus
+        $running = $lines | Where-Object { $_ -match '^running ' }
+        if ($running) { return $running }
+        Start-Sleep -Seconds 1
+    }
+    $why = ''
+    if ($IncludePluginLog) {
+        # The start ran inside herdr, so what it said is in herdr's plugin log, not on this terminal.
+        try {
+            $failed = (& herdr plugin log list | ConvertFrom-Json).result.logs |
+                Where-Object { $_.plugin_id -eq $pluginId -and $_.stderr } | Select-Object -Last 1
+            if ($failed) { $why = "`n" + $failed.stderr.Trim() }
+        } catch { $why = '' }
+    }
+    throw "The app did not start within $($Herdr.Wait) seconds.$why`nSee: herdr plugin log list"
+}
+
 function Write-HerdrLines($Herdr, [string]$Ovis) {
     $signIn = switch ($Herdr.SignIn) {
         'ours' { 'it starts at your sign-in (Ovis in Task Manager''s Startup apps)' }
@@ -819,15 +841,7 @@ if (-not $fromSource) {
             $takesJoin = [version]$version -ge [version]'0.5.10'
             $herdrNow = Start-HerdrForOvis
             if ($herdrNow.Running) {
-                # a herdr started just now starts the app itself (the plugin's startup hook)
-                if (-not $herdrNow.Started) { Run-Tool herdr @('plugin', 'action', 'invoke', "$pluginId.start-windows") | Out-Null }
-                $status = $null
-                for ($attempt = 0; $attempt -lt $herdrNow.Wait; $attempt++) {
-                    $status = & $ovisCli[0] $ovisCli[1] status | Where-Object { $_ -match '^running ' } | Select-Object -First 1
-                    if ($status) { break }
-                    Start-Sleep -Seconds 1
-                }
-                if (-not $status) { throw "The app did not start within $($herdrNow.Wait) seconds.`nSee: herdr plugin log list" }
+                $status = Start-OvisPluginAndWait $herdrNow { & $ovisCli[0] $ovisCli[1] status } | Select-Object -First 1
                 $ovisRunning = $true
                 Write-Host $status
                 if ($newInstall -and $status) { Write-Host "Ovis: open $([regex]::Match($status, '^running (\S+)').Groups[1].Value) in your browser and click Install in the address bar" }
@@ -1193,27 +1207,10 @@ $readsAnswers = [bool](Select-String -LiteralPath $linkScript -SimpleMatch 'expo
 $takesJoin = Test-Path -LiteralPath (Join-Path $plugin.plugin_root 'scripts\plugin-join.ts')
 $herdrNow = Start-HerdrForOvis
 if ($herdrNow.Running) {
-    # a herdr started just now starts the app itself (the plugin's startup hook)
-    if (-not $herdrNow.Started) { Run-Tool herdr @('plugin', 'action', 'invoke', "$pluginId.start-windows") | Out-Null }
-    $ready = $false
-    for ($attempt = 0; $attempt -lt $herdrNow.Wait; $attempt++) {
-        $status = Run-Tool bun @($script, 'status')
-        if ($status -match '^running ') { $ready = $true; break }
-        Start-Sleep -Seconds 1
-    }
-    if (-not $ready) {
-        # The start ran inside herdr, so what it said is in herdr's plugin log, not on this terminal.
-        $why = ''
-        try {
-            $failed = (& herdr plugin log list | ConvertFrom-Json).result.logs |
-                Where-Object { $_.plugin_id -eq $pluginId -and $_.stderr } | Select-Object -Last 1
-            if ($failed) { $why = "`n" + $failed.stderr.Trim() }
-        } catch { $why = '' }
-        throw "The app did not start within $($herdrNow.Wait) seconds.$why`nSee: herdr plugin log list"
-    }
+    $status = Start-OvisPluginAndWait $herdrNow { Run-Tool bun @($script, 'status') } -IncludePluginLog
     $ovisRunning = $true
-    Write-Host ($status | Where-Object { $_ -match '^running ' })
-    $origin = [regex]::Match(($status | Where-Object { $_ -match '^running ' } | Select-Object -First 1), '^running (\S+)').Groups[1].Value
+    Write-Host $status
+    $origin = [regex]::Match(($status | Select-Object -First 1), '^running (\S+)').Groups[1].Value
     $opened = $false
     if ($newInstall -and $origin -match '^https?://(127\.0\.0\.1|localhost)(:\d+)?(?:/|$)' -and
         -not $env:CI -and -not $env:OVIS_NO_OPEN -and -not $env:HERDR_WEB_NO_OPEN -and -not $env:SSH_CONNECTION -and
