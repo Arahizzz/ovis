@@ -218,7 +218,7 @@ class Driver {
   tail: Promise<unknown> = Promise.resolve();
   timer: ReturnType<typeof setTimeout> | null = null;
   busy = 0;
-  constructor(readonly client: CdpClient, readonly token: string, readonly kept: Kept) {}
+  constructor(readonly client: CdpClient, readonly token: string, readonly kept: Kept, readonly url: string) {}
 }
 
 const failure = (code: string, message: string, next: string, ovis: string, extra: Json = {}): Failure => fail(code, message, next, { ovis_code: ovis, ...extra });
@@ -283,12 +283,16 @@ export class BrowserCalls {
   /** the grant's connection: the one open, else one opened now, once however many calls ask at the same time */
   private driver(grant: BrowserGrant): Promise<Driver> {
     const known = this.drivers.get(grant.key);
-    if (known && !known.client.closed && known.token === grant.token) return Promise.resolve(known);
+    if (known && !known.client.closed && known.token === grant.token && known.url === grant.url) return Promise.resolve(known);
     if (known) this.drop(grant.key, known);
-    const opening = this.connecting.get(grant.key);
+    // another browser chosen for agents meanwhile (the endpoint moved): the tabs and refs kept were the other browser's
+    if (known && known.url !== grant.url) this.kept.delete(grant.key);
+    // a connection on its way to an endpoint the grant no longer names is not the one asked for
+    const pending = `${grant.key} ${grant.url}`;
+    const opening = this.connecting.get(pending);
     if (opening) return opening;
-    const connected = this.connect(grant).finally(() => this.connecting.delete(grant.key));
-    this.connecting.set(grant.key, connected);
+    const connected = this.connect(grant).finally(() => this.connecting.delete(pending));
+    this.connecting.set(pending, connected);
     return connected;
   }
 
@@ -303,7 +307,7 @@ export class BrowserCalls {
       kept = { current: null, nextRef: 1, refs: new Map() };
       this.kept.set(grant.key, kept);
     }
-    const driver = new Driver(client, grant.token, kept);
+    const driver = new Driver(client, grant.token, kept, grant.url);
     // closed from the other end (its token taken back, the browser off): what the grant kept goes with it; an idle
     // close of ours (drop) unregisters the connection first, and keeps it for the next call
     client.whenClosed(() => {

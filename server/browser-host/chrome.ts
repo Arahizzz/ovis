@@ -237,7 +237,16 @@ export class ChromeSocket extends CdpLink {
       socket.addEventListener("close", () => { clearTimeout(timer); failed(new Error("The browser refused the connection (remote debugging is off, or it was not allowed).")); }, { once: true });
     });
     const link = new ChromeSocket(socket);
-    await link.send("Browser.getVersion");
+    // one that let Ovis in but never answers is let go of, never waited for
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([link.send("Browser.getVersion"), new Promise((_, late) => { timer = setTimeout(() => late(new Error(`The browser did not answer within ${ms / 1000} s.`)), ms); })]);
+    } catch (error) {
+      link.close();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
     return link;
   }
 

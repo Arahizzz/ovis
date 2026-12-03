@@ -31,21 +31,20 @@ export function useOwnBrowsers(machineId: string | null, chosen: AgentBrowserCho
   useEffect(() => {
     if (machineId === null || !visible) return;
     let alive = true;
-    // an answer overtaken by a later read says nothing newer than that read's
-    let asked = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // the next read only once this one is answered (or failed), so a slow PC's answers are never overtaken and dropped
     const read = () => {
-      const mine = ++asked;
-      void apiFetch(machinePath(machineId, "browser/own"), { cache: "no-store" })
+      void apiFetch(machinePath(machineId, "browser/own"), { cache: "no-store", signal: AbortSignal.timeout(OWN_BROWSERS_POLL_MS * 3) })
         .then(async (answer) => answer.ok ? ownBrowsersAnswer(await answer.json()) : null)
         .then((answer) => {
-          if (!alive || mine !== asked || answer === null) return;
+          if (!alive || answer === null) return;
           answered.set(machineId, answer.browsers);
           setFound({ machineId, browsers: answer.browsers });
-        }, () => {});
+        }, () => {})
+        .finally(() => { if (alive && watched) timer = setTimeout(read, OWN_BROWSERS_POLL_MS); });
     };
     read();
-    const timer = watched ? setInterval(read, OWN_BROWSERS_POLL_MS) : undefined;
-    return () => { alive = false; clearInterval(timer); };
+    return () => { alive = false; clearTimeout(timer); };
   }, [machineId, visible, watched, chosen]);
   if (machineId === null) return null;
   return found !== null && found.machineId === machineId ? found.browsers : answered.get(machineId) ?? null;

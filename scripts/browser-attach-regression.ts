@@ -103,6 +103,19 @@ try {
   const windowOf = async (targetId: string) => (await person.send("Browser.getWindowForTarget", { targetId }) as { windowId: number }).windowId;
   check("agent tab is in a window of its own", await windowOf(agentTab) !== await windowOf(personTab), null);
 
+  // the person's cookies and storage are the whole profile's: an agent's own tab is refused them
+  const agentCdp = new WebSocket(`ws://127.0.0.1:${host.door.address}/devtools/browser/${token}`);
+  await new Promise((open, failed) => { agentCdp.onopen = open; agentCdp.onerror = failed; });
+  const replies = new Map<number, (answer: Json) => void>();
+  agentCdp.onmessage = (event) => { const answer = JSON.parse(String(event.data)) as Json; if (typeof answer["id"] === "number") replies.get(answer["id"])?.(answer); };
+  let nextId = 1;
+  const cdp = (method: string, params: Json = {}, sessionId?: string) => new Promise<Json>((answered) => { const id = nextId++; replies.set(id, answered); agentCdp.send(JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) })); });
+  const attached = (await cdp("Target.attachToTarget", { targetId: agentTab, flatten: true }))["result"] as { sessionId: string };
+  const asked = await Promise.all([cdp("Network.getAllCookies", {}, attached.sessionId), cdp("Network.getCookies", { urls: ["https://bank.example/"] }, attached.sessionId), cdp("Storage.clearDataForOrigin", { origin: "https://bank.example", storageTypes: "all" }, attached.sessionId)]);
+  const pageOwn = await cdp("Runtime.evaluate", { expression: "1 + 1", returnByValue: true }, attached.sessionId);
+  check("an agent's tab is refused the profile's cookies and storage, and still driven", asked.every((answer) => answer["error"] !== undefined) && (pageOwn["result"] as { result?: { value?: unknown } } | undefined)?.result?.value === 2, asked.map((answer) => answer["error"]));
+  agentCdp.close();
+
   const refused = await ovis("open", `${blocked}/opened`);
   check("blocked site does not open", refused["kind"] === "error" && reachedBlocked().length === 0, refused["error"]);
 
