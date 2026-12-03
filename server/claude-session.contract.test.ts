@@ -7,6 +7,7 @@ import { claudePaneSession, forgetTranscriptState } from "./conversation.ts";
 import { claudeProjectDir } from "./claude-store.ts";
 import { startFakePushService } from "./push.fake.ts";
 import { herdrRpc, workspaceClose, workspaceCreate } from "./herdr/client.ts";
+import { withEnv } from "./server-test-helpers.ts";
 import type { ConversationResponse, HerdrPane, OmoActivity, PanePlan, ServerMessage, SessionSnapshot } from "../shared/protocol.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-claude-session-"));
@@ -24,13 +25,24 @@ let first: { pane: string; pid: number };
 let second: { pane: string; pid: number };
 let statusClock = Date.now();
 
-function makeServer() {
-  return createServer({
-    port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"),
-    pushLoopbackHttp: true, statusNow: () => statusClock,
-    alertTiming: { short: 0, long: 0, longTurn: 1000 },
-    backgroundWait: { grace: 1500, limit: 60_000 },
-  });
+const baseUrl = () => `http://127.0.0.1:${server.port}`;
+const makeServer = () => createServer({
+  port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"),
+  pushLoopbackHttp: true, statusNow: () => statusClock,
+  alertTiming: { short: 0, long: 0, longTurn: 1000 },
+  backgroundWait: { grace: 1500, limit: 60_000 },
+});
+const reportAgent = (paneId: string, state: string) => herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state });
+const reportSession = (paneId: string, agentSessionId: string, extra: Record<string, unknown> = {}) =>
+  herdrRpc("pane.report_agent_session", { pane_id: paneId, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: agentSessionId, ...extra });
+const reportFirst = async (paneId: string) => { await reportAgent(paneId, "idle"); await reportSession(paneId, FIRST); };
+const pushSub = (body: unknown, method: "POST" | "DELETE" = "POST") =>
+  fetch(`${baseUrl()}/api/push/subscribe`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+async function sessionPane(paneId: string): Promise<HerdrPane | undefined> {
+  const response = await fetch(`${baseUrl()}/api/session`);
+  expect(response.status).toBe(200);
+  const { snapshot }: { snapshot: SessionSnapshot } = await response.json();
+  return snapshot.panes.find((entry) => entry.pane_id === paneId);
 }
 
 async function bounded<T>(work: Promise<T>, label: string): Promise<T> {
@@ -45,12 +57,10 @@ async function bounded<T>(work: Promise<T>, label: string): Promise<T> {
 class Frames {
   readonly seen: ServerMessage[] = [];
   readonly socket: WebSocket;
-
   constructor(port: number) {
     this.socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     this.socket.addEventListener("message", (event) => this.seen.push(JSON.parse(String(event.data))));
   }
-
   wait(check: (frame: ServerMessage) => boolean, from = this.seen.length): Promise<ServerMessage> {
     const known = this.seen.slice(from).find(check);
     if (known) return Promise.resolve(known);
@@ -61,15 +71,11 @@ class Frames {
         if (frame) resolve(frame);
         else reject(new Error(`Frame timed out: ${JSON.stringify(this.seen.slice(-5))}`));
       };
-      const receive = (event: MessageEvent) => {
-        const frame: ServerMessage = JSON.parse(String(event.data));
-        if (check(frame)) finish(frame);
-      };
+      const receive = (event: MessageEvent) => { const frame: ServerMessage = JSON.parse(String(event.data)); if (check(frame)) finish(frame); };
       const timer = setTimeout(() => finish(), 10_000);
       this.socket.addEventListener("message", receive);
     });
   }
-
   static async connect(port: number): Promise<Frames> {
     const frames = new Frames(port);
     await frames.wait((frame) => frame.type === "snapshot", 0);
@@ -86,29 +92,38 @@ function transcript(id: string, store = join(root, ".claude"), answer = `Answer 
   ].map((entry) => JSON.stringify(entry)).join("\n"));
 }
 
-async function pane(id: string, configDir?: string): Promise<{ pane: string; pid: number }> {
-  const created = await herdrRpc<Awaited<ReturnType<typeof workspaceCreate>>>("workspace.create", { cwd: root, label: "ovis-test-claude-session", focus: false });
+async function startStandIn(label: string, command: (port: number) => string, before?: (pane: string) => Promise<void>): Promise<{ pane: string; pid: number }> {
+  const created = await herdrRpc<Awaited<ReturnType<typeof workspaceCreate>>>("workspace.create", { cwd: root, label, focus: false });
   workspaces.push(created.workspace.workspace_id);
   const paneId = created.root_pane.pane_id;
+  await before?.(paneId);
   let ready: (pid: number) => void = () => {};
   const signal = new Promise<number>((resolve) => { ready = resolve; });
-  const listener = Bun.listen({
-    hostname: "127.0.0.1", port: 0,
-    socket: { data(socket, data) { ready(Number(data.toString())); socket.end(); } },
-  });
-  const node = configDir ? join(root, "claude") : Bun.which("node");
-  if (!node) throw new Error("Claude session contract needs Node");
+  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket, data) { ready(Number(data.toString())); socket.end(); } } });
   const timeout = setTimeout(() => ready(0), 10_000);
   try {
-    await herdrRpc("pane.send_text", {
-      pane_id: paneId, text: `exec env ${configDir ? `CLAUDE_CONFIG_DIR=${JSON.stringify(configDir)}` : "-u CLAUDE_CONFIG_DIR"} ${JSON.stringify(node)} ${JSON.stringify(join(root, "claude.cjs"))} ${JSON.stringify(root)} ${id} ${listener.port}\n`,
-    });
+    await herdrRpc("pane.send_text", { pane_id: paneId, text: command(listener.port) });
     const pid = await signal;
-    if (!pid) throw new Error("Claude stand-in did not signal readiness");
-    await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state: "idle" });
+    if (!pid) throw new Error(`${label} stand-in did not signal readiness`);
+    await reportAgent(paneId, "idle");
     return { pane: paneId, pid };
   } finally { clearTimeout(timeout); listener.stop(true); }
 }
+
+const pane = (id: string, configDir?: string) => {
+  const node = configDir ? join(root, "claude") : Bun.which("node");
+  if (!node) throw new Error("Claude session contract needs Node");
+  return startStandIn("ovis-test-claude-session",
+    (port) => `exec env ${configDir ? `CLAUDE_CONFIG_DIR=${JSON.stringify(configDir)}` : "-u CLAUDE_CONFIG_DIR"} HOME=${JSON.stringify(join(root, "empty-home"))} ${JSON.stringify(node)} ${JSON.stringify(join(root, "claude.cjs"))} ${JSON.stringify(root)} ${id} ${port}\n`);
+};
+
+const ATTACH_STAND_IN = `require("node:net").connect(Number(process.env.ATTACH_READY), "127.0.0.1", function () { this.end(String(process.pid)); });\nprocess.stdin.resume();\n`;
+const attachPane = (args: readonly string[], before?: (pane: string) => Promise<void>) => {
+  writeFileSync(join(root, "attach"), ATTACH_STAND_IN);
+  return startStandIn("ovis-test-claude-attach",
+    (port) => `cd ${JSON.stringify(root)} && exec env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_SESSION_KIND HOME=${JSON.stringify(join(root, "empty-home"))} ATTACH_READY=${port} ${[join(root, "claude"), ...args].map((a) => JSON.stringify(a)).join(" ")}\n`,
+    before);
+};
 
 beforeAll(async () => {
   if (!NATIVE) return;
@@ -116,16 +131,12 @@ beforeAll(async () => {
   forgetTranscriptState();
   const node = Bun.which("node");
   if (!node) throw new Error("Claude session contract needs Node");
-  // A native executable keeps its environment visible on macOS. Node's process.title setter
-  // erases the environment that ps can see there, so use the renamed executable for that case.
-  // Bun is self-contained on macOS; a copied Homebrew Node needs its original dylib location.
   copyFileSync(process.platform === "darwin" ? process.execPath : node, join(root, "claude"));
   mkdirSync(project, { recursive: true });
   mkdirSync(join(root, ".claude", "sessions"), { recursive: true });
   for (const id of [FIRST, SECOND, NEXT]) transcript(id);
   writeFileSync(join(root, "claude.cjs"), `
-const fs = require("node:fs");
-const net = require("node:net");
+const fs = require("node:fs"), net = require("node:net");
 const [home, sessionId, port] = process.argv.slice(2);
 if (process.platform === "linux" || !process.env.CLAUDE_CONFIG_DIR) process.title = "claude";
 const procStart = process.platform === "linux"
@@ -133,9 +144,7 @@ const procStart = process.platform === "linux"
   : require("node:child_process").execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, encoding: "utf8" }).trim();
 const store = process.env.CLAUDE_CONFIG_DIR || home + "/.claude";
 fs.mkdirSync(store + "/sessions", { recursive: true });
-fs.writeFileSync(store + "/sessions/" + process.pid + ".json", JSON.stringify({
-  pid: process.pid, sessionId, cwd: home, procStart, kind: "interactive",
-}));
+fs.writeFileSync(store + "/sessions/" + process.pid + ".json", JSON.stringify({ pid: process.pid, sessionId, cwd: home, procStart, kind: "interactive" }));
 net.connect(Number(port), "127.0.0.1", function () { this.end(String(process.pid)); });
 process.stdin.resume();
 `);
@@ -149,10 +158,8 @@ process.stdin.resume();
 afterAll(async () => {
   server?.stop();
   forgetTranscriptState();
-  if (originalConfigDir === undefined) delete process.env["CLAUDE_CONFIG_DIR"];
-  else process.env["CLAUDE_CONFIG_DIR"] = originalConfigDir;
-  if (originalHome === undefined) delete process.env["HOME"];
-  else process.env["HOME"] = originalHome;
+  if (originalConfigDir === undefined) delete process.env["CLAUDE_CONFIG_DIR"]; else process.env["CLAUDE_CONFIG_DIR"] = originalConfigDir;
+  if (originalHome === undefined) delete process.env["HOME"]; else process.env["HOME"] = originalHome;
   for (const workspace of workspaces) await workspaceClose(workspace);
   rmSync(root, { recursive: true, force: true });
 });
@@ -163,7 +170,7 @@ async function until(check: () => Promise<boolean>): Promise<void> {
 }
 
 async function read(paneId: string): Promise<ConversationResponse> {
-  const response = await fetch(`http://127.0.0.1:${server.port}/api/pane/conversation?pane_id=${encodeURIComponent(paneId)}`);
+  const response = await fetch(`${baseUrl()}/api/pane/conversation?pane_id=${encodeURIComponent(paneId)}`);
   expect(response.status).toBe(200);
   return await response.json();
 }
@@ -171,58 +178,48 @@ async function read(paneId: string): Promise<ConversationResponse> {
 it.skipIf(!NATIVE)("reads each hookless Claude pane's own conversation in a shared cwd", async () => {
   const info = await herdrRpc<{ agent: { agent_session?: unknown } }>("agent.get", { target: first.pane });
   expect(info.agent.agent_session).toBeUndefined();
-  const a = await read(first.pane);
-  const b = await read(second.pane);
-  expect(a.source).toBe("claude-transcript");
+  const [a, b] = [await read(first.pane), await read(second.pane)];
+  expect([a.source, b.source]).toEqual(["claude-transcript", "claude-transcript"]);
   expect(a.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${FIRST}` });
-  expect(b.source).toBe("claude-transcript");
   expect(b.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${SECOND}` });
 });
 
 it.skipIf(!NATIVE)("lists a Claude pane's subagents, counts the running ones and pushes the count without a status", async () => {
-  const base = `http://127.0.0.1:${server.port}`;
-  const tasks = async (paneId: string): Promise<OmoActivity> => await (await fetch(`${base}/api/pane/omo-tasks?pane_id=${encodeURIComponent(paneId)}`)).json();
-  const counted = async (paneId: string): Promise<number | undefined> => {
-    const { snapshot } = await (await fetch(`${base}/api/session`)).json() as { snapshot: { panes: { pane_id: string; background_tasks?: number }[] } };
-    return snapshot.panes.find((entry) => entry.pane_id === paneId)?.background_tasks;
-  };
+  const tasks = async (paneId: string): Promise<OmoActivity> => (await fetch(`${baseUrl()}/api/pane/omo-tasks?pane_id=${encodeURIComponent(paneId)}`)).json();
+  const counted = async (paneId: string) => (await sessionPane(paneId))?.background_tasks;
   const frames = await Frames.connect(server.port);
   const folder = join(project, SECOND, "subagents");
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "agent-a1.meta.json"), JSON.stringify({ agentType: "reviewer", description: "Review the parser", toolUseId: "toolu_a1", requestShape: "background" }));
   writeFileSync(join(folder, "agent-a1.jsonl"), `${JSON.stringify({ isSidechain: true, agentId: "a1", type: "user", timestamp: new Date().toISOString(), message: { role: "user", content: "go" } })}\n`);
-
   const device = await startFakePushService();
   try {
-    const subscribed = await fetch(`${base}/api/push/subscribe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ subscription: device.subscription, alerts: { input: true, done: "always" } }) });
-    expect(subscribed.status).toBe(204);
-    await until(async () => (await tasks(second.pane)).tasks.some((task) => task.id === "a1" && task.status === "running"));
+    expect((await pushSub({ subscription: device.subscription, alerts: { input: true, done: "always" } })).status).toBe(204);
+    await until(async () => (await tasks(second.pane)).tasks.some((t) => t.id === "a1" && t.status === "running"));
     expect((await tasks(second.pane)).tasks).toMatchObject([{ id: "a1", status: "running" }]);
-    await frames.wait((frame) => frame.type === "pane-status" && frame.pane_id === second.pane && frame.background_tasks === 1, 0);
-    expect(await counted(second.pane)).toBe(1);
+    await frames.wait((f) => f.type === "pane-status" && f.pane_id === second.pane && f.background_tasks === 1, 0);
+    expect([await counted(second.pane), await counted(first.pane), (await tasks(first.pane)).tasks]).toEqual([1, undefined, []]);
     expect(await tasks(second.pane)).toMatchObject({ tasks: [{ id: "a1", title: "Review the parser", category: "reviewer", status: "running" }], runs: [] });
-    expect(await counted(first.pane)).toBeUndefined();
-    expect((await tasks(first.pane)).tasks).toEqual([]);
 
-    const notice = "<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>toolu_a1</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Review the parser\" finished</summary>\n<result>fine</result>\n</task-notification>";
-    const endedFrame = frames.wait((frame) => frame.type === "pane-status" && frame.pane_id === second.pane && frame.background_tasks === 0);
+    const notice = '<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>toolu_a1</tool-use-id>\n<status>completed</status>\n<summary>Agent "Review the parser" finished</summary>\n<result>fine</result>\n</task-notification>';
+    const endedFrame = frames.wait((f) => f.type === "pane-status" && f.pane_id === second.pane && f.background_tasks === 0);
     appendFileSync(join(project, `${SECOND}.jsonl`), `\n${JSON.stringify({ type: "queue-operation", operation: "enqueue", timestamp: new Date(Date.now() + 1000).toISOString(), content: notice })}\n`);
     await endedFrame;
     expect(await counted(second.pane)).toBeUndefined();
     expect((await tasks(second.pane)).tasks).toMatchObject([{ id: "a1", status: "completed" }]);
-    const pushed = frames.seen.filter((frame) => frame.type === "pane-status" && frame.pane_id === second.pane && frame.background_tasks !== undefined);
+    const pushed = frames.seen.filter((f) => f.type === "pane-status" && f.pane_id === second.pane && f.background_tasks !== undefined);
     expect(pushed.at(-1)).toMatchObject({ background_tasks: 0, agent_status: expect.stringMatching(/^(idle|done)$/) });
     const conversation = await read(second.pane);
     expect(conversation.source).toBe("claude-transcript");
-    expect(conversation.turns.flatMap((turn) => turn.parts).filter((part) => part.kind === "task_result")).toMatchObject([{ kind: "task_result", tasks: [{ id: "a1", status: "completed", result: "fine" }] }]);
+    expect(conversation.turns.flatMap((t) => t.parts).filter((p) => p.kind === "task_result")).toMatchObject([{ kind: "task_result", tasks: [{ id: "a1", status: "completed", result: "fine" }] }]);
     const barrier = device.waitFor((push) => push.payload.pane_id === first.pane, "input alert barrier", 10_000);
-    await herdrRpc("pane.report_agent", { pane_id: first.pane, source: "manual", agent: "claude", state: "blocked" });
+    await reportAgent(first.pane, "blocked");
     await barrier;
     expect(device.received.map((push) => push.payload.pane_id)).toEqual([first.pane]);
   } finally {
     frames.socket.close();
-    await fetch(`${base}/api/push/subscribe`, { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ endpoint: device.subscription.endpoint }) }).catch(() => undefined);
-    await herdrRpc("pane.report_agent", { pane_id: first.pane, source: "manual", agent: "claude", state: "idle" });
+    await pushSub({ endpoint: device.subscription.endpoint }, "DELETE").catch(() => undefined);
+    await reportAgent(first.pane, "idle");
     device.stop();
   }
 }, 25_000);
@@ -236,27 +233,20 @@ async function backgroundTurn(taskId: string) {
   statusClock = Date.now();
   server = makeServer();
   await bounded(server.statusReady, "Background status subscription");
-  const base = `http://127.0.0.1:${server.port}`;
   const device = await startFakePushService();
   const frames = await Frames.connect(server.port);
   const status = (frame: ServerMessage): frame is Extract<ServerMessage, { type: "pane-status" }> => frame.type === "pane-status" && frame.pane_id === target.pane;
-  const shown = async (): Promise<HerdrPane | undefined> => {
-    const response = await fetch(`${base}/api/session`);
-    expect(response.status).toBe(200);
-    const { snapshot }: { snapshot: SessionSnapshot } = await response.json();
-    return snapshot.panes.find((entry) => entry.pane_id === target.pane);
-  };
+  const shown = () => sessionPane(target.pane);
   const report = async (state: "working" | "idle") => {
-    const frame = frames.wait((frame) => status(frame) && (state === "working" ? frame.agent_status === "working" : frame.agent_status === "done"));
-    await herdrRpc("pane.report_agent", { pane_id: target.pane, source: "manual", agent: "claude", state });
-    return await frame;
+    const frame = frames.wait((f) => status(f) && (state === "working" ? f.agent_status === "working" : f.agent_status === "done"));
+    await reportAgent(target.pane, state);
+    return frame;
   };
-  const write = (...entries: unknown[]) => appendFileSync(join(project, `${sessionId}.jsonl`), "\n" + entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  const write = (...entries: unknown[]) => appendFileSync(join(project, `${sessionId}.jsonl`), "\n" + entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
   const now = () => new Date(statusClock).toISOString();
   const close = async () => {
     frames.socket.close();
-    const removed = await fetch(`${base}/api/push/subscribe`, { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ endpoint: device.subscription.endpoint }) });
-    expect(removed.status).toBe(204);
+    expect((await pushSub({ endpoint: device.subscription.endpoint }, "DELETE")).status).toBe(204);
     await server.alertsSettled();
     server.stop();
     device.stop();
@@ -265,17 +255,14 @@ async function backgroundTurn(taskId: string) {
     await bounded(server.statusReady, "Restored status subscription");
   };
   try {
-    const tasks = await fetch(`${base}/api/pane/omo-tasks?pane_id=${encodeURIComponent(target.pane)}`);
-    expect(tasks.status).toBe(200);
-    const subscribed = await fetch(`${base}/api/push/subscribe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ subscription: device.subscription, alerts: { input: true, done: "long" } }) });
-    expect(subscribed.status).toBe(204);
+    expect((await fetch(`${baseUrl()}/api/pane/omo-tasks?pane_id=${encodeURIComponent(target.pane)}`)).status).toBe(200);
+    expect((await pushSub({ subscription: device.subscription, alerts: { input: true, done: "long" } })).status).toBe(204);
     await report("working");
     statusClock += 1500;
     write({ type: "user", timestamp: now(), origin: { kind: "human" }, permissionMode: "default", message: { role: "user", content: "run the suite and ship" } },
       { type: "assistant", timestamp: now(), message: { role: "assistant", content: [{ type: "tool_use", id: `toolu_${taskId}`, name: "Bash", input: { command: "bun test", description: "Run the full suite", run_in_background: true } }] } },
       { type: "user", timestamp: now(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu_${taskId}`, content: `Command running in background with ID: ${taskId}.` }] }, toolUseResult: { stdout: "", stderr: "", interrupted: false, isImage: false, backgroundTaskId: taskId } });
-    const held = await report("idle");
-    expect(held).toMatchObject({ agent_status: "done", background_tasks: 1, background_wait: true });
+    expect(await report("idle")).toMatchObject({ agent_status: "done", background_tasks: 1, background_wait: true });
     expect(await shown()).toMatchObject({ background_tasks: 1, background_wait: true });
     const alerts = () => device.received.filter((push) => push.payload.pane_id === target.pane);
     await server.alertsSettled();
@@ -284,7 +271,7 @@ async function backgroundTurn(taskId: string) {
       shown, frames, status, report, alerts, close,
       alerted: () => device.waitFor((push) => push.payload.pane_id === target.pane, "Background finish", 10_000),
       end: async () => {
-        const counted = frames.wait((frame) => status(frame) && frame.background_tasks === 0);
+        const counted = frames.wait((f) => status(f) && f.background_tasks === 0);
         write({ type: "queue-operation", operation: "enqueue", timestamp: now(), content: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n<summary>Background command completed (exit code 0)</summary>\n</task-notification>` });
         await counted;
       },
@@ -292,70 +279,57 @@ async function backgroundTurn(taskId: string) {
   } catch (error) { await close(); throw error; }
 }
 
-it.skipIf(!NATIVE)("holds a turn that ended on its background command, and alerts once, for the whole turn, when the turn its notice starts ends", async () => {
-  const turn = await backgroundTurn("bsuite");
+it.skipIf(!NATIVE).each([
+  ["followup turn ends", "bsuite", true],
+  ["no turn follows", "blint", false],
+] as const)("holds a turn ended on its background command and alerts once when %s", async (_desc, taskId, followUp) => {
+  const turn = await backgroundTurn(taskId);
   try {
     await turn.end();
-    expect((await turn.shown())?.background_wait).toBe(true);
-    await turn.report("working");
-    const alerted = turn.alerted();
-    await turn.report("idle");
-    await alerted;
+    if (followUp) {
+      expect((await turn.shown())?.background_wait).toBe(true);
+      await turn.report("working");
+      const alerted = turn.alerted();
+      await turn.report("idle");
+      await alerted;
+    } else {
+      const from = turn.frames.seen.length;
+      const released = turn.frames.wait((f) => turn.status(f) && f.background_wait !== true);
+      const alerted = turn.alerted();
+      statusClock += 1500;
+      await released;
+      await alerted;
+      const atRest = turn.frames.seen.slice(from).filter(turn.status);
+      expect(atRest).toHaveLength(1);
+      expect(atRest[0]).toMatchObject({ agent_status: "done" });
+      expect(atRest[0]).not.toHaveProperty("background_wait");
+    }
     await server.alertsSettled();
     expect(turn.alerts().map((push) => push.payload.body)).toEqual(["work finished"]);
     expect((await turn.shown())?.background_wait).toBeUndefined();
   } finally { await turn.close(); }
 }, 15_000);
 
-it.skipIf(!NATIVE)("lets go of a turn whose work ended when no turn follows, with one frame that says so and one alert", async () => {
-  const turn = await backgroundTurn("blint");
-  try {
-    await turn.end();
-    const from = turn.frames.seen.length;
-    const released = turn.frames.wait((frame) => turn.status(frame) && frame.background_wait !== true);
-    const alerted = turn.alerted();
-    statusClock += 1500;
-    await released;
-    await alerted;
-    await server.alertsSettled();
-    expect(turn.alerts().map((push) => push.payload.body)).toEqual(["work finished"]);
-    const atRest = turn.frames.seen.slice(from).filter(turn.status);
-    expect(atRest).toHaveLength(1);
-    expect(atRest[0]).toMatchObject({ agent_status: "done" });
-    expect(atRest[0]).not.toHaveProperty("background_wait");
-    expect((await turn.shown())?.background_wait).toBeUndefined();
-  } finally { await turn.close(); }
-}, 15_000);
 it.skipIf(!NATIVE)("reads a Claude pane's task list as its plan, and pushes its progress without a status", async () => {
-  const base = `http://127.0.0.1:${server.port}`;
-  const plan = async (paneId: string): Promise<PanePlan> => await (await fetch(`${base}/api/pane/plan?pane_id=${encodeURIComponent(paneId)}`)).json();
-  const summary = async (paneId: string): Promise<unknown> => {
-    const { snapshot } = await (await fetch(`${base}/api/session`)).json() as { snapshot: { panes: { pane_id: string; plan?: unknown }[] } };
-    return snapshot.panes.find((entry) => entry.pane_id === paneId)?.plan;
-  };
+  const plan = async (paneId: string): Promise<PanePlan> => (await fetch(`${baseUrl()}/api/pane/plan?pane_id=${encodeURIComponent(paneId)}`)).json();
   const path = join(project, `${FIRST}.jsonl`);
-  const call = (id: string, name: string, input: unknown, answer: unknown, content: string): string => [
+  const call = (id: string, name: string, input: unknown, answer: unknown, content: string) => [
     { type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } },
     { type: "user", timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] }, toolUseResult: answer },
-  ].map((entry) => JSON.stringify(entry)).join("\n");
-  const frames: ServerMessage[] = [];
-  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
-  socket.onmessage = (event) => { frames.push(JSON.parse(String(event.data))); };
-  await new Promise<void>((resolve, reject) => { socket.onopen = () => resolve(); socket.onerror = () => reject(new Error("no socket")); });
+  ].map((e) => JSON.stringify(e)).join("\n");
+  const frames = await Frames.connect(server.port);
   try {
     expect((await plan(first.pane)).plan).toBeNull();
     appendFileSync(path, `\n${call("toolu_p1", "TaskCreate", { subject: "Read", activeForm: "Reading" }, { task: { id: "1", subject: "Read" } }, "Task #1 created successfully: Read")}\n${call("toolu_p2", "TaskCreate", { subject: "Write" }, { task: { id: "2", subject: "Write" } }, "Task #2 created successfully: Write")}\n${call("toolu_p3", "TaskUpdate", { taskId: "2", addBlockedBy: ["1"] }, { success: true, taskId: "2", updatedFields: ["blockedBy"] }, "Updated task #2 blockedBy")}\n`);
-    await until(async () => JSON.stringify(await summary(first.pane)) === JSON.stringify({ done: 0, total: 2, current: null }));
-    expect((await plan(first.pane)).plan?.steps.map((step) => `${step.id}:${step.status}:${step.blocked_by.join(",")}`)).toEqual(["1:pending:", "2:pending:1"]);
+    await until(async () => JSON.stringify((await sessionPane(first.pane))?.plan) === JSON.stringify({ done: 0, total: 2, current: null }));
+    expect((await plan(first.pane)).plan?.steps.map((s) => `${s.id}:${s.status}:${s.blocked_by.join(",")}`)).toEqual(["1:pending:", "2:pending:1"]);
     appendFileSync(path, `${call("toolu_p4", "TaskUpdate", { taskId: "1", status: "in_progress" }, { success: true, taskId: "1", updatedFields: ["status"] }, "Updated task #1 status")}\n`);
-    await until(async () => frames.some((frame) => frame.type === "pane-status" && frame.pane_id === first.pane && frame.plan?.current === "Reading"));
-    expect([...frames].reverse().find((frame) => frame.type === "pane-status" && frame.pane_id === first.pane && frame.plan !== undefined)).toMatchObject({ plan: { done: 0, total: 2, current: "Reading" }, agent_status: expect.stringMatching(/^(idle|done)$/) });
-  } finally {
-    socket.close();
-  }
+    const update = await frames.wait((f) => f.type === "pane-status" && f.pane_id === first.pane && f.plan?.current === "Reading", 0);
+    expect(update).toMatchObject({ plan: { done: 0, total: 2, current: "Reading" }, agent_status: expect.stringMatching(/^(idle|done)$/) });
+  } finally { frames.socket.close(); }
 });
 
-it.skipIf(!NATIVE)("follows the current PID record without retaining a previous session", async () => {
+it.skipIf(!NATIVE)("follows the current PID record and refuses a reused PID record", async () => {
   const path = join(root, ".claude", "sessions", `${first.pid}.json`);
   const previous = readFileSync(path, "utf8");
   try {
@@ -364,29 +338,27 @@ it.skipIf(!NATIVE)("follows the current PID record without retaining a previous 
     const response = await read(first.pane);
     expect(response.source).toBe("claude-transcript");
     expect(response.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${NEXT}` });
+    writeFileSync(path, JSON.stringify({ ...record, procStart: "1" }));
+    expect(await read(first.pane)).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
   } finally { writeFileSync(path, previous); }
 });
 
 it.skipIf(!NATIVE)("follows a /branch the PID record names while Herdr's report stays on the session it came from (#2020)", async () => {
-  const BRANCH = "09512ed9-5df9-4105-954e-6597a3119b75";
-  const ELSEWHERE = "6d1c2b3a-4f5e-4a7b-8c9d-0e1f2a3b4c5d";
+  const BRANCH = "09512ed9-5df9-4105-954e-6597a3119b75", ELSEWHERE = "6d1c2b3a-4f5e-4a7b-8c9d-0e1f2a3b4c5d";
   const branch = (id: string, from: string) => writeFileSync(join(project, `${id}.jsonl`), [
     { type: "user", message: { content: `Prompt ${from}` }, sessionId: id, forkedFrom: { sessionId: from, messageUuid: "e92def5e-231f-4b62-9766-8c9c44012d9b" } },
     { type: "assistant", message: { content: [{ type: "text", text: `Answer ${from}` }] }, sessionId: id, forkedFrom: { sessionId: from, messageUuid: "a7bd68ec-e176-4943-a826-289ef8d3d01c" } },
     { type: "user", message: { content: "Prompt after the branch" }, sessionId: id },
     { type: "assistant", message: { content: [{ type: "text", text: `Answer in ${id}` }] }, sessionId: id },
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  ].map((e) => JSON.stringify(e)).join("\n") + "\n");
   branch(BRANCH, FIRST);
   branch(ELSEWHERE, SECOND);
   const hooked = await pane(FIRST);
-  await herdrRpc("pane.report_agent_session", {
-    pane_id: hooked.pane, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: FIRST, session_start_source: "startup",
-  });
+  await reportSession(hooked.pane, FIRST, { session_start_source: "startup" });
   const path = join(root, ".claude", "sessions", `${hooked.pid}.json`);
   const record = JSON.parse(readFileSync(path, "utf8"));
   try {
     expect((await read(hooked.pane)).turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${FIRST}` });
-    // Claude rewrites its PID record for the branch; Herdr's report stays on FIRST
     writeFileSync(path, JSON.stringify({ ...record, sessionId: BRANCH }));
     expect((await read(hooked.pane)).turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer in ${BRANCH}` });
     writeFileSync(path, JSON.stringify({ ...record, sessionId: ELSEWHERE }));
@@ -398,19 +370,9 @@ it.skipIf(!NATIVE)("follows a /branch the PID record names while Herdr's report 
   }
 });
 
-it.skipIf(!NATIVE)("refuses a reused PID record rather than selecting another same-cwd session", async () => {
-  const path = join(root, ".claude", "sessions", `${first.pid}.json`);
-  const previous = readFileSync(path, "utf8");
-  try {
-    writeFileSync(path, JSON.stringify({ ...JSON.parse(previous), procStart: "1" }));
-    expect(await read(first.pane)).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
-  } finally { writeFileSync(path, previous); }
-});
-
-it.skipIf(!NATIVE)("answers a session Claude has not written yet as an empty conversation, then follows the file it writes", async () => {
+it.skipIf(!NATIVE)("answers an unwritten session as empty (idle or working), follows the file it writes, and handles deletion/blocked", async () => {
   const fresh = await pane(UNWRITTEN);
-  const blank = await read(fresh.pane);
-  expect(blank).toMatchObject({ source: "claude-transcript", turns: [], cursor: null, history_id: `unwritten:${UNWRITTEN}` });
+  expect(await read(fresh.pane)).toMatchObject({ source: "claude-transcript", turns: [], cursor: null, history_id: `unwritten:${UNWRITTEN}` });
   transcript(UNWRITTEN);
   const written = await read(fresh.pane);
   expect(written.source).toBe("claude-transcript");
@@ -418,23 +380,19 @@ it.skipIf(!NATIVE)("answers a session Claude has not written yet as an empty con
   expect(written.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${UNWRITTEN}` });
   rmSync(join(project, `${UNWRITTEN}.jsonl`));
   expect(await read(fresh.pane)).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
-});
 
-it.skipIf(!NATIVE)("answers a session not written yet as empty while Herdr says working, as a /clear does for a moment (#2550)", async () => {
   const cleared = "c1ea7ed0-2550-4a2b-9c3d-4e5f6a7b8c9d";
-  const fresh = await pane(cleared);
-  await herdrRpc("pane.report_agent", { pane_id: fresh.pane, source: "manual", agent: "claude", state: "working" });
-  expect(await read(fresh.pane)).toMatchObject({ source: "claude-transcript", turns: [], history_id: `unwritten:${cleared}` });
-  await herdrRpc("pane.report_agent", { pane_id: fresh.pane, source: "manual", agent: "claude", state: "blocked" });
-  expect(await read(fresh.pane)).toEqual({ source: "scrollback", turns: [] });
+  const clearing = await pane(cleared);
+  await reportAgent(clearing.pane, "working");
+  expect(await read(clearing.pane)).toMatchObject({ source: "claude-transcript", turns: [], history_id: `unwritten:${cleared}` });
+  await reportAgent(clearing.pane, "blocked");
+  expect(await read(clearing.pane)).toEqual({ source: "scrollback", turns: [] });
 });
 
 it.skipIf(!NATIVE)("keeps the existing Herdr hook path when no native PID record is available", async () => {
   const hooked = await pane(SECOND);
   rmSync(join(root, ".claude", "sessions", `${hooked.pid}.json`));
-  await herdrRpc("pane.report_agent_session", {
-    pane_id: hooked.pane, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: FIRST,
-  });
+  await reportSession(hooked.pane, FIRST);
   const response = await read(hooked.pane);
   expect(response.source).toBe("claude-transcript");
   expect(response.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${FIRST}` });
@@ -446,159 +404,77 @@ it.skipIf(!NATIVE)("uses each process's config dir before the server's store, wi
   transcript(FIRST, ownStore, "Pane's own answer");
   transcript(FIRST, serverStore, "Server's other answer");
   const custom = await pane(FIRST, ownStore);
-  process.env["CLAUDE_CONFIG_DIR"] = serverStore;
-  try {
+  await withEnv({ CLAUDE_CONFIG_DIR: serverStore }, async () => {
     const native = await read(custom.pane);
     expect(native.source).toBe("claude-transcript");
     expect(native.turns.at(-1)?.parts[0]).toMatchObject({ text: "Pane's own answer" });
     rmSync(join(ownStore, "sessions", `${custom.pid}.json`));
-    await herdrRpc("pane.report_agent_session", {
-      pane_id: custom.pane, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: FIRST,
-    });
+    await reportSession(custom.pane, FIRST);
     expect((await read(custom.pane)).turns.at(-1)?.parts[0]).toMatchObject({ text: "Pane's own answer" });
     const fallback = await pane(FIRST);
-    await herdrRpc("pane.report_agent_session", {
-      pane_id: fallback.pane, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: FIRST,
-    });
+    await reportSession(fallback.pane, FIRST);
     expect((await read(fallback.pane)).turns.at(-1)?.parts[0]).toMatchObject({ text: "Server's other answer" });
-  } finally { delete process.env["CLAUDE_CONFIG_DIR"]; }
+  });
 });
 
-const ATTACH_STAND_IN = `require("node:net").connect(Number(process.env.ATTACH_READY), "127.0.0.1", function () { this.end(String(process.pid)); });
-process.stdin.resume();
-`;
-
-function jobState(job: string, state: Record<string, unknown>): void {
+function writeJob(job: string, state: Record<string, unknown>, full = false): void {
   const made = "2026-01-01T00:00:00.000Z";
   mkdirSync(join(root, ".claude", "jobs", job), { recursive: true });
-  writeFileSync(join(root, ".claude", "jobs", job, "state.json"), JSON.stringify({
-    state: "working", detail: "", template: "bg", intent: `task of ${job}`, sessionId: `${job}-0000-4000-8000-000000000000`,
-    cwd: root, createdAt: made, updatedAt: made, ...state,
-  }));
-}
-
-/**
- * A pane whose foreground runs `claude <args>` with the native build's argv, and no PID record: the
- * renamed Node runs `attach` in the workspace folder as its script, so the arguments stay as typed.
- */
-async function attachPane(args: readonly string[], before?: (pane: string) => Promise<void>): Promise<{ pane: string; pid: number }> {
-  const created = await herdrRpc<Awaited<ReturnType<typeof workspaceCreate>>>("workspace.create", { cwd: root, label: "ovis-test-claude-attach", focus: false });
-  workspaces.push(created.workspace.workspace_id);
-  const paneId = created.root_pane.pane_id;
-  await before?.(paneId);
-  writeFileSync(join(root, "attach"), ATTACH_STAND_IN);
-  let ready: (pid: number) => void = () => {};
-  const signal = new Promise<number>((resolve) => { ready = resolve; });
-  const listener = Bun.listen({
-    hostname: "127.0.0.1", port: 0,
-    socket: { data(socket, data) { ready(Number(data.toString())); socket.end(); } },
-  });
-  const timeout = setTimeout(() => ready(0), 10_000);
-  try {
-    await herdrRpc("pane.send_text", {
-      pane_id: paneId, text: `cd ${JSON.stringify(root)} && exec env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_SESSION_KIND ATTACH_READY=${listener.port} ${[join(root, "claude"), ...args].map((arg) => JSON.stringify(arg)).join(" ")}\n`,
-    });
-    const pid = await signal;
-    if (!pid) throw new Error("claude attach stand-in did not signal readiness");
-    await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state: "idle" });
-    return { pane: paneId, pid };
-  } finally { clearTimeout(timeout); listener.stop(true); }
+  writeFileSync(join(root, ".claude", "jobs", job, "state.json"), JSON.stringify(full
+    ? { state: "working", detail: "", template: "bg", intent: `task of ${job}`, sessionId: `${job}-0000-4000-8000-000000000000`, cwd: root, createdAt: made, updatedAt: made, ...state }
+    : state));
 }
 
 it.skipIf(process.platform !== "linux")("follows a `claude attach <job>` pane to the job's conversation, with no start time of its own (#1645)", async () => {
-  const job = "4c1d2e3f";
-  const started = `${job}-0000-4000-8000-000000000001`;
-  const resumed = "6e5d4c3b-2a19-4807-b6a5-948372615f0e";
+  const job = "4c1d2e3f", started = `${job}-0000-4000-8000-000000000001`, resumed = "6e5d4c3b-2a19-4807-b6a5-948372615f0e";
   transcript(started);
   transcript(resumed);
-  mkdirSync(join(root, ".claude", "jobs", job), { recursive: true });
-  writeFileSync(join(root, ".claude", "jobs", job, "state.json"), JSON.stringify({ sessionId: started, resumeSessionId: resumed, state: "running" }));
+  writeJob(job, { sessionId: started, resumeSessionId: resumed, state: "running" });
   const attach = await attachPane(["attach", job]);
-  // an attach client keeps no PID record of its own: only the job's state names what it shows
   expect(existsSync(join(root, ".claude", "sessions", `${attach.pid}.json`))).toBe(false);
   const conversation = await read(attach.pane);
   expect(conversation.source).toBe("claude-transcript");
   expect(conversation.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${resumed}` });
-  // the job ran before the client attached: the client's start would leave the job's earlier background work lost
   expect(await claudePaneSession({ pane_id: attach.pane, cwd: root, foreground_cwd: root } as HerdrPane))
     .toEqual({ path: join(project, `${resumed}.jsonl`), startedAt: null, pid: attach.pid });
 });
 
 it.skipIf(process.platform !== "linux")("shows the attached job's conversation, not a session an earlier Claude in the pane reported (#1645)", async () => {
-  const job = "7a8b9c0d";
-  const shown = "1f2e3d4c-5b6a-4798-8a7b-6c5d4e3f2a1b";
+  const job = "7a8b9c0d", shown = "1f2e3d4c-5b6a-4798-8a7b-6c5d4e3f2a1b";
   transcript(shown);
-  mkdirSync(join(root, ".claude", "jobs", job), { recursive: true });
-  writeFileSync(join(root, ".claude", "jobs", job, "state.json"), JSON.stringify({ sessionId: shown, state: "running" }));
-  const attach = await attachPane(["attach", job], async (paneId) => {
-    await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state: "idle" });
-    await herdrRpc("pane.report_agent_session", {
-      pane_id: paneId, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: FIRST,
-    });
-  });
-  // herdr still reports that earlier session once `claude attach` is the foreground process
-  const info = await herdrRpc<{ agent: { agent_session?: { value?: unknown } } }>("agent.get", { target: attach.pane });
-  expect(info.agent.agent_session?.value).toBe(FIRST);
+  writeJob(job, { sessionId: shown, state: "running" });
+  const attach = await attachPane(["attach", job], reportFirst);
+  expect((await herdrRpc<{ agent: { agent_session?: { value?: unknown } } }>("agent.get", { target: attach.pane })).agent.agent_session?.value).toBe(FIRST);
   const conversation = await read(attach.pane);
   expect(conversation.source).toBe("claude-transcript");
   expect(conversation.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${shown}` });
 });
 
-it.skipIf(process.platform !== "linux")("keeps the terminal of a reused pane attached to a shell-command job, which has no session (#1645)", async () => {
-  const job = "5e6f7a8b";
-  mkdirSync(join(root, ".claude", "jobs", job), { recursive: true });
-  writeFileSync(join(root, ".claude", "jobs", job, "state.json"), JSON.stringify({ command: "sleep 100", state: "running" }));
-  const attach = await attachPane(["attach", job], async (paneId) => {
-    await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state: "idle" });
-    await herdrRpc("pane.report_agent_session", {
-      pane_id: paneId, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: FIRST,
-    });
-  });
-  const info = await herdrRpc<{ agent: { agent_session?: { value?: unknown } } }>("agent.get", { target: attach.pane });
-  expect(info.agent.agent_session?.value).toBe(FIRST);
-  expect((await read(attach.pane)).source).toBe("scrollback");
-});
-
-it.skipIf(process.platform !== "linux")("follows a pane whose `claude` takes options before `attach` (#1645)", async () => {
-  const job = "6b7c8d9e";
+it.skipIf(process.platform !== "linux")("follows `claude` with options before `attach`, and attaches by job id prefix or name (#1645)", async () => {
   const shown = "2a3b4c5d-6e7f-4809-9a1b-2c3d4e5f6a7b";
-  transcript(shown);
-  jobState(job, { sessionId: shown, state: "working" });
-  // `-r <value>` is a root option Claude reads before `attach` (--resume), and one the renamed Node
-  // takes too (--require), so the stand-in still runs `attach` with the arguments as typed
-  writeFileSync(join(root, "resumed.js"), "");
-  const attach = await attachPane(["-r", "./resumed.js", "attach", job]);
-  const conversation = await read(attach.pane);
-  expect(conversation.source).toBe("claude-transcript");
-  expect(conversation.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${shown}` });
-});
-
-it.skipIf(process.platform !== "linux")("follows a pane attached by the start of a job's id or by part of its name (#1645)", async () => {
   const byId = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
   const byName = "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a";
-  transcript(byId);
-  transcript(byName);
-  jobState("3a9b8c7d", { sessionId: byId, intent: "check the build", state: "working" });
-  jobState("2b3c4d5e", { sessionId: byName, name: "Contract release notes", intent: "draft the notes", state: "working" });
-  const prefix = await read((await attachPane(["attach", "3a9b"])).pane);
-  expect(prefix.source).toBe("claude-transcript");
-  expect(prefix.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${byId}` });
-  const named = await read((await attachPane(["attach", "release notes"])).pane);
-  expect(named.source).toBe("claude-transcript");
-  expect(named.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${byName}` });
+  for (const id of [shown, byId, byName]) transcript(id);
+  writeJob("6b7c8d9e", { sessionId: shown, state: "working" }, true);
+  writeJob("3a9b8c7d", { sessionId: byId, intent: "check the build", state: "working" }, true);
+  writeJob("2b3c4d5e", { sessionId: byName, name: "Contract release notes", intent: "draft the notes", state: "working" }, true);
+  writeFileSync(join(root, "resumed.js"), "");
+  for (const [args, expected] of [
+    [["-r", "./resumed.js", "attach", "6b7c8d9e"], shown],
+    [["attach", "3a9b"], byId],
+    [["attach", "release notes"], byName],
+  ] as const) {
+    const conv = await read((await attachPane(args)).pane);
+    expect(conv.source).toBe("claude-transcript");
+    expect(conv.turns.at(-1)?.parts[0]).toMatchObject({ text: `Answer ${expected}` });
+  }
 });
 
-it.skipIf(process.platform !== "linux")("keeps the terminal of a reused pane whose `claude attach` names no one job (#1645)", async () => {
-  // both jobs start with 8e9f: Claude opens neither, and neither does the pane
-  jobState("8e9f0a1b", { sessionId: SECOND, state: "working" });
-  jobState("8e9f2c3d", { sessionId: NEXT, state: "working" });
-  const attach = await attachPane(["attach", "8e9f"], async (paneId) => {
-    await herdrRpc("pane.report_agent", { pane_id: paneId, source: "manual", agent: "claude", state: "idle" });
-    await herdrRpc("pane.report_agent_session", {
-      pane_id: paneId, source: "herdr:claude", agent: "claude", seq: 1, agent_session_id: FIRST,
-    });
-  });
-  const info = await herdrRpc<{ agent: { agent_session?: { value?: unknown } } }>("agent.get", { target: attach.pane });
-  expect(info.agent.agent_session?.value).toBe(FIRST);
+it.skipIf(process.platform !== "linux").each<[string, () => string]>([
+  ["shell-command job with no session", () => { writeJob("5e6f7a8b", { command: "sleep 100", state: "running" }); return "5e6f7a8b"; }],
+  ["ambiguous job prefix", () => { writeJob("8e9f0a1b", { sessionId: SECOND, state: "working" }, true); writeJob("8e9f2c3d", { sessionId: NEXT, state: "working" }, true); return "8e9f"; }],
+])("keeps the terminal of a reused pane attached to a %s (#1645)", async (_desc, setup) => {
+  const attach = await attachPane(["attach", setup()], reportFirst);
+  expect((await herdrRpc<{ agent: { agent_session?: { value?: unknown } } }>("agent.get", { target: attach.pane })).agent.agent_session?.value).toBe(FIRST);
   expect((await read(attach.pane)).source).toBe("scrollback");
 });

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
 import { closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startFakeUnixRpc, tempDir, withEnv } from "./server-test-helpers.ts";
 import { commandScansSettled, paneCommands, scanPaneCommands, setCommandsWait } from "./commands.ts";
 import { FileBusyError, filePoolSize, setFilePoolOptions } from "./file-pool.ts";
 import { HerdrError } from "./herdr/client.ts";
@@ -21,7 +21,7 @@ import { PANE_SUMMARY_DEADLINE_MS, PANE_SUMMARY_KEEP_MS, PANE_SUMMARY_MAX_IDS, P
 import type { ConversationResponse, ConversationTurn, PaneContext } from "../shared/protocol.ts";
 
 let root: string;
-let listener: ReturnType<typeof Bun.listen>;
+let rpc: ReturnType<typeof startFakeUnixRpc>;
 let socketBefore: string | undefined;
 let panes: Record<string, { agent?: string; session?: string; cwd?: string; process: { pid: number; argv: string[]; cwd: string }[] }>;
 let integrations: { target: string; label: string; command: string; available: boolean; state: string }[] = [];
@@ -33,87 +33,84 @@ const paneInfo = (id: string) => ({
 });
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "ovis-pane-routes-"));
   panes = {};
   integrations = [];
   socketBefore = process.env["HERDR_SOCKET"];
-  const socket = join(root, "herdr.sock");
-  process.env["HERDR_SOCKET"] = socket;
-  listener = Bun.listen<{ buffer: string }>({
-    unix: socket,
-    socket: {
-      open(socket) { socket.data = { buffer: "" }; },
-      data(socket, chunk) {
-        socket.data.buffer += chunk.toString();
-        if (!socket.data.buffer.includes("\n")) return;
-        const request = JSON.parse(socket.data.buffer) as { id: string; method: string; params?: { pane_id?: string } };
-        const id = request.params?.pane_id ?? "";
-        const result = request.method === "pane.get" ? { pane: paneInfo(id) }
-          : request.method === "pane.process_info" ? { process_info: { foreground_processes: panes[id]?.process ?? [] } }
-          : request.method === "session.snapshot" ? { snapshot: { panes: Object.keys(panes).map(paneInfo), agents: [] } }
-          : request.method === "agent.get" ? { agent: {} }
-          : request.method === "integration.list" ? { integrations }
-          : null;
-        if (result === null) throw new Error(`unexpected RPC ${request.method}`);
-        socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-      },
-    },
-  });
+  rpc = startFakeUnixRpc((request) => {
+    const id = (request.params as { pane_id?: string } | undefined)?.pane_id ?? "";
+    const result = request.method === "pane.get" ? { pane: paneInfo(id) }
+      : request.method === "pane.process_info" ? { process_info: { foreground_processes: panes[id]?.process ?? [] } }
+      : request.method === "session.snapshot" ? { snapshot: { panes: Object.keys(panes).map(paneInfo), agents: [] } }
+      : request.method === "agent.get" ? { agent: {} }
+      : request.method === "integration.list" ? { integrations }
+      : null;
+    if (result === null) throw new Error(`unexpected RPC ${request.method}`);
+    return { result };
+  }, { prefix: "ovis-pane-routes-" });
+  root = rpc.dir;
+  process.env["HERDR_SOCKET"] = rpc.socketPath;
 });
 
 afterEach(() => {
-  listener.stop(true);
+  rpc.close();
   if (socketBefore === undefined) delete process.env["HERDR_SOCKET"];
   else process.env["HERDR_SOCKET"] = socketBefore;
-  rmSync(root, { recursive: true, force: true });
 });
 
 const OMO_PROCESS = { pid: 2147483647, argv: ["omo"], cwd: "" };
+const askRoute = (pathAndQuery: string, init?: RequestInit, opts: Parameters<typeof handlePaneRequest>[3] = {}) => {
+  const url = new URL(`http://x${pathAndQuery}`);
+  return handlePaneRequest(new Request(url, init), url, url.pathname, opts);
+};
+async function withWarn<T>(fn: (lines: string[]) => Promise<T>): Promise<T> {
+  const lines: string[] = [];
+  const warn = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
+  try { return await fn(lines); } finally { warn.mockRestore(); }
+}
+const writeOpenCodeService = (state: string, version = "2.0.32") =>
+  writeFileSync(join(state, "service.json"), JSON.stringify({ url: "http://127.0.0.1:9", pid: process.pid, password: "fixture", version }));
 
 it("diagnoses fallback and recovery without changing the conversation or 304 response", async () => {
   const id = crypto.randomUUID();
   const pane = `private-pane-${crypto.randomUUID()}`;
-  const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}`);
-  const lines: string[] = [];
-  const warn = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
   const read = spyOn(conversation, "paneConversation").mockRejectedValueOnce(
     new conversation.ConversationUnavailable("no_session_path", undefined, "copilot_process_lookup_failed"),
   ).mockResolvedValue({
     source: "copilot-transcript", turns: [], metadata: { model: null, reasoning_effort: null },
     cursor: null, history_id: "private-history", version: "fixture",
   });
-  const ask = (headers?: HeadersInit) => requestIdContext.run({ id, route: "unmatched" }, () =>
-    handlePaneRequest(new Request(url, { headers }), url, "/api/pane/conversation", {}));
+  const ask = (headers?: HeadersInit) => requestIdContext.run({ id, route: "unmatched" }, () => askRoute(`/api/pane/conversation?pane_id=${pane}`, { headers }));
   try {
-    const fallback = (await ask())!;
-    expect(fallback.status).toBe(200);
-    expect(await fallback.json()).toEqual({ source: "scrollback", turns: [] });
-    const recovered = (await ask({ "if-none-match": 'W/"fixture"' }))!;
-    expect(recovered.status).toBe(304);
-    expect(recovered.headers.get("etag")).toBe('W/"fixture"');
-    const records = lines.map((line) => JSON.parse(line));
-    expect(records[0]).toMatchObject({ event: "conversation.failed", operation: "conversation.copilot_process_lookup_failed", request_id: id });
-    expect(records[1]).toMatchObject({ event: "conversation.recovered", episode_id: records[0].episode_id, request_id: id });
-    expect(lines.join("\n")).not.toContain(pane);
-    expect(lines.join("\n")).not.toContain("private-history");
-  } finally { read.mockRestore(); warn.mockRestore(); }
+    await withWarn(async (lines) => {
+      const fallback = (await ask())!;
+      expect(fallback.status).toBe(200);
+      expect(await fallback.json()).toEqual({ source: "scrollback", turns: [] });
+      const recovered = (await ask({ "if-none-match": 'W/"fixture"' }))!;
+      expect(recovered.status).toBe(304);
+      expect(recovered.headers.get("etag")).toBe('W/"fixture"');
+      const records = lines.map((line) => JSON.parse(line));
+      expect(records[0]).toMatchObject({ event: "conversation.failed", operation: "conversation.copilot_process_lookup_failed", request_id: id });
+      expect(records[1]).toMatchObject({ event: "conversation.recovered", episode_id: records[0].episode_id, request_id: id });
+      expect(lines.join("\n")).not.toContain(pane);
+      expect(lines.join("\n")).not.toContain("private-history");
+    });
+  } finally { read.mockRestore(); }
 });
 
 it("answers a conversation with the PC's clock, which its turns' times are on", async () => {
-  const url = new URL(`http://x/api/pane/conversation?pane_id=${crypto.randomUUID()}`);
+  const path = `/api/pane/conversation?pane_id=${crypto.randomUUID()}`;
   const read = spyOn(conversation, "paneConversation").mockResolvedValue({
     source: "claude-transcript", turns: [], metadata: { model: null, reasoning_effort: null }, cursor: null, history_id: "h", version: "clock-fixture",
   });
-  const ask = (headers?: HeadersInit) => handlePaneRequest(new Request(url, { headers }), url, "/api/pane/conversation", {});
   try {
     const before = Date.now();
-    const answered = (await ask())!;
+    const answered = (await askRoute(path))!;
     const body = await answered.json() as { server_time?: string };
     expect(Date.parse(body.server_time ?? "")).toBeGreaterThanOrEqual(before);
     expect(Date.parse(body.server_time ?? "")).toBeLessThanOrEqual(Date.now());
     expect(answered.headers.get("x-server-time")).toBe(body.server_time!);
     const after = Date.now();
-    const unchanged = (await ask({ "if-none-match": 'W/"clock-fixture"' }))!;
+    const unchanged = (await askRoute(path, { headers: { "if-none-match": 'W/"clock-fixture"' } }))!;
     expect(unchanged.status).toBe(304);
     expect(Date.parse(unchanged.headers.get("x-server-time") ?? "")).toBeGreaterThanOrEqual(after);
     expect(Date.parse(unchanged.headers.get("x-server-time") ?? "")).toBeLessThanOrEqual(Date.now());
@@ -185,16 +182,17 @@ it("prefers the first omp report when it arrives during a screen read", async ()
   } finally { release.resolve(); read.mockRestore(); scroll.mockRestore(); screen.mockRestore(); }
 });
 
+async function askUnavailable(paneId: string, error: conversation.ConversationUnavailable, history = false) {
+  const read = spyOn(conversation, "paneConversation").mockRejectedValue(error);
+  try { return await (await askRoute(`/api/pane/conversation?pane_id=${paneId}${history ? "&history_id=shown" : ""}`))!.json(); }
+  finally { read.mockRestore(); }
+}
+
 it("asks a chat showing a history to wait only when Copilot's rejection may be waited out", async () => {
   const pane = crypto.randomUUID();
-  const ask = async (diagnostic: NonNullable<conversation.ConversationUnavailable["diagnostic"]>, history: boolean) => {
-    const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}${history ? "&history_id=shown" : ""}`);
-    const read = spyOn(conversation, "paneConversation").mockRejectedValue(new conversation.ConversationUnavailable("no_session_path", undefined, diagnostic));
-    try { return await (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!.json(); }
-    finally { read.mockRestore(); }
-  };
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
-  try {
+  const ask = (diagnostic: NonNullable<conversation.ConversationUnavailable["diagnostic"]>, history: boolean) =>
+    askUnavailable(pane, new conversation.ConversationUnavailable("no_session_path", undefined, diagnostic), history);
+  await withWarn(async () => {
     expect(await ask("copilot_log_truncated", true)).toEqual({ source: "scrollback", turns: [], recovery: "waiting" });
     expect(await ask("copilot_log_truncated", false)).toEqual({ source: "scrollback", turns: [] });
     expect(await ask("copilot_session_unregistered", true)).toEqual({ source: "scrollback", turns: [] });
@@ -202,31 +200,20 @@ it("asks a chat showing a history to wait only when Copilot's rejection may be w
     expect(await ask("copilot_api_unsupported_protocol", true)).toEqual({ source: "scrollback", turns: [] });
     expect(await ask("copilot_api_no_foreground", true)).toEqual({ source: "scrollback", turns: [] });
     expect(await ask("copilot_api_foreground_changed", true)).toEqual({ source: "scrollback", turns: [] });
-  } finally { warn.mockRestore(); }
+  });
 });
 
 it("passes on what the user could change for a Copilot pane to be read, beside a wait", async () => {
-  const pane = crypto.randomUUID();
-  const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}&history_id=shown`);
-  const read = spyOn(conversation, "paneConversation").mockRejectedValue(
-    new conversation.ConversationUnavailable("no_session_path", undefined, "copilot_log_truncated", "copilot_ui_server"));
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
-  try {
-    expect(await (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!.json())
+  await withWarn(async () => {
+    expect(await askUnavailable(crypto.randomUUID(), new conversation.ConversationUnavailable("no_session_path", undefined, "copilot_log_truncated", "copilot_ui_server"), true))
       .toEqual({ source: "scrollback", turns: [], recovery: "waiting", hint: "copilot_ui_server" });
-  } finally { read.mockRestore(); warn.mockRestore(); }
+  });
 });
 
 it("says why a conversation could not be read, in the few words the chat can explain", async () => {
   const pane = crypto.randomUUID();
-  const ask = async (error: conversation.ConversationUnavailable) => {
-    const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}`);
-    const read = spyOn(conversation, "paneConversation").mockRejectedValue(error);
-    try { return await (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!.json(); }
-    finally { read.mockRestore(); }
-  };
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
-  try {
+  const ask = (error: conversation.ConversationUnavailable) => askUnavailable(pane, error);
+  await withWarn(async () => {
     const { ConversationUnavailable: Unavailable } = conversation;
     expect(await ask(new Unavailable("no_session_id"))).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
     expect(await ask(new Unavailable("no_session_path"))).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
@@ -246,68 +233,53 @@ it("says why a conversation could not be read, in the few words the chat can exp
     expect(await ask(new Unavailable("no_session_path", undefined, "copilot_log_truncated"))).toEqual({ source: "scrollback", turns: [] });
     expect(await ask(new Unavailable("pane_not_found"))).toEqual({ source: "scrollback", turns: [] });
     expect(await ask(new Unavailable("dsh_transcript_unavailable"))).toEqual({ source: "scrollback", turns: [] });
-  } finally { warn.mockRestore(); }
+  });
 });
 
 it("names herdr's missing integration as the reason an OpenCode or Grok pane has no conversation", async () => {
-  const ask = async (paneId: string) => {
-    const url = new URL(`http://x/api/pane/conversation?pane_id=${paneId}`);
-    const read = spyOn(conversation, "paneConversation").mockRejectedValue(new conversation.ConversationUnavailable("no_session_id"));
-    try { return await (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!.json(); }
-    finally { read.mockRestore(); }
-  };
+  const ask = (paneId: string) => askUnavailable(paneId, new conversation.ConversationUnavailable("no_session_id"));
   const integration = (target: string, state: string) => ({ target, label: target, command: target, available: true, state });
   panes = { opencode: { agent: "opencode", process: [] }, grok: { agent: "grok", process: [] }, claude: { agent: "claude", process: [] } };
   integrations = [integration("opencode", "not_installed"), integration("grok", "current"), integration("claude", "not_installed")];
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
-  try {
+  await withWarn(async () => {
     expect(await ask("opencode")).toEqual({ source: "scrollback", turns: [], unavailable: "no_integration" });
     expect(await ask("grok")).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
     expect(await ask("claude")).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
-  } finally { warn.mockRestore(); }
+  });
 });
 
 it("diagnoses pending reads while preserving the retry response", async () => {
-  const url = new URL(`http://x/api/pane/conversation?pane_id=${crypto.randomUUID()}`);
-  const lines: string[] = [];
-  const warn = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
   const read = spyOn(conversation, "paneConversation").mockRejectedValue(new conversation.ConversationReadPending());
   try {
-    const response = (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!;
-    expect(response.status).toBe(503);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(await response.json()).toEqual({ error: {
-      code: "conversation_read_pending", message: new conversation.ConversationReadPending().message,
-    } });
-    expect(JSON.parse(lines[0]!)).toMatchObject({ event: "conversation.failed", operation: "conversation.read_pending" });
-  } finally { read.mockRestore(); warn.mockRestore(); }
+    await withWarn(async (lines) => {
+      const response = (await askRoute(`/api/pane/conversation?pane_id=${crypto.randomUUID()}`))!;
+      expect(response.status).toBe(503);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({ error: {
+        code: "conversation_read_pending", message: new conversation.ConversationReadPending().message,
+      } });
+      expect(JSON.parse(lines[0]!)).toMatchObject({ event: "conversation.failed", operation: "conversation.read_pending" });
+    });
+  } finally { read.mockRestore(); }
 });
 
 it("does not report a plain shell's scrollback view as a conversation failure", async () => {
   panes["w:shell"] = { process: [{ pid: 2147483645, argv: ["/bin/bash"], cwd: root }] };
-  const url = new URL("http://x/api/pane/conversation?pane_id=w:shell");
-  const lines: string[] = [];
-  const warn = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
-  try {
+  await withWarn(async (lines) => {
     for (let i = 0; i < 3; i++) {
-      const response = (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!;
-      expect(await response.json()).toMatchObject({ source: "scrollback", turns: [] });
+      expect(await (await askRoute("/api/pane/conversation?pane_id=w:shell"))!.json()).toMatchObject({ source: "scrollback", turns: [] });
     }
     expect(lines.filter((line) => line.includes("conversation."))).toEqual([]);
-  } finally { warn.mockRestore(); }
+  });
 });
 
 it("still reports an agent pane herdr gives no folder, and does not count it as a recovery", async () => {
   panes["w:nocwd"] = { agent: "copilot", cwd: "", process: [] };
-  const url = new URL("http://x/api/pane/conversation?pane_id=w:nocwd");
-  const lines: string[] = [];
-  const warn = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
-  try {
-    const response = (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!;
-    expect(await response.json()).toMatchObject({ source: "scrollback", turns: [] });
+  await withWarn(async (lines) => {
+    expect(await (await askRoute("/api/pane/conversation?pane_id=w:nocwd"))!.json()).toMatchObject({ source: "scrollback", turns: [] });
     const records = lines.filter((line) => line.includes("conversation.")).map((line) => JSON.parse(line));
     expect(records).toEqual([expect.objectContaining({ event: "conversation.failed", operation: "conversation.agent_cwd_missing" })]);
-  } finally { warn.mockRestore(); }
+  });
 });
 
 it("names an omo pane that herdr labels pi omo in the commands route, and types into it as omo only once omo holds a session", async () => {
@@ -329,25 +301,14 @@ it("names an omo pane that herdr labels pi omo in the commands route, and types 
 });
 
 async function hermesPane(paneId: string, run: (f: { skill(name: string): void; names(): Promise<string[]> }) => Promise<void>): Promise<void> {
-  const homeBefore = process.env["HOME"];
-  process.env["HOME"] = root;
   panes[paneId] = { agent: "hermes", process: [{ pid: 2147483645, argv: ["hermes"], cwd: root }] };
-  try {
-    await run({
-      skill(name) {
-        mkdirSync(join(root, ".hermes", "skills", name), { recursive: true });
-        writeFileSync(join(root, ".hermes", "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Added on disk.\n---\nBody.\n`);
-      },
-      async names() {
-        const url = new URL(`http://x/api/pane/commands?pane_id=${paneId}`);
-        const response = await handlePaneRequest(new Request(url), url, "/api/pane/commands", {});
-        return ((await response!.json()) as { commands: { name: string }[] }).commands.map((command) => command.name);
-      },
-    });
-  } finally {
-    if (homeBefore === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = homeBefore;
-  }
+  await withEnv({ HOME: root }, () => run({
+    skill(name) {
+      mkdirSync(join(root, ".hermes", "skills", name), { recursive: true });
+      writeFileSync(join(root, ".hermes", "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Added on disk.\n---\nBody.\n`);
+    },
+    async names() { return commandNames((await askRoute(`/api/pane/commands?pane_id=${paneId}`))!); },
+  }));
 }
 
 it("lists a Hermes skill added on disk before a successful reload on the next commands request", async () => {
@@ -376,8 +337,6 @@ async function stalledClaudePane(paneId: string, holdMs: number, run: (f: { sayi
   writeFileSync(join(project, ".claude", "skills", "fifo-guard", "SKILL.md"), "---\nname: fifo-guard\ndescription: Listed once the stalled read returns.\n---\nBody.\n");
   const fifo = join(project, ".claude", "settings.json");
   expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-  const homeBefore = process.env["HOME"];
-  process.env["HOME"] = root;
   panes[paneId] = { agent: "claude", cwd: project, process: [{ pid: 2147483644, argv: ["claude"], cwd: project }] };
   const gate = new Int32Array(new SharedArrayBuffer(4));
   const release = () => { Atomics.store(gate, 0, 1); Atomics.notify(gate, 0); };
@@ -395,26 +354,23 @@ async function stalledClaudePane(paneId: string, holdMs: number, run: (f: { sayi
   let heard = () => {};
   writer.addEventListener("message", (event: MessageEvent<string>) => { said.push(event.data); heard(); });
   writer.postMessage({ fifo, gate: gate.buffer, holdMs });
-  try {
-    await run({
-      saying: (count, ms) => new Promise((done) => {
-        const timer = setTimeout(() => done(said[count - 1]), ms);
-        heard = () => { if (said.length >= count) { clearTimeout(timer); done(said[count - 1]); } };
-        heard();
-      }),
-      release,
-      ask: async () => {
-        const url = new URL(`http://x/api/pane/commands?pane_id=${paneId}`);
-        return (await handlePaneRequest(new Request(url), url, "/api/pane/commands", {}))!;
-      },
-    });
-  } finally {
-    release();
-    if (said.length === 0) closeSync(openSync(fifo, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
-    writer.terminate();
-    if (homeBefore === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = homeBefore;
-  }
+  await withEnv({ HOME: root }, async () => {
+    try {
+      await run({
+        saying: (count, ms) => new Promise((done) => {
+          const timer = setTimeout(() => done(said[count - 1]), ms);
+          heard = () => { if (said.length >= count) { clearTimeout(timer); done(said[count - 1]); } };
+          heard();
+        }),
+        release,
+        ask: async () => (await askRoute(`/api/pane/commands?pane_id=${paneId}`))!,
+      });
+    } finally {
+      release();
+      if (said.length === 0) closeSync(openSync(fifo, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
+      writer.terminate();
+    }
+  });
 }
 
 const commandNames = async (response: Response): Promise<string[]> => ((await response.json()) as { commands: { name: string }[] }).commands.map((command) => command.name);
@@ -490,17 +446,13 @@ it("reflects a /reload-skills typed in Hermes's own terminal on the next command
 });
 
 it("lists an agent's commands for a folder with no pane, from the folder's skills and the static tables alone", async () => {
-  const homeBefore = process.env["HOME"];
-  process.env["HOME"] = join(root, "home");
-  mkdirSync(join(root, "home"), { recursive: true });
-  try {
+  const home = join(root, "home");
+  mkdirSync(home, { recursive: true });
+  await withEnv({ HOME: home }, async () => {
     const project = join(root, "project");
     mkdirSync(join(project, ".codex", "skills", "fixture-skill"), { recursive: true });
     writeFileSync(join(project, ".codex", "skills", "fixture-skill", "SKILL.md"), "---\nname: fixture-skill\ndescription: A fixture skill.\n---\nBody.\n");
-    const ask = async (query: string, method = "GET") => {
-      const url = new URL(`http://x/api/agent/commands${query}`);
-      return (await handlePaneRequest(new Request(url, { method }), url, "/api/agent/commands", {}))!;
-    };
+    const ask = async (query: string, method = "GET") => (await askRoute(`/api/agent/commands${query}`, { method }))!;
     const listed = await ask(`?agent=codex&cwd=${encodeURIComponent(project)}`);
     expect(listed.status).toBe(200);
     const { commands } = (await listed.json()) as { commands: { name: string; source: string; trigger?: string; origin?: string; provenance?: { transport: string; verified: boolean } }[] };
@@ -515,64 +467,53 @@ it("lists an agent's commands for a folder with no pane, from the folder's skill
     expect(missingFolder.status).toBe(400);
     expect(((await missingFolder.json()) as { error: { code: string } }).error.code).toBe("invalid_cwd");
     expect((await ask("?agent=codex", "POST")).status).toBe(400);
-  } finally {
-    if (homeBefore === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = homeBefore;
-  }
+  });
 });
 
 it("lists OpenCode's skills for a folder with no pane in the form its installed version types them", async () => {
-  const homeBefore = process.env["HOME"];
-  process.env["HOME"] = join(root, "home");
-  mkdirSync(join(root, "home"), { recursive: true });
-  try {
+  const home = join(root, "home");
+  mkdirSync(home, { recursive: true });
+  await withEnv({ HOME: home }, async () => {
     const project = join(root, "project");
     mkdirSync(join(project, ".opencode", "skills", "effect"), { recursive: true });
     writeFileSync(join(project, ".opencode", "skills", "effect", "SKILL.md"), "---\nname: effect\ndescription: Apply Effect.\n---\nBody.\n");
     const state = join(root, "opencode-state");
     mkdirSync(state, { recursive: true });
     const skill = async () => {
-      const url = new URL(`http://x/api/agent/commands?agent=opencode&cwd=${encodeURIComponent(project)}`);
-      const { commands } = await (await handlePaneRequest(new Request(url), url, "/api/agent/commands", { openCodeStateDir: state }))!.json() as { commands: { name: string; source: string; trigger?: string }[] };
+      const { commands } = await (await askRoute(`/api/agent/commands?agent=opencode&cwd=${encodeURIComponent(project)}`, undefined, { openCodeStateDir: state }))!.json() as { commands: { name: string; source: string; trigger?: string }[] };
       return commands.find((command) => command.name === "effect");
     };
     openCodeServiceOptions.stateDir = join(root, "elsewhere");
-    const v1 = await skill();
-    expect(v1?.source).toBe("skill");
-    expect(v1?.trigger ?? "/").toBe("/");
-    // OpenCode 2.0.32 names its version in service.json: its skills are typed with @
-    writeFileSync(join(state, "service.json"), JSON.stringify({ url: "http://127.0.0.1:9", pid: process.pid, password: "fixture", version: "2.0.32" }));
-    expect(await skill()).toMatchObject({ source: "skill", trigger: "@" });
-  } finally {
-    delete openCodeServiceOptions.stateDir;
-    if (homeBefore === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = homeBefore;
-  }
+    try {
+      const v1 = await skill();
+      expect(v1?.source).toBe("skill");
+      expect(v1?.trigger ?? "/").toBe("/");
+      // OpenCode 2.0.32 names its version in service.json: its skills are typed with @
+      writeOpenCodeService(state);
+      expect(await skill()).toMatchObject({ source: "skill", trigger: "@" });
+    } finally { delete openCodeServiceOptions.stateDir; }
+  });
 });
 
 async function openCodePane(run: (f: { state: string; skill(): Promise<{ trigger?: string; provenance?: { verified?: boolean } } | undefined> }) => Promise<void>, session?: string, argv = ["opencode"]): Promise<void> {
-  const homeBefore = process.env["HOME"];
-  process.env["HOME"] = mkdtempSync(join(tmpdir(), "ovis-pane-routes-home-"));
+  const home = tempDir("ovis-pane-routes-home-");
   mkdirSync(join(root, ".opencode", "skills", "effect"), { recursive: true });
   writeFileSync(join(root, ".opencode", "skills", "effect", "SKILL.md"), "---\nname: effect\ndescription: Apply Effect.\n---\nBody.\n");
   const state = mkdtempSync(join(root, "opencode-state-"));
   panes["w:p1"] = { agent: "opencode", ...(session ? { session } : {}), process: [{ pid: 2147483644, argv, cwd: root }] };
   openCodeServiceOptions.stateDir = join(root, "elsewhere");
   try {
-    await run({
+    await withEnv({ HOME: home }, () => run({
       state,
       async skill() {
-        const url = new URL("http://x/api/pane/commands?pane_id=w:p1");
-        const response = await handlePaneRequest(new Request(url), url, "/api/pane/commands", { openCodeStateDir: state, opencodeDb: join(root, "opencode.db") });
+        const response = await askRoute("/api/pane/commands?pane_id=w:p1", undefined, { openCodeStateDir: state, opencodeDb: join(root, "opencode.db") });
         const { commands } = await response!.json() as { commands: { name: string; trigger?: string; provenance?: { verified?: boolean } }[] };
         return commands.find((command) => command.name === "effect");
       },
-    });
+    }));
   } finally {
     delete openCodeServiceOptions.stateDir;
-    rmSync(process.env["HOME"]!, { recursive: true, force: true });
-    if (homeBefore === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = homeBefore;
+    rmSync(home, { recursive: true, force: true });
   }
 }
 
@@ -580,7 +521,7 @@ it("offers a session-less OpenCode pane's skill in the form its installed versio
   await openCodePane(async ({ state, skill }) => {
     const v1 = await skill();
     expect(v1?.trigger ?? "/").toBe("/");
-    writeFileSync(join(state, "service.json"), JSON.stringify({ url: "http://127.0.0.1:9", pid: process.pid, password: "fixture", version: "2.0.32" }));
+    writeOpenCodeService(state);
     const v2 = await skill();
     expect(v2?.trigger).toBe("@");
     expect(v2?.provenance?.verified).toBe(false);
@@ -607,7 +548,7 @@ it("offers a session-less OpenCode pane started with --standalone or --server it
 
 it("does not give a pane with an OpenCode session it cannot read the service file's version", async () => {
   await openCodePane(async ({ state, skill }) => {
-    writeFileSync(join(state, "service.json"), JSON.stringify({ url: "http://127.0.0.1:9", pid: process.pid, password: "fixture", version: "2.0.32" }));
+    writeOpenCodeService(state);
     expect((await skill())?.trigger ?? "/").toBe("/");
   }, "ses_paneRoutesUnread");
 });
@@ -620,15 +561,14 @@ it("keeps the version a pane's own OpenCode session records over the service fil
   db.query("INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_paneRoutes01', 'global', 's', ?, 't', '1.19.3', 0, 0)").run(root);
   db.close();
   await openCodePane(async ({ state, skill }) => {
-    writeFileSync(join(state, "service.json"), JSON.stringify({ url: "http://127.0.0.1:9", pid: process.pid, password: "fixture", version: "2.0.32" }));
+    writeOpenCodeService(state);
     expect((await skill())?.trigger ?? "/").toBe("/");
   }, "ses_paneRoutes01");
 });
 
 it("answers OpenCode's commands for a folder with no pane while its opencode.json is a FIFO no one writes", async () => {
-  const homeBefore = process.env["HOME"];
-  process.env["HOME"] = join(root, "home");
-  mkdirSync(join(root, "home"), { recursive: true });
+  const home = join(root, "home");
+  mkdirSync(home, { recursive: true });
   const project = join(root, "fifo-project");
   mkdirSync(project, { recursive: true });
   const fifo = join(project, "opencode.json");
@@ -636,16 +576,15 @@ it("answers OpenCode's commands for a folder with no pane while its opencode.jso
   const opening = join(root, "fifo-opening");
   const writer = Bun.spawn(["sh", "-c", `sleep 20; touch '${opening}'; printf '{}' > '${fifo}'`]);
   try {
-    const url = new URL(`http://x/api/agent/commands?agent=opencode&cwd=${encodeURIComponent(project)}`);
-    const response = (await handlePaneRequest(new Request(url), url, "/api/agent/commands", { openCodeStateDir: join(root, "no-opencode-state") }))!;
-    expect(existsSync(opening)).toBe(false);
-    expect(response.status).toBe(200);
-    expect(((await response.json()) as { commands: unknown[] }).commands.length).toBeGreaterThan(0);
+    await withEnv({ HOME: home }, async () => {
+      const response = (await askRoute(`/api/agent/commands?agent=opencode&cwd=${encodeURIComponent(project)}`, undefined, { openCodeStateDir: join(root, "no-opencode-state") }))!;
+      expect(existsSync(opening)).toBe(false);
+      expect(response.status).toBe(200);
+      expect(((await response.json()) as { commands: unknown[] }).commands.length).toBeGreaterThan(0);
+    });
   } finally {
     writer.kill();
     rmSync(fifo, { force: true });
-    if (homeBefore === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = homeBefore;
   }
 });
 

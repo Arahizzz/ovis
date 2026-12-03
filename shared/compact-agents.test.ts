@@ -14,19 +14,15 @@ function snapshot(): SessionSnapshot {
   const agent: AgentInfo = { ...common, state_change_seq: 42, completion_seq: 11, interactive_ready: true };
   return { version: "test", protocol: 22, workspaces: [], tabs: [], panes: [pane], layouts: [], agents: [agent] };
 }
-
 const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const roundtrip = (s: SessionSnapshot) => expandSnapshot(wire(compactSnapshot(s)));
 
 describe("opt-in agent references", () => {
   it("reuses pane fields and restores agent-only values without changing the source snapshot", () => {
-    const original = snapshot();
-    const before = wire(original);
-    const compact = compactSnapshot(original);
+    const original = snapshot(), before = wire(original), compact = compactSnapshot(original);
     expect("agent_refs" in compact).toBe(true);
     if (!("agent_refs" in compact)) throw new Error("expected references");
-    expect(compact.agent_refs).toEqual([{ pane_id: "w1:p1", state_change_seq: 42, completion_seq: 11, interactive_ready: true }]);
-    expect(expandSnapshot(wire(compact))).toEqual(original);
-    expect(original).toEqual(before);
+    expect([compact.agent_refs, expandSnapshot(wire(compact)), original]).toEqual([[{ pane_id: "w1:p1", state_change_seq: 42, completion_seq: 11, interactive_ready: true }], original, before]);
     expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(original).length);
   });
 
@@ -36,46 +32,34 @@ describe("opt-in agent references", () => {
     original.panes[0]!.tokens = { role: "private-pane" };
     original.agents[0] = { ...original.agents[0]!, cwd: null, foreground_cwd: "/other", focused: false, tokens: { role: "agent" } };
     original.agents.unshift({ ...original.agents[0]!, pane_id: "orphan", title: "not listed in panes" });
-    const decoded = expandSnapshot(wire(compactSnapshot(original)));
-    expect(decoded).toEqual(original);
-    expect(Object.hasOwn(decoded.agents[1]!, "title")).toBe(false);
-    expect(decoded.agents[1]!.tokens).toEqual({ role: "agent" });
-    expect(decoded.agents.map((agent) => agent.pane_id)).toEqual(["orphan", "w1:p1"]);
+    const decoded = roundtrip(original);
+    expect([decoded, Object.hasOwn(decoded.agents[1]!, "title"), decoded.agents[1]!.tokens, decoded.agents.map((a) => a.pane_id)])
+      .toEqual([original, false, { role: "agent" }, ["orphan", "w1:p1"]]);
     delete original.agents[1]!.tokens;
-    const withoutTokens = expandSnapshot(wire(compactSnapshot(original)));
-    expect(Object.hasOwn(withoutTokens.agents[1]!, "tokens")).toBe(false);
-    expect(withoutTokens).toEqual(original);
+    const withoutTokens = roundtrip(original);
+    expect([Object.hasOwn(withoutTokens.agents[1]!, "tokens"), withoutTokens]).toEqual([false, original]);
   });
 
-  it("keeps literal agents when their panes are absent and accepts legacy snapshots unchanged", () => {
-    const original = snapshot(); original.panes = [];
-    expect(compactSnapshot(original)).toBe(original);
-    expect(expandSnapshot(original)).toBe(original);
-  });
-
-  it("keeps sparse full rows when omission metadata would make their wire representation larger", () => {
-    const original = snapshot();
-    original.agents = [{ pane_id: "w1:p1", terminal_id: "t", workspace_id: "w", tab_id: "t", focused: true, agent_status: "idle", revision: 0 }];
-    expect(compactSnapshot(original)).toBe(original);
-  });
-
-  it("reconstructs optional fields after JSON has omitted undefined values", () => {
-    const original = snapshot();
-    original.panes[0]!.title = "pane only";
-    original.agents[0]!.title = undefined;
-    expect(wire(expandSnapshot(wire(compactSnapshot(original))))).toEqual(wire(original));
+  it("keeps literal/sparse/undefined snapshots and legacy snapshots intact", () => {
+    const noPanes = snapshot(); noPanes.panes = [];
+    const sparse = snapshot(); sparse.agents = [{ pane_id: "w1:p1", terminal_id: "t", workspace_id: "w", tab_id: "t", focused: true, agent_status: "idle", revision: 0 }];
+    const optUndef = snapshot(); optUndef.panes[0]!.title = "pane only"; optUndef.agents[0]!.title = undefined;
+    expect([compactSnapshot(noPanes), expandSnapshot(noPanes), compactSnapshot(sparse)]).toEqual([noPanes, noPanes, sparse]);
+    expect(compactSnapshot(noPanes)).toBe(noPanes);
+    expect(expandSnapshot(noPanes)).toBe(noPanes);
+    expect(compactSnapshot(sparse)).toBe(sparse);
+    expect(wire(roundtrip(optUndef))).toEqual(wire(optUndef));
   });
 
   it("handles both roster and pushed snapshot events and leaves unrelated events alone", () => {
     const original = snapshot();
-    const events: MachineEvent[] = [
+    for (const event of [
       { type: "machines", machines: [
         { id: "local", name: "PC", kind: "local", enabled: true, state: "connected", error: null, snapshot: original },
         { id: "remote", name: "Away", kind: "ssh", enabled: false, state: "disconnected", error: null, snapshot: null },
       ] },
       { type: "machine-message", machine_id: "remote", message: { type: "snapshot", snapshot: original, connection: "connection", features: [] } },
-    ];
-    for (const event of events) expect(expandMachineEvent(wire(wireMachineEvent(event, true)))).toEqual(event);
+    ] satisfies MachineEvent[]) expect(expandMachineEvent(wire(wireMachineEvent(event, true)))).toEqual(event);
     const seen: MachineEvent = { type: "seen", finishes: [] };
     expect(wireMachineEvent(seen, true)).toBe(seen);
     expect(expandMachineEvent(seen)).toBe(seen);
@@ -85,20 +69,18 @@ describe("opt-in agent references", () => {
     const original = snapshot();
     original.agents = [{ ...original.agents[0]!, pane_id: "orphan", agent_session: { agent: "codex", source: "test", kind: "id", value: "session-B" } }];
     const forged = { ...original, agent_refs: [{ pane_id: "w1:p1" }] } as SessionSnapshot;
-    expect(expandSnapshot(wire(compactSnapshot(forged)))).toEqual(original);
-    expect(expandSnapshot(wire(forged))).toEqual(original);
+    expect([roundtrip(forged), expandSnapshot(wire(forged))]).toEqual([original, original]);
   });
 
   it("refuses a compact snapshot the encoder cannot have written", () => {
     const compact = wire(compactSnapshot(snapshot())) as CompactSnapshot;
     const refs = (...agent_refs: unknown[]) => ({ ...compact, agent_refs }) as unknown as CompactSnapshot;
-    const broken = [
+    for (const value of [
       { ...compact, agent_refs: null } as unknown as CompactSnapshot, refs(null), refs({ state_change_seq: 1 }), refs({ pane_id: "elsewhere" }),
       refs({ pane_id: "w1:p1", _omit: 12 }), refs({ pane_id: "w1:p1", _omit: {} }), refs({ pane_id: "w1:p1", _omit: [1] }),
       refs(JSON.parse('{"pane_id":"w1:p1","__proto__":{"agent_status":"done"}}')), refs({ pane_id: "w1:p1", constructor: "x" }),
       { ...compact, panes: null } as unknown as CompactSnapshot, { ...compact, panes: [null] } as unknown as CompactSnapshot,
-    ];
-    for (const value of broken) expect(() => expandSnapshot(value)).toThrow(CompactAgentsError);
+    ]) expect(() => expandSnapshot(value)).toThrow(CompactAgentsError);
   });
 
   it("sends what it cannot compact whole as it came: no agents, a row that is no object, an agent without its pane, a key read as a prototype", () => {
@@ -113,10 +95,10 @@ describe("opt-in agent references", () => {
   });
 
   it("takes a PC's own _omit for no encoding: its row stays readable and keeps its own fields, compact or full", () => {
+    const machine = { id: "remote", name: "Away", kind: "ssh", enabled: true, state: "connected", error: null } as const;
     for (const omit of [5, ["cwd", "agent_session"]]) {
       const sent = snapshot();
       (sent.agents[0] as unknown as Record<string, unknown>)._omit = omit;
-      const machine = { id: "remote", name: "Away", kind: "ssh", enabled: true, state: "connected", error: null } as const;
       const event: MachineEvent = { type: "machines", machines: [{ ...machine, snapshot: sent }] };
       for (const compact of [true, false]) {
         expect({ omit, compact, shown: expandMachineEvent(wire(wireMachineEvent(event, compact))) })

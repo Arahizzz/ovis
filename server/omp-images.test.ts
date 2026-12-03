@@ -1,64 +1,58 @@
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { spawnSync } from "node:child_process";
 import type { ConversationPart } from "../shared/protocol.ts";
 import { aroundBlobOpenForTests, blobPlatformForTests, ompBlobAnchor, ompBlobPicture } from "./codex-images.ts";
 import { betweenAuthorizationForTests, forgetTranscriptState, ompAuthorizedTranscript, ompTranscriptImage, transcriptPage } from "./conversation.ts";
-import { spawnSync } from "node:child_process";
 import { heldOpenPlatform, openHeldDirectory } from "./held-open.ts";
 import { authorizedTranscript } from "./transcript-store.ts";
 import { ompBlobStore } from "./omp.ts";
 import { parseOmpTranscript } from "./transcript-records.ts";
 import { turnStarts } from "./transcript-turns.ts";
+import { tempTracker } from "./server-test-helpers.ts";
 
-// A real omp 18.8.7 session (`omp -p --model openai-codex/gpt-6-luna:medium` in /tmp/omp-pictures):
-// `@shot.png` with a question, a `read` of shot.png, and `@shot.png` alone. omp turned the PNG into a
-// WebP, moved its bytes to the agent's blob store and wrote `blob:sha256:<digest>` in their place.
 const FIXTURE = readFileSync(new URL("./fixtures/omp-pictures-18.8.7-session.jsonl", import.meta.url), "utf8");
 const BLOB = readFileSync(new URL("./fixtures/omp-pictures-18.8.7-blob.webp", import.meta.url));
-const DIGEST = createHash("sha256").update(BLOB).digest("hex");
-const CALL = (JSON.parse(FIXTURE.split("\n").find((line) => line.includes('"toolCall"'))!) as { message: { content: { id: string }[] } }).message.content[0]!.id;
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const DIGEST = sha256(BLOB);
+const CALL = (JSON.parse(FIXTURE.split("\n").find((l) => l.includes('"toolCall"'))!) as { message: { content: { id: string }[] } }).message.content[0]!.id;
+const PNG_HDR = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const pngBuf = (size: number, fill = 0) => { const b = Buffer.alloc(size, fill); PNG_HDR.copy(b); return b; };
 
-// the real path: a blob store is held to be the directory its path names, and macOS's temporary
-// directory is under a link (/var). On Windows it keeps a short 8.3 name where the temporary directory
-// has one (GitHub's runners: C:\Users\RUNNER~1), a spelling of the store's path it is served by too
-const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omp-images-")));
-/** A link to the directory `target` at `path`: on Windows a junction, which anyone can make there. */
+const tracker = tempTracker("herdr-omp-images-");
+const root = realpathSync(tracker.make());
 const linkDirectory = (target: string, path: string) => symlinkSync(target, path, process.platform === "win32" ? "junction" : "dir");
-/** A Windows directory whose names differ by letter case (fsutil's per-directory flag), or null where this Windows makes none. */
 const caseSensitive = ((): string | null => {
   if (process.platform !== "win32") return null;
   const dir = join(root, "case-sensitive");
   mkdirSync(dir);
   return spawnSync("fsutil", ["file", "setCaseSensitiveInfo", dir, "enable"]).status === 0 ? dir : null;
 })();
-afterAll(() => { rmSync(root, { recursive: true, force: true }); forgetTranscriptState(); });
+afterAll(() => { tracker.cleanup(); forgetTranscriptState(); });
 
 function store(name: string, text: string, blobs: Record<string, Buffer> = { [DIGEST]: BLOB }): { path: string; blobs: string } {
-  const agent = join(root, name, "agent");
-  const sessions = join(agent, "sessions", "-tmp-omp-pictures-");
-  mkdirSync(sessions, { recursive: true });
-  mkdirSync(join(agent, "blobs"), { recursive: true });
-  for (const [digest, bytes] of Object.entries(blobs)) writeFileSync(join(agent, "blobs", digest), bytes);
+  const agent = join(root, name, "agent"), sessions = join(agent, "sessions", "-tmp-omp-pictures-");
+  mkdirSync(sessions, { recursive: true }); mkdirSync(join(agent, "blobs"), { recursive: true });
+  for (const [d, bytes] of Object.entries(blobs)) writeFileSync(join(agent, "blobs", d), bytes);
   const path = join(sessions, "2026-10-26T08-51-22-788Z_01a17768-3e24-721a-81f2-7b29ec922a6d.jsonl");
   writeFileSync(path, text);
   return { path, blobs: join(agent, "blobs") };
 }
-const jsonl = (...entries: unknown[]) => entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+const jsonl = (...entries: unknown[]) => entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
 type Pictured = Extract<ConversationPart, { kind: "image" }> | Extract<ConversationPart, { kind: "tool" }>;
-const refs = (path: string): string[][] => transcriptPage("omp-transcript", path).turns.map((turn) => turn.parts.flatMap((part) => {
-  const pictured = part as Pictured;
-  return pictured.kind === "image" ? [`${pictured.media_type} ${pictured.ref}`] : pictured.kind === "tool" ? (pictured.images ?? []).map((image) => `${image.media_type} ${image.ref}`) : [];
+const refs = (path: string): string[][] => transcriptPage("omp-transcript", path).turns.map((t) => t.parts.flatMap((part) => {
+  const p = part as Pictured;
+  return p.kind === "image" ? [`${p.media_type} ${p.ref}`] : p.kind === "tool" ? (p.images ?? []).map((i) => `${i.media_type} ${i.ref}`) : [];
 }));
 const served = async (path: string, ref: string) => {
   const image = await ompTranscriptImage(path, ref);
   return image === null ? null : { mediaType: image.mediaType, same: Buffer.from(image.bytes).equals(BLOB) };
 };
+const OK_WEBP = { mediaType: "image/webp", same: true };
 
-// the records as omp 18.8.7 writes them, for cases the recording does not hold
 const at = "2026-10-26T08:51:46.656Z";
 const picture = (digest = DIGEST, mimeType = "image/webp") => ({ type: "image", data: `blob:sha256:${digest}`, mimeType });
 const prompt = (id: string, content: unknown[]) => ({ type: "message", id, parentId: null, timestamp: at, message: { role: "user", content, attribution: "user", timestamp: 1 } });
@@ -66,218 +60,197 @@ const call = (entry: string, id: string) => ({ type: "message", id: entry, paren
 const result = (entry: string, id: string, content: unknown[]) => ({ type: "message", id: entry, parentId: "a1", timestamp: at, message: { role: "toolResult", toolCallId: id, toolName: "read", content, isError: false, timestamp: 3 } });
 const answer = (entry: string, text: string) => ({ type: "message", id: entry, parentId: "r1", timestamp: at, message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp: 4 } });
 const clear = { type: "custom", customType: "context_clear", id: "x1", parentId: "a2", timestamp: at };
+const SIMPLE = jsonl(prompt("u1", [{ type: "text", text: "look" }, picture()]), answer("a1", "a webp"));
 
-// omp's blob pictures are read through a held store (openBlob, held-open.ts), which Linux, macOS and
-// Windows offer; elsewhere they are refused by design, a branch run here with blobPlatformForTests
 describe.skipIf(!heldOpenPlatform(process.platform))("omp's pictures reach the chat", () => {
-  it("names the recorded session's prompt and tool pictures by ref only, and serves their exact bytes", async () => {
+  it("names and serves recorded/growing/escaped/picture-only/tool/cleared pictures and resolves blob stores", async () => {
     const { path } = store("recorded", FIXTURE);
-    expect(refs(path)).toEqual([
-      ["image/webp pi-prompt:d4a9dbba:0"], [],
-      [], [`image/webp pi:${CALL}:0`],
-      ["image/webp pi-prompt:faaa5772:0"], [],
-    ]);
-    // only refs reach the page: no picture bytes, and no blob ref either
+    expect(refs(path)).toEqual([["image/webp pi-prompt:d4a9dbba:0"], [], [], [`image/webp pi:${CALL}:0`], ["image/webp pi-prompt:faaa5772:0"], []]);
     const page = JSON.stringify(transcriptPage("omp-transcript", path));
     expect(page).not.toContain(BLOB.toString("base64").slice(0, 32));
     expect(page).not.toContain("blob:sha256");
-    for (const ref of ["pi-prompt:d4a9dbba:0", `pi:${CALL}:0`, "pi-prompt:faaa5772:0"]) expect(await served(path, ref)).toEqual({ mediaType: "image/webp", same: true });
-    for (const ref of ["pi-prompt:d4a9dbba:1", `pi:${CALL}:1`, "pi-prompt:5cd289cf:0", "pi-prompt:d4a9dbba", `pi:${CALL.split("|")[0]}:0`, "pi-prompt:../d4a9dbba:0"]) expect(await ompTranscriptImage(path, ref)).toBeNull();
-  });
+    for (const ref of ["pi-prompt:d4a9dbba:0", `pi:${CALL}:0`, "pi-prompt:faaa5772:0"]) expect(await served(path, ref)).toEqual(OK_WEBP);
+    for (const ref of ["pi-prompt:d4a9dbba:1", `pi:${CALL}:1`, "pi-prompt:5cd289cf:0", "pi-prompt:d4a9dbba", `pi:${CALL.split("|")[0]}:0`, "pi-prompt:../d4a9dbba:0"]) {
+      expect(await ompTranscriptImage(path, ref)).toBeNull();
+    }
 
-  it("finds the blob store beside omp's managed store, and none for a session directory of its own", () => {
-    const at = (...parts: string[]) => {
-      const file = join(root, "layouts", ...parts);
-      mkdirSync(join(file, ".."), { recursive: true });
-      writeFileSync(file, "");
-      return file;
-    };
+    const touchAt = (...parts: string[]) => { const f = join(root, "layouts", ...parts); mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, ""); return f; };
     const agent = join(root, "layouts", "home", ".omp", "agent");
     mkdirSync(join(agent, "blobs"), { recursive: true });
-    expect(ompBlobStore(at("home", ".omp", "agent", "sessions", "-home-u-p-", "s.jsonl"))).toBe(join(agent, "blobs"));
-    expect(ompBlobStore(at("home", ".omp", "agent", "sessions", "-home-u-p-", "s", "sub.jsonl"))).toBe(join(agent, "blobs"));
-    // omp's XDG data directory keeps both side by side, with no `agent` level
     mkdirSync(join(root, "layouts", "data", "omp", "blobs"), { recursive: true });
-    expect(ompBlobStore(at("data", "omp", "sessions", "-home-u-p-", "s.jsonl"))).toBe(join(root, "layouts", "data", "omp", "blobs"));
-    expect(ompBlobStore(at("bare", "sessions", "-home-u-p-", "s.jsonl"))).toBe(join(root, "layouts", "bare", "blobs"));
-    expect(ompBlobStore(at("own-dir", "s.jsonl"))).toBeNull();
-    expect(ompBlobStore(join(root, "layouts", "nowhere", "sessions", "-p-", "s.jsonl"))).toBeNull();
+    expect([
+      ompBlobStore(touchAt("home", ".omp", "agent", "sessions", "-home-u-p-", "s.jsonl")),
+      ompBlobStore(touchAt("home", ".omp", "agent", "sessions", "-home-u-p-", "s", "sub.jsonl")),
+      ompBlobStore(touchAt("data", "omp", "sessions", "-home-u-p-", "s.jsonl")),
+      ompBlobStore(touchAt("bare", "sessions", "-home-u-p-", "s.jsonl")),
+      ompBlobStore(touchAt("own-dir", "s.jsonl")),
+      ompBlobStore(join(root, "layouts", "nowhere", "sessions", "-p-", "s.jsonl")),
+    ]).toEqual([join(agent, "blobs"), join(agent, "blobs"), join(root, "layouts", "data", "omp", "blobs"), join(root, "layouts", "bare", "blobs"), null, null]);
+
+    const later = store("store-later", jsonl(prompt("u1", [{ type: "text", text: "read it" }]), call("a1", "c1")), {});
+    rmSync(later.blobs, { recursive: true });
+    expect(refs(later.path).flat()).toEqual([]);
+    mkdirSync(later.blobs); writeFileSync(join(later.blobs, DIGEST), BLOB);
+    appendFileSync(later.path, jsonl(result("r1", "c1", [picture()]), answer("a2", "done")));
+    const live = refs(later.path); forgetTranscriptState();
+    expect([live, live.flat(), await served(later.path, "pi:c1:0")]).toEqual([refs(later.path), ["image/webp pi:c1:0"], OK_WEBP]);
+
+    const picOnlyRecs = [prompt("u1", [{ type: "text", text: "first" }]), answer("a1", "one"), prompt("u2", [picture()]), answer("a2", "two")];
+    const picOnly = store("picture-only", jsonl(...picOnlyRecs));
+    expect([refs(picOnly.path), transcriptPage("omp-transcript", picOnly.path).turns[2]!.parts.map((p) => p.kind), await served(picOnly.path, "pi-prompt:u2:0")]).toEqual([[[], [], ["image/webp pi-prompt:u2:0"], []], ["image"], OK_WEBP]);
+    const rows = picOnlyRecs.map((r) => JSON.stringify(r)), bytes = Buffer.from(rows.join("\n")), second = rows[0]!.length + rows[1]!.length + 2;
+    expect([turnStarts(bytes, "omp-transcript", undefined, picOnly.blobs), turnStarts(bytes, "omp-transcript", undefined, join(root, "no-blobs"))]).toEqual([[0, second], [0]]);
+
+    const shown = [prompt("u1", [{ type: "text", text: "read it" }]), call("a1", "c1")];
+    const twice = store("tool-twice", jsonl(...shown, result("r1", "c1", [{ type: "text", text: "nothing" }]), result("r2", "c1", [picture()]), answer("a2", "done")));
+    const orphan = store("tool-orphan", jsonl(...shown, result("r1", "c2", [picture()]), answer("a2", "done")));
+    const again = store("tool-again", jsonl(...shown, result("r1", "c1", [{ type: "text", text: "nothing" }]), call("a2", "c1"), result("r2", "c1", [picture()]), answer("a3", "done")));
+    expect([refs(twice.path).flat(), await ompTranscriptImage(twice.path, "pi:c1:0"), refs(orphan.path).flat(), await ompTranscriptImage(orphan.path, "pi:c2:0"), refs(again.path).flat(), await served(again.path, "pi:c1:0")])
+      .toEqual([[], null, [], null, ["image/webp pi:c1:0"], OK_WEBP]);
+
+    const clrRecs = jsonl(prompt("u1", [{ type: "text", text: "read it" }, picture()]), call("a1", "c1"), result("r1", "c1", [picture()]), answer("a2", "done"), clear);
+    for (const [name, text] of [["cleared", clrRecs], ["cleared-escaped", clrRecs.replace('"customType":"context_clear"', '"customType":"context\\u005fclear"')]] as const) {
+      const c = store(name, text);
+      expect([transcriptPage("omp-transcript", c.path).turns, await ompTranscriptImage(c.path, "pi-prompt:u1:0"), await ompTranscriptImage(c.path, "pi:c1:0")]).toEqual([[], null, null]);
+    }
+
+    const escText = FIXTURE.replaceAll(JSON.stringify(CALL), JSON.stringify(CALL).replace("|", "\\u007c").replace("call_", "\\u0063all_")).replace('"id":"d4a9dbba"', '"id":"\\u00644a9dbba"');
+    expect(escText).toContain("\\u007c");
+    const esc = store("escaped-ids", escText);
+    expect([refs(esc.path)[0], refs(esc.path)[3], await served(esc.path, "pi-prompt:d4a9dbba:0"), await served(esc.path, `pi:${CALL}:0`)]).toEqual([["image/webp pi-prompt:d4a9dbba:0"], [`image/webp pi:${CALL}:0`], OK_WEBP, OK_WEBP]);
+
+    const fixLines = FIXTURE.split("\n"), cut = fixLines.findIndex((l) => l.includes('"toolResult"'));
+    const growing = store("growing", fixLines.slice(0, cut).join("\n") + "\n");
+    expect(refs(growing.path).flat()).toEqual(["image/webp pi-prompt:d4a9dbba:0"]);
+    appendFileSync(growing.path, fixLines.slice(cut).join("\n"));
+    const warm = refs(growing.path); forgetTranscriptState();
+    expect([warm, warm.flat()]).toEqual([refs(growing.path), ["image/webp pi-prompt:d4a9dbba:0", `image/webp pi:${CALL}:0`, "image/webp pi-prompt:faaa5772:0"]]);
   });
 
-  it("names and serves a blob only when its bytes are the picture the transcript recorded", async () => {
-    const records = jsonl(prompt("u1", [{ type: "text", text: "look" }, picture()]), answer("a1", "a webp"));
-    const ok = store("blob-ok", records);
+  it("validates blob integrity, symlinks, type/8 MiB caps, gone blobs, platform gate, and inline/escaped counting", async () => {
+    const ok = store("blob-ok", SIMPLE);
     expect(refs(ok.path)).toEqual([["image/webp pi-prompt:u1:0"], []]);
-    const missing = store("blob-missing", records, {});
-    expect(refs(missing.path)).toEqual([[], []]);
-    expect(await ompTranscriptImage(missing.path, "pi-prompt:u1:0")).toBeNull();
-    const tampered = store("blob-tampered", records, { [DIGEST]: Buffer.concat([BLOB, Buffer.from("x")]) });
-    expect(refs(tampered.path)).toEqual([[], []]);
-    expect(await ompTranscriptImage(tampered.path, "pi-prompt:u1:0")).toBeNull();
-    // a link in the store is not followed, even to the right bytes
-    const linked = store("blob-linked", records, {});
-    writeFileSync(join(root, "elsewhere.webp"), BLOB);
-    symlinkSync(join(root, "elsewhere.webp"), join(linked.blobs, DIGEST));
-    expect(ompBlobPicture(linked.blobs, "image/webp", `blob:sha256:${DIGEST}`)).toBeNull();
-    expect(await ompTranscriptImage(linked.path, "pi-prompt:u1:0")).toBeNull();
+    for (const [name, blobs] of [["blob-missing", {}], ["blob-tampered", { [DIGEST]: Buffer.concat([BLOB, Buffer.from("x")]) }]] as const) {
+      const s = store(name, SIMPLE, blobs);
+      expect([refs(s.path), await ompTranscriptImage(s.path, "pi-prompt:u1:0")]).toEqual([[[], []], null]);
+    }
+    const linked = store("blob-linked", SIMPLE, {});
+    writeFileSync(join(root, "elsewhere.webp"), BLOB); symlinkSync(join(root, "elsewhere.webp"), join(linked.blobs, DIGEST));
+    expect([ompBlobPicture(linked.blobs, "image/webp", `blob:sha256:${DIGEST}`), await ompTranscriptImage(linked.path, "pi-prompt:u1:0")]).toEqual([null, null]);
+
+    const other = store("blob-dir-real", SIMPLE), linkedDir = store("blob-dir-linked", SIMPLE, {});
+    rmSync(linkedDir.blobs, { recursive: true }); linkDirectory(other.blobs, linkedDir.blobs);
+    expect([ompBlobStore(linkedDir.path), refs(linkedDir.path), await ompTranscriptImage(linkedDir.path, "pi-prompt:u1:0"), ompBlobPicture(linkedDir.blobs, "image/webp", `blob:sha256:${DIGEST}`), ompBlobPicture(other.blobs, "image/webp", `blob:sha256:${DIGEST}`)?.mediaType, await served(other.path, "pi-prompt:u1:0")])
+      .toEqual([linkedDir.blobs, [[], []], null, null, "image/webp", OK_WEBP]);
+
+    const svgBytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>"), exact = pngBuf(8 * 1024 * 1024), over = pngBuf(8 * 1024 * 1024 + 1);
+    const typed = store("blob-types", jsonl(prompt("u1", [
+      { type: "text", text: "these" }, picture(sha256(svgBytes), "image/png"), picture(DIGEST, "image/svg+xml"),
+      picture(sha256(over), "image/png"), picture(sha256(exact), "image/png"),
+      { type: "image", data: "blob:sha256:../../etc/passwd", mimeType: "image/png" },
+      { type: "image", data: `blob:sha256:${DIGEST.toUpperCase()}`, mimeType: "image/webp" }, picture(),
+    ]), answer("a1", "two")), { [DIGEST]: BLOB, [sha256(svgBytes)]: svgBytes, [sha256(exact)]: exact, [sha256(over)]: over });
+    expect(refs(typed.path)).toEqual([["image/png pi-prompt:u1:2", "image/webp pi-prompt:u1:3"], []]);
+    expect([await ompTranscriptImage(typed.path, "pi-prompt:u1:0"), await ompTranscriptImage(typed.path, "pi-prompt:u1:1"), (await ompTranscriptImage(typed.path, "pi-prompt:u1:2"))?.bytes.length, await served(typed.path, "pi-prompt:u1:3"), await ompTranscriptImage(typed.path, "pi-prompt:u1:4")])
+      .toEqual([null, null, 8 * 1024 * 1024, OK_WEBP, null]);
+
+    const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"), gifD = sha256(gif);
+    const twoText = jsonl(prompt("u1", [{ type: "text", text: "two" }, picture(), picture(gifD, "image/gif")]), answer("a1", "both"));
+    const gone = store("blob-gone", twoText, { [DIGEST]: BLOB, [gifD]: gif });
+    const parsed = () => parseOmpTranscript(twoText, Infinity, { images: true, blobs: gone.blobs }).map((t) => t.parts.flatMap((p) => p.kind === "image" ? [`${p.media_type} ${p.ref}`] : []));
+    expect([refs(gone.path), parsed()]).toEqual([[["image/webp pi-prompt:u1:0", "image/gif pi-prompt:u1:1"], []], [["image/webp pi-prompt:u1:0", "image/gif pi-prompt:u1:1"], []]]);
+    rmSync(join(gone.blobs, DIGEST));
+    expect([parsed(), await ompTranscriptImage(gone.path, "pi-prompt:u1:0"), (await ompTranscriptImage(gone.path, "pi-prompt:u1:1"))?.mediaType]).toEqual([[["image/gif pi-prompt:u1:1"], []], null, "image/gif"]);
+    writeFileSync(join(root, "gif-elsewhere"), gif); rmSync(join(gone.blobs, gifD)); symlinkSync(join(root, "gif-elsewhere"), join(gone.blobs, gifD));
+    expect([parsed(), await ompTranscriptImage(gone.path, "pi-prompt:u1:1")]).toEqual([[[], []], null]);
+
+    const noDesc = store("no-descriptor-open", jsonl(prompt("u1", [{ type: "text", text: "two" }, { type: "image", mimeType: "image/png", data: pngBuf(12).toString("base64") }, picture()]), answer("a1", "both")));
+    blobPlatformForTests("freebsd");
+    try {
+      forgetTranscriptState();
+      expect([refs(noDesc.path), (await ompTranscriptImage(noDesc.path, "pi-prompt:u1:0"))?.mediaType, await ompTranscriptImage(noDesc.path, "pi-prompt:u1:1")]).toEqual([[["image/png pi-prompt:u1:0"], []], "image/png", null]);
+    } finally { blobPlatformForTests(null); forgetTranscriptState(); }
+    expect(refs(noDesc.path)).toEqual([["image/png pi-prompt:u1:0", "image/webp pi-prompt:u1:1"], []]);
+
+    const f1 = pngBuf(2 * 1024 * 1024, 1), f2 = pngBuf(1000, 2);
+    const inl = (b: Buffer) => ({ type: "image", mimeType: "image/png", data: b.toString("base64") });
+    const escInline = store("inline-escaped", jsonl(prompt("u1", [{ type: "text", text: "two inline" }, inl(f1), { type: "image", mimeType: "image/svg+xml", data: "PHN2Zz4=" }, inl(f2)]), answer("a1", "both")).replaceAll("/", "\\/"));
+    expect(refs(escInline.path)).toEqual([["image/png pi-prompt:u1:0", "image/png pi-prompt:u1:1"], []]);
+    expect([Buffer.from((await ompTranscriptImage(escInline.path, "pi-prompt:u1:0"))!.bytes).equals(f1), Buffer.from((await ompTranscriptImage(escInline.path, "pi-prompt:u1:1"))!.bytes).equals(f2), await ompTranscriptImage(escInline.path, "pi-prompt:u1:2")]).toEqual([true, true, null]);
   });
 
-  it("names and serves nothing from a blob store that is a link, even to another omp's real store", async () => {
-    const records = jsonl(prompt("u1", [{ type: "text", text: "look" }, picture()]), answer("a1", "a webp"));
-    const other = store("blob-dir-real", records);
-    const linked = store("blob-dir-linked", records, {});
-    rmSync(linked.blobs, { recursive: true });
-    linkDirectory(other.blobs, linked.blobs);
-    expect(ompBlobStore(linked.path)).toBe(linked.blobs);
-    expect(refs(linked.path)).toEqual([[], []]);
-    expect(await ompTranscriptImage(linked.path, "pi-prompt:u1:0")).toBeNull();
-    expect(ompBlobPicture(linked.blobs, "image/webp", `blob:sha256:${DIGEST}`)).toBeNull();
-    expect(ompBlobPicture(other.blobs, "image/webp", `blob:sha256:${DIGEST}`)?.mediaType).toBe("image/webp");
-    expect(await served(other.path, "pi-prompt:u1:0")).toEqual({ mediaType: "image/webp", same: true });
-  });
-
-  it("names a picture once omp makes its store, live as in a cold read", async () => {
-    const first = jsonl(prompt("u1", [{ type: "text", text: "read it" }]), call("a1", "c1"));
-    const { path, blobs } = store("store-later", first, {});
-    rmSync(blobs, { recursive: true });
-    expect(refs(path).flat()).toEqual([]);
-    mkdirSync(blobs);
-    writeFileSync(join(blobs, DIGEST), BLOB);
-    appendFileSync(path, jsonl(result("r1", "c1", [picture()]), answer("a2", "done")));
-    const live = refs(path);
-    forgetTranscriptState();
-    expect(live).toEqual(refs(path));
-    expect(live.flat()).toEqual(["image/webp pi:c1:0"]);
-    expect(await served(path, "pi:c1:0")).toEqual({ mediaType: "image/webp", same: true });
-  });
-
-  it("serves nothing when a link to another store is swapped in as the store or the blob is opened", async () => {
-    const records = jsonl(prompt("u1", [{ type: "text", text: "look" }, picture()]), answer("a1", "a webp"));
-    const other = store("swap-other", records);
-    const own = store("swap-own", records, {});
-    const agent = join(own.blobs, "..");
-    const swaps = [
-      { at: "blob", place: own.blobs, link: other.blobs },
-      { at: "store", place: own.blobs, link: other.blobs },
-      { at: "store", place: agent, link: join(other.blobs, "..") },
-    ] as const;
-    for (const swap of swaps) {
+  it("defends against TOCTOU store/agent/session/scan swaps and verifies authorization anchors", async () => {
+    const other = store("swap-other", SIMPLE), own = store("swap-own", SIMPLE, {}), agent = join(own.blobs, "..");
+    for (const swap of [{ at: "blob", place: own.blobs, link: other.blobs }, { at: "store", place: own.blobs, link: other.blobs }, { at: "store", place: agent, link: join(other.blobs, "..") }] as const) {
       let swapped = 0;
       aroundBlobOpenForTests((opening, open) => {
         if (opening !== swap.at) return open();
-        renameSync(swap.place, `${swap.place}-aside`);
-        linkDirectory(swap.link, swap.place);
-        swapped += 1;
+        renameSync(swap.place, `${swap.place}-aside`); linkDirectory(swap.link, swap.place); swapped++;
         try { return open(); } finally { unlinkSync(swap.place); renameSync(`${swap.place}-aside`, swap.place); }
       });
-      try {
-        expect([swap.at, swap.place === agent, ompBlobPicture(own.blobs, "image/webp", `blob:sha256:${DIGEST}`)]).toEqual([swap.at, swap.place === agent, null]);
-        expect(swapped).toBe(1);
-      } finally { aroundBlobOpenForTests(null); }
+      try { expect([ompBlobPicture(own.blobs, "image/webp", `blob:sha256:${DIGEST}`), swapped]).toEqual([null, 1]); } finally { aroundBlobOpenForTests(null); }
     }
     let moves = 0;
     aroundBlobOpenForTests((opening, open) => {
-      if (opening === "store") {
-        renameSync(own.blobs, `${own.blobs}-aside`);
-        renameSync(other.blobs, own.blobs);
-      } else {
-        renameSync(own.blobs, other.blobs);
-        renameSync(`${own.blobs}-aside`, own.blobs);
-      }
-      moves += 1;
-      return open();
+      if (opening === "store") { renameSync(own.blobs, `${own.blobs}-aside`); renameSync(other.blobs, own.blobs); }
+      else { renameSync(own.blobs, other.blobs); renameSync(`${own.blobs}-aside`, own.blobs); }
+      moves++; return open();
     });
-    try {
-      expect(ompBlobPicture(own.blobs, "image/webp", `blob:sha256:${DIGEST}`)).toBeNull();
-    } finally {
-      aroundBlobOpenForTests(null);
-      if (moves === 1) { renameSync(own.blobs, other.blobs); renameSync(`${own.blobs}-aside`, own.blobs); }
-    }
+    try { expect(ompBlobPicture(own.blobs, "image/webp", `blob:sha256:${DIGEST}`)).toBeNull(); }
+    finally { aroundBlobOpenForTests(null); if (moves === 1) { renameSync(own.blobs, other.blobs); renameSync(`${own.blobs}-aside`, own.blobs); } }
     expect(moves).toBeGreaterThanOrEqual(1);
-    // the agent directory above the store is a link to the other omp's for the whole read: the store
-    // checks and opens alike go through it, so only where the opened store really is tells them apart
-    renameSync(agent, `${agent}-aside`);
-    linkDirectory(join(other.blobs, ".."), agent);
-    try {
-      expect(ompBlobPicture(own.blobs, "image/webp", `blob:sha256:${DIGEST}`)).toBeNull();
-    } finally { unlinkSync(agent); renameSync(`${agent}-aside`, agent); }
-    expect(await ompTranscriptImage(own.path, "pi-prompt:u1:0")).toBeNull();
-    expect(await served(other.path, "pi-prompt:u1:0")).toEqual({ mediaType: "image/webp", same: true });
-  });
+    renameSync(agent, `${agent}-aside`); linkDirectory(join(other.blobs, ".."), agent);
+    try { expect(ompBlobPicture(own.blobs, "image/webp", `blob:sha256:${DIGEST}`)).toBeNull(); } finally { unlinkSync(agent); renameSync(`${agent}-aside`, agent); }
+    expect([await ompTranscriptImage(own.path, "pi-prompt:u1:0"), await served(other.path, "pi-prompt:u1:0")]).toEqual([null, OK_WEBP]);
 
-  it("reads a blob only from the store authorized with the transcript, whatever the path above it names later", async () => {
-    const records = jsonl(prompt("u1", [{ type: "text", text: "look" }, picture()]), answer("a1", "a webp"));
-    const other = store("anchor-other", records);
-    const own = store("anchor-own", records, {});
-    // the store's identity is taken from the objects authorized with the transcript
+    const aOther = store("anchor-other", SIMPLE), aOwn = store("anchor-own", SIMPLE, {});
     const sessions = (blobs: string) => join(blobs, "..", "sessions");
-    const authorized = ompAuthorizedTranscript(authorizedTranscript(own.path, sessions(own.blobs))!);
-    expect(authorized).toEqual({ path: own.path, blobs: ompBlobAnchor(own.blobs)!.identity });
-    expect(authorized.blobs).not.toBe(ompBlobAnchor(other.blobs)!.identity);
-    const agent = join(own.blobs, "..");
-    renameSync(agent, `${agent}-aside`);
-    linkDirectory(join(other.blobs, ".."), agent);
-    try {
-      expect(await ompTranscriptImage(authorized.path, "pi-prompt:u1:0", authorized.blobs)).toBeNull();
-      // the same read with no authorized store serves nothing either
-      expect(await ompTranscriptImage(authorized.path, "pi-prompt:u1:0", null)).toBeNull();
-    } finally { unlinkSync(agent); renameSync(`${agent}-aside`, agent); }
-    expect(await served(other.path, "pi-prompt:u1:0")).toEqual({ mediaType: "image/webp", same: true });
-    const bare = store("anchor-bare", records, {});
-    rmSync(bare.blobs, { recursive: true });
+    const authorized = ompAuthorizedTranscript(authorizedTranscript(aOwn.path, sessions(aOwn.blobs))!);
+    expect(authorized).toEqual({ path: aOwn.path, blobs: ompBlobAnchor(aOwn.blobs)!.identity });
+    expect(authorized.blobs).not.toBe(ompBlobAnchor(aOther.blobs)!.identity);
+    const aAgent = join(aOwn.blobs, ".."), oAgent = join(aOther.blobs, "..");
+    renameSync(aAgent, `${aAgent}-aside`); linkDirectory(oAgent, aAgent);
+    try { expect([await ompTranscriptImage(authorized.path, "pi-prompt:u1:0", authorized.blobs), await ompTranscriptImage(authorized.path, "pi-prompt:u1:0", null)]).toEqual([null, null]); }
+    finally { unlinkSync(aAgent); renameSync(`${aAgent}-aside`, aAgent); }
+    expect(await served(aOther.path, "pi-prompt:u1:0")).toEqual(OK_WEBP);
+    const bare = store("anchor-bare", SIMPLE, {}); rmSync(bare.blobs, { recursive: true });
     expect(ompAuthorizedTranscript(authorizedTranscript(bare.path, sessions(bare.blobs))!)).toEqual({ path: bare.path, blobs: null });
-    // once the data directory is held, this omp's agent directory becomes a link to the other's: the store
-    // is still reached through the held directory, this omp's own
-    const checked = authorizedTranscript(own.path, sessions(own.blobs))!;
-    const ownIdentity = ompBlobAnchor(own.blobs)!.identity;
-    const otherAgent = join(other.blobs, "..");
-    betweenAuthorizationForTests((stage) => { if (stage !== "after") return; renameSync(agent, `${agent}-aside`); linkDirectory(join(other.blobs, ".."), agent); });
-    try {
-      expect(ompAuthorizedTranscript(checked)).toEqual({ path: own.path, blobs: ownIdentity });
-    } finally { betweenAuthorizationForTests(null); unlinkSync(agent); renameSync(`${agent}-aside`, agent); }
+
+    const checked = authorizedTranscript(aOwn.path, sessions(aOwn.blobs))!, ownId = ompBlobAnchor(aOwn.blobs)!.identity;
+    betweenAuthorizationForTests((stage) => { if (stage === "after") { renameSync(aAgent, `${aAgent}-aside`); linkDirectory(oAgent, aAgent); } });
+    try { expect(ompAuthorizedTranscript(checked)).toEqual({ path: aOwn.path, blobs: ownId }); } finally { betweenAuthorizationForTests(null); unlinkSync(aAgent); renameSync(`${aAgent}-aside`, aAgent); }
+
+    const swapBoth = () => { renameSync(sessions(aOther.blobs), `${sessions(aOther.blobs)}-aside`); renameSync(sessions(aOwn.blobs), sessions(aOther.blobs)); renameSync(aAgent, `${aAgent}-aside`); renameSync(oAgent, aAgent); };
+    const restoreBoth = () => { renameSync(aAgent, oAgent); renameSync(`${aAgent}-aside`, aAgent); renameSync(sessions(aOther.blobs), sessions(aOwn.blobs)); renameSync(`${sessions(aOther.blobs)}-aside`, sessions(aOther.blobs)); };
     let consistent: string | undefined;
-    betweenAuthorizationForTests((stage) => {
-      if (stage !== "before") return;
-      renameSync(sessions(other.blobs), `${sessions(other.blobs)}-aside`);
-      renameSync(sessions(own.blobs), sessions(other.blobs));
-      renameSync(agent, `${agent}-aside`);
-      renameSync(otherAgent, agent);
-      consistent = ompBlobAnchor(own.blobs)!.identity;
-    });
-    try {
-      expect(ompAuthorizedTranscript(checked)).toEqual({ path: own.path, blobs: consistent! });
-      expect(consistent).not.toBe(ownIdentity);
-    } finally {
-      betweenAuthorizationForTests(null);
-      renameSync(agent, otherAgent);
-      renameSync(`${agent}-aside`, agent);
-      renameSync(sessions(other.blobs), sessions(own.blobs));
-      renameSync(`${sessions(other.blobs)}-aside`, sessions(other.blobs));
-    }
-    betweenAuthorizationForTests((stage) => { if (stage !== "after") return;
-      renameSync(sessions(other.blobs), `${sessions(other.blobs)}-aside`);
-      renameSync(sessions(own.blobs), sessions(other.blobs));
-      renameSync(agent, `${agent}-aside`);
-      renameSync(otherAgent, agent);
-    });
-    try {
-      expect(ompAuthorizedTranscript(checked)).toEqual({ path: own.path, blobs: null });
-    } finally {
-      betweenAuthorizationForTests(null);
-      renameSync(agent, otherAgent);
-      renameSync(`${agent}-aside`, agent);
-      renameSync(sessions(other.blobs), sessions(own.blobs));
-      renameSync(`${sessions(other.blobs)}-aside`, sessions(other.blobs));
-    }
-    const sessionsDir = sessions(own.blobs);
-    betweenAuthorizationForTests((stage) => { if (stage !== "after") return; renameSync(sessionsDir, `${sessionsDir}-aside`); renameSync(sessions(other.blobs), sessionsDir); });
-    try {
-      expect(ompAuthorizedTranscript(checked)).toEqual({ path: own.path, blobs: null });
-    } finally { betweenAuthorizationForTests(null); renameSync(sessionsDir, sessions(other.blobs)); renameSync(`${sessionsDir}-aside`, sessionsDir); }
-    expect(ompAuthorizedTranscript(checked)).toEqual({ path: own.path, blobs: ompBlobAnchor(own.blobs)!.identity });
+    betweenAuthorizationForTests((s) => { if (s === "before") { swapBoth(); consistent = ompBlobAnchor(aOwn.blobs)!.identity; } });
+    try { expect(ompAuthorizedTranscript(checked)).toEqual({ path: aOwn.path, blobs: consistent! }); expect(consistent).not.toBe(ownId); } finally { betweenAuthorizationForTests(null); restoreBoth(); }
+    betweenAuthorizationForTests((s) => { if (s === "after") swapBoth(); });
+    try { expect(ompAuthorizedTranscript(checked)).toEqual({ path: aOwn.path, blobs: null }); } finally { betweenAuthorizationForTests(null); restoreBoth(); }
+    const sDir = sessions(aOwn.blobs);
+    betweenAuthorizationForTests((s) => { if (s === "after") { renameSync(sDir, `${sDir}-aside`); renameSync(sessions(aOther.blobs), sDir); } });
+    try { expect(ompAuthorizedTranscript(checked)).toEqual({ path: aOwn.path, blobs: null }); } finally { betweenAuthorizationForTests(null); renameSync(sDir, sessions(aOther.blobs)); renameSync(`${sDir}-aside`, sDir); }
+    expect(ompAuthorizedTranscript(checked)).toEqual({ path: aOwn.path, blobs: ompBlobAnchor(aOwn.blobs)!.identity });
+
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aH1sAAAAASUVORK5CYII=", "base64");
+    const foreign = Buffer.from(png); foreign[foreign.length - 1]! ^= 1;
+    const mkText = (b: Buffer) => jsonl(prompt("u1", [{ type: "text", text: "look" }, { type: "image", mimeType: "image/png", data: b.toString("base64") }]), answer("a1", "seen"));
+    const sc = store("swapped-scan", mkText(png)), folder = join(sc.path, ".."), elsewhere = join(root, "swapped-scan-elsewhere"), away = join(root, "swapped-scan-away");
+    mkdirSync(elsewhere); writeFileSync(join(elsewhere, basename(sc.path)), mkText(foreign));
+    expect(Buffer.from((await ompTranscriptImage(sc.path, "pi-prompt:u1:0"))!.bytes).equals(png)).toBe(true);
+    forgetTranscriptState();
+    const counts = { opens: 0, swaps: 0 }, realOpen = fs.openSync;
+    const spy = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] !== sc.path || counts.opens++ === 0) return realOpen(...args);
+      counts.swaps++; renameSync(folder, away); renameSync(elsewhere, folder);
+      try { return realOpen(...args); } finally { renameSync(folder, elsewhere); renameSync(away, folder); }
+    }) as typeof fs.openSync);
+    let image: Awaited<ReturnType<typeof ompTranscriptImage>>;
+    try { image = await ompTranscriptImage(sc.path, "pi-prompt:u1:0"); } finally { spy.mockRestore(); }
+    expect(counts.swaps).toBeGreaterThan(0);
+    expect(image !== null && Buffer.from(image.bytes).equals(foreign) ? "FOREIGN" : image).toBeNull();
   });
 
-  // a `:` names a file's stream only on Windows: elsewhere it is a name like any other
   it.skipIf(process.platform === "win32")("anchors the store of a session whose file name holds a colon", () => {
     const { path, blobs } = store("colon-name", jsonl(prompt("u1", [picture()]), answer("a1", "a webp")));
     const named = join(path, "..", "named:session.jsonl");
@@ -289,280 +262,76 @@ describe.skipIf(!heldOpenPlatform(process.platform))("omp's pictures reach the c
     const { blobs } = store("a-store-of-a-long-name", jsonl(prompt("u1", [picture()])));
     const { dlopen, FFIType } = await import("bun:ffi");
     const kernel = dlopen("kernel32.dll", { GetShortPathNameW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.u32 } });
-    const answer = Buffer.alloc(2 * 32_768);
-    const units = kernel.symbols.GetShortPathNameW(Buffer.from(`${blobs}\0`, "utf16le"), answer, 32_768);
+    const ans = Buffer.alloc(2 * 32_768), units = kernel.symbols.GetShortPathNameW(Buffer.from(`${blobs}\0`, "utf16le"), ans, 32_768);
     kernel.close();
-    const short = answer.toString("utf16le", 0, units * 2);
-    // a volume that makes no short names gives the path back as it is
+    const short = ans.toString("utf16le", 0, units * 2);
     expect(short === blobs || short.includes("~")).toBe(true);
-    const cased = (name: string) => blobs.replace("a-store-of-a-long-name", name);
-    for (const spelling of [short, cased("A-STORE-OF-A-LONG-NAME"), cased("A-Store-Of-A-Long-Name")]) {
-      expect([spelling, ompBlobPicture(spelling, "image/webp", `blob:sha256:${DIGEST}`)?.mediaType]).toEqual([spelling, "image/webp"]);
+    for (const s of [short, blobs.replace("a-store-of-a-long-name", "A-STORE-OF-A-LONG-NAME"), blobs.replace("a-store-of-a-long-name", "A-Store-Of-A-Long-Name")]) {
+      expect(ompBlobPicture(s, "image/webp", `blob:sha256:${DIGEST}`)?.mediaType).toBe("image/webp");
     }
   });
 
   it.skipIf(process.platform !== "win32")("holds a store to its path only when every name on it is walked: no `/`, no device path", () => {
     const real = join(root, "walk-real");
-    mkdirSync(join(real, "agent", "blobs"), { recursive: true });
-    linkDirectory(real, join(root, "walk-link"));
-    const store = openHeldDirectory(join(real, "agent", "blobs"));
+    mkdirSync(join(real, "agent", "blobs"), { recursive: true }); linkDirectory(real, join(root, "walk-link"));
+    const held = openHeldDirectory(join(real, "agent", "blobs"));
     try {
-      // the link's names written with `/`, which Windows reads as `\`, or under the device namespace:
-      // a root parsed from either would open the link unseen
       const hidden = [`${join(root, "walk-link")}/agent\\blobs`, `\\\\.\\${join(root, "walk-link", "agent", "blobs")}`, join(root, "walk-link", "agent", "blobs")];
-      expect([store.isAt(join(real, "agent", "blobs")), ...hidden.map((path) => store.isAt(path))]).toEqual([true, false, false, false]);
-    } finally { store.close(); }
+      expect([held.isAt(join(real, "agent", "blobs")), ...hidden.map((p) => held.isAt(p))]).toEqual([true, false, false, false]);
+    } finally { held.close(); }
   });
 
   it.skipIf(caseSensitive === null)("holds a store to its own name where letter case tells two directories apart", () => {
     const dir = caseSensitive!;
-    mkdirSync(join(dir, "Box"));
-    mkdirSync(join(dir, "box"));
-    mkdirSync(join(dir, "AGENT", "blobs"), { recursive: true });
+    mkdirSync(join(dir, "Box")); mkdirSync(join(dir, "box")); mkdirSync(join(dir, "AGENT", "blobs"), { recursive: true });
     linkDirectory(join(dir, "AGENT"), join(dir, "agent"));
-    const isAt = (held: string, named: string) => { const store = openHeldDirectory(held); try { return store.isAt(named); } finally { store.close(); } };
+    const isAt = (held: string, named: string) => { const s = openHeldDirectory(held); try { return s.isAt(named); } finally { s.close(); } };
     expect([isAt(join(dir, "box"), join(dir, "box")), isAt(join(dir, "box"), join(dir, "Box")), isAt(join(dir, "AGENT", "blobs"), join(dir, "agent", "blobs"))]).toEqual([true, false, false]);
   });
 
-  it("reads no omp blob where no directory can be held and opened through, and shows the inline pictures still", async () => {
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
-    const { path } = store("no-descriptor-open", jsonl(prompt("u1", [{ type: "text", text: "two" }, { type: "image", mimeType: "image/png", data: png.toString("base64") }, picture()]), answer("a1", "both")));
-    blobPlatformForTests("freebsd");
-    try {
-      forgetTranscriptState();
-      expect(refs(path)).toEqual([["image/png pi-prompt:u1:0"], []]);
-      expect((await ompTranscriptImage(path, "pi-prompt:u1:0"))?.mediaType).toBe("image/png");
-      expect(await ompTranscriptImage(path, "pi-prompt:u1:1")).toBeNull();
-    } finally { blobPlatformForTests(null); forgetTranscriptState(); }
-    expect(refs(path)).toEqual([["image/png pi-prompt:u1:0", "image/webp pi-prompt:u1:1"], []]);
-  });
-
-  it("serves no picture from another session that a folder swap puts at the path around the scan's opens after its first", async () => {
-    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aH1sAAAAASUVORK5CYII=", "base64");
-    const foreign = Buffer.from(png);
-    foreign[foreign.length - 1]! ^= 1;
-    const text = (bytes: Buffer) => jsonl(prompt("u1", [{ type: "text", text: "look" }, { type: "image", mimeType: "image/png", data: bytes.toString("base64") }]), answer("a1", "seen"));
-    const { path } = store("swapped-scan", text(png));
-    const folder = join(path, "..");
-    const elsewhere = join(root, "swapped-scan-elsewhere");
-    const away = join(root, "swapped-scan-away");
-    mkdirSync(elsewhere);
-    writeFileSync(join(elsewhere, basename(path)), text(foreign));
-    expect(Buffer.from((await ompTranscriptImage(path, "pi-prompt:u1:0"))!.bytes).equals(png)).toBe(true);
-    forgetTranscriptState();
-    const counts = { opens: 0, swaps: 0 };
-    const real = fs.openSync;
-    const spy = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
-      if (args[0] !== path || counts.opens++ === 0) return real(...args);
-      counts.swaps++;
-      renameSync(folder, away);
-      renameSync(elsewhere, folder);
-      try { return real(...args); }
-      finally {
-        renameSync(folder, elsewhere);
-        renameSync(away, folder);
-      }
-    }) as typeof fs.openSync);
-    let image: Awaited<ReturnType<typeof ompTranscriptImage>>;
-    try { image = await ompTranscriptImage(path, "pi-prompt:u1:0"); } finally { spy.mockRestore(); }
-    expect(counts.swaps).toBeGreaterThan(0);
-    expect(image !== null && Buffer.from(image.bytes).equals(foreign) ? "FOREIGN" : image).toBeNull();
-  });
-
   it("never holds the event loop for more than a few windows, however many small records it judges", async () => {
-    const words = "call c1 again ".repeat(90);
-    const many = Array.from({ length: 30_000 }, (_, at) => answer(`n${at}`, words));
+    const words = "call c1 again ".repeat(90), many = Array.from({ length: 30_000 }, (_, i) => answer(`n${i}`, words));
     const { path } = store("many-records", jsonl(prompt("u1", [{ type: "text", text: "read it" }]), ...many, call("a1", "c1"), result("r1", "c1", [picture()]), answer("a2", "done")));
     forgetTranscriptState();
-    let since = 0, sinceLarge = 0, most = 0, mostLarge = 0, total = 0;
+    let since = 0, sinceLarge = 0, most = 0, mostLarge = 0, total = 0, looking = true;
     const real = Buffer.alloc.bind(Buffer);
     const counting = spyOn(Buffer, "alloc").mockImplementation(((...args: Parameters<typeof Buffer.alloc>) => {
-      since += 1;
-      total += 1;
-      if (Number(args[0]) >= 1024 * 1024) sinceLarge += 1;
-      return real(...args);
+      since++; total++; if (Number(args[0]) >= 1024 * 1024) sinceLarge++; return real(...args);
     }) as typeof Buffer.alloc);
-    let looking = true;
-    const turn = () => {
-      most = Math.max(most, since); mostLarge = Math.max(mostLarge, sinceLarge);
-      since = 0; sinceLarge = 0;
-      if (looking) setImmediate(turn);
-    };
-    try {
-      setImmediate(turn);
-      expect(await served(path, "pi:c1:0")).toEqual({ mediaType: "image/webp", same: true });
-    } finally {
-      looking = false;
-      most = Math.max(most, since); mostLarge = Math.max(mostLarge, sinceLarge);
-      counting.mockRestore();
-    }
-    expect(total).toBeGreaterThan(30_000);
-    expect(mostLarge).toBeLessThanOrEqual(2);
-    expect(most).toBeLessThanOrEqual(400);
-    // counts, not time, are asserted: a 40 MiB transcript of 30,000 records takes about 4 s on Windows
+    const turn = () => { most = Math.max(most, since); mostLarge = Math.max(mostLarge, sinceLarge); since = 0; sinceLarge = 0; if (looking) setImmediate(turn); };
+    try { setImmediate(turn); expect(await served(path, "pi:c1:0")).toEqual(OK_WEBP); }
+    finally { looking = false; most = Math.max(most, since); mostLarge = Math.max(mostLarge, sinceLarge); counting.mockRestore(); }
+    expect(total).toBeGreaterThan(30_000); expect(mostLarge).toBeLessThanOrEqual(2); expect(most).toBeLessThanOrEqual(400);
   }, 30_000);
 
-  it("lets the event loop run between windows while it looks through a large transcript", async () => {
+  it("yields between windows on large transcripts and bounds per-window Buffer allocations", async () => {
     const pad = "x".repeat(20 * 1024 * 1024);
     const { path } = store("event-loop", jsonl(prompt("u1", [{ type: "text", text: "read it" }]), answer("n1", pad), call("a1", "c1"), result("r1", "c1", [picture()]), answer("a2", "done")));
-    expect(await served(path, "pi:c1:0")).toEqual({ mediaType: "image/webp", same: true });
-    let turns = 0;
-    let looking = true;
-    const turn = () => { if (looking) { turns += 1; setImmediate(turn); } };
+    expect(await served(path, "pi:c1:0")).toEqual(OK_WEBP);
+    let turns = 0, looking = true;
+    const turn = () => { if (looking) { turns++; setImmediate(turn); } };
     setImmediate(turn);
-    expect(await served(path, "pi:c1:0")).toEqual({ mediaType: "image/webp", same: true });
-    looking = false;
-    expect(turns).toBeGreaterThanOrEqual(20);
-  });
+    expect(await served(path, "pi:c1:0")).toEqual(OK_WEBP);
+    looking = false; expect(turns).toBeGreaterThanOrEqual(20);
 
-  it("names only a raster the chat shows, by its declared type and its bytes, up to 8 MiB", async () => {
-    const blob = (bytes: Buffer) => ({ digest: createHash("sha256").update(bytes).digest("hex"), bytes });
-    const svg = blob(Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>"));
-    const png = (size: number) => { const bytes = Buffer.alloc(size); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes); return blob(bytes); };
-    const exact = png(8 * 1024 * 1024);
-    const over = png(8 * 1024 * 1024 + 1);
-    const { path } = store("blob-types", jsonl(prompt("u1", [
-      { type: "text", text: "these" },
-      picture(svg.digest, "image/png"),
-      picture(DIGEST, "image/svg+xml"),
-      picture(over.digest, "image/png"),
-      picture(exact.digest, "image/png"),
-      { type: "image", data: "blob:sha256:../../etc/passwd", mimeType: "image/png" },
-      { type: "image", data: `blob:sha256:${DIGEST.toUpperCase()}`, mimeType: "image/webp" },
-      picture(),
-    ]), answer("a1", "two")), { [DIGEST]: BLOB, [svg.digest]: svg.bytes, [exact.digest]: exact.bytes, [over.digest]: over.bytes });
-    expect(refs(path)).toEqual([["image/png pi-prompt:u1:2", "image/webp pi-prompt:u1:3"], []]);
-    expect(await ompTranscriptImage(path, "pi-prompt:u1:0")).toBeNull();
-    expect(await ompTranscriptImage(path, "pi-prompt:u1:1")).toBeNull();
-    expect((await ompTranscriptImage(path, "pi-prompt:u1:2"))?.bytes.length).toBe(8 * 1024 * 1024);
-    expect(await served(path, "pi-prompt:u1:3")).toEqual({ mediaType: "image/webp", same: true });
-    expect(await ompTranscriptImage(path, "pi-prompt:u1:4")).toBeNull();
-  });
-
-  it("keeps a picture's place when its blob goes or changes, and serves nothing in its place", async () => {
-    const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
-    const gifDigest = createHash("sha256").update(gif).digest("hex");
-    const text = jsonl(prompt("u1", [{ type: "text", text: "two" }, picture(), picture(gifDigest, "image/gif")]), answer("a1", "both"));
-    const { path, blobs } = store("blob-gone", text, { [DIGEST]: BLOB, [gifDigest]: gif });
-    const parsed = () => parseOmpTranscript(text, Infinity, { images: true, blobs }).map((turn) => turn.parts.flatMap((part) => part.kind === "image" ? [`${part.media_type} ${part.ref}`] : []));
-    expect(refs(path)).toEqual([["image/webp pi-prompt:u1:0", "image/gif pi-prompt:u1:1"], []]);
-    expect(parsed()).toEqual(refs(path));
-    rmSync(join(blobs, DIGEST));
-    expect(parsed()).toEqual([["image/gif pi-prompt:u1:1"], []]);
-    expect(await ompTranscriptImage(path, "pi-prompt:u1:0")).toBeNull();
-    expect((await ompTranscriptImage(path, "pi-prompt:u1:1"))?.mediaType).toBe("image/gif");
-    writeFileSync(join(root, "gif-elsewhere"), gif);
-    rmSync(join(blobs, gifDigest));
-    symlinkSync(join(root, "gif-elsewhere"), join(blobs, gifDigest));
-    expect(parsed()).toEqual([[], []]);
-    expect(await ompTranscriptImage(path, "pi-prompt:u1:1")).toBeNull();
-  });
-
-  it("checks a blob it does not serve a window at a time, and holds only the served one whole", async () => {
-    const big = (fill: number) => { const bytes = Buffer.alloc(3 * 1024 * 1024, fill); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes); return bytes; };
-    const [first, second] = [big(1), big(2)];
-    const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-    const { path } = store("blob-large", jsonl(prompt("u1", [{ type: "text", text: "two large" }, picture(digest(first), "image/png"), picture(digest(second), "image/png")]), answer("a1", "both")),
-      { [digest(first)]: first, [digest(second)]: second });
+    const [first, second] = [pngBuf(3 * 1024 * 1024, 1), pngBuf(3 * 1024 * 1024, 2)];
+    const largeBlobs = store("blob-large", jsonl(prompt("u1", [{ type: "text", text: "two large" }, picture(sha256(first), "image/png"), picture(sha256(second), "image/png")]), answer("a1", "both")), { [sha256(first)]: first, [sha256(second)]: second });
     const alloc = spyOn(Buffer, "alloc");
     try {
       forgetTranscriptState();
-      expect(refs(path)).toEqual([["image/png pi-prompt:u1:0", "image/png pi-prompt:u1:1"], []]);
-      expect(Math.max(...alloc.mock.calls.map(([size]) => Number(size)))).toBeLessThanOrEqual(1024 * 1024);
-      forgetTranscriptState();
-      alloc.mockClear();
-      expect(Buffer.from((await ompTranscriptImage(path, "pi-prompt:u1:1"))!.bytes).equals(second)).toBe(true);
-      expect(alloc.mock.calls.map(([size]) => Number(size)).filter((size) => size > 1024 * 1024)).toEqual([second.length]);
-    } finally { alloc.mockRestore(); }
-  });
+      expect(refs(largeBlobs.path)).toEqual([["image/png pi-prompt:u1:0", "image/png pi-prompt:u1:1"], []]);
+      expect(Math.max(...alloc.mock.calls.map(([s]) => Number(s)))).toBeLessThanOrEqual(1024 * 1024);
+      forgetTranscriptState(); alloc.mockClear();
+      expect(Buffer.from((await ompTranscriptImage(largeBlobs.path, "pi-prompt:u1:1"))!.bytes).equals(second)).toBe(true);
+      expect(alloc.mock.calls.map(([s]) => Number(s)).filter((s) => s > 1024 * 1024)).toEqual([second.length]);
 
-  it("counts an inline picture before the one it serves as the parser does, its text written with escapes", async () => {
-    const png = (fill: number, size: number) => { const bytes = Buffer.alloc(size, fill); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes); return bytes; };
-    const first = png(1, 2 * 1024 * 1024);
-    const second = png(2, 1000);
-    const inline = (bytes: Buffer) => ({ type: "image", mimeType: "image/png", data: bytes.toString("base64") });
-    const text = jsonl(prompt("u1", [{ type: "text", text: "two inline" }, inline(first), { type: "image", mimeType: "image/svg+xml", data: "PHN2Zz4=" }, inline(second)]), answer("a1", "both")).replaceAll("/", "\\/");
-    const { path } = store("inline-escaped", text);
-    expect(refs(path)).toEqual([["image/png pi-prompt:u1:0", "image/png pi-prompt:u1:1"], []]);
-    expect(Buffer.from((await ompTranscriptImage(path, "pi-prompt:u1:0"))!.bytes).equals(first)).toBe(true);
-    expect(Buffer.from((await ompTranscriptImage(path, "pi-prompt:u1:1"))!.bytes).equals(second)).toBe(true);
-    expect(await ompTranscriptImage(path, "pi-prompt:u1:2")).toBeNull();
-  });
-
-  it("shows a prompt that is only a picture as its own turn, and opens a page there", async () => {
-    const records = [prompt("u1", [{ type: "text", text: "first" }]), answer("a1", "one"), prompt("u2", [picture()]), answer("a2", "two")];
-    const { path, blobs } = store("picture-only", jsonl(...records));
-    expect(refs(path)).toEqual([[], [], ["image/webp pi-prompt:u2:0"], []]);
-    expect(transcriptPage("omp-transcript", path).turns[2]!.parts.map((part) => part.kind)).toEqual(["image"]);
-    expect(await served(path, "pi-prompt:u2:0")).toEqual({ mediaType: "image/webp", same: true });
-    const rows = records.map((row) => JSON.stringify(row));
-    const bytes = Buffer.from(rows.join("\n"));
-    const second = rows[0]!.length + rows[1]!.length + 2;
-    expect(turnStarts(bytes, "omp-transcript", undefined, blobs)).toEqual([0, second]);
-    expect(turnStarts(bytes, "omp-transcript", undefined, join(root, "no-blobs"))).toEqual([0]);
-  });
-
-  it("serves a tool's picture only from the result the page draws: the first one answering a call it shows", async () => {
-    const shown = [prompt("u1", [{ type: "text", text: "read it" }]), call("a1", "c1")];
-    const twice = store("tool-twice", jsonl(...shown, result("r1", "c1", [{ type: "text", text: "nothing" }]), result("r2", "c1", [picture()]), answer("a2", "done")));
-    expect(refs(twice.path).flat()).toEqual([]);
-    expect(await ompTranscriptImage(twice.path, "pi:c1:0")).toBeNull();
-    const orphan = store("tool-orphan", jsonl(...shown, result("r1", "c2", [picture()]), answer("a2", "done")));
-    expect(refs(orphan.path).flat()).toEqual([]);
-    expect(await ompTranscriptImage(orphan.path, "pi:c2:0")).toBeNull();
-    const again = store("tool-again", jsonl(...shown, result("r1", "c1", [{ type: "text", text: "nothing" }]), call("a2", "c1"), result("r2", "c1", [picture()]), answer("a3", "done")));
-    expect(refs(again.path).flat()).toEqual(["image/webp pi:c1:0"]);
-    expect(await served(again.path, "pi:c1:0")).toEqual({ mediaType: "image/webp", same: true });
-  });
-
-  it("puts a picture from before a clear out of reach, a clear however JSON writes it", async () => {
-    const records = jsonl(prompt("u1", [{ type: "text", text: "read it" }, picture()]), call("a1", "c1"), result("r1", "c1", [picture()]), answer("a2", "done"), clear);
-    const cleared = store("cleared", records);
-    expect(transcriptPage("omp-transcript", cleared.path).turns).toEqual([]);
-    expect(await ompTranscriptImage(cleared.path, "pi-prompt:u1:0")).toBeNull();
-    expect(await ompTranscriptImage(cleared.path, "pi:c1:0")).toBeNull();
-    const escaped = store("cleared-escaped", records.replace('"customType":"context_clear"', '"customType":"context\\u005fclear"'));
-    expect(transcriptPage("omp-transcript", escaped.path).turns).toEqual([]);
-    expect(await ompTranscriptImage(escaped.path, "pi-prompt:u1:0")).toBeNull();
-    expect(await ompTranscriptImage(escaped.path, "pi:c1:0")).toBeNull();
-  });
-
-  it("reads a call id and an entry id however JSON writes them, as the parser does", async () => {
-    // omp's own call ids hold a `|`; here it and a letter are written as escapes
-    const text = FIXTURE.replaceAll(JSON.stringify(CALL), JSON.stringify(CALL).replace("|", "\\u007c").replace("call_", "\\u0063all_"))
-      .replace('"id":"d4a9dbba"', '"id":"\\u00644a9dbba"');
-    expect(text).toContain("\\u007c");
-    const { path } = store("escaped-ids", text);
-    expect(refs(path)[0]).toEqual(["image/webp pi-prompt:d4a9dbba:0"]);
-    expect(refs(path)[3]).toEqual([`image/webp pi:${CALL}:0`]);
-    expect(await served(path, "pi-prompt:d4a9dbba:0")).toEqual({ mediaType: "image/webp", same: true });
-    expect(await served(path, `pi:${CALL}:0`)).toEqual({ mediaType: "image/webp", same: true });
-  });
-
-  it("names the same pictures as a session grows as a cold read does", () => {
-    const lines = FIXTURE.split("\n");
-    const cut = lines.findIndex((line) => line.includes('"toolResult"'));
-    const { path } = store("growing", lines.slice(0, cut).join("\n") + "\n");
-    expect(refs(path).flat()).toEqual(["image/webp pi-prompt:d4a9dbba:0"]);
-    appendFileSync(path, lines.slice(cut).join("\n"));
-    const warm = refs(path);
-    forgetTranscriptState();
-    expect(warm).toEqual(refs(path));
-    expect(warm.flat()).toEqual(["image/webp pi-prompt:d4a9dbba:0", `image/webp pi:${CALL}:0`, "image/webp pi-prompt:faaa5772:0"]);
-  });
-
-  it("holds a window, a record's shape and the picture, never a record whole however large", async () => {
-    const alloc = spyOn(Buffer, "alloc");
-    try {
-      const pad = "x".repeat(20 * 1024 * 1024);
-      const { path } = store("large", jsonl(prompt("u1", [{ type: "text", text: "read it" }]),
+      const largeRec = store("large", jsonl(prompt("u1", [{ type: "text", text: "read it" }]),
         { ...call("a1", "c1"), message: { ...call("a1", "c1").message, content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "shot.png", pad } }] } },
         result("r1", "c1", [{ type: "text", text: pad }, picture()]), answer("a2", "done")));
-      expect(await served(path, "pi:c1:0")).toEqual({ mediaType: "image/webp", same: true });
+      expect(await served(largeRec.path, "pi:c1:0")).toEqual(OK_WEBP);
       alloc.mockClear();
-      expect(await served(path, "pi:c1:0")).toEqual({ mediaType: "image/webp", same: true });
-      expect(Math.max(...alloc.mock.calls.map(([size]) => Number(size)))).toBeLessThanOrEqual(1024 * 1024);
+      expect(await served(largeRec.path, "pi:c1:0")).toEqual(OK_WEBP);
+      expect(Math.max(...alloc.mock.calls.map(([s]) => Number(s)))).toBeLessThanOrEqual(1024 * 1024);
     } finally { alloc.mockRestore(); }
-    // the allocation is asserted, not time: writing and twice reading 40 MiB takes about 4.5 s on Windows
   }, 30_000);
 });

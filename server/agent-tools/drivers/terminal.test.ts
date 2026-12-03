@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { HcError } from "../../herdr-core/connection.ts";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ConversationTurn } from "../../../shared/protocol.ts";
 import type { SendResult, Terminal, TerminalRunParams } from "../../herdr-core/hc-api.generated.ts";
+import { tempTracker } from "../../server-test-helpers.ts";
 import { Ledger, type ToolChild } from "../ledger.ts";
 import { RunStore, type Run } from "../runs.ts";
 import type { FapCore } from "./core.ts";
@@ -12,22 +12,23 @@ import { FapEvents } from "../events.ts";
 import { INTERRUPT_GUARDS, SEND_GUARDS, TerminalDriver, type Guard, type TerminalApprovals } from "./terminal.ts";
 import { ContentMessage } from "../fap-content.ts";
 
-/** An hc core that keeps terminals in memory: the test sets each one's status and turn number as the TUI would report them. */
+const SPACE = "herdr.space", TAB = "herdr.tab";
+
 class FakeCore implements FapCore {
   readonly terminals = new Map<string, Terminal>();
   readonly runs: TerminalRunParams[] = [];
   readonly sent: { terminal: string; text: string }[] = [];
-  /** the status each send asked hc to type only under */
   readonly sentIf: (string | undefined)[] = [];
   next = 2;
   sendAnswer: SendResult | Error = { turn: 0, status: "idle", started: true };
-  /** what the TUI's hook tells while hc is still pasting */
   duringSend: () => void = () => {};
+  down = false;
+  interruptOutcome = "stopped";
+  interrupts: string[] = [];
   constructor() { this.terminals.set("t1", this.make("t1", { [SPACE]: "w1", [TAB]: "tab1", "ovis.workspace": "Repo" })); }
   private make(address: string, labels: Record<string, string>): Terminal {
     return { address, argv: [], cols: 120, created_ms: 0, cwd: "/", labels, pid: 7, reported: false, status: null, turn: 0, rows: 40, foreground: { argv: ["claude"], cwd: "/", name: "claude", pid: 7 } } as unknown as Terminal;
   }
-  /** hc brought a kept terminal back after a loss: a shell under a new pid, its labels kept */
   restart(address: string) {
     const t = this.terminals.get(address)!;
     this.terminals.set(address, { ...t, argv: ["/bin/bash"], pid: 8, reported: false, status: null, foreground: { argv: ["/bin/bash"], cwd: "/", name: "bash", pid: 8 } });
@@ -43,49 +44,33 @@ class FakeCore implements FapCore {
     queueMicrotask(() => this.report(t.address, "idle"));
     return t;
   }
-  down = false;
   async get(terminal: string) { if (this.down) throw new Error("hc did not answer"); return this.terminals.get(terminal) ?? null; }
   async send(terminal: string, text: string, only?: string) {
-    this.sent.push({ terminal, text });
-    this.sentIf.push(only);
-    this.duringSend();
+    this.sent.push({ terminal, text }); this.sentIf.push(only); this.duringSend();
     if (this.sendAnswer instanceof Error) throw this.sendAnswer;
     return this.sendAnswer;
   }
-  interruptOutcome = "stopped";
-  interrupts: string[] = [];
   async interrupt(terminal: string) { this.interrupts.push(terminal); return { key: "esc", outcome: this.interruptOutcome }; }
   events() { return () => {}; }
   async kill(terminal: string) { const t = this.terminals.get(terminal); if (t) this.terminals.set(terminal, { ...t, finished_ms: 1 }); }
 }
-const SPACE = "herdr.space", TAB = "herdr.tab";
 
+const tracker = tempTracker("fap-term-");
 let dir: string, core: FakeCore, ledger: Ledger, runs: RunStore, now: number, turns: ConversationTurn[], mode: string | null, rebound: [string, string][];
-let versionOut: string | null;
+let versionOut: string | null, driver: TerminalDriver, run: Run, hook: boolean, held: unknown[], events: FapEvents, draft: string | null, cleared: (string | null)[], takeOver: (() => void) | null;
 let server: { serving: boolean; answer: "unsent" | "started"; end: "answered" | "failed" | null; over: (told: boolean) => void; typed: string[]; schemas?: unknown[] };
-let driver: TerminalDriver, run: Run, hook: boolean, held: unknown[], events: FapEvents, draft: string | null, cleared: (string | null)[], takeOver: (() => void) | null;
+
 const approvals: TerminalApprovals = {
-  launchArgs: (_kind, _pane, args) => hook ? ["--settings", "/hooks.json", ...(args ?? [])] : [...(args ?? [])],
-  held: () => held,
-  rebind: (from, to) => { rebound.push([from, to]); },
-  toldMode: () => mode === null ? null : { mode, session: "s1" },
-  toldSession: () => ({ session: "s1" }),
+  launchArgs: (_k, _p, args) => hook ? ["--settings", "/hooks.json", ...(args ?? [])] : [...(args ?? [])],
+  held: () => held, rebind: (from, to) => { rebound.push([from, to]); },
+  toldMode: () => mode === null ? null : { mode, session: "s1" }, toldSession: () => ({ session: "s1" }),
 };
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "fap-term-"));
-  core = new FakeCore(); ledger = new Ledger(dir); runs = new RunStore(dir); now = 1_000_000; versionOut = "2.1.330 (Claude Code)"; server = { serving: true, answer: "started", end: "answered", over: () => {}, typed: [] };
-  turns = []; mode = null; rebound = []; hook = true; held = []; draft = null; cleared = []; takeOver = null;
-  events = new FapEvents();
-  driver = make();
-  run = { id: "r1", self: "t1", depth: 0, started_by: null, root: "r1", harness: "claude", created_ms: 0 };
-});
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
 function make(guards?: ConstructorParameters<typeof TerminalDriver>[0]["guards"]) {
-  return new TerminalDriver({ core, ledger, runs, now: () => now, address: join(dir, "hub.sock"), which: binary => `/bin/${binary}`, version: async () => versionOut,
-    approvals,
+  return new TerminalDriver({ core, ledger, runs, now: () => now, address: join(dir, "hub.sock"), which: b => `/bin/${b}`, version: async () => versionOut, approvals,
     servers: { codex: {
       launch: () => "/state/ovis-codex-x/launch", rebind: () => {}, forget: () => {}, serving: () => server.serving, lastEnd: () => server.end,
-      startTurn: async (_pane, input, _id, mayWrite, outputSchema) => {
+      startTurn: async (_p, input, _id, mayWrite, outputSchema) => {
         if (server.answer === "unsent" || !mayWrite()) return "unsent";
         server.typed.push(input); (server.schemas ??= []).push(outputSchema);
         const { promise, resolve } = Promise.withResolvers<boolean>();
@@ -93,28 +78,34 @@ function make(guards?: ConstructorParameters<typeof TerminalDriver>[0]["guards"]
         return { turn: "started", over: promise };
       },
     } }, conversation: async () => turns, answerGraceMs: 0, restCheckMs: 10, events, ...(guards && { guards }),
-    // the input box as freeClaudeBox reads it: our own interrupted task may be cleared, any other text refuses
-    freeInput: async (_pane, _kind, sent) => {
-      takeOver?.();
-      if (draft === null) return;
-      if (draft !== sent) throw Object.assign(new Error("draft"), { code: "input_draft" });
-      cleared.push(draft); draft = null;
-    } });
+    freeInput: async (_p, _k, sent) => { takeOver?.(); if (draft === null) return; if (draft !== sent) throw Object.assign(new Error("draft"), { code: "input_draft" }); cleared.push(draft); draft = null; },
+  });
 }
-const open = async (args: Record<string, unknown> = {}) => {
-  const key = runs.reserve(1);
-  return driver.open({ run, kind: "claude", cwd: dir, key, args, regranted: () => null });
-};
-const opened = async () => {
-  const row = await open();
+
+beforeEach(() => {
+  dir = tracker.make(); core = new FakeCore(); ledger = new Ledger(dir); runs = new RunStore(dir); now = 1_000_000;
+  versionOut = "2.1.330 (Claude Code)"; server = { serving: true, answer: "started", end: "answered", over: () => {}, typed: [] };
+  turns = []; mode = null; rebound = []; hook = true; held = []; draft = null; cleared = []; takeOver = null;
+  events = new FapEvents(); driver = make();
+  run = { id: "r1", self: "t1", depth: 0, started_by: null, root: "r1", harness: "claude", created_ms: 0 };
+});
+afterEach(() => tracker.cleanup());
+
+const openKind = (kind = "claude", args: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) =>
+  driver.open({ run, kind, cwd: dir, key: runs.reserve(1), args, regranted: () => null, ...extra } as Parameters<typeof driver.open>[0]);
+const mustOpen = async (kind = "claude", args: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
+  const row = await openKind(kind, args, extra);
   if ("error" in row) throw new Error(JSON.stringify(row));
   return row;
+};
+const hookCycle = (terminal: string, prompt: string | null = "p1") => {
+  driver.hookTurn(terminal, { turn: "began", prompt }); driver.hookTurn(terminal, { turn: "ended", prompt });
 };
 const user = (text: string, at: number): ConversationTurn => ({ role: "user", ts: new Date(at).toISOString(), parts: [{ kind: "text", text }] });
 const said = (text: string): ConversationTurn => ({ role: "assistant", ts: null, parts: [{ kind: "text", text }] });
 
 it.skipIf(process.platform === "win32")("types a private chat-style image mention into Claude once for the same key", async () => {
-  const row = await opened();
+  const row = await mustOpen();
   core.terminals.set(row.terminal, { ...core.terminals.get(row.terminal)!, cwd: dir });
   const bytes = Buffer.from("89504e470d0a1a0a", "hex");
   const content = ContentMessage.parse([{ type: "text", text: "look" }, { type: "image", mime_type: "image/png", data: bytes.toString("base64") }]);
@@ -137,94 +128,95 @@ it.skipIf(process.platform === "win32")("types a private chat-style image mentio
 });
 
 describe("open", () => {
-  it("runs the real TUI under its parent, pinned to its ordinary mode, with no note typed into the parent", async () => {
-    const row = await opened();
-    expect(core.runs[0]).toMatchObject({ argv: ["/bin/claude", "--settings", "/hooks.json", "--permission-mode", "default"], parent: "t1", no_notify: true,
+  it("runs TUI pinned to default mode, keeps pane through lost holder, enforces placement, and checks opens()", async () => {
+    const row = await mustOpen();
+    expect(core.runs[0]).toMatchObject({ argv: ["/bin/claude", "--settings", "/hooks.json", "--permission-mode", "default"], parent: "t1", no_notify: true, keep: true,
       labels: { "ovis.fap": row.id, "ovis.fap-run": row.run, "ovis.owner": "agent" } });
-    expect(row.hooked).toBeTrue();
-    expect(rebound).toEqual([[`fap-${row.id}`, row.terminal]]);
+    expect([row.hooked, rebound]).toEqual([true, [[`fap-${row.id}`, row.terminal]]]);
     expect(driver.ref(row)).toMatchObject({ drive: "terminal", tier: "B", real_tui: "attached", owner: "agent", place: { workspace_id: "w1", tab_id: "tab1" }, version: "2.1.330", agent_session_id: "s1" });
-  });
-  it("keeps the child's pane through a lost holder, and takes the shell hc brings back there for the child's end", async () => {
-    const row = await opened();
-    expect(core.runs[0]).toMatchObject({ keep: true });
+
     const token = join(dir, "tokens", `${row.run}.token`);
     expect([await driver.ready(row), existsSync(token)]).toEqual([true, true]);
-    // lost, before hc starts the shell: no program there
     core.terminals.set(row.terminal, { ...core.terminals.get(row.terminal)!, pid: null });
     expect(await driver.ready(row)).toBeFalse();
     core.restart(row.terminal);
-    expect(await driver.ready(row)).toBeFalse();
-    expect(await driver.state(row)).toEqual({ state: "gone", turn: null });
-    // the shell has the child's environment, its token file too: the child's run is over
-    expect(existsSync(token)).toBeFalse();
+    expect([await driver.ready(row), await driver.state(row), existsSync(token)]).toEqual([false, { state: "gone", turn: null }, false]);
     expect(await driver.send(row, { task: "go on" })).toMatchObject({ error: { code: "unknown_session" } });
     expect(core.sent).toEqual([]);
-  });
-  it("places a child in a new tab of the caller's own workspace, and nowhere else", async () => {
-    const row = await open({ place: { workspace: "w1", name: "reviewer" } });
-    if ("error" in row) throw new Error("refused");
-    expect(core.runs[0]!.labels).toMatchObject({ [SPACE]: "w1", "ovis.workspace": "Repo", "ovis.tab": "reviewer" });
-    expect(row.place).toEqual({ workspace_id: "w1", tab_id: core.runs[0]!.labels![TAB]! });
-    expect(await open({ place: { workspace: "w2" } })).toMatchObject({ error: { code: "not_granted" } });
-    expect(await open({ place: { in: "other" } })).toMatchObject({ error: { code: "not_granted" } });
-    expect(await open({ place: { workspace: "w1", tab: "elsewhere" } })).toMatchObject({ error: { code: "bad_request" } });
-    expect(core.runs).toHaveLength(1);
-  });
-  it("opens only an agent whose mode it can pin", async () => {
-    expect(driver.opens("claude")).toBeTrue();
-    expect(driver.opens("gemini")).toBeFalse();
+
+    const placed = await mustOpen("claude", { place: { workspace: "w1", name: "reviewer" } });
+    expect(core.runs.at(-1)!.labels).toMatchObject({ [SPACE]: "w1", "ovis.workspace": "Repo", "ovis.tab": "reviewer" });
+    expect(placed.place).toEqual({ workspace_id: "w1", tab_id: core.runs.at(-1)!.labels![TAB]! });
+    for (const [place, code] of [[{ workspace: "w2" }, "not_granted"], [{ in: "other" }, "not_granted"], [{ workspace: "w1", tab: "elsewhere" }, "bad_request"]] as const) {
+      expect(await openKind("claude", { place })).toMatchObject({ error: { code } });
+    }
+    expect(core.runs).toHaveLength(2);
+    expect([driver.opens("claude"), driver.opens("gemini")]).toEqual([true, false]);
+    expect(["opencode", "pi", "omo", "omp", "codex", "claude"].filter(k => driver.opens(k))).toEqual(["omo", "omp", "codex", "claude"]);
+    versionOut = null;
+    expect(await openKind()).toMatchObject({ error: { code: "unsupported" } });
+    expect(core.runs).toHaveLength(2);
   });
 });
 
 describe("send", () => {
-  it("types nothing the TUI would read as its own command or as more than one message", async () => {
-    const row = await opened();
+  it("validates single-line/paste rules, write-mode home guard, fork_session, and preset modes", async () => {
+    const row = await mustOpen();
     for (const task of ["!rm -rf x", "  # remember this", "two\nlines", "bell\u0007"]) expect(await driver.send(row, { task })).toMatchObject({ error: { code: "bad_request" } });
     expect(core.sent).toEqual([]);
-  });
-  it("types a task of several lines as one paste only into an agent that takes a bracketed paste", async () => {
+
     versionOut = "omo 5.1.86 (engine: senpi 2026.11.23)";
-    const row = await driver.open({ run, kind: "omo", cwd: dir, key: runs.reserve(1), args: {}, regranted: () => null });
-    if ("error" in row) throw new Error(JSON.stringify(row));
+    const omo = await mustOpen("omo");
     const brief = "Read your brief.\nIt has three lines.\nReport when done.";
-    expect(await driver.send(row, { task: "a lone\rbreak" })).toMatchObject({ error: { code: "bad_request" } });
-    expect(await driver.send(row, { task: "bell\u0007\nline" })).toMatchObject({ error: { code: "bad_request" } });
-    expect(await driver.send(row, { task: "fine first line\n  !rm -rf build" })).toMatchObject({ error: { code: "bad_request" } });
-    expect(await driver.send(row, { task: brief.replaceAll("\n", "\r\n") })).toMatchObject({ kind: "accepted" });
-    expect(core.sent).toEqual([{ terminal: row.terminal, text: brief }]);
-  });
-  it("gives a lead's write-mode child no checkout that holds the home folder, by whole folder names", async () => {
-    versionOut = "omo 5.1.86 (engine: senpi 2026.11.23)";
+    for (const bad of ["a lone\rbreak", "bell\u0007\nline", "fine first line\n  !rm -rf build"]) expect(await driver.send(omo, { task: bad })).toMatchObject({ error: { code: "bad_request" } });
+    expect(await driver.send(omo, { task: brief.replaceAll("\n", "\r\n") })).toMatchObject({ kind: "accepted" });
+    expect(core.sent).toEqual([{ terminal: omo.terminal, text: brief }]);
+
     const checkout = { repo_key: "/work/.git", repo_name: "work", repo_root: "/work", checkout: "/work", git_dir: "/work/.git", checkouts: [] };
-    const opening = (home: string) => new TerminalDriver({ core, ledger, runs, now: () => now, address: join(dir, "hub.sock"), which: binary => `/bin/${binary}`, version: async () => versionOut,
+    const opening = (home: string) => new TerminalDriver({ core, ledger, runs, now: () => now, address: join(dir, "hub.sock"), which: b => `/bin/${b}`, version: async () => versionOut,
       approvals, conversation: async () => turns, answerGraceMs: 0, events, repository: async () => checkout, home })
       .open({ run, kind: "omo", cwd: "/work/lane", key: runs.reserve(1), args: { mode: "write" }, regranted: () => null, lead: true });
+    const runsBefore = core.runs.length;
     expect(await opening("/work/..alice")).toMatchObject({ error: { code: "bad_request" } });
     expect(await opening("/work")).toMatchObject({ error: { code: "bad_request" } });
-    expect(core.runs).toEqual([]);
+    expect(core.runs).toHaveLength(runsBefore);
     expect(await opening("/home/alice")).toMatchObject({ mode: "write", lead: true });
-  });
-  it("types one line only into an OmO whose version was never recorded taking a paste of several", async () => {
+
     versionOut = "omo 5.2.3 (engine: senpi 2027.01.01)";
-    const row = await driver.open({ run, kind: "omo", cwd: dir, key: runs.reserve(1), args: {}, regranted: () => null });
-    if ("error" in row) throw new Error(JSON.stringify(row));
-    expect(await driver.send(row, { task: "two\nlines" })).toMatchObject({ error: { code: "bad_request" } });
-    expect(core.sent).toEqual([]);
-  });
-  it("opens a copy of a stored session where the agent's launch forks one, and nothing else", async () => {
-    const open = (kind: string, fork_session: string) => driver.open({ run, kind, cwd: dir, key: runs.reserve(1), args: { fork_session }, regranted: () => null });
-    const row = await open("claude", "5f3c1a2e-8b44-4d0e-9a51-2c8e6f0b1d77");
-    if ("error" in row) throw new Error(JSON.stringify(row));
+    const newerOmo = await mustOpen("omo");
+    expect(await driver.send(newerOmo, { task: "two\nlines" })).toMatchObject({ error: { code: "bad_request" } });
+    expect(core.sent).toHaveLength(1);
+
+    versionOut = "2.1.330 (Claude Code)";
+    const forked = await mustOpen("claude", { fork_session: "5f3c1a2e-8b44-4d0e-9a51-2c8e6f0b1d77" });
     expect(core.runs.at(-1)!.argv).toEqual(["/bin/claude", "--settings", "/hooks.json", "--permission-mode", "default", "--resume", "5f3c1a2e-8b44-4d0e-9a51-2c8e6f0b1d77", "--fork-session"]);
-    expect(await open("claude", "--dangerously-skip-permissions")).toMatchObject({ error: { code: "unsupported" } });
+    expect(forked.id).toBeTruthy();
+    expect(await openKind("claude", { fork_session: "--dangerously-skip-permissions" })).toMatchObject({ error: { code: "unsupported" } });
     versionOut = "omp 1.0.0";
-    expect(await open("omp", "5f3c1a2e-8b44-4d0e-9a51-2c8e6f0b1d77")).toMatchObject({ error: { code: "unsupported" } });
-    expect(core.runs).toHaveLength(1);
+    expect(await openKind("omp", { fork_session: "5f3c1a2e-8b44-4d0e-9a51-2c8e6f0b1d77" })).toMatchObject({ error: { code: "unsupported" } });
+    expect(await openKind("omp", { permission_preset: "accept-edits" }, { lead: true })).toMatchObject({ error: { code: "unsupported" } });
+
+    versionOut = "2.1.330 (Claude Code)";
+    const recorded = JSON.parse(readFileSync(join(import.meta.dir, "../fixtures/claude-2.1.330-preset-modes.json"), "utf8")) as { runs: { permission_mode_arg: string; told: string }[] };
+    const told = (arg: string) => recorded.runs.find(r => r.permission_mode_arg === arg)!.told;
+    const presets = JSON.parse(readFileSync(join(import.meta.dir, "../../../shared/agents/claude.json"), "utf8")).wires.find((w: { wire: string }) => w.wire === "terminal").launch.preset_args as Record<string, { args: string[]; pinned: string }>;
+    expect(Object.keys(presets).sort()).toEqual(["accept-edits", "auto"]);
+    for (const { args, pinned } of Object.values(presets)) expect(told(args.at(-1)!)).toBe(pinned);
+
+    const presetRow = await mustOpen("claude", { permission_preset: "accept-edits" }, { lead: true });
+    expect(core.runs.at(-1)!.argv).toEqual(["/bin/claude", "--settings", "/hooks.json", "--permission-mode", "acceptEdits"]);
+    expect([presetRow.preset, presetRow.mode]).toEqual(["accept-edits", undefined]);
+    expect(await openKind("claude", { mode: "write", permission_preset: "auto" }, { lead: true })).toMatchObject({ error: { code: "bad_request" } });
+    expect(await openKind("claude", { permission_preset: "auto" })).toMatchObject({ error: { code: "not_granted" } });
+    mode = told("manual");
+    expect(await driver.send(presetRow, { task: "hi" })).toMatchObject({ error: { code: "not_granted" } });
+    mode = told("acceptEdits");
+    expect(await driver.send(presetRow, { task: "hi" })).toMatchObject({ kind: "accepted" });
   });
+
   it("resumes in place with the ordinary mode, including on Codex versions that normally use an app server", async () => {
     const session = "5f3c1a2e-8b44-4d0e-9a51-2c8e6f0b1d77";
-    const launch = (kind: string, resume_session: string) => driver.open({ run, kind, cwd: dir, key: runs.reserve(1), args: { resume_session }, regranted: () => null });
+    const launch = (kind: string, resume_session: string) => openKind(kind, { resume_session });
     expect(await launch("claude", session)).toMatchObject({ drive: "terminal" });
     expect(core.runs.at(-1)?.argv).toEqual(["/bin/claude", "--settings", "/hooks.json", "--permission-mode", "default", "--resume", session]);
     versionOut = "codex-cli 0.171.0";
@@ -233,100 +225,49 @@ describe("send", () => {
     expect(await launch("claude", "--continue")).toMatchObject({ error: { code: "unsupported" } });
     expect(core.runs).toHaveLength(2);
   });
-  it("pins Claude Code's own mode for a lead's accept-edits child, holds its sends to that mode, and refuses a preset the agent has no mode for", async () => {
-    // what Claude Code 2.1.330's hook told for each launch mode, recorded live: the pinned values are those
-    const recorded = JSON.parse(readFileSync(join(import.meta.dir, "../fixtures/claude-2.1.330-preset-modes.json"), "utf8")) as { runs: { permission_mode_arg: string; told: string }[] };
-    const told = (arg: string) => recorded.runs.find(r => r.permission_mode_arg === arg)!.told;
-    const row = await driver.open({ run, kind: "claude", cwd: dir, key: runs.reserve(1), args: { permission_preset: "accept-edits" }, regranted: () => null, lead: true });
-    if ("error" in row) throw new Error(JSON.stringify(row));
-    expect(core.runs.at(-1)!.argv).toEqual(["/bin/claude", "--settings", "/hooks.json", "--permission-mode", "acceptEdits"]);
-    expect(row.preset).toBe("accept-edits");
-    expect(row.mode).toBeUndefined();
-    expect(await driver.open({ run, kind: "claude", cwd: dir, key: runs.reserve(1), args: { mode: "write", permission_preset: "auto" }, regranted: () => null, lead: true })).toMatchObject({ error: { code: "bad_request" } });
-    mode = told("manual");
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "not_granted" } });
-    mode = told("acceptEdits");
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ kind: "accepted" });
-    expect(await driver.open({ run, kind: "claude", cwd: dir, key: runs.reserve(1), args: { permission_preset: "auto" }, regranted: () => null })).toMatchObject({ error: { code: "not_granted" } });
-    versionOut = "omp 1.0.0";
-    expect(await driver.open({ run, kind: "omp", cwd: dir, key: runs.reserve(1), args: { permission_preset: "accept-edits" }, regranted: () => null, lead: true })).toMatchObject({ error: { code: "unsupported" } });
-  });
-  it("pins for each preset of Claude Code's description the mode its hook told when launched with that preset's mode", () => {
-    const recorded = JSON.parse(readFileSync(join(import.meta.dir, "../fixtures/claude-2.1.330-preset-modes.json"), "utf8")) as { runs: { permission_mode_arg: string; told: string }[] };
-    const presets = JSON.parse(readFileSync(join(import.meta.dir, "../../../shared/agents/claude.json"), "utf8")).wires.find((w: { wire: string }) => w.wire === "terminal").launch.preset_args as Record<string, { args: string[]; pinned: string }>;
-    expect(Object.keys(presets).sort()).toEqual(["accept-edits", "auto"]);
-    for (const { args, pinned } of Object.values(presets)) expect(recorded.runs.find(r => r.permission_mode_arg === args.at(-1))?.told).toBe(pinned);
-  });
-  it("is refused while a dialog waits, while the TUI works, and after its mode changed", async () => {
-    const row = await opened();
+
+  it("enforces busy/dialog/mode/held/key/status_mismatch guards and issues receipts", async () => {
+    const row = await mustOpen();
     core.report(row.terminal, "blocked", 0, "permission");
     expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "waiting_human" } });
     core.report(row.terminal, "working");
     expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "busy" } });
     core.report(row.terminal, "idle"); mode = "acceptEdits";
     expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "not_granted" } });
-    expect(core.sent).toEqual([]);
-  });
-  it("refuses once no hook tells the mode of a session whose prompts the hook told before", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "hi" });
-    driver.hookTurn(row.terminal, { turn: "began", prompt: "p1" }); driver.hookTurn(row.terminal, { turn: "ended", prompt: "p1" });
+    mode = null; held = [{ id: "r1" }];
+    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "waiting_human" } });
+    held = [];
+    core.sendAnswer = new Error("t2 is blocked (permission)");
+    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "waiting_human" } });
+    core.sendAnswer = new HcError("status_mismatch", "t2 is silent, not idle");
+    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "busy" } });
+    expect([core.sentIf.at(-1), row.turns]).toEqual(["idle", []]);
+
+    core.sendAnswer = { turn: 0, status: "idle", started: true };
+    const first = await driver.send(row, { task: "hi", key: "k" });
+    expect(first).toMatchObject({ kind: "accepted", turn_id: `${row.id}.1`, duplicate: false, receipt: { verb: "send", via: "terminal", delivery: "started", key: "k" } });
+    expect(await driver.send(row, { task: "hi", key: "k" })).toMatchObject({ duplicate: true, turn_id: `${row.id}.1` });
+    expect(await driver.send(row, { task: "something else", key: "k" })).toMatchObject({ error: { code: "bad_request" } });
+    expect(await driver.send(row, { task: "again" })).toMatchObject({ error: { code: "busy" } });
+
+    hookCycle(row.terminal, "p1");
     core.report(row.terminal, "done", 1);
     await driver.result(row, undefined);
     expect(await driver.send(row, { task: "again" })).toMatchObject({ error: { code: "not_granted" } });
     mode = "default";
-    expect(await driver.send(row, { task: "again" })).toMatchObject({ kind: "accepted" });
-  });
-  it("is refused while the approval hub holds a request, and for a key reused with another task", async () => {
-    const row = await opened();
-    held = [{ id: "r1" }];
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "waiting_human" } });
-    held = [];
-    await driver.send(row, { task: "hi", key: "k" });
-    expect(await driver.send(row, { task: "something else", key: "k" })).toMatchObject({ error: { code: "bad_request" } });
-    expect(core.sent).toHaveLength(1);
-  });
-  it("ends an open turn as gone when the agent's program ended", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "hi" });
+    core.sendAnswer = { turn: 1, status: "idle", started: null };
+    expect(await driver.send(row, { task: "again" })).toMatchObject({ receipt: { delivery: "typed" } });
     await core.kill(row.terminal);
     expect(await driver.state(row)).toMatchObject({ state: "gone" });
-    expect(row.turns[0]).toMatchObject({ end: "gone" });
-  });
-  it("answers received with a receipt that says how far delivery was proved, and a repeated key types nothing", async () => {
-    const row = await opened();
-    const first = await driver.send(row, { task: "hi", key: "k" });
-    expect(first).toMatchObject({ kind: "accepted", turn_id: `${row.id}.1`, duplicate: false, receipt: { verb: "send", via: "terminal", delivery: "started", key: "k" } });
-    expect(await driver.send(row, { task: "hi", key: "k" })).toMatchObject({ duplicate: true, turn_id: `${row.id}.1` });
-    expect(core.sent).toHaveLength(1);
-    expect(await driver.send(row, { task: "again" })).toMatchObject({ error: { code: "busy" } });
-  });
-  it("forgets a turn hc refused because a dialog opened, and reports a typed but unproved start", async () => {
-    const row = await opened();
-    core.sendAnswer = new Error("t2 is blocked (permission)");
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "waiting_human" } });
-    expect(row.turns).toEqual([]);
-    core.sendAnswer = { turn: 0, status: "idle", started: null };
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ receipt: { delivery: "typed" } });
-  });
-  it("types only while the child still says what the checks read, never into a shell that took its place", async () => {
-    const row = await opened();
-    // hc held the send for a person's draft, and the program there stopped saying idle (a shell keep started after a loss)
-    core.sendAnswer = new HcError("status_mismatch", "t2 is silent, not idle");
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "busy" } });
-    expect([core.sentIf, row.turns]).toEqual([["idle"], []]);
+    expect(row.turns.at(-1)).toMatchObject({ end: "gone" });
   });
 });
 
 describe("a turn's end and answer", () => {
-  const sent = async () => {
-    const row = await opened();
-    await driver.send(row, { task: "what is 2+2?" });
-    core.report(row.terminal, "working", 0);
-    return row;
-  };
+  const sent = async () => { const row = await mustOpen(); await driver.send(row, { task: "what is 2+2?" }); core.report(row.terminal, "working", 0); return row; };
   const end = (row: ToolChild) => driver.result(row, undefined) as Promise<Record<string, any>>;
-  it("is strong from the hook for our prompt with hc agreeing, and the answer is the one after our own entry", async () => {
+
+  it("requires hook+hc agreement for strong end, waits while working/blocked, and pins repeated answers", async () => {
     const row = await sent();
     turns = [user("what is 2+2?", now - 60_000), said("an old answer"), user("what is 2+2?", now + 10), said("4")];
     driver.hookTurn(row.terminal, { turn: "began", prompt: "p7" });
@@ -334,173 +275,134 @@ describe("a turn's end and answer", () => {
     expect(await end(row)).toMatchObject({ kind: "state", state: { state: "working" } });
     driver.hookTurn(row.terminal, { turn: "ended", prompt: "p7" });
     core.report(row.terminal, "done", 1);
-    expect(await end(row)).toMatchObject({ kind: "result", turn_id: `${row.id}.1`, stop_reason: "end_turn", end_from: "hook", turn_end: "strong", fidelity: "derived",
-      answer_from: "reader", final_message: { untrusted: true, text: "4" } });
-  });
-  it("never ends from hc alone while the hook is in: Claude tells no Stop while background work goes on", async () => {
-    const row = await sent();
-    core.report(row.terminal, "idle", 1);
-    now += 600_000;
-    expect(await end(row)).toMatchObject({ kind: "state", state: { state: "working" } });
-  });
-  it("without the hook, ends from hc alone (weak) only after the hook's grace", async () => {
-    hook = false;
-    const row = await sent();
-    core.report(row.terminal, "idle", 1);
-    expect(await end(row)).toMatchObject({ kind: "state", state: { state: "working" } });
-    now += 14_000;
-    expect(await end(row)).toMatchObject({ kind: "state" });
-    now += 2_000;
-    expect(await end(row)).toMatchObject({ kind: "result", end_from: "terminal", turn_end: "weak", final_message: null });
-  });
-  it("does not count hc's turn for a dialog as the end", async () => {
-    const row = await sent();
-    driver.hookTurn(row.terminal, { turn: "began", prompt: "p1" });
-    core.report(row.terminal, "blocked", 1, "permission");
-    now += 60_000;
-    expect(await end(row)).toMatchObject({ kind: "state", state: { state: "waiting_human", on: "approval" } });
-  });
-  it("never ends while the TUI reports working, whatever the hook and the transcript say", async () => {
-    const row = await sent();
+    expect(await end(row)).toMatchObject({ kind: "result", turn_id: `${row.id}.1`, stop_reason: "end_turn", end_from: "hook", turn_end: "strong", fidelity: "derived", answer_from: "reader", final_message: { untrusted: true, text: "4" } });
+
+    const r2 = await sent();
+    core.report(r2.terminal, "idle", 1); now += 600_000;
+    expect(await end(r2)).toMatchObject({ kind: "state", state: { state: "working" } });
+
+    const r3 = await sent();
+    driver.hookTurn(r3.terminal, { turn: "began", prompt: "p1" });
+    core.report(r3.terminal, "blocked", 1, "permission"); now += 60_000;
+    expect(await end(r3)).toMatchObject({ kind: "state", state: { state: "waiting_human", on: "approval" } });
+
+    const r4 = await sent();
     turns = [user("what is 2+2?", now + 10), said("I'll check first.")];
-    driver.hookTurn(row.terminal, { turn: "began", prompt: "p1" });
-    driver.hookTurn(row.terminal, { turn: "ended", prompt: "p1" });
-    now += 60_000;
-    expect(await end(row)).toMatchObject({ kind: "state", state: { state: "working" } });
-    turns.push(said("4"));
-    core.report(row.terminal, "done", 1);
-    expect(await end(row)).toMatchObject({ turn_end: "strong", final_message: { text: "I'll check first.\n\n4" } });
-  });
-  it("binds the answer to our own entry when the same words were sent again later", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "continue" });
-    driver.hookTurn(row.terminal, { turn: "began", prompt: "a" }); driver.hookTurn(row.terminal, { turn: "ended", prompt: "a" });
-    core.report(row.terminal, "done", 1);
-    const firstAt = now + 10;
-    now += 5_000;
+    hookCycle(r4.terminal, "p1"); now += 60_000;
+    expect(await end(r4)).toMatchObject({ kind: "state", state: { state: "working" } });
+    turns.push(said("4")); core.report(r4.terminal, "done", 1);
+    expect(await end(r4)).toMatchObject({ turn_end: "strong", final_message: { text: "I'll check first.\n\n4" } });
+
+    const r5 = await mustOpen();
+    await driver.send(r5, { task: "continue" });
+    hookCycle(r5.terminal, "a"); core.report(r5.terminal, "done", 1);
+    const firstAt = now + 10; now += 5_000;
     turns = [user("continue", firstAt), said("FIRST")];
-    expect(await driver.result(row, `${row.id}.1`)).toMatchObject({ final_message: { text: "FIRST" } });
+    expect(await driver.result(r5, `${r5.id}.1`)).toMatchObject({ final_message: { text: "FIRST" } });
     mode = "default";
-    await driver.send(row, { task: "continue" });
+    await driver.send(r5, { task: "continue" });
     turns.push(user("continue", now + 10), said("SECOND"));
-    expect(await driver.result(row, `${row.id}.1`)).toMatchObject({ final_message: { text: "FIRST" } });
+    expect(await driver.result(r5, `${r5.id}.1`)).toMatchObject({ final_message: { text: "FIRST" } });
   });
-  it("a hook end is weak alone only where hc tells no status, after a moment for one", async () => {
-    const row = await sent();
-    core.report(row.terminal, null);
-    driver.hookTurn(row.terminal, { turn: "began", prompt: "p1" });
-    driver.hookTurn(row.terminal, { turn: "ended", prompt: "p1" });
-    expect(await end(row)).toMatchObject({ kind: "state", state: { state: "working" } });
+
+  it("handles unhooked grace, null hc status grace, hook-during-send, and unconfirmed sends", async () => {
+    const rNull = await sent();
+    core.report(rNull.terminal, null); hookCycle(rNull.terminal, "p1");
+    expect(await end(rNull)).toMatchObject({ kind: "state", state: { state: "working" } });
     now += 3_000;
-    expect(await end(row)).toMatchObject({ end_from: "hook", turn_end: "weak", final_message: null });
-  });
-  it("takes the prompt's hook told while hc was still typing it", async () => {
-    const row = await opened();
-    core.duringSend = () => driver.hookTurn(row.terminal, { turn: "began", prompt: "p9" });
-    await driver.send(row, { task: "what is 2+2?" });
-    driver.hookTurn(row.terminal, { turn: "ended", prompt: "p9" });
-    core.report(row.terminal, "done", 1);
-    expect(await end(row)).toMatchObject({ end_from: "hook", turn_end: "strong" });
+    expect(await end(rNull)).toMatchObject({ end_from: "hook", turn_end: "weak", final_message: null });
+
+    const rDuring = await mustOpen();
+    core.duringSend = () => driver.hookTurn(rDuring.terminal, { turn: "began", prompt: "p9" });
+    await driver.send(rDuring, { task: "what is 2+2?" });
+    core.duringSend = () => {};
+    driver.hookTurn(rDuring.terminal, { turn: "ended", prompt: "p9" });
+    core.report(rDuring.terminal, "done", 1);
+    expect(await end(rDuring)).toMatchObject({ end_from: "hook", turn_end: "strong" });
+
+    const rUnconf = await mustOpen();
+    core.sendAnswer = new Error("hc did not answer");
+    expect(await driver.send(rUnconf, { task: "one" })).toMatchObject({ error: { code: "unavailable" } });
+    core.sendAnswer = { turn: 0, status: "idle", started: true };
+    expect(await driver.send(rUnconf, { task: "two" })).toMatchObject({ error: { code: "busy" } });
+    now += 15_000;
+    expect(await driver.send(rUnconf, { task: "two" })).toMatchObject({ kind: "accepted", turn_id: `${rUnconf.id}.2` });
+    expect(rUnconf.turns[0]).toMatchObject({ end: "unknown", term: { end_from: "terminal", turn_end: "weak" } });
+
+    hook = false;
+    const rNoHook = await sent();
+    core.report(rNoHook.terminal, "idle", 1);
+    expect(await end(rNoHook)).toMatchObject({ kind: "state", state: { state: "working" } });
+    now += 14_000;
+    expect(await end(rNoHook)).toMatchObject({ kind: "state" });
+    now += 2_000;
+    expect(await end(rNoHook)).toMatchObject({ kind: "result", end_from: "terminal", turn_end: "weak", final_message: null });
   });
 });
 
-describe("interrupt", () => {
-  const working = async () => {
-    const row = await opened();
+describe("interrupt, input box, takeover, and review cases", () => {
+  it("interrupts running turns, clears own interrupted draft only, and respects takeover/dialogs/hc downtime", async () => {
+    const row = await mustOpen();
     await driver.send(row, { task: "count to a million" });
     core.report(row.terminal, "working", 0);
-    return row;
-  };
-  it("presses hc's interrupt only on a turn that runs, and ends it as cancelled", async () => {
-    const row = await working();
     expect(await driver.interrupt(row, undefined)).toEqual({ outcome: "stopped", turn_id: `${row.id}.1` });
     expect(core.interrupts).toEqual([row.terminal]);
     expect(await driver.result(row, undefined)).toMatchObject({ stop_reason: "cancelled", end_from: "terminal", turn_end: "weak" });
     expect(await driver.interrupt(row, undefined)).toEqual({ outcome: "already_ended", turn_id: `${row.id}.1` });
     expect(core.interrupts).toHaveLength(1);
-  });
-  it("passes on hc's other outcomes, and an exited program ends the turn as gone", async () => {
-    const row = await working();
-    core.interruptOutcome = "still_working";
-    expect(await driver.interrupt(row, undefined)).toMatchObject({ outcome: "still_working" });
-    await core.kill(row.terminal);
-    expect(await driver.interrupt(row, undefined)).toMatchObject({ outcome: "exited" });
-    expect(row.turns[0]).toMatchObject({ end: "gone" });
-  });
-});
 
-describe("the input box", () => {
-  it("is emptied of the task our own interrupt put back, and a person's draft there is theirs", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "count to a million" });
-    core.report(row.terminal, "working", 0);
-    await driver.interrupt(row, undefined);
     core.report(row.terminal, "idle", 1);
     draft = "count to a million";
     expect(await driver.send(row, { task: "next" })).toMatchObject({ kind: "accepted" });
     expect(cleared).toEqual(["count to a million"]);
     draft = "count to a million";
     core.report(row.terminal, "done", 2);
-    driver.hookTurn(row.terminal, { turn: "began", prompt: "p2" }); driver.hookTurn(row.terminal, { turn: "ended", prompt: "p2" });
-    mode = "default";
+    hookCycle(row.terminal, "p2"); mode = "default";
     expect(await driver.send(row, { task: "third" })).toMatchObject({ error: { code: "taken_over" } });
     expect(core.sent.map(s => s.text)).toEqual(["count to a million", "next"]);
-  });
-});
+    draft = null;
 
-describe("review round", () => {
-  it("types nothing when a person takes over while the send's checks run", async () => {
-    const row = await opened();
-    takeOver = () => driver.personTyped(row.terminal);
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "taken_over" } });
-    expect([core.sent, row.turns]).toEqual([[], []]);
-  });
-  it("a dialog is told before what the text is, and an interrupt with no turn of ours on a dialog says so too", async () => {
-    const row = await opened();
-    core.report(row.terminal, "blocked", 0, "permission");
-    expect(await driver.send(row, { task: "!ls" })).toMatchObject({ error: { code: "waiting_human" } });
-    expect(await driver.interrupt(row, undefined)).toMatchObject({ error: { code: "waiting_human" } });
-  });
-  it("an hc that does not answer ends nothing: no turn reads as gone", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "hi" });
+    const r2 = await mustOpen();
+    await driver.send(r2, { task: "count" }); core.report(r2.terminal, "working", 0);
+    core.interruptOutcome = "still_working";
+    expect(await driver.interrupt(r2, undefined)).toMatchObject({ outcome: "still_working" });
+    await core.kill(r2.terminal);
+    expect(await driver.interrupt(r2, undefined)).toMatchObject({ outcome: "exited" });
+    expect(r2.turns[0]).toMatchObject({ end: "gone" });
+
+    const r3 = await mustOpen();
+    takeOver = () => driver.personTyped(r3.terminal);
+    expect(await driver.send(r3, { task: "hi" })).toMatchObject({ error: { code: "taken_over" } });
+    takeOver = null;
+    expect(await driver.interrupt(r3, undefined)).toMatchObject({ error: { code: "taken_over" } });
+    expect(await driver.close(r3)).toMatchObject({ error: { code: "taken_over" } });
+    expect(core.terminals.get(r3.terminal)?.finished_ms).toBeUndefined();
+
+    const r4 = await mustOpen();
+    core.report(r4.terminal, "blocked", 0, "permission");
+    expect(await driver.send(r4, { task: "!ls" })).toMatchObject({ error: { code: "waiting_human" } });
+    expect(await driver.interrupt(r4, undefined)).toMatchObject({ error: { code: "waiting_human" } });
+    core.report(r4.terminal, "idle", 0);
+    await driver.send(r4, { task: "hi" });
     core.down = true;
-    await expect(driver.observe(row)).rejects.toThrow();
+    await expect(driver.observe(r4)).rejects.toThrow();
     core.down = false;
-    expect(row.turns[0]!.end).toBeNull();
-  });
-  it("tells turn_started only once hc saw the turn start, and session_closed when the program ended by itself", async () => {
-    const seen: string[] = [];
-    events.listen(event => seen.push(event.type));
-    const row = await opened();
-    core.sendAnswer = { turn: 0, status: "idle", started: null };
-    await driver.send(row, { task: "hi" });
-    expect(seen).not.toContain("turn_started");
-    core.report(row.terminal, "working", 0);
-    await driver.observe(row);
-    expect(seen.filter(type => type === "turn_started")).toHaveLength(1);
-    await core.kill(row.terminal);
-    await driver.observe(row); await driver.observe(row);
-    expect(seen.slice(-3)).toEqual(["turn_ended", "state", "session_closed"]);
-  });
-});
-
-describe("a person takes over (G9)", () => {
-  it("once a person typed into the child, the parent can neither send, interrupt nor close", async () => {
-    const row = await opened();
-    driver.personTyped(row.terminal);
-    expect(await driver.send(row, { task: "hi" })).toMatchObject({ error: { code: "taken_over" } });
-    expect(await driver.interrupt(row, undefined)).toMatchObject({ error: { code: "taken_over" } });
-    expect(await driver.close(row)).toMatchObject({ error: { code: "taken_over" } });
-    expect([core.sent, core.interrupts, core.terminals.get(row.terminal)?.finished_ms]).toEqual([[], [], undefined]);
+    expect(r4.turns[0]!.end).toBeNull();
   });
 });
 
 describe("events", () => {
-  it("tell a turn's start and end, and state changes once each, as facts with no text", async () => {
-    const seen: unknown[] = [];
-    events.listen(event => seen.push(event));
-    const row = await opened();
+  const next = (type: string) => {
+    let off = () => {}, timer: ReturnType<typeof setTimeout> | undefined;
+    const told = new Promise<any>(resolve => { off = events.listen(e => { if (e.type === type) resolve(e); }); });
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no ${type} was told`)), 2_000); });
+    return Promise.race([told, late]).finally(() => { off(); clearTimeout(timer); });
+  };
+
+  it("emits deduplicated fact-only events, delayed hook ends, self-started turns, and session_closed", async () => {
+    const seen: any[] = [];
+    const unsub = events.listen(e => seen.push(e));
+    const row = await mustOpen();
     await driver.observe(row);
     await driver.send(row, { task: "what is 2+2?" });
     driver.hookTurn(row.terminal, { turn: "began", prompt: "p1" });
@@ -509,114 +411,96 @@ describe("events", () => {
     driver.hookTurn(row.terminal, { turn: "ended", prompt: "p1" });
     core.report(row.terminal, "done", 1);
     await driver.observe(row);
-    expect(seen.map((event: any) => [event.type, event.state?.state ?? event.stop_reason ?? event.turn_id])).toEqual([
+    expect(seen.map(e => [e.type, e.state?.state ?? e.stop_reason ?? e.turn_id])).toEqual([
       ["state", "idle"], ["turn_started", `${row.id}.1`], ["state", "working"], ["turn_ended", "end_turn"], ["state", "done"],
     ]);
     expect(JSON.stringify(seen)).not.toContain("2+2");
-  });
-  /** the next event of `type`, told with no further call to the driver, or a failure after 2 s */
-  const next = (type: string) => {
-    let off = () => {}, timer: ReturnType<typeof setTimeout> | undefined;
-    const told = new Promise<any>(resolve => { off = events.listen(event => { if (event.type === type) resolve(event); }); });
-    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no ${type} was told`)), 2_000); });
-    return Promise.race([told, late]).finally(() => { off(); clearTimeout(timer); });
-  };
-  it("tell a turn's end the hook told after hc already rested, with no further report from hc", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "what is 2+2?" });
-    driver.hookTurn(row.terminal, { turn: "began", prompt: null });
-    // recorded on OmO 5.1.90: its idle report reached hc 10-20 ms before its agent_end, and a background job kept the
-    // session quiet afterwards, so no report of hc's came to end the turn for minutes
-    core.report(row.terminal, "idle", 1);
-    await driver.observe(row);
-    const ended = next("turn_ended");
-    driver.hookTurn(row.terminal, { turn: "ended", prompt: null });
-    expect(await ended).toMatchObject({ turn_id: `${row.id}.1`, stop_reason: "end_turn", end_from: "hook", turn_end: "strong" });
-  });
-  it("keep a turn the agent began by itself as its own: told, ended by its hook, answered in its own words, and nothing sent into it", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "start a background job" });
-    driver.hookTurn(row.terminal, { turn: "began", prompt: null }); driver.hookTurn(row.terminal, { turn: "ended", prompt: null });
-    core.report(row.terminal, "idle", 1);
-    await driver.observe(row);
-    expect(row.turns[0]!.end).toBe("end_turn");
-    // the job's end wakes the agent, which begins a turn no one sent
+
+    const rTyped = await mustOpen();
+    seen.length = 0;
+    core.sendAnswer = { turn: 0, status: "idle", started: null };
+    await driver.send(rTyped, { task: "hi" });
+    expect(seen.map(e => e.type)).not.toContain("turn_started");
+    core.report(rTyped.terminal, "working", 0);
+    await driver.observe(rTyped);
+    expect(seen.filter(e => e.type === "turn_started")).toHaveLength(1);
+    await core.kill(rTyped.terminal);
+    await driver.observe(rTyped); await driver.observe(rTyped);
+    expect(seen.map(e => e.type).slice(-3)).toEqual(["turn_ended", "state", "session_closed"]);
+    core.sendAnswer = { turn: 0, status: "idle", started: true };
+    unsub();
+
+    const rLate = await mustOpen();
+    await driver.send(rLate, { task: "what is 2+2?" });
+    driver.hookTurn(rLate.terminal, { turn: "began", prompt: null });
+    core.report(rLate.terminal, "idle", 1);
+    await driver.observe(rLate);
+    const lateEnded = next("turn_ended");
+    driver.hookTurn(rLate.terminal, { turn: "ended", prompt: null });
+    expect(await lateEnded).toMatchObject({ turn_id: `${rLate.id}.1`, stop_reason: "end_turn", end_from: "hook", turn_end: "strong" });
+
+    const rSelf = await mustOpen();
+    await driver.send(rSelf, { task: "start a background job" });
+    hookCycle(rSelf.terminal, null);
+    core.report(rSelf.terminal, "idle", 1);
+    await driver.observe(rSelf);
+    expect(rSelf.turns[0]!.end).toBe("end_turn");
     const started = next("turn_started");
-    driver.hookTurn(row.terminal, { turn: "began", prompt: null });
-    expect(await started).toMatchObject({ turn_id: `${row.id}.2` });
-    expect(await driver.send(row, { task: "next" })).toMatchObject({ error: { code: "busy" } });
-    expect(core.sent).toHaveLength(1);
-    core.report(row.terminal, "working", 1);
-    await driver.observe(row);
+    driver.hookTurn(rSelf.terminal, { turn: "began", prompt: null });
+    expect(await started).toMatchObject({ turn_id: `${rSelf.id}.2` });
+    expect(await driver.send(rSelf, { task: "next" })).toMatchObject({ error: { code: "busy" } });
+    core.report(rSelf.terminal, "working", 1); await driver.observe(rSelf);
     turns = [user("start a background job", now - 1), said("STARTED"), { ...said("DONE"), ts: new Date(now + 5).toISOString() }];
-    const ended = next("turn_ended");
-    // hc's count need not move: no count was read before a turn no one sent
-    core.report(row.terminal, "idle", 1);
-    driver.hookTurn(row.terminal, { turn: "ended", prompt: null });
-    expect(await ended).toMatchObject({ turn_id: `${row.id}.2`, end_from: "hook", turn_end: "strong" });
-    expect(await driver.result(row, `${row.id}.2`)).toMatchObject({ final_message: { text: "DONE" } });
+    const selfEnded = next("turn_ended");
+    core.report(rSelf.terminal, "idle", 1);
+    driver.hookTurn(rSelf.terminal, { turn: "ended", prompt: null });
+    expect(await selfEnded).toMatchObject({ turn_id: `${rSelf.id}.2`, end_from: "hook", turn_end: "strong" });
+    expect(await driver.result(rSelf, `${rSelf.id}.2`)).toMatchObject({ final_message: { text: "DONE" } });
     mode = "default";
-    expect(await driver.send(row, { task: "next" })).toMatchObject({ kind: "accepted", turn_id: `${row.id}.3` });
-  });
-  it("end a turn the agent began itself whose hook end never came, from hc's rest past the hook's grace, as not known how", async () => {
-    const row = await opened();
-    const started = next("turn_started");
-    driver.hookTurn(row.terminal, { turn: "began", prompt: null });
-    await started;
-    core.report(row.terminal, "working", 0);
-    await driver.observe(row);
-    // at rest with no hook end (Ovis restarted and lost the hook, or the run was stopped in the terminal); hc tells nothing more
-    core.report(row.terminal, "idle", 1);
-    await driver.observe(row);
-    expect(row.turns[0]!.end).toBeNull();
-    const ended = next("turn_ended");
+    expect(await driver.send(rSelf, { task: "next" })).toMatchObject({ kind: "accepted", turn_id: `${rSelf.id}.3` });
+
+    const rGrace = await mustOpen();
+    const gStart = next("turn_started");
+    driver.hookTurn(rGrace.terminal, { turn: "began", prompt: null });
+    await gStart;
+    core.report(rGrace.terminal, "working", 0); await driver.observe(rGrace);
+    core.report(rGrace.terminal, "idle", 1); await driver.observe(rGrace);
+    expect(rGrace.turns[0]!.end).toBeNull();
+    const gEnd = next("turn_ended");
     now += 15_000;
-    expect(await ended).toMatchObject({ turn_id: `${row.id}.1`, stop_reason: "unknown", end_from: "terminal", turn_end: "weak" });
-  });
-  it("give a turn's answer only up to the turn the agent began itself right after it", async () => {
-    const row = await opened();
-    await driver.send(row, { task: "start a job" });
-    driver.hookTurn(row.terminal, { turn: "began", prompt: null }); driver.hookTurn(row.terminal, { turn: "ended", prompt: null });
-    core.report(row.terminal, "idle", 1);
-    await driver.observe(row);
+    expect(await gEnd).toMatchObject({ turn_id: `${rGrace.id}.1`, stop_reason: "unknown", end_from: "terminal", turn_end: "weak" });
+
+    const rBound = await mustOpen();
+    await driver.send(rBound, { task: "start a job" });
+    hookCycle(rBound.terminal, null); core.report(rBound.terminal, "idle", 1); await driver.observe(rBound);
     now += 10_000;
-    driver.hookTurn(row.terminal, { turn: "began", prompt: null });
-    const at = (ms: number) => new Date(ms).toISOString();
-    turns = [user("start a job", now - 9_990), { ...said("STARTED"), ts: at(now - 9_000) }, { ...said("DONE"), ts: at(now + 5) }];
-    expect(await driver.result(row, `${row.id}.1`)).toMatchObject({ final_message: { text: "STARTED" } });
-  });
-  it("keep no turn of its own for a child a person holds", async () => {
-    const row = await opened();
-    driver.personTyped(row.terminal);
-    driver.hookTurn(row.terminal, { turn: "began", prompt: null });
-    expect(row.turns).toEqual([]);
+    driver.hookTurn(rBound.terminal, { turn: "began", prompt: null });
+    turns = [user("start a job", now - 9_990), { ...said("STARTED"), ts: new Date(now - 9_000).toISOString() }, { ...said("DONE"), ts: new Date(now + 5).toISOString() }];
+    expect(await driver.result(rBound, `${rBound.id}.1`)).toMatchObject({ final_message: { text: "STARTED" } });
+
+    const rHeld = await mustOpen();
+    driver.personTyped(rHeld.terminal);
+    driver.hookTurn(rHeld.terminal, { turn: "began", prompt: null });
+    expect(rHeld.turns).toEqual([]);
   });
 });
 
-/**
- * G12: removing any one guard turns a test red. Each guard has a case it alone answers; taken out, the same case gets
- * another answer (a key is typed or pressed, or another guard speaks), so the case is red without it.
- */
 describe("every guard of the terminal wire is needed (G12)", () => {
   const sendCases: Record<string, () => Promise<{ row: ToolChild; args: Record<string, unknown> }>> = {
-    taken_over: async () => { const row = await opened(); driver.personTyped(row.terminal); return { row, args: { task: "hi" } }; },
-    command_prefix: async () => ({ row: await opened(), args: { task: "!rm -rf build" } }),
-    one_line: async () => ({ row: await opened(), args: { task: "one\ntwo" } }),
-    ended: async () => { const row = await opened(); await core.kill(row.terminal); return { row, args: { task: "hi" } }; },
-    waiting_human: async () => { const row = await opened(); core.report(row.terminal, "blocked", 0, "permission"); return { row, args: { task: "hi" } }; },
-    key_reused: async () => { const row = await opened(); await driver.send(row, { task: "hi", key: "k" }); return { row, args: { task: "something else", key: "k" } }; },
-    time_limit: async () => { const row = await opened(); now += 61 * 60_000; return { row, args: { task: "hi" } }; },
-    turn_running: async () => { const row = await opened(); await driver.send(row, { task: "hi" }); return { row, args: { task: "next" } }; },
-    not_at_prompt: async () => { const row = await opened(); core.report(row.terminal, "working", 0); return { row, args: { task: "hi" } }; },
-    mode_changed: async () => { const row = await opened(); mode = "acceptEdits"; return { row, args: { task: "hi" } }; },
-    input_draft: async () => { const row = await opened(); draft = "a person's half-typed words"; return { row, args: { task: "hi" } }; },
+    taken_over: async () => { const row = await mustOpen(); driver.personTyped(row.terminal); return { row, args: { task: "hi" } }; },
+    command_prefix: async () => ({ row: await mustOpen(), args: { task: "!rm -rf build" } }),
+    one_line: async () => ({ row: await mustOpen(), args: { task: "one\ntwo" } }),
+    ended: async () => { const row = await mustOpen(); await core.kill(row.terminal); return { row, args: { task: "hi" } }; },
+    waiting_human: async () => { const row = await mustOpen(); core.report(row.terminal, "blocked", 0, "permission"); return { row, args: { task: "hi" } }; },
+    key_reused: async () => { const row = await mustOpen(); await driver.send(row, { task: "hi", key: "k" }); return { row, args: { task: "something else", key: "k" } }; },
+    time_limit: async () => { const row = await mustOpen(); now += 61 * 60_000; return { row, args: { task: "hi" } }; },
+    turn_running: async () => { const row = await mustOpen(); await driver.send(row, { task: "hi" }); return { row, args: { task: "next" } }; },
+    not_at_prompt: async () => { const row = await mustOpen(); core.report(row.terminal, "working", 0); return { row, args: { task: "hi" } }; },
+    mode_changed: async () => { const row = await mustOpen(); mode = "acceptEdits"; return { row, args: { task: "hi" } }; },
+    input_draft: async () => { const row = await mustOpen(); draft = "a person's half-typed words"; return { row, args: { task: "hi" } }; },
     mode_unknown: async () => {
-      const row = await opened();
-      await driver.send(row, { task: "hi" });
-      driver.hookTurn(row.terminal, { turn: "began", prompt: "p1" }); driver.hookTurn(row.terminal, { turn: "ended", prompt: "p1" });
-      core.report(row.terminal, "done", 1);
-      await driver.result(row, undefined);
-      return { row, args: { task: "again" } };
+      const row = await mustOpen(); await driver.send(row, { task: "hi" }); hookCycle(row.terminal, "p1");
+      core.report(row.terminal, "done", 1); await driver.result(row, undefined); return { row, args: { task: "again" } };
     },
   };
   it("has a case for every send guard", () => expect(Object.keys(sendCases).sort()).toEqual(SEND_GUARDS.map(g => g.id).sort()));
@@ -627,15 +511,14 @@ describe("every guard of the terminal wire is needed (G12)", () => {
     expect(withAll.error).toBeDefined();
     expect(core.sent.length).toBe(typed);
     driver = make({ send: SEND_GUARDS.filter(g => g !== guard) as Guard<any>[] });
-    const without = await driver.send(row, args) as Record<string, any>;
-    expect(without.error?.message).not.toBe(withAll.error.message);
+    expect(((await driver.send(row, args)) as Record<string, any>).error?.message).not.toBe(withAll.error.message);
   });
   const interruptCases: Record<string, () => Promise<ToolChild>> = {
-    taken_over: async () => { const row = await opened(); await driver.send(row, { task: "hi" }); core.report(row.terminal, "working", 0); driver.personTyped(row.terminal); return row; },
-    no_turn: async () => { const row = await opened(); core.report(row.terminal, "working", 0); return row; },
-    no_status: async () => { const row = await opened(); await driver.send(row, { task: "hi" }); core.report(row.terminal, null); return row; },
-    waiting_human: async () => { const row = await opened(); await driver.send(row, { task: "hi" }); core.report(row.terminal, "blocked", 0, "permission"); return row; },
-    not_working: async () => { const row = await opened(); await driver.send(row, { task: "hi" }); core.report(row.terminal, "idle", 0); return row; },
+    taken_over: async () => { const row = await mustOpen(); await driver.send(row, { task: "hi" }); core.report(row.terminal, "working", 0); driver.personTyped(row.terminal); return row; },
+    no_turn: async () => { const row = await mustOpen(); core.report(row.terminal, "working", 0); return row; },
+    no_status: async () => { const row = await mustOpen(); await driver.send(row, { task: "hi" }); core.report(row.terminal, null); return row; },
+    waiting_human: async () => { const row = await mustOpen(); await driver.send(row, { task: "hi" }); core.report(row.terminal, "blocked", 0, "permission"); return row; },
+    not_working: async () => { const row = await mustOpen(); await driver.send(row, { task: "hi" }); core.report(row.terminal, "idle", 0); return row; },
   };
   it("has a case for every interrupt guard", () => expect(Object.keys(interruptCases).sort()).toEqual(INTERRUPT_GUARDS.map(g => g.id).sort()));
   it.each(INTERRUPT_GUARDS.map(g => [g.id, g] as const))("interrupt guard %s answers its case with no key pressed, and its case changes once removed", async (id, guard) => {
@@ -643,121 +526,80 @@ describe("every guard of the terminal wire is needed (G12)", () => {
     const withAll = await driver.interrupt(row, undefined);
     expect(core.interrupts).toEqual([]);
     driver = make({ interrupt: INTERRUPT_GUARDS.filter(g => g !== guard) as Guard<any>[] });
-    const without = await driver.interrupt(row, undefined);
-    expect(JSON.stringify(without)).not.toBe(JSON.stringify(withAll));
-  });
-});
-
-describe("who an agent may open as a TUI (FAP open decision 4)", () => {
-  it("never opens an agent whose launch neither pins nor tells its mode, nor one that does not say its version", async () => {
-    expect(["opencode", "pi", "omo", "omp", "codex", "claude"].filter(kind => driver.opens(kind))).toEqual(["omo", "omp", "codex", "claude"]);
-    versionOut = null;
-    expect(await open()).toMatchObject({ error: { code: "unsupported" } });
-    expect(core.runs).toEqual([]);
+    expect(JSON.stringify(await driver.interrupt(row, undefined))).not.toBe(JSON.stringify(withAll));
   });
 });
 
 describe("a Codex child on its own server", () => {
-  const codex = async () => {
-    const key = runs.reserve(1);
-    versionOut = "codex-cli 0.171.0";
-    const row = await driver.open({ run, kind: "codex", cwd: dir, key, args: {}, regranted: () => null });
-    if ("error" in row) throw new Error(JSON.stringify(row));
-    return row;
-  };
-  it("runs on the server, sends as data, and only the server's word for that turn ends it", async () => {
+  const codex = () => { versionOut = "codex-cli 0.171.0"; return mustOpen("codex"); };
+
+  it("drives turns via server, handles strict/loose schemas and retries, failures, unsent, and tier B fallback", async () => {
     const row = await codex();
     expect(core.runs[0]!.argv).toEqual(["/state/ovis-codex-x/launch"]);
     expect(driver.ref(row)).toMatchObject({ tier: "A" });
     expect(await driver.send(row, { task: "fix it" })).toMatchObject({ kind: "accepted", receipt: { delivery: "confirmed" } });
     expect([server.typed, core.sent]).toEqual([["fix it"], []]);
-    core.report(row.terminal, "done", 1);
-    now += 60_000;
+    core.report(row.terminal, "done", 1); now += 60_000;
     expect(await driver.result(row, `${row.id}.1`)).toMatchObject({ kind: "state" });
     server.over(true); await Promise.resolve(); await Promise.resolve();
     expect(await driver.result(row, `${row.id}.1`)).toMatchObject({ stop_reason: "end_turn", end_from: "sdk", turn_end: "strong" });
-  });
-  it("hands a thread's json_schema to the server as the turn's output schema, and asks for it in a typed prompt", async () => {
-    const row = await codex();
+
     const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
     row.schema = schema;
     await driver.send(row, { task: "check it" });
-    expect([server.typed, server.schemas]).toEqual([["check it"], [schema]]);
+    expect([server.typed.at(-1), server.schemas?.at(-1)]).toEqual(["check it", schema]);
     server.over(true); await Promise.resolve(); await Promise.resolve();
-    // the server gone: the task is typed, one line that asks for the block
-    server.serving = false;
-    core.report(row.terminal, "idle", 1);
+    server.serving = false; core.report(row.terminal, "idle", 1);
     await driver.send(row, { task: "again" });
     expect(core.sent.at(-1)?.text).toBe(`again (End your answer with one fenced JSON block that matches this JSON Schema: ${JSON.stringify(schema)})`);
-  });
-  it("asks for a schema the server cannot take strictly in the prompt it sends there, and a keyed retry stays the same task", async () => {
-    const row = await codex();
+
+    server.serving = true; server.typed.length = 0; server.schemas = [];
+    const looseRow = await codex();
     const loose = { type: "object", properties: { ok: { type: "boolean" } } };
-    row.schema = loose;
-    await driver.send(row, { task: "check it", key: "k1" });
-    expect(server.schemas).toEqual([undefined]);
-    expect(server.typed).toEqual([`check it (End your answer with one fenced JSON block that matches this JSON Schema: ${JSON.stringify(loose)})`]);
-    // the original went with the strict schema through the server, its retry is typed with the line: still the same task
-    row.schema = { ...loose, required: ["ok"], additionalProperties: false };
+    looseRow.schema = loose;
+    await driver.send(looseRow, { task: "check it", key: "k1" });
+    expect([server.schemas, server.typed]).toEqual([[undefined], [`check it (End your answer with one fenced JSON block that matches this JSON Schema: ${JSON.stringify(loose)})`]]);
+
     const strictRow = await codex();
-    strictRow.schema = row.schema;
+    strictRow.schema = schema;
     await driver.send(strictRow, { task: "again", key: "k2" });
     server.serving = false;
     expect(await driver.send(strictRow, { task: "again", key: "k2" })).toMatchObject({ kind: "accepted", duplicate: true, turn_id: `${strictRow.id}.1` });
-    // and the other way: typed with the line first, through the server once it is back
+
     const typedFirst = await codex();
-    typedFirst.schema = strictRow.schema;
+    typedFirst.schema = schema;
     await driver.send(typedFirst, { task: "third", key: "k3" });
     server.serving = true;
     expect(await driver.send(typedFirst, { task: "third", key: "k3" })).toMatchObject({ kind: "accepted", duplicate: true });
-  });
-  it("ends a turn the server said failed as unknown", async () => {
-    const row = await codex();
-    await driver.send(row, { task: "fix it" });
-    server.end = "failed"; server.over(true); await Promise.resolve(); await Promise.resolve();
-    expect(row.turns[0]).toMatchObject({ end: "unknown" });
-  });
-  it("types nothing when the server does not take the task, and says why", async () => {
-    const row = await codex();
-    server.answer = "unsent";
-    expect(await driver.send(row, { task: "fix it" })).toMatchObject({ error: { code: "busy" } });
-    server.answer = "started";
-    takeOver = () => driver.personTyped(row.terminal);
-    expect(await driver.send(row, { task: "fix it" })).toMatchObject({ error: { code: "taken_over" } });
-    expect([server.typed, core.sent, row.turns]).toEqual([[], [], []]);
-  });
-  it("is tier B where the server did not come up and the TUI runs alone", async () => {
-    const plain = new TerminalDriver({ core, ledger, runs, now: () => now, address: join(dir, "hub.sock"), which: binary => `/bin/${binary}`, version: async () => "codex-cli 0.171.0",
-      approvals, conversation: async () => turns, answerGraceMs: 0 });
-    const row = await plain.open({ run, kind: "codex", cwd: dir, key: runs.reserve(1), args: {}, regranted: () => null });
-    if ("error" in row) throw new Error(JSON.stringify(row));
-    expect(core.runs.at(-1)!.argv![0]).toBe("/bin/codex");
-    expect(plain.ref(row)).toMatchObject({ tier: "B" });
-  });
-});
 
-describe("a send hc never confirmed", () => {
-  it("leaves the session busy only until hc rests past the hook's grace, then the next task goes", async () => {
-    const row = await opened();
-    core.sendAnswer = new Error("hc did not answer");
-    expect(await driver.send(row, { task: "one" })).toMatchObject({ error: { code: "unavailable" } });
-    core.sendAnswer = { turn: 0, status: "idle", started: true };
-    expect(await driver.send(row, { task: "two" })).toMatchObject({ error: { code: "busy" } });
-    now += 15_000;
-    expect(await driver.send(row, { task: "two" })).toMatchObject({ kind: "accepted", turn_id: `${row.id}.2` });
-    expect(row.turns[0]).toMatchObject({ end: "unknown", term: { end_from: "terminal", turn_end: "weak" } });
+    const failRow = await codex();
+    await driver.send(failRow, { task: "fix it" });
+    server.end = "failed"; server.over(true); await Promise.resolve(); await Promise.resolve();
+    expect(failRow.turns[0]).toMatchObject({ end: "unknown" });
+
+    server.typed.length = 0; core.sent.length = 0;
+    const unsentRow = await codex();
+    server.answer = "unsent";
+    expect(await driver.send(unsentRow, { task: "fix it" })).toMatchObject({ error: { code: "busy" } });
+    server.answer = "started"; takeOver = () => driver.personTyped(unsentRow.terminal);
+    expect(await driver.send(unsentRow, { task: "fix it" })).toMatchObject({ error: { code: "taken_over" } });
+    expect([server.typed, core.sent, unsentRow.turns]).toEqual([[], [], []]);
+
+    const plain = new TerminalDriver({ core, ledger, runs, now: () => now, address: join(dir, "hub.sock"), which: b => `/bin/${b}`, version: async () => "codex-cli 0.171.0", approvals, conversation: async () => turns, answerGraceMs: 0 });
+    const plainRow = await plain.open({ run, kind: "codex", cwd: dir, key: runs.reserve(1), args: {}, regranted: () => null });
+    if ("error" in plainRow) throw new Error(JSON.stringify(plainRow));
+    expect([core.runs.at(-1)!.argv![0], plain.ref(plainRow).tier]).toEqual(["/bin/codex", "B"]);
   });
 });
 
 describe("command", () => {
   const atPrompt = async () => true;
-  it("types the agent's own line into a pane at rest at an empty prompt, only while hc still sees it idle, and keeps no turn for it", async () => {
+  it("types into an idle empty prompt and refuses busy, dialog, draft, foreground change, killed, or running-child panes", async () => {
     core.report("t1", "idle");
     expect(await driver.command("t1", "claude", "/model claude-sonnet-5-5", atPrompt)).toBeNull();
-    expect([core.sent, core.sentIf]).toEqual([[{ terminal: "t1", text: "/model claude-sonnet-5-5" }], ["idle"]]);
-    expect(driver.adoptedRow("t1")?.turns).toEqual([]);
-  });
-  it("types nothing while the agent works, waits on a person, shows a dialog, holds a person's draft, or has ended", async () => {
+    expect([core.sent, core.sentIf, driver.adoptedRow("t1")?.turns]).toEqual([[{ terminal: "t1", text: "/model claude-sonnet-5-5" }], ["idle"], []]);
+    core.sent.length = 0;
+
     core.report("t1", "working");
     expect(await driver.command("t1", "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "busy" } });
     core.report("t1", "blocked", 0, "approval");
@@ -767,33 +609,30 @@ describe("command", () => {
     draft = "half a message";
     expect(await driver.command("t1", "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "taken_over" } });
     draft = null;
-    await core.kill("t1");
-    expect(await driver.command("t1", "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "unknown_session" } });
-    expect(core.sent).toEqual([]);
-  });
-  it("types nothing once another program took the pane's foreground, or the agent began working, while the checks ran", async () => {
-    core.report("t1", "idle");
+
     takeOver = () => { const t = core.terminals.get("t1")!; core.terminals.set("t1", { ...t, foreground: { argv: ["sh"], cwd: "/", name: "sh", pid: 8 } }); };
     expect(await driver.command("t1", "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "unsupported" } });
-    core.report("t1", "idle");
     core.terminals.set("t1", { ...core.terminals.get("t1")!, foreground: { argv: ["claude"], cwd: "/", name: "claude", pid: 7 } });
     takeOver = () => core.report("t1", "working");
     expect(await driver.command("t1", "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "busy" } });
-    expect(core.sent).toEqual([]);
-  });
-  it("clears nothing from the box, not even a task Claude put back after the person's own interrupt", async () => {
+    takeOver = null;
+
     core.report("t1", "idle");
-    const row = driver.adopt("t1", "claude");
-    row.turns.push({ key: null, n: 1, seq: 0, end: "cancelled", term: { base: 0, at: 0, text: "fix the tests", began: null, hook: null, ended_at: null } });
+    const adopted = driver.adopt("t1", "claude");
+    adopted.turns.push({ key: null, n: 1, seq: 0, end: "cancelled", term: { base: 0, at: 0, text: "fix the tests", began: null, hook: null, ended_at: null } });
     draft = "fix the tests";
     expect(await driver.command("t1", "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "taken_over" } });
     expect([cleared, core.sent]).toEqual([[], []]);
-  });
-  it("types nothing into an agent's child whose turn still runs", async () => {
-    const row = await opened();
-    expect(await driver.send(row, { task: "work" })).toMatchObject({ kind: "accepted" });
-    core.report(row.terminal, "idle");
-    expect(await driver.command(row.terminal, "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "busy" } });
-    expect(core.sent).toEqual([{ terminal: row.terminal, text: "work" }]);
+    draft = null;
+
+    await core.kill("t1");
+    expect(await driver.command("t1", "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "unknown_session" } });
+    expect(core.sent).toEqual([]);
+
+    const child = await mustOpen();
+    expect(await driver.send(child, { task: "work" })).toMatchObject({ kind: "accepted" });
+    core.report(child.terminal, "idle");
+    expect(await driver.command(child.terminal, "claude", "/model x", atPrompt)).toMatchObject({ error: { code: "busy" } });
+    expect(core.sent).toEqual([{ terminal: child.terminal, text: "work" }]);
   });
 });

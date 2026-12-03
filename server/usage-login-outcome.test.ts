@@ -1,21 +1,18 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { UsageLoginFollowed, UsageLoginPrompt } from "../shared/usage-login.ts";
 import type { UsageReport } from "../shared/protocol.ts";
 import { createServer } from "./index.ts";
 import { PtySession } from "./pty/session.ts";
+import { tempTracker } from "./server-test-helpers.ts";
 import { UsageLoginService } from "./usage-login.ts";
 import { homeSignIn, UsageService, USAGE_PROVIDERS, type UsageContext } from "./usage.ts";
 
-const roots: string[] = [];
+const dirs = tempTracker("ovis-login-outcome-");
 const servers: ReturnType<typeof createServer>[] = [];
-afterEach(() => {
-  for (const server of servers.splice(0)) server.stop();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
+afterEach(() => { for (const s of servers.splice(0)) s.stop(); dirs.cleanup(); });
 
 interface FixtureOptions {
   readonly platform?: NodeJS.Platform;
@@ -24,10 +21,16 @@ interface FixtureOptions {
   readonly env?: Record<string, string>;
 }
 
+const claudeOauth = (token: string, expiresAt = 9_999_999_999_999) =>
+  JSON.stringify({ claudeAiOauth: { accessToken: token, expiresAt, subscriptionType: "max" } });
+
+const codexAuth = (email: string) => {
+  const part = (v: object) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  return JSON.stringify({ tokens: { access_token: [part({ alg: "none" }), part({ exp: 9_999_999_999, "https://api.openai.com/profile": { email }, "https://api.openai.com/auth": { chatgpt_account_user_id: email } }), "sig"].join(".") } });
+};
+
 function fixture(options: FixtureOptions = {}) {
-  const root = mkdtempSync(join(tmpdir(), "ovis-login-outcome-"));
-  roots.push(root);
-  const bin = join(root, "bin");
+  const root = dirs.make(), bin = join(root, "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "claude"), `#!${process.execPath}
 import { join } from "node:path";
@@ -39,41 +42,34 @@ for await (const code of console) {
   if (code === "noop") process.exit(0);
   await Bun.write(join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: \`fixture-\${crypto.randomUUID()}\`, expiresAt: code === "write-expired" ? 1 : 9999999999999, subscriptionType: "max" } }));
   if (code === "write-fail") process.exit(1);
-  // a signal ends it after it wrote a sign-in
   if (code === "write-kill") process.kill(process.pid, "SIGKILL");
   if (!await Bun.file(join(home, ".claude.json")).exists()) await Bun.write(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "added", emailAddress: "added@example.test" } }));
-  // another home signed in meanwhile (another terminal): not this login's account
   if (code === "also-elsewhere") {
     await Bun.write(join(process.env.HOME, ".claude-unrelated", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fixture-unrelated", expiresAt: 9999999999999 } }));
     await Bun.write(join(process.env.HOME, ".claude-unrelated", ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "unrelated", emailAddress: "unrelated@example.test" } }));
   }
   process.exit(0);
-}
-`, { mode: 0o755 });
-  // signs in at once to what codex-plan.json names: "own" is the home Codex writes (CODEX_HOME, else ~/.codex)
+}`, { mode: 0o755 });
   writeFileSync(join(bin, "codex"), `#!${process.execPath}
 import { join } from "node:path";
+import { rmSync } from "node:fs";
 if (process.argv.includes("--help")) { console.log("--device-auth"); process.exit(0); }
 process.stdout.write(await Bun.file(${JSON.stringify(join(import.meta.dir, "fixtures/usage-login/codex-device.pty"))}).text());
 const plan = await Bun.file(join(process.env.HOME, "codex-plan.json")).json();
+const own = process.env.CODEX_HOME ?? join(process.env.HOME, ".codex");
 for (const { dir, email } of plan.write) {
-  const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const part = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
   const token = [part({ alg: "none" }), part({ exp: 9999999999, nonce: crypto.randomUUID(), "https://api.openai.com/profile": { email }, "https://api.openai.com/auth": { chatgpt_account_user_id: email } }), "sig"].join(".");
-  await Bun.write(join(dir === "own" ? process.env.CODEX_HOME ?? join(process.env.HOME, ".codex") : dir, "auth.json"), JSON.stringify({ tokens: { access_token: token } }));
+  await Bun.write(join(dir === "own" ? own : dir, "auth.json"), JSON.stringify({ tokens: { access_token: token } }));
 }
-const { rmSync } = await import("node:fs");
-for (const dir of plan.remove ?? []) rmSync(join(dir === "own" ? process.env.CODEX_HOME ?? join(process.env.HOME, ".codex") : dir, "auth.json"), { force: true });
-// what the test's keychain reads to tell the CLI ran
+for (const dir of plan.remove ?? []) rmSync(join(dir === "own" ? own : dir, "auth.json"), { force: true });
 if (plan.ran) await Bun.write(join(process.env.HOME, "codex-ran"), "");
-process.exit(plan.exit);
-`, { mode: 0o755 });
+process.exit(plan.exit);`, { mode: 0o755 });
   for (const name of ["work", "home", "expired"]) {
     const dir = join(root, `.claude-${name}`);
     mkdirSync(dir);
     writeFileSync(join(dir, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: name, emailAddress: `${name}@example.test` } }));
-    writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-      accessToken: `fixture-${name}`, expiresAt: name === "expired" ? 1 : 9_999_999_999_999, subscriptionType: "max",
-    } }));
+    writeFileSync(join(dir, ".credentials.json"), claudeOauth(`fixture-${name}`, name === "expired" ? 1 : 9_999_999_999_999));
   }
   const ctx: UsageContext = {
     home: root, env: options.env ?? {}, platform: options.platform ?? "linux", now: () => 1_000,
@@ -86,8 +82,7 @@ process.exit(plan.exit);
       port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"),
       machines: false, registerBridge: false, sidecar: false, terminalAttach: false,
       herdrConfigPath: join(root, "herdr.toml"),
-      usage: new UsageService(ctx, USAGE_PROVIDERS.filter((provider) => provider.id === "claude")),
-      usageLogin: login,
+      usage: new UsageService(ctx, USAGE_PROVIDERS.filter((p) => p.id === "claude")), usageLogin: login,
     });
     servers.push(server);
     return { server, login, origin: `http://127.0.0.1:${server.port}` };
@@ -95,25 +90,10 @@ process.exit(plan.exit);
   return { root, start };
 }
 
-async function completeCodexLogin(host: ReturnType<ReturnType<typeof fixture>["start"]>, body: object) {
-  const started = await fetch(`${host.origin}/api/usage/login`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, provider: "codex", follow: true }),
-  });
-  expect(started.status).toBe(200);
-  const { login_id: id }: UsageLoginFollowed = await started.json();
-  const cookie = started.headers.get("set-cookie")?.split(";")[0] ?? "";
-  await host.login.settled(id);
-  const prompt: UsageLoginPrompt = await (await fetch(`${host.origin}/api/usage/login/prompt?login=${id}`, { headers: { cookie } })).json();
-  expect(prompt.ended).toBe(true);
-  return prompt;
-}
+type Host = ReturnType<ReturnType<typeof fixture>["start"]>;
+const writeCodexPlan = (root: string, plan: object) => writeFileSync(join(root, "codex-plan.json"), JSON.stringify(plan));
 
-const codexAuth = (email: string) => {
-  const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  return JSON.stringify({ tokens: { access_token: [part({ alg: "none" }), part({ exp: 9_999_999_999, "https://api.openai.com/profile": { email }, "https://api.openai.com/auth": { chatgpt_account_user_id: email } }), "sig"].join(".") } });
-};
-
-async function untilCode(host: ReturnType<ReturnType<typeof fixture>["start"]>, body: object) {
+async function beginFollow(host: Host, body: object) {
   const started = await fetch(`${host.origin}/api/usage/login`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, follow: true }),
   });
@@ -121,20 +101,31 @@ async function untilCode(host: ReturnType<ReturnType<typeof fixture>["start"]>, 
   const { login_id: id }: UsageLoginFollowed = await started.json();
   const cookie = started.headers.get("set-cookie")?.split(";")[0] ?? "";
   const prompt = async (): Promise<UsageLoginPrompt> => (await fetch(`${host.origin}/api/usage/login/prompt?login=${id}`, { headers: { cookie } })).json();
-  for (;;) {
-    const changed = host.login.changed(id);
-    const current = await prompt();
-    if (current.wants_code) break;
-    if (current.ended) throw new Error("The fixture exited before accepting a code");
-    await changed;
-  }
   const post = (path: string, extra: object = {}) => fetch(`${host.origin}/api/usage/login/${path}`, {
     method: "POST", headers: { "content-type": "application/json", cookie }, body: JSON.stringify({ login: id, ...extra }),
   });
   return { id, prompt, post };
 }
 
-async function completeLogin(host: ReturnType<ReturnType<typeof fixture>["start"]>, body: object, code: string, beforeCode?: () => void) {
+async function completeCodexLogin(host: Host, body: object) {
+  const login = await beginFollow(host, { ...body, provider: "codex" });
+  await host.login.settled(login.id);
+  const prompt = await login.prompt();
+  expect(prompt.ended).toBe(true);
+  return prompt;
+}
+
+async function untilCode(host: Host, body: object) {
+  const login = await beginFollow(host, body);
+  for (;;) {
+    const changed = host.login.changed(login.id), current = await login.prompt();
+    if (current.wants_code) return login;
+    if (current.ended) throw new Error("The fixture exited before accepting a code");
+    await changed;
+  }
+}
+
+async function completeLogin(host: Host, body: object, code: string, beforeCode?: () => void) {
   const login = await untilCode(host, body);
   beforeCode?.();
   const ended = host.login.settled(login.id);
@@ -145,8 +136,7 @@ async function completeLogin(host: ReturnType<ReturnType<typeof fixture>["start"
 
 function heldKeychain() {
   let armed = false;
-  const asked = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
+  const asked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const keychain: UsageContext["keychain"] = async () => {
     if (!armed) return { status: "missing" };
     asked.resolve();
@@ -157,59 +147,53 @@ function heldKeychain() {
 }
 
 function nextKill() {
-  const killed = Promise.withResolvers<void>();
-  const original = PtySession.prototype.kill;
-  const spy = spyOn(PtySession.prototype, "kill").mockImplementation(function (this: PtySession) {
-    killed.resolve();
-    return original.call(this);
-  });
+  const killed = Promise.withResolvers<void>(), original = PtySession.prototype.kill;
+  const spy = spyOn(PtySession.prototype, "kill").mockImplementation(function (this: PtySession) { killed.resolve(); return original.call(this); });
   return { killed: killed.promise, restore: () => spy.mockRestore() };
 }
 
+function keychainThen(before: Awaited<ReturnType<UsageContext["keychain"]>>) {
+  let ran = false;
+  const other = claudeOauth("fixture-work-keychain");
+  const keychain: UsageContext["keychain"] = async (service) => !service.startsWith("Claude Code-credentials-") ? { status: "missing" }
+    : ran ? { status: "found", value: other } : before;
+  return { keychain, ran: () => { ran = true; } };
+}
+
+function codexKeychainHome(before: Awaited<ReturnType<UsageContext["keychain"]>>) {
+  let root = "";
+  const old = codexAuth("keychain@example.test");
+  const keychain: UsageContext["keychain"] = async (service) => service !== "Codex Auth" ? { status: "missing" }
+    : existsSync(join(root, "codex-ran")) ? { status: "found", value: old } : before;
+  const made = fixture({ platform: "darwin", keychain });
+  root = made.root;
+  mkdirSync(join(root, ".codex"));
+  writeFileSync(join(root, ".codex", "auth.json"), codexAuth("file@example.test"));
+  writeCodexPlan(root, { write: [], remove: ["own"], ran: true, exit: 0 });
+  return made;
+}
+
 it("re-authenticates the expired account in its own home and reports it signed in", async () => {
-  const { root, start } = fixture();
-  const host = start();
+  const { root, start } = fixture(), host = start();
   const other = readFileSync(join(root, ".claude-work", ".credentials.json"), "utf8");
-  const result = await completeLogin(host, { provider: "claude", account: "claude:expired" }, "success");
-  expect(result.succeeded).toBe(true);
+  expect((await completeLogin(host, { provider: "claude", account: "claude:expired" }, "success")).succeeded).toBe(true);
   const report: UsageReport = await (await fetch(`${host.origin}/api/usage`)).json();
-  expect(report.providers.find((account) => account.key === "claude:expired")?.problem).toBeNull();
+  expect(report.providers.find((a) => a.key === "claude:expired")?.problem).toBeNull();
   expect(readFileSync(join(root, ".claude-work", ".credentials.json"), "utf8")).toBe(other);
 });
 
-it("does not report a failed re-login as successful just because other accounts exist", async () => {
-  const host = fixture().start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:expired" }, "fail");
-  expect(result.succeeded).toBe(false);
-});
-
-it("does not count an exit 0 that left the home's earlier sign-in as it was", async () => {
-  const host = fixture().start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "noop");
-  expect(result.succeeded).toBe(false);
-});
-
-it("does not count a CLI a signal ended, even after it wrote a new sign-in", async () => {
-  const host = fixture().start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "write-kill");
-  expect(result.succeeded).toBe(false);
-});
-
-it("does not count a CLI that wrote a new sign-in and then exited with an error", async () => {
-  const host = fixture().start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "write-fail");
-  expect(result.succeeded).toBe(false);
-});
-
-it("does not count a new sign-in that has already expired", async () => {
-  const host = fixture().start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "write-expired");
-  expect(result.succeeded).toBe(false);
+it.each([
+  ["does not report a failed re-login as successful just because other accounts exist", "claude:expired", "fail"],
+  ["does not count an exit 0 that left the home's earlier sign-in as it was", "claude:work", "noop"],
+  ["does not count a CLI a signal ended, even after it wrote a new sign-in", "claude:work", "write-kill"],
+  ["does not count a CLI that wrote a new sign-in and then exited with an error", "claude:work", "write-fail"],
+  ["does not count a new sign-in that has already expired", "claude:work", "write-expired"],
+] as const)("%s", async (_label, account, code) => {
+  expect((await completeLogin(fixture().start(), { provider: "claude", account }, code)).succeeded).toBe(false);
 });
 
 it("does not count a sign-in cancelled while its home is read after the CLI exited", async () => {
-  const held = heldKeychain();
-  const host = fixture({ platform: "darwin", keychain: held.keychain }).start();
+  const held = heldKeychain(), host = fixture({ platform: "darwin", keychain: held.keychain }).start();
   const login = await untilCode(host, { provider: "claude", account: "claude:work" });
   held.arm();
   const ended = host.login.settled(login.id);
@@ -227,12 +211,10 @@ it("does not count a sign-in cancelled while its home is read after the CLI exit
 });
 
 it("does not count a sign-in whose deadline passed while its home is read after the CLI exited", async () => {
-  const held = heldKeychain();
-  const host = fixture({ platform: "darwin", keychain: held.keychain, timing: { leaseMs: 30_000, maxMs: 3_000 } }).start();
+  const held = heldKeychain(), host = fixture({ platform: "darwin", keychain: held.keychain, timing: { leaseMs: 30_000, maxMs: 3_000 } }).start();
   const login = await untilCode(host, { provider: "claude", account: "claude:work" });
   held.arm();
-  const ended = host.login.settled(login.id);
-  const kill = nextKill();
+  const ended = host.login.settled(login.id), kill = nextKill();
   try {
     expect((await login.post("code", { code: "success" })).status).toBe(204);
     await held.asked;
@@ -245,142 +227,68 @@ it("does not count a sign-in whose deadline passed while its home is read after 
 
 it("does not count a home whose earlier sign-in could not be read as newly signed in", async () => {
   let locked = true;
-  const old = JSON.stringify({ claudeAiOauth: { accessToken: "fixture-work", expiresAt: 9_999_999_999_999, subscriptionType: "max" } });
+  const old = claudeOauth("fixture-work");
   const { root, start } = fixture({
     platform: "darwin",
-    keychain: async (service) => service.startsWith("Claude Code-credentials-") && locked ? { status: "locked" } : service.startsWith("Claude Code-credentials-") ? { status: "found", value: old } : { status: "missing" },
+    keychain: async (s) => s.startsWith("Claude Code-credentials-") && locked ? { status: "locked" } : s.startsWith("Claude Code-credentials-") ? { status: "found", value: old } : { status: "missing" },
   });
-  // the sign-in lives in the keychain alone, as Claude Code keeps it on a Mac
   rmSync(join(root, ".claude-work", ".credentials.json"));
-  const host = start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "noop", () => { locked = false; });
-  expect(result.succeeded).toBe(false);
+  expect((await completeLogin(start(), { provider: "claude", account: "claude:work" }, "noop", () => { locked = false; })).succeeded).toBe(false);
 });
 
-function keychainThen(before: Awaited<ReturnType<UsageContext["keychain"]>>) {
-  let ran = false;
-  const other = JSON.stringify({ claudeAiOauth: { accessToken: "fixture-work-keychain", expiresAt: 9_999_999_999_999, subscriptionType: "max" } });
-  const keychain: UsageContext["keychain"] = async (service) => !service.startsWith("Claude Code-credentials-") ? { status: "missing" }
-    : ran ? { status: "found", value: other } : before;
-  return { keychain, ran: () => { ran = true; } };
-}
-
-it("does not count a home whose keychain was locked before, though its credential file read", async () => {
-  const held = keychainThen({ status: "locked" });
-  const host = fixture({ platform: "darwin", keychain: held.keychain }).start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "noop", held.ran);
-  expect(result.succeeded).toBe(false);
+it.each([
+  ["does not count a home whose keychain was locked before, though its credential file read", { status: "locked" } as const],
+  ["does not count a home whose keychain item was not a sign-in it could read before", { status: "found", value: "{not json" } as const],
+])("%s", async (_label, before) => {
+  const held = keychainThen(before);
+  expect((await completeLogin(fixture({ platform: "darwin", keychain: held.keychain }).start(), { provider: "claude", account: "claude:work" }, "noop", held.ran)).succeeded).toBe(false);
 });
 
 it("does not count a token another of the home's keychain queries already held", async () => {
-  let ran = false;
-  const item = (token: string) => JSON.stringify({ claudeAiOauth: { accessToken: token, expiresAt: 9_999_999_999_999, subscriptionType: "max" } });
-  let work = "";
+  let ran = false, work = "";
   const keychain: UsageContext["keychain"] = async (service, account) => service !== work ? { status: "missing" }
-    : account === "fixture-user" ? (ran ? { status: "missing" } : { status: "found", value: item("fixture-keychain-a") })
-    : { status: "found", value: item("fixture-keychain-b") };
+    : account === "fixture-user" ? (ran ? { status: "missing" } : { status: "found", value: claudeOauth("fixture-keychain-a") })
+    : { status: "found", value: claudeOauth("fixture-keychain-b") };
   const made = fixture({ platform: "darwin", keychain, env: { USER: "fixture-user" } });
   work = `Claude Code-credentials-${createHash("sha256").update(join(made.root, ".claude-work")).digest("hex").slice(0, 8)}`;
-  const host = made.start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "noop", () => { ran = true; });
-  expect(result.succeeded).toBe(false);
+  expect((await completeLogin(made.start(), { provider: "claude", account: "claude:work" }, "noop", () => { ran = true; })).succeeded).toBe(false);
 });
 
-it("does not count a home whose keychain item was not a sign-in it could read before", async () => {
-  const held = keychainThen({ status: "found", value: "{not json" });
-  const host = fixture({ platform: "darwin", keychain: held.keychain }).start();
-  const result = await completeLogin(host, { provider: "claude", account: "claude:work" }, "noop", held.ran);
-  expect(result.succeeded).toBe(false);
-});
-
-it("signs a Codex home that held only an API key in to its first account", async () => {
-  const { root, start } = fixture();
-  mkdirSync(join(root, ".codex"));
-  writeFileSync(join(root, ".codex", "auth.json"), JSON.stringify({ OPENAI_API_KEY: "fixture-api-key", tokens: null }));
-  writeFileSync(join(root, "codex-plan.json"), JSON.stringify({ write: [{ dir: "own", email: "first@example.test" }], exit: 0 }));
-  const result = await completeCodexLogin(start(), { default: true, replace: true });
-  expect(result.succeeded).toBe(true);
-  expect(result.account).toBe("first@example.test");
-});
-
-/**
- * A default Codex home whose auth.json holds token A, with a `Codex Auth` keychain item answering `before`
- * until the CLI ran, then its own old token B; the CLI only removes the file, so no token is new.
- */
-function codexKeychainHome(before: Awaited<ReturnType<UsageContext["keychain"]>>) {
-  let root = "";
-  const old = codexAuth("keychain@example.test");
-  const keychain: UsageContext["keychain"] = async (service) => service !== "Codex Auth" ? { status: "missing" }
-    : existsSync(join(root, "codex-ran")) ? { status: "found", value: old } : before;
-  const made = fixture({ platform: "darwin", keychain });
-  root = made.root;
-  mkdirSync(join(root, ".codex"));
-  writeFileSync(join(root, ".codex", "auth.json"), codexAuth("file@example.test"));
-  writeFileSync(join(root, "codex-plan.json"), JSON.stringify({ write: [], remove: ["own"], ran: true, exit: 0 }));
-  return made;
-}
-
-it("does not count a default Codex home whose keychain was locked before, though its auth.json read", async () => {
-  const result = await completeCodexLogin(codexKeychainHome({ status: "locked" }).start(), { default: true, replace: true });
-  expect(result.succeeded).toBe(false);
-});
-
-it("does not count a default Codex home whose keychain item was not JSON before, though its auth.json read", async () => {
-  const result = await completeCodexLogin(codexKeychainHome({ status: "found", value: "{not json" }).start(), { default: true, replace: true });
-  expect(result.succeeded).toBe(false);
-});
-
-it("does not count a token the default Codex home's keychain already held once the file is gone", async () => {
-  const result = await completeCodexLogin(codexKeychainHome({ status: "found", value: codexAuth("keychain@example.test") }).start(), { default: true, replace: true });
-  expect(result.succeeded).toBe(false);
+it.each([
+  ["does not count a default Codex home whose keychain was locked before, though its auth.json read", { status: "locked" } as const],
+  ["does not count a default Codex home whose keychain item was not JSON before, though its auth.json read", { status: "found", value: "{not json" } as const],
+  ["does not count a token the default Codex home's keychain already held once the file is gone", { status: "found", value: codexAuth("keychain@example.test") } as const],
+])("%s", async (_label, before) => {
+  expect((await completeCodexLogin(codexKeychainHome(before).start(), { default: true, replace: true })).succeeded).toBe(false);
 });
 
 it("names the account this login signed in, not one another home gained meanwhile", async () => {
-  const host = fixture().start();
-  const result = await completeLogin(host, { provider: "claude", name: "added" }, "also-elsewhere");
-  expect(result.succeeded).toBe(true);
-  expect(result.account).toBe("added@example.test");
+  const result = await completeLogin(fixture().start(), { provider: "claude", name: "added" }, "also-elsewhere");
+  expect([result.succeeded, result.account]).toEqual([true, "added@example.test"]);
 });
 
-it("reports a first Codex sign-in in its default home as signed in", async () => {
+it.each([
+  ["signs a Codex home that held only an API key in to its first account", JSON.stringify({ OPENAI_API_KEY: "fixture-api-key", tokens: null }), { default: true, replace: true }, "own", "first@example.test", true],
+  ["reports a first Codex sign-in in its default home as signed in", null, { default: true }, "own", "first@example.test", true],
+  ["signs a named Codex home in to its own account only", codexAuth("other@example.test"), { name: "team" }, "own", "team@example.test", true],
+  ["does not credit a Codex home another sign-in wrote while this one failed", null, { name: "team" }, ".codex-elsewhere", "unrelated@example.test", false],
+] as const)("%s", async (_label, existingAuth, body, targetDir, email, succeeded) => {
   const { root, start } = fixture();
-  writeFileSync(join(root, "codex-plan.json"), JSON.stringify({ write: [{ dir: "own", email: "first@example.test" }], exit: 0 }));
-  const result = await completeCodexLogin(start(), { default: true });
-  expect(result.succeeded).toBe(true);
-  expect(result.account).toBe("first@example.test");
-});
-
-it("signs a named Codex home in to its own account only", async () => {
-  const { root, start } = fixture();
-  mkdirSync(join(root, ".codex"));
-  writeFileSync(join(root, ".codex", "auth.json"), codexAuth("other@example.test"));
-  writeFileSync(join(root, "codex-plan.json"), JSON.stringify({ write: [{ dir: "own", email: "team@example.test" }], exit: 0 }));
-  const result = await completeCodexLogin(start(), { name: "team" });
-  expect(result.succeeded).toBe(true);
-  expect(result.account).toBe("team@example.test");
-});
-
-it("does not credit a Codex home another sign-in wrote while this one failed", async () => {
-  const { root, start } = fixture();
-  writeFileSync(join(root, "codex-plan.json"), JSON.stringify({ write: [{ dir: join(root, ".codex-elsewhere"), email: "unrelated@example.test" }], exit: 0 }));
-  const result = await completeCodexLogin(start(), { name: "team" });
-  expect(result.succeeded).toBe(false);
+  if (existingAuth !== null) { mkdirSync(join(root, ".codex")); writeFileSync(join(root, ".codex", "auth.json"), existingAuth); }
+  writeCodexPlan(root, { write: [{ dir: targetDir === "own" ? "own" : join(root, targetDir), email }], exit: 0 });
+  const result = await completeCodexLogin(start(), body);
+  expect(result.succeeded).toBe(succeeded);
+  if (succeeded) expect(result.account).toBe(email);
 });
 
 it("tells a home whose credential file will not read from one that holds none", async () => {
   const { root } = fixture();
-  const ctx: UsageContext = {
-    home: root, env: {}, platform: "linux", now: () => 1_000, fetch: async () => Response.json({}),
-    keychain: async () => ({ status: "missing" }), run: async () => null, has: () => false,
-  };
-  const dir = join(root, ".codex-damaged");
-  mkdirSync(dir);
+  const ctx: UsageContext = { home: root, env: {}, platform: "linux", now: () => 1_000, fetch: async () => Response.json({}), keychain: async () => ({ status: "missing" }), run: async () => null, has: () => false };
+  const dir = join(root, ".codex-damaged"), claudeDir = join(root, ".claude-mcp");
+  mkdirSync(dir); mkdirSync(claudeDir);
   expect(await homeSignIn(ctx, "codex", { kind: "dir", dir })).toBeNull();
-  // read whole, but no sign-in: an API key, or a Claude file with only MCP sign-ins, holds none
   writeFileSync(join(dir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "fixture-api-key", tokens: null }));
   expect(await homeSignIn(ctx, "codex", { kind: "dir", dir })).toBeNull();
-  const claudeDir = join(root, ".claude-mcp");
-  mkdirSync(claudeDir);
   writeFileSync(join(claudeDir, ".credentials.json"), JSON.stringify({ mcpOAuth: { server: { accessToken: "fixture-mcp" } } }));
   expect(await homeSignIn(ctx, "claude", { kind: "dir", dir: claudeDir })).toBeNull();
   writeFileSync(join(dir, "auth.json"), "{not json");

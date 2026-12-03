@@ -3,19 +3,15 @@ import type { AdmissionOrigin } from "../../shared/account-snapshot.ts";
 import { CatchUpGate, type GatedRow } from "./catch-up-gate.ts";
 
 const at = "2026-11-20T05:00:00.000Z";
-const origin = (from: AdmissionOrigin["from"], how: AdmissionOrigin["how"]): AdmissionOrigin => ({ from, how, by: null, admit_no: from === "legacy" ? 0 : 1, at });
+const row = (ch: string, from?: AdmissionOrigin["from"], how?: AdmissionOrigin["how"]): GatedRow => ({
+  id: ch.repeat(16), origin: from && how ? { from, how, by: null, admit_no: from === "legacy" ? 0 : 1, at } : undefined,
+});
 const rows: Record<string, GatedRow> = {
-  code: { id: "a".repeat(16), origin: origin("pc", "code") },
-  digits: { id: "b".repeat(16), origin: origin("pc", "digits") },
-  qr: { id: "c".repeat(16), origin: origin("pc", "qr") },
-  confirmed: { id: "d".repeat(16), origin: origin("pc", "confirmed") },
-  linked: { id: "e".repeat(16), origin: origin("remote", "link") },
-  member: { id: "f".repeat(16), origin: origin("remote", "member") },
-  recover: { id: "1".repeat(16), origin: origin("recover", "qr") },
-  legacy: { id: "2".repeat(16), origin: origin("legacy", "legacy") },
-  bare: { id: "3".repeat(16), origin: undefined },
+  code: row("a", "pc", "code"), digits: row("b", "pc", "digits"), qr: row("c", "pc", "qr"),
+  confirmed: row("d", "pc", "confirmed"), linked: row("e", "remote", "link"), member: row("f", "remote", "member"),
+  recover: row("1", "recover", "qr"), legacy: row("2", "legacy", "legacy"), bare: row("3"),
 };
-const waiting = (gate: CatchUpGate) => Object.entries(rows).filter(([, row]) => gate.waits(row)).map(([name]) => name);
+const waiting = (gate: CatchUpGate) => Object.entries(rows).filter(([, r]) => gate.waits(r)).map(([name]) => name);
 
 describe("S2-27 devices.json rows wait for the first whole read (T41, T42, T65, T70)", () => {
   test("T41: every non-screen-paired row waits after restart or first binding, including legacy with no metadata", () => {
@@ -24,7 +20,6 @@ describe("S2-27 devices.json rows wait for the first whole read (T41, T42, T65, 
     expect(waiting(gate)).toEqual(["confirmed", "linked", "member", "recover", "legacy", "bare"]);
     gate.wholeRead();
     expect(waiting(gate)).toEqual([]);
-    // a new binding (T59) waits for a whole read of its own
     binding = "bind-2";
     expect(waiting(gate)).toEqual(["confirmed", "linked", "member", "recover", "legacy", "bare"]);
     binding = null;
@@ -37,26 +32,17 @@ describe("S2-27 devices.json rows wait for the first whole read (T41, T42, T65, 
     const own = (name: string, held = false) => gate.waits(rows[name]!, undefined, () => name === "linked" && !held);
     expect([own("linked"), own("member")]).toEqual([true, true]);
     gate.narrowedRead();
-    expect([own("linked"), own("member"), own("linked", true)]).toEqual([false, true, true]);
-    // what the row may do for the account is asked with no such word, and waits on
-    expect(gate.waits(rows.linked!)).toBe(true);
-    // a wait after a lift stands over it
+    expect([own("linked"), own("member"), own("linked", true), gate.waits(rows.linked!)]).toEqual([false, true, true, true]);
     gate.waitAfterLift("key", [rows.linked!.id]);
     expect(own("linked")).toBe(true);
-    // another binding waits for a read of its own
     binding = "bind-2";
     expect(gate.waits(rows.recover!, undefined, () => true)).toBe(true);
   });
 
-  test("T65: with the service off no read comes, so the wait stays; only screen-paired rows and released rows get in", () => {
+  test("T65/T70: only screen-paired rows and rows released by ovis recover get in while waiting", () => {
     const released = new Set([rows.legacy!.id]);
     const gate = new CatchUpGate(() => "bind-1", (id) => released.has(id));
     expect(waiting(gate)).toEqual(["confirmed", "linked", "member", "recover", "bare"]);
-  });
-
-  test("T70: a row this PC's user released (ovis recover) stops waiting while the release stands", () => {
-    const released = new Set<string>();
-    const gate = new CatchUpGate(() => "bind-1", (id) => released.has(id));
     expect(gate.waits(rows.member!)).toBe(true);
     released.add(rows.member!.id);
     expect(gate.waits(rows.member!)).toBe(false);
@@ -64,16 +50,11 @@ describe("S2-27 devices.json rows wait for the first whole read (T41, T42, T65, 
     expect(gate.waits(rows.member!)).toBe(true);
   });
 
-  test("T42: a whole read ends the wait only for the rows its guard passes", () => {
+  test("T42: whole read honors guard refusals and preserves post-lift wait for screen-paired rows", () => {
     const gate = new CatchUpGate(() => "bind-1");
     gate.wholeRead([rows.linked!.id]);
     expect(waiting(gate)).toEqual(["linked"]);
-  });
-
-  test("T42: an intervening read preserves the post-lift wait for a screen-paired row", () => {
-    const gate = new CatchUpGate(() => "bind-1");
-    const affected = rows.digits;
-    if (!affected) throw new Error("Missing digits row");
+    const affected = rows.digits!;
     gate.noteFreeze("block", [affected.id]);
     gate.wholeRead([affected.id]);
     gate.waitAfterLift("block", []);

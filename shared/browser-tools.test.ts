@@ -1,74 +1,60 @@
 import { describe, expect, it } from "bun:test";
-
 import { BROWSER_TOOL_SERVER, browserToolArgs, browserToolChoices, browserToolCommand, browserToolConfig, withBrowserToolArgs, withBuiltInBrowserTool } from "./browser-tools.ts";
 
 describe("the browser tool chosen for an agent", () => {
-  it("keeps only a known tool for an agent that takes one", () => {
-    expect(browserToolChoices({ claude: "playwright", codex: "chrome-devtools", copilot: "selenium", grok: "playwright", gjc: "playwright" }))
-      .toEqual({ claude: "playwright", codex: "chrome-devtools" });
+  it("filters tool choices, builds commands, configs, CLI args, and splices before --", () => {
+    expect([
+      browserToolChoices({ claude: "playwright", codex: "chrome-devtools", copilot: "selenium", grok: "playwright", gjc: "playwright" }),
+      browserToolCommand("chrome-devtools", "linux"),
+      browserToolCommand("playwright", "win32"),
+      JSON.parse(browserToolConfig("claude", "playwright", "darwin")),
+      JSON.parse(browserToolConfig("copilot", "chrome-devtools", "win32")),
+      browserToolArgs("claude", "playwright", "linux", "/state/browser-tools/claude-playwright.json"),
+      browserToolArgs("copilot", "playwright", "linux", "/state/x.json"),
+      withBrowserToolArgs(["--model", "o3", "--", "hello"], ["-c", "x"]),
+      withBrowserToolArgs(["--effort", "high"], ["--mcp-config", "/f"]),
+      withBrowserToolArgs([], ["--mcp-config", "/f"]),
+    ]).toEqual([
+      { claude: "playwright", codex: "chrome-devtools" },
+      ["npx", "-y", "chrome-devtools-mcp@1.13.0", "--isolated"],
+      ["cmd", "/c", "npx", "-y", "@playwright/mcp@0.0.86", "--isolated"],
+      { mcpServers: { [BROWSER_TOOL_SERVER]: { type: "stdio", command: "npx", args: ["-y", "@playwright/mcp@0.0.86", "--isolated"] } } },
+      { mcpServers: { [BROWSER_TOOL_SERVER]: { type: "local", command: "cmd", args: ["/c", "npx", "-y", "chrome-devtools-mcp@1.13.0", "--isolated"], tools: ["*"] } } },
+      ["--mcp-config", "/state/browser-tools/claude-playwright.json"],
+      ["--additional-mcp-config", "@/state/x.json"],
+      ["--model", "o3", "-c", "x", "--", "hello"],
+      ["--effort", "high", "--mcp-config", "/f"],
+      ["--mcp-config", "/f"],
+    ]);
     for (const stored of [undefined, null, "playwright", ["playwright"], { claude: "__proto__" }]) expect(browserToolChoices(stored)).toEqual({});
-  });
-
-  it("runs a pinned npx package with a profile thrown away, through cmd on Windows", () => {
-    expect(browserToolCommand("chrome-devtools", "linux")).toEqual(["npx", "-y", "chrome-devtools-mcp@1.13.0", "--isolated"]);
-    expect(browserToolCommand("playwright", "win32")).toEqual(["cmd", "/c", "npx", "-y", "@playwright/mcp@0.0.86", "--isolated"]);
-  });
-
-  it("writes Claude Code's and Copilot's config in each one's shape", () => {
-    expect(JSON.parse(browserToolConfig("claude", "playwright", "darwin"))).toEqual({
-      mcpServers: { [BROWSER_TOOL_SERVER]: { type: "stdio", command: "npx", args: ["-y", "@playwright/mcp@0.0.86", "--isolated"] } },
-    });
-    expect(JSON.parse(browserToolConfig("copilot", "chrome-devtools", "win32"))).toEqual({
-      mcpServers: { [BROWSER_TOOL_SERVER]: { type: "local", command: "cmd", args: ["/c", "npx", "-y", "chrome-devtools-mcp@1.13.0", "--isolated"], tools: ["*"] } },
-    });
-  });
-
-  it("names the config file for Claude Code and Copilot, and gives Codex settings its TOML reads back", () => {
-    expect(browserToolArgs("claude", "playwright", "linux", "/state/browser-tools/claude-playwright.json")).toEqual(["--mcp-config", "/state/browser-tools/claude-playwright.json"]);
-    expect(browserToolArgs("copilot", "playwright", "linux", "/state/x.json")).toEqual(["--additional-mcp-config", "@/state/x.json"]);
     const codex = browserToolArgs("codex", "playwright", "win32", "");
-    expect(codex.filter((_, at) => at % 2 === 0)).toEqual(["-c", "-c"]);
-    const settings = codex.filter((_, at) => at % 2 === 1).map((setting) => {
-      const split = setting.indexOf("=");
-      return [setting.slice(0, split), (Bun.TOML.parse(`value = ${setting.slice(split + 1)}`) as { value: unknown }).value] as const;
-    });
-    expect(settings).toEqual([
+    expect(codex.filter((_, i) => i % 2 === 0)).toEqual(["-c", "-c"]);
+    expect(codex.filter((_, i) => i % 2 === 1).map((s) => {
+      const split = s.indexOf("=");
+      return [s.slice(0, split), (Bun.TOML.parse(`value = ${s.slice(split + 1)}`) as { value: unknown }).value] as const;
+    })).toEqual([
       [`mcp_servers.${BROWSER_TOOL_SERVER}.command`, "cmd"],
       [`mcp_servers.${BROWSER_TOOL_SERVER}.args`, ["/c", "npx", "-y", "@playwright/mcp@0.0.86", "--isolated"]],
     ]);
   });
 
-  it("goes before the -- that ends the options, or at the end", () => {
-    expect(withBrowserToolArgs(["--model", "o3", "--", "hello"], ["-c", "x"])).toEqual(["--model", "o3", "-c", "x", "--", "hello"]);
-    expect(withBrowserToolArgs(["--effort", "high"], ["--mcp-config", "/f"])).toEqual(["--effort", "high", "--mcp-config", "/f"]);
-    expect(withBrowserToolArgs([], ["--mcp-config", "/f"])).toEqual(["--mcp-config", "/f"]);
-  });
-});
-
-describe("the built-in browser tool", () => {
-  it("is a choice kept like the others, the only one OmO is offered", () => {
-    expect(browserToolChoices({ claude: "ovis", copilot: "ovis", codex: "nope", omo: "ovis" })).toEqual({ claude: "ovis", copilot: "ovis", omo: "ovis" });
-    expect(browserToolChoices({ omo: "playwright" })).toEqual({});
-  });
-
-  it("is Playwright MCP on the app's endpoint, without a profile of its own, started by the server's browser-cdp entry", () => {
-    expect(browserToolCommand("ovis", "linux")).toEqual(["ovis-server", "browser-cdp", "--", "npx", "-y", "@playwright/mcp@0.0.86"]);
-    expect(browserToolCommand("ovis", "darwin", { command: ["/Applications/Ovis.app/ovis-server", "browser-cdp"], url: "http://127.0.0.1:4321", tokenFile: "/s/claude-k.token" }))
-      .toEqual(["/Applications/Ovis.app/ovis-server", "browser-cdp", "--endpoint", "http://127.0.0.1:4321", "--token-file", "/s/claude-k.token", "--", "npx", "-y", "@playwright/mcp@0.0.86"]);
-  });
-});
-
-describe("turning the built-in browser on", () => {
-  it("keeps a stored None instead of filling it with the built-in browser", () => {
-    const stored = browserToolChoices({ claude: "none", codex: "playwright" });
-    expect(withBuiltInBrowserTool(stored, true)).toEqual({ claude: "none", codex: "playwright", copilot: "ovis", omo: "ovis" });
-  });
-
-  it("gives every agent with no browser tool the built-in browser and keeps one chosen before", () => {
-    expect(withBuiltInBrowserTool({ codex: "playwright" }, true)).toEqual({ claude: "ovis", codex: "playwright", copilot: "ovis", omo: "ovis" });
-  });
-
-  it("changes nothing where agents have no way into the built-in browser", () => {
-    expect(withBuiltInBrowserTool({ codex: "playwright" }, false)).toEqual({ codex: "playwright" });
+  it("handles built-in browser tool choices, commands, and default filling", () => {
+    expect([
+      browserToolChoices({ claude: "ovis", copilot: "ovis", codex: "nope", omo: "ovis" }),
+      browserToolChoices({ omo: "playwright" }),
+      browserToolCommand("ovis", "linux"),
+      browserToolCommand("ovis", "darwin", { command: ["/Applications/Ovis.app/ovis-server", "browser-cdp"], url: "http://127.0.0.1:4321", tokenFile: "/s/claude-k.token" }),
+      withBuiltInBrowserTool(browserToolChoices({ claude: "none", codex: "playwright" }), true),
+      withBuiltInBrowserTool({ codex: "playwright" }, true),
+      withBuiltInBrowserTool({ codex: "playwright" }, false),
+    ]).toEqual([
+      { claude: "ovis", copilot: "ovis", omo: "ovis" },
+      {},
+      ["ovis-server", "browser-cdp", "--", "npx", "-y", "@playwright/mcp@0.0.86"],
+      ["/Applications/Ovis.app/ovis-server", "browser-cdp", "--endpoint", "http://127.0.0.1:4321", "--token-file", "/s/claude-k.token", "--", "npx", "-y", "@playwright/mcp@0.0.86"],
+      { claude: "none", codex: "playwright", copilot: "ovis", omo: "ovis" },
+      { claude: "ovis", codex: "playwright", copilot: "ovis", omo: "ovis" },
+      { codex: "playwright" },
+    ]);
   });
 });

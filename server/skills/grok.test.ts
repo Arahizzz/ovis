@@ -1,55 +1,30 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paneCommands } from "../commands.ts";
+import { tempTracker, writeFiles } from "../server-test-helpers.ts";
 import { source } from "./grok.ts";
 
-/*
- * Grok 1.0.62 user guide (xai-org/grok-build, pinned commit
- * 2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8).
- *
- * docs/user-guide/08-skills.md, lines 18-33:
- * | `./.grok/skills/`, `./.grok/commands/` | Local (CWD) | Highest |
- * | `<repo_root>/.grok/skills/`, `…/commands/` | Repo | Medium |
- * | `~/.grok/skills/`, `~/.grok/commands/` | User | Lowest |
- * | `~/.claude/skills/`, `~/.claude/commands/` | User | Lowest |
- * | `./.claude/skills/`, `./.claude/commands/` | Local / Repo | High |
- * | `~/.cursor/skills/` | User | Lowest |
- * | `./.cursor/skills/` | Local / Repo | High |
- * | `./.agents/skills/` (and `commands/`) | Same tiers as `.grok/` |
- * Grok walks every directory between the working directory and repo root.
- * Flat `*.md` files under `commands/` become slash commands (filename stem = command name).
- * Discovery does not use `.gitignore`; known roots load when present on disk.
- *
- * docs/user-guide/08-skills.md, lines 195-213:
- * `~/.grok/bundled/skills/` is the bundled skill cache; Grok never writes these into
- * `~/.grok/skills/`. A same-named local, repo or user skill overrides the bundled copy.
- * A plugin skill of the same name does not override a native skill; it remains available as
- * `plugin:name`.
- *
- * docs/user-guide/04-slash-commands.md: shell builtins are backend-handled, pager builtins are
- * frontend-handled; both appear in the slash menu. Pager forms cannot be driven by Chat.
- */
+// Grok 1.0.62 user guide (xai-org/grok-build 2bdd1d6a).
+const temps = tempTracker("grok-skills-");
+afterEach(() => temps.cleanup());
+const temp = () => temps.make();
 
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-
-function temp(): string {
-  const dir = mkdtempSync(join(tmpdir(), "grok-skills-"));
-  dirs.push(dir);
-  return dir;
-}
 function skill(root: string, name: string, description: string | null = `Does ${name}`, fieldName: string | null = name): void {
   const lines = ["---", ...(fieldName ? [`name: ${fieldName}`] : []), ...(description ? [`description: ${description}`] : []), "---", "Body"];
-  mkdirSync(join(root, name), { recursive: true });
-  writeFileSync(join(root, name, "SKILL.md"), lines.join("\n"));
+  writeFiles(root, { [`${name}/SKILL.md`]: lines.join("\n") });
 }
-const skillsOf = (commands: ReturnType<typeof paneCommands>) => commands.filter((command) => command.source === "skill").map(({ name, origin, description }) => ({ name, origin, description }));
+function repoFixture(nested?: string) {
+  const home = temp(), repo = temp();
+  mkdirSync(join(repo, ".git"));
+  const cwd = nested ? join(repo, nested) : repo;
+  if (nested) mkdirSync(cwd, { recursive: true });
+  return { home, repo, cwd };
+}
+const skillsOf = (commands: ReturnType<typeof paneCommands>) =>
+  commands.filter((c) => c.source === "skill").map(({ name, origin, description }) => ({ name, origin, description }));
 
-// Canonical pager rows copied from the pinned modules' slash_meta! blocks, plus the shell-only
-// BUILTIN_COMMANDS. Aliases inherit their canonical row's description, as Pager CommandTrigger does.
-// voice's text varies with terminal key-release support; its stable Ctrl+Space/F8 chord is pinned.
+// Canonical pager rows + shell-only BUILTIN_COMMANDS; aliases inherit canonical descriptions.
 const PINNED_COMMAND_TABLE: readonly {
   name: string;
   description: string;
@@ -142,88 +117,64 @@ const PINNED_COMMAND_TABLE: readonly {
 ];
 
 describe("grok skills", () => {
-  it("marks each upstream-hidden pager command agent-hidden, never terminal", () => {
-    // gboom.rs:25-26 is always hidden; debug.rs:21,43-44 is hidden in release builds.
-    for (const name of ["gboom", "debug"]) {
-      const row = paneCommands("grok", null, temp()).find((command) => command.name === name);
-      expect(source.agentHidden).toContain(name);
-      expect(source.terminalBound).not.toContain(name);
-      expect(row?.visibility).toBe("agent-hidden");
-    }
-  });
-
-  it("matches the pinned builtin names, descriptions, aliases, and visibility", () => {
+  it("matches pinned builtins, descriptions, aliases, agent-hidden, and terminal pager commands", () => {
     const expected = Object.fromEntries(PINNED_COMMAND_TABLE.flatMap(({ name, description, aliases = [] }) => [
       [name, description],
       ...aliases.map((alias) => [alias, description]),
     ]));
+    const pagerCommands = PINNED_COMMAND_TABLE.flatMap(({ name, aliases = [], terminal }) => terminal ? [name, ...aliases] : []);
     expect(source.pin).toBe("1.0.62");
     expect(source.descriptions).toEqual(expected);
     expect([...source.builtins].sort()).toEqual(Object.keys(expected).sort());
-    expect([...(source.terminalBound ?? [])].sort()).toEqual(PINNED_COMMAND_TABLE.flatMap(({ name, aliases = [], terminal }) => terminal ? [name, ...aliases] : []).sort());
-    expect(source.agentHidden).toEqual(PINNED_COMMAND_TABLE.filter((row) => row.agentHidden).map(({ name }) => name));
-  });
+    expect([...(source.terminalBound ?? [])].sort()).toEqual([...pagerCommands].sort());
+    expect(source.agentHidden).toEqual(PINNED_COMMAND_TABLE.filter((r) => r.agentHidden).map(({ name }) => name));
+    expect(source.forms?.model).toEqual([{ match: "bare", interaction: "terminal" }]);
+    expect(source.agentHidden ?? []).not.toContain("model");
 
-  it("keeps nested cwd and repo skills as distinct documented scopes", () => {
-    const home = temp();
-    const repo = temp();
-    mkdirSync(join(repo, ".git"));
-    const cwd = join(repo, "packages", "app");
-    mkdirSync(cwd, { recursive: true });
-    skill(join(cwd, ".grok", "skills"), "same", "Local copy");
-    skill(join(repo, ".grok", "skills"), "same", "Repo copy");
-
-    const names = skillsOf(paneCommands("grok", cwd, home)).map(({ name }) => name);
-    expect(names).toEqual(["local:same", "repo:same"]);
-  });
-
-  it("marks every pinned pager command and alias as terminal", () => {
-    // Grok 1.0.62 pager registry and 04-slash-commands.md command names and aliases.
-    const documentedPagerCommands = [
-      "new", "clear", "resume", "dashboard", "agents-dashboard", "sessions", "compact", "context",
-      "session-info", "status", "info", "fork", "rewind", "undo",
-      "copy", "export", "quit", "exit", "home", "welcome", "delete", "rename", "title",
-      "model", "m", "effort", "context-window", "always-approve", "yolo", "auto", "multiline", "ml",
-      "history", "compact-mode", "vim-mode",
-      "edit-prompt", "minimal", "fullscreen", "full", "plan", "view-plan", "show-plan", "plan-view",
-      "memory", "mem", "flush", "dream", "hooks", "plugins", "plugin", "marketplace", "skills", "workflows", "theme", "t",
-      "feedback", "mcps", "doctor", "terminal-setup", "terminal-check", "terminal-info", "docs",
-      "howto", "guides", "tutorial", "tour", "onboarding", "config-agents", "agents", "personas",
-      "login", "logout", "usage", "cost", "privacy", "settings", "config", "preferences", "prefs",
-      "timestamps", "find", "jump", "timeline", "expand", "import-claude", "release-notes", "changelog",
-      "voice", "loop", "remember", "recap", "summarize", "queue", "share", "transcript", "log",
-      "tasks", "toggle-mouse-reporting", "cd", "announcements", "help",
-      "btw", "workflow", "imagine", "imagine-video",
-    ];
-    expect([...documentedPagerCommands].sort()).toEqual(PINNED_COMMAND_TABLE.flatMap(({ name, aliases = [], terminal }) => terminal ? [name, ...aliases] : []).sort());
-    const rows = new Map(paneCommands("grok", null, temp()).map(({ name, visibility, forms }) => [name, { visibility, forms }]));
-    for (const name of documentedPagerCommands) {
+    const pane = paneCommands("grok", null, temp());
+    const rows = new Map(pane.map((c) => [c.name, c]));
+    for (const name of ["gboom", "debug"]) {
+      expect(source.agentHidden).toContain(name);
+      expect(source.terminalBound).not.toContain(name);
+      expect(rows.get(name)?.visibility).toBe("agent-hidden");
+    }
+    for (const name of pagerCommands) {
       expect(rows.get(name), `missing pager command /${name}`).toMatchObject({
         visibility: "terminal",
         forms: [{ match: "bare", interaction: "terminal" }],
       });
     }
+    const builtinNames = pane.filter((c) => c.source === "builtin").map((c) => c.name);
+    expect(builtinNames).toEqual(expect.arrayContaining(["context", "session-info", "deep-research", "workflow", "goal", "resume"]));
+    expect(builtinNames).not.toContain("load");
   });
 
-  it("offers documented shell commands and marks pager commands terminal", () => {
-    const names = paneCommands("grok", null, temp()).filter((command) => command.source === "builtin").map((command) => command.name).sort();
-    expect(names).toContain("context");
-    expect(names).toContain("session-info");
-    expect(names).toContain("deep-research");
-    expect(names).toContain("workflow");
-    expect(names).toContain("goal");
-    expect(names).not.toContain("load");
-    expect(names).toContain("resume");
-    expect(source.terminalBound).toContain("model");
-    expect(source.agentHidden ?? []).not.toContain("model");
+  it("keeps nested cwd/repo/user duplicates qualified and native skills bare over bundled or plugin", () => {
+    const { home, repo, cwd } = repoFixture("packages/app");
+    skill(join(cwd, ".grok", "skills"), "same", "Local copy");
+    skill(join(repo, ".grok", "skills"), "same", "Repo copy");
+    expect(skillsOf(paneCommands("grok", cwd, home)).map(({ name }) => name)).toEqual(["local:same", "repo:same"]);
+
+    const f2 = repoFixture();
+    skill(join(f2.repo, ".grok", "skills"), "commit", "Project commit");
+    skill(join(f2.home, ".grok", "skills"), "commit", "User commit");
+    expect(skillsOf(paneCommands("grok", f2.repo, f2.home))).toEqual([
+      { name: "local:commit", origin: "project", description: "Project commit" },
+      { name: "user:commit", origin: "user", description: "User commit" },
+    ]);
+
+    const h3 = temp();
+    skill(join(h3, ".grok", "bundled", "skills"), "review", "Bundled review");
+    skill(join(h3, ".grok", "skills"), "review", "User review");
+    skill(join(h3, ".grok", "plugins", "team", "skills"), "review", "Plugin review");
+    expect(skillsOf(paneCommands("grok", null, h3))).toEqual([
+      { name: "review", origin: "user", description: "User review" },
+      { name: "team:review", origin: "plugin", description: "Plugin review" },
+    ]);
   });
 
   it("reads project, user, Claude and plugin roots with their origins", () => {
-    const home = temp();
-    const repo = temp();
-    mkdirSync(join(repo, ".git"));
-    const cwd = join(repo, "packages", "app");
-    mkdirSync(cwd, { recursive: true });
+    const { home, repo, cwd } = repoFixture("packages/app");
     skill(join(cwd, ".grok", "skills"), "local-one");
     skill(join(repo, ".grok", "skills"), "repo-one");
     skill(join(repo, ".claude", "skills"), "claude-project");
@@ -232,160 +183,85 @@ describe("grok skills", () => {
     skill(join(home, ".grok", "plugins", "team", "skills"), "from-plugin");
     const installed = join(home, "cache", "tools");
     skill(join(installed, "skills"), "claude-plugin");
-    mkdirSync(join(home, ".claude", "plugins"), { recursive: true });
-    writeFileSync(join(home, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ plugins: { "tools@market": [{ installPath: installed }] } }));
+    writeFiles(home, { ".claude/plugins/installed_plugins.json": JSON.stringify({ plugins: { "tools@market": [{ installPath: installed }] } }) });
     const found = Object.fromEntries(skillsOf(paneCommands("grok", cwd, home)).map(({ name, origin }) => [name, origin]));
-    expect(found).toEqual({ "local-one": "project", "repo-one": "project", "claude-project": "project", mine: "user", "claude-user": "user", "team:from-plugin": "plugin", "tools:claude-plugin": "plugin" });
-  });
-
-  it("lets the higher priority win a duplicate name", () => {
-    const home = temp();
-    const repo = temp();
-    mkdirSync(join(repo, ".git"));
-    skill(join(repo, ".grok", "skills"), "commit", "Project commit");
-    skill(join(home, ".grok", "skills"), "commit", "User commit");
-    expect(skillsOf(paneCommands("grok", repo, home))).toEqual([
-      { name: "local:commit", origin: "project", description: "Project commit" },
-      { name: "user:commit", origin: "user", description: "User commit" },
-    ]);
-  });
-
-  it("requires both name and description", () => {
-    const home = temp();
-    skill(join(home, ".grok", "skills"), "complete");
-    skill(join(home, ".grok", "skills"), "no-description", null);
-    skill(join(home, ".grok", "skills"), "no-name", "Present", null);
-    expect(skillsOf(paneCommands("grok", null, home)).map((command) => command.name)).toEqual(["complete", "no-name"]);
-  });
-
-  it("keeps repository skills even when .gitignore ignores their directory", () => {
-    const home = temp();
-    const repo = temp();
-    mkdirSync(join(repo, ".git"));
-    writeFileSync(join(repo, ".gitignore"), "ignored-skill/\n");
-    skill(join(repo, ".grok", "skills"), "ignored-skill");
-    skill(join(repo, ".grok", "skills"), "tracked-skill");
-    expect(skillsOf(paneCommands("grok", repo, home)).map(({ name, origin }) => [name, origin])).toEqual([["ignored-skill", "project"], ["tracked-skill", "project"]]);
-  });
-
-  it("scans every documented tier and bundled skills, keeping qualified collisions", () => {
-    const home = temp();
-    const repo = temp();
-    mkdirSync(join(repo, ".git"));
-    const cwd = join(repo, "packages", "app");
-    mkdirSync(cwd, { recursive: true });
-    skill(join(home, ".agents", "skills"), "agent-user");
-    skill(join(home, ".grok", "bundled", "skills"), "bundle-only");
-    skill(join(home, ".grok", "bundled", "skills"), "duplicate", "Bundled duplicate");
-    skill(join(home, ".grok", "skills"), "duplicate", "User duplicate");
-    skill(join(cwd, ".grok", "skills"), "duplicate", "Local duplicate");
-    skill(join(cwd, ".agents", "skills"), "agent-local");
-    skill(join(cwd, ".claude", "skills"), "claude-local");
-    skill(join(cwd, ".cursor", "skills"), "cursor-local");
-    skill(join(home, ".cursor", "skills"), "cursor-user");
-    skill(join(home, ".claude", "skills", "synced"), "synced-user");
-    skill(join(repo, ".agents", "skills"), "agent-repo");
-    mkdirSync(join(repo, ".agents", "commands"), { recursive: true });
-    writeFileSync(join(repo, ".agents", "commands", "ignored-command.md"), "Ignored command");
-    mkdirSync(join(repo, ".grok", "commands"), { recursive: true });
-    writeFileSync(join(repo, ".grok", "commands", "repo-command.md"), "Repo command");
-    mkdirSync(join(home, ".grok", "commands"), { recursive: true });
-    writeFileSync(join(home, ".grok", "commands", "user-command.md"), "User command");
-    skill(join(repo, ".claude", "skills"), "claude-repo");
-    skill(join(repo, ".cursor", "skills"), "cursor-repo");
-    const rows = source.discover({ home, cwd, repoRoot: repo, env: null, roots: {} });
-    expect(rows.map(({ name }) => name)).toContain("agent-user");
-    expect(rows.map(({ name }) => name)).toContain("bundle-only");
-    expect(rows.map(({ name }) => name)).toContain("agent-local");
-    expect(rows.map(({ name }) => name)).toContain("agent-repo");
-    expect(rows.map(({ name }) => name)).toContain("claude-local");
-    expect(rows.map(({ name }) => name)).toContain("claude-repo");
-    expect(rows.map(({ name }) => name)).toContain("cursor-local");
-    expect(rows.map(({ name }) => name)).toContain("cursor-repo");
-    expect(rows.map(({ name }) => name)).toContain("cursor-user");
-    expect(rows.map(({ name }) => name)).toContain("ignored-command");
-    expect(rows.map(({ name }) => name)).toContain("repo-command");
-    expect(rows.map(({ name }) => name)).toContain("user-command");
-    expect(rows.map(({ name }) => name)).toContain("user:duplicate");
-    expect(rows.map(({ name }) => name)).toContain("local:duplicate");
-    expect(rows.map(({ name }) => name).filter((name) => name.endsWith("duplicate"))).toEqual(["local:duplicate", "user:duplicate"]);
-    expect(rows.map(({ name }) => name)).toContain("synced-user");
-  });
-
-  it("lets a native skill keep its bare name over a bundled or plugin skill of that name", () => {
-    const home = temp();
-    skill(join(home, ".grok", "bundled", "skills"), "review", "Bundled review");
-    skill(join(home, ".grok", "skills"), "review", "User review");
-    skill(join(home, ".grok", "plugins", "team", "skills"), "review", "Plugin review");
-    expect(skillsOf(paneCommands("grok", null, home))).toEqual([
-      { name: "review", origin: "user", description: "User review" },
-      { name: "team:review", origin: "plugin", description: "Plugin review" },
-    ]);
-  });
-
-  it("compiles pager commands as visible terminal forms", () => {
-    expect(source.builtins).toContain("model");
-    expect(source.terminalBound).toContain("model");
-    expect(source.forms?.model).toEqual([{ match: "bare", interaction: "terminal" }]);
-  });
-
-  it("lists pager builtins as terminal rows in the pane catalog", () => {
-    const model = paneCommands("grok", null, temp()).find((command) => command.name === "model");
-    expect(model).toMatchObject({
-      visibility: "terminal",
-      forms: [{ match: "bare", interaction: "terminal" }],
+    expect(found).toEqual({
+      "local-one": "project", "repo-one": "project", "claude-project": "project",
+      mine: "user", "claude-user": "user", "team:from-plugin": "plugin", "tools:claude-plugin": "plugin",
     });
   });
 
-  it("honors GROK_HOME from the pane process and the [skills] table of its config.toml", () => {
-    const home = temp();
-    const moved = temp();
-    const extra = temp();
-    const wip = join(extra, "wip");
+  it("requires descriptions, ignores .gitignore, and scans every documented tier and bundled skill", () => {
+    const h = temp();
+    skill(join(h, ".grok", "skills"), "complete");
+    skill(join(h, ".grok", "skills"), "no-description", null);
+    skill(join(h, ".grok", "skills"), "no-name", "Present", null);
+    expect(skillsOf(paneCommands("grok", null, h)).map((c) => c.name)).toEqual(["complete", "no-name"]);
+
+    const { home, repo, cwd } = repoFixture("packages/app");
+    writeFileSync(join(repo, ".gitignore"), "ignored-skill/\n");
+    skill(join(repo, ".grok", "skills"), "ignored-skill");
+    skill(join(repo, ".grok", "skills"), "tracked-skill");
+    expect(skillsOf(paneCommands("grok", repo, home)).map(({ name, origin }) => [name, origin])).toEqual([
+      ["ignored-skill", "project"], ["tracked-skill", "project"],
+    ]);
+
+    for (const [root, name, desc] of [
+      [join(home, ".agents/skills"), "agent-user"],
+      [join(home, ".grok/bundled/skills"), "bundle-only"],
+      [join(home, ".grok/bundled/skills"), "duplicate", "Bundled duplicate"],
+      [join(home, ".grok/skills"), "duplicate", "User duplicate"],
+      [join(cwd, ".grok/skills"), "duplicate", "Local duplicate"],
+      [join(cwd, ".agents/skills"), "agent-local"],
+      [join(cwd, ".claude/skills"), "claude-local"],
+      [join(cwd, ".cursor/skills"), "cursor-local"],
+      [join(home, ".cursor/skills"), "cursor-user"],
+      [join(home, ".claude/skills/synced"), "synced-user"],
+      [join(repo, ".agents/skills"), "agent-repo"],
+      [join(repo, ".claude/skills"), "claude-repo"],
+      [join(repo, ".cursor/skills"), "cursor-repo"],
+    ] as [string, string, string?][]) skill(root, name, desc);
+    writeFiles(repo, { ".agents/commands/ignored-command.md": "Ignored command", ".grok/commands/repo-command.md": "Repo command" });
+    writeFiles(home, { ".grok/commands/user-command.md": "User command" });
+    const names = source.discover({ home, cwd, repoRoot: repo, env: null, roots: {} }).map(({ name }) => name);
+    expect(names).toEqual(expect.arrayContaining([
+      "agent-user", "bundle-only", "agent-local", "agent-repo", "claude-local", "claude-repo",
+      "cursor-local", "cursor-repo", "cursor-user", "ignored-command", "repo-command", "user-command",
+      "user:duplicate", "local:duplicate", "synced-user",
+    ]));
+    expect(names.filter((n) => n.endsWith("duplicate"))).toEqual(["local:duplicate", "user:duplicate"]);
+  });
+
+  it("honors GROK_HOME and config.toml [skills], and tolerates missing homes or broken TOML", () => {
+    const home = temp(), moved = temp(), extra = temp();
     skill(join(home, ".grok", "skills"), "default-home");
     skill(join(moved, "skills"), "moved-home");
     skill(extra, "extra-one");
     skill(extra, "wip", "Work in progress");
-    writeFileSync(join(moved, "config.toml"), `[skills]\npaths = ["${extra}", "relative/dir"]\nignore = ["${wip}"]\n`);
-    const found = skillsOf(paneCommands("grok", null, home, { environ: [`GROK_HOME=${moved}`] })).map((command) => command.name);
-    expect(found).toEqual(["extra-one", "moved-home"]);
+    writeFileSync(join(moved, "config.toml"), `[skills]\npaths = ["${extra}", "relative/dir"]\nignore = ["${join(extra, "wip")}"]\n`);
+    expect(skillsOf(paneCommands("grok", null, home, { environ: [`GROK_HOME=${moved}`] })).map((c) => c.name)).toEqual(["extra-one", "moved-home"]);
+
+    const broken = temp();
+    writeFiles(broken, { ".grok/config.toml": "[skills\npaths = " });
+    expect(skillsOf(paneCommands("grok", null, broken))).toEqual([]);
+    expect(skillsOf(paneCommands("grok", null, join(broken, "absent")))).toEqual([]);
   });
 
-  it("lists nothing from a missing home and never throws on a broken config.toml", () => {
-    const home = temp();
+  it("deduplicates symlinked alias roots for skills and legacy commands by real file path", () => {
+    const home = temps.make("grok-identity-");
+    writeFiles(home, {
+      ".agents/skills/aliased/SKILL.md": "---\nname: aliased\ndescription: Aliased skill\n---\n",
+      ".agents/commands/ship.md": "Ship it\n",
+    });
     mkdirSync(join(home, ".grok"), { recursive: true });
-    writeFileSync(join(home, ".grok", "config.toml"), "[skills\npaths = ");
-    expect(skillsOf(paneCommands("grok", null, home))).toEqual([]);
-    expect(skillsOf(paneCommands("grok", null, join(home, "absent")))).toEqual([]);
-  });
-});
-
-describe("Grok skill identity", () => {
-  const roots: string[] = [];
-  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-  it("lists a skill reached through a symlinked alias root once, identified by its real file", () => {
-    const home = mkdtempSync(join(tmpdir(), "grok-identity-"));
-    roots.push(home);
-    const real = join(home, ".agents", "skills");
-    mkdirSync(join(real, "aliased"), { recursive: true });
-    writeFileSync(join(real, "aliased", "SKILL.md"), "---\nname: aliased\ndescription: Aliased skill\n---\n");
-    mkdirSync(join(home, ".grok"), { recursive: true });
-    symlinkSync(real, join(home, ".grok", "skills"), "dir");
-    const rows = paneCommands("grok", null, home).filter(({ name }) => name === "aliased");
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ source: "skill", origin: "user", id: realpathSync(join(real, "aliased", "SKILL.md")) });
-  });
-
-  it("identifies a legacy command reached through a linked root by its real file", () => {
-    const home = mkdtempSync(join(tmpdir(), "grok-identity-"));
-    roots.push(home);
-    const real = join(home, ".agents", "commands");
-    mkdirSync(real, { recursive: true });
-    writeFileSync(join(real, "ship.md"), "Ship it\n");
-    mkdirSync(join(home, ".grok"), { recursive: true });
-    symlinkSync(real, join(home, ".grok", "commands"), "dir");
-    const rows = paneCommands("grok", null, home).filter(({ name }) => name === "ship");
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ id: realpathSync(join(real, "ship.md")) });
+    symlinkSync(join(home, ".agents", "skills"), join(home, ".grok", "skills"), "dir");
+    symlinkSync(join(home, ".agents", "commands"), join(home, ".grok", "commands"), "dir");
+    const rows = paneCommands("grok", null, home);
+    const aliased = rows.filter(({ name }) => name === "aliased");
+    expect(aliased).toHaveLength(1);
+    expect(aliased[0]).toMatchObject({ source: "skill", origin: "user", id: realpathSync(join(home, ".agents/skills/aliased/SKILL.md")) });
+    const ship = rows.filter(({ name }) => name === "ship");
+    expect(ship).toHaveLength(1);
+    expect(ship[0]).toMatchObject({ id: realpathSync(join(home, ".agents/commands/ship.md")) });
   });
 });

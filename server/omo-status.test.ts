@@ -1,22 +1,22 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { appendFileSync, chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-
 import type { AgentStatus, HerdrPane, SessionSnapshot } from "../shared/protocol.ts";
 import { CompletionTracker, type OmoRest } from "./completion.ts";
 import { Finishes } from "./finishes.ts";
 import { createGjcStatus } from "./gjc-status.ts";
-import { createServer } from "./index.ts";
 import { paneAfterStatus } from "./machines.ts";
 import { earliestStart, holderStartedAt } from "./omo.ts";
 import { projectStateKey } from "./omo-state-dir.ts";
 import { noTurn, OMO_ALIASES, omoBackgroundTasks, omoSessionId, OmoStatus, omoTurnAfter, omoTurnStatus, readLines, type OmoLine, type OmoPane } from "./omo-status.ts";
+import { tempTracker, withTempDir, withTestServer, writeFiles } from "./server-test-helpers.ts";
 
-const root = mkdtempSync(join(tmpdir(), "herdr-omo-status-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+const tracker = tempTracker("herdr-omo-status-");
+const root = tracker.make();
+afterAll(() => tracker.cleanup());
 
-const message = (role: string, stopReason?: string, at = "2026-10-02T00:00:10.000Z", text = "") => JSON.stringify({ type: "message", id: "x", parentId: null, timestamp: at, message: { role, content: [{ type: "text", text }], ...(stopReason ? { stopReason } : {}) } });
+const message = (role: string, stopReason?: string, at = "2026-10-02T00:00:10.000Z", text = "") =>
+  JSON.stringify({ type: "message", id: "x", parentId: null, timestamp: at, message: { role, content: [{ type: "text", text }], ...(stopReason ? { stopReason } : {}) } });
 const runtime = (customType: string) => JSON.stringify({ type: "custom_message", customType, display: false, content: "…", timestamp: "2026-10-02T00:00:20.000Z" });
 const bookkeeping = (customType: string) => JSON.stringify({ type: "custom", customType });
 const lines = (...entries: string[]) => entries.join("\n") + "\n";
@@ -26,25 +26,40 @@ const asking = (id: string, waitForAnswer: boolean) => JSON.stringify({ type: "m
 const result = (id: string, details: Record<string, unknown> = {}, isError = false) => JSON.stringify({ type: "message", timestamp: "2026-10-02T00:00:40.000Z", message: { role: "toolResult", toolCallId: id, toolName: "ask_user_question", content: [], details, isError } });
 const acceptedResult = (id: string) => result(id, { accepted: true, status: "pending" });
 const settled = (id: string) => JSON.stringify({ type: "custom", customType: "ask-user:settlement", data: { requestId: id, status: "answered" } });
-const openAsks = (...entries: string[]) => entries.reduce((turn, entry) => omoTurnAfter(turn, { text: entry }), noTurn()).asks.map((call) => call.id);
+const openAsks = (...entries: string[]) => entries.reduce((turn, entry) => omoTurnAfter(turn, { text: entry }), noTurn()).asks.map((c) => c.id);
+const detached = (id = "cell-one", at = "2026-10-02T00:00:40.000Z", queued = false) => JSON.stringify({
+  type: "message", timestamp: at, message: {
+    role: "toolResult", toolName: "eval",
+    content: [{ type: "text", text: queued ? `Eval cell ${id} is queued behind cell-one in the js kernel and detached; it runs after cell-one and completes as one notification.` : `Eval cell ${id} detached and is running in the js kernel (0 other live cells).` }],
+  },
+});
+const cellEnded = (id: string, outcome = "completed") => JSON.stringify({
+  type: "custom_message", customType: "senpi-codemode:notification", timestamp: "2026-10-02T00:01:00.000Z",
+  content: `<system-reminder>Detached eval cell ${id} (js) ${outcome}.\n(no output)</system-reminder>`,
+});
 
 describe("an OmO turn, read from its session file", () => {
-  it("runs from a prompt through its tool calls, and is over at an answer that stopped for good", () => {
-    expect(omoTurnStatus(lines(message("user")))).toBe("working");
-    expect(omoTurnStatus(lines(message("user"), bookkeeping("claude-sdk-oauth-binding"), message("assistant", "toolUse")))).toBe("working");
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "toolUse"), message("toolResult")))).toBe("working");
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "toolUse"), message("toolResult"), message("assistant", "stop")))).toBe("idle");
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "aborted")))).toBe("idle");
-  });
-
-  it("is over at an answer that ended in an error, and runs again when a retry answers", () => {
-    // seen in real files: an error, OmO's stop record 2 ms later, then a retry 2 to 16 s later all the same
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "error")))).toBe("idle");
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "error"), bookkeeping("senpi.hooks.stop-state"), message("assistant", "error")))).toBe("idle");
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "error"), message("assistant", "toolUse")))).toBe("working");
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "error"), bookkeeping("senpi.hooks.stop-state"), runtime("goal-continuation")))).toBe("working");
-    // OmO's stop record says nothing of the turn: it is held back while a background task runs
-    expect(omoTurnStatus(lines(message("user"), message("assistant", "toolUse"), bookkeeping("senpi.hooks.stop-state")))).toBe("working");
+  it("tracks working/idle across tool calls, stops, errors, retries, and runtime messages", () => {
+    const u = message("user"), tu = message("assistant", "toolUse"), tr = message("toolResult"), err = message("assistant", "error"), stop = message("assistant", "stop"), stopRec = bookkeeping("senpi.hooks.stop-state");
+    for (const [entries, expected] of [
+      [[u], "working"],
+      [[u, bookkeeping("claude-sdk-oauth-binding"), tu], "working"],
+      [[u, tu, tr], "working"],
+      [[u, tu, tr, stop], "idle"],
+      [[u, message("assistant", "aborted")], "idle"],
+      [[u, err], "idle"],
+      [[u, err, stopRec, err], "idle"],
+      [[u, err, tu], "working"],
+      [[u, err, stopRec, runtime("goal-continuation")], "working"],
+      [[u, tu, stopRec], "working"],
+      [[u, stop, stopRec, bookkeeping("goal-cache-warmup"), bookkeeping("omo-memory:accepted-turns")], "idle"],
+      [[bookkeeping("pi-rules.scan"), "not json"], null],
+    ] as [string[], "idle" | "working" | null][]) expect(omoTurnStatus(lines(...entries))).toBe(expected);
+    const rested = [u, stop, stopRec];
+    for (const start of ["omo-senpi:wake", "senpi-monitor:notification", "senpi-terminal:notification", "goal-continuation", "senpi.todo-owed", "senpi-codemode:notification", "omo-init-deep-advisor:run", "omo-onboarding:bootstrap", "ttsr-injection"]) {
+      expect(omoTurnStatus(lines(...rested, runtime(start)))).toBe("working");
+    }
+    for (const note of ["omo-memory:notice", "omo-kibitzer:recall", "senpi-task.usage", "environment-context"]) expect(omoTurnStatus(lines(...rested, runtime(note)))).toBe("idle");
   });
 
   it("holds a question for the user open until it has its answer", () => {
@@ -56,31 +71,19 @@ describe("an OmO turn, read from its session file", () => {
     expect(openAsks(...asked, JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "[Answer to question q2]\nPlace: a" }] } }))).toEqual([]);
     expect(openAsks(asking("q3", false), result("q3", {}, true))).toEqual([]);
     const long = asking("q4", false).replace('"content":[', `"content":[{"type":"thinking","thinking":"${"x".repeat(200_000)}"},`);
-    const ends = { head: long.slice(0, 4096), tail: long.slice(-4096), record: long };
-    expect(omoTurnAfter(noTurn(), ends).asks.map((call) => [call.id, call.wait])).toEqual([["q4", false]]);
-  });
-
-  it("starts with one of the runtime's own messages, nobody typing", () => {
-    const rested = [message("user"), message("assistant", "stop"), bookkeeping("senpi.hooks.stop-state")];
-    for (const start of ["omo-senpi:wake", "senpi-monitor:notification", "senpi-terminal:notification", "goal-continuation", "senpi.todo-owed", "senpi-codemode:notification", "omo-init-deep-advisor:run", "omo-onboarding:bootstrap", "ttsr-injection"]) {
-      expect(omoTurnStatus(lines(...rested, runtime(start)))).toBe("working");
-    }
-    for (const note of ["omo-memory:notice", "omo-kibitzer:recall", "senpi-task.usage", "environment-context"]) expect(omoTurnStatus(lines(...rested, runtime(note)))).toBe("idle");
-    expect(omoTurnStatus(lines(...rested, bookkeeping("goal-cache-warmup"), bookkeeping("omo-memory:accepted-turns")))).toBe("idle");
-    expect(omoTurnStatus(lines(bookkeeping("pi-rules.scan"), "not json"))).toBeNull();
+    expect(omoTurnAfter(noTurn(), { head: long.slice(0, 4096), tail: long.slice(-4096), record: long }).asks.map((c) => [c.id, c.wait])).toEqual([["q4", false]]);
   });
 
   it("reads a record of any size by its ends, and only whole lines", () => {
     const path = join(root, "2026-10-02T00-00-00-000Z_01a0f88b-481c-7139-8125-c9cd453b9e17.jsonl");
     const big = "x".repeat(400_000);
-    writeFileSync(path, lines(message("assistant", "stop"), message("user", undefined, "2026-10-02T00:01:00.000Z", big)));
     const read = (from = 0) => {
-      const seen: OmoLine[] = [];
-      const fd = openSync(path, "r");
-      try { return { offset: readLines(fd, from, statSync(path).size, (line) => seen.push(line)), seen }; } finally { closeSync(fd); }
+      const seen: OmoLine[] = [], fd = openSync(path, "r");
+      try { return { offset: readLines(fd, from, statSync(path).size, (l) => seen.push(l)), seen }; } finally { closeSync(fd); }
     };
+    writeFileSync(path, lines(message("assistant", "stop"), message("user", undefined, "2026-10-02T00:01:00.000Z", big)));
     let { seen, offset } = read();
-    expect(seen.map((line) => "text" in line ? "whole" : "ends")).toEqual(["whole", "ends"]);
+    expect(seen.map((l) => ("text" in l ? "whole" : "ends"))).toEqual(["whole", "ends"]);
     expect(seen.reduce(omoTurnAfter, noTurn())).toMatchObject({ status: "working", at: Date.parse("2026-10-02T00:01:00.000Z") });
     expect(offset).toBe(statSync(path).size);
     writeFileSync(path, lines(message("user"), message("assistant", "stop", "2026-10-02T00:02:00.000Z", big)));
@@ -94,53 +97,51 @@ describe("an OmO turn, read from its session file", () => {
     expect(omoSessionId(path)).toBe("01a0f88b-481c-7139-8125-c9cd453b9e17");
   });
 
-  it("counts each session's running background tasks, not a dead host's", () => {
+  it("counts background tasks in legacy, external, and unreadable folders", () => {
     const cwd = join(root, "project");
-    const tasks = join(cwd, ".omo", "senpi-task", "tasks");
-    mkdirSync(tasks, { recursive: true });
-    const task = (name: string, record: Record<string, unknown>) => writeFileSync(join(tasks, name), JSON.stringify(record));
-    task("st_1.json", { task_id: "st_1", status: "running", parent_session_id: "mine", host_pid: 10 });
-    task("st_2.json", { task_id: "st_2", status: "completed", parent_session_id: "mine", host_pid: 10 });
-    task("st_3.json", { task_id: "st_3", status: "running", parent_session_id: "other", host_pid: 10 });
-    task("st_4.json", { task_id: "st_4", status: "running", parent_session_id: "mine", host_pid: 99 });
-    task("st_5.json", { task_id: "st_5", status: "pending", parent_session_id: "mine" });
-    writeFileSync(join(tasks, "st_6.json"), "{half");
+    writeFiles(join(cwd, ".omo/senpi-task/tasks"), {
+      "st_1.json": JSON.stringify({ task_id: "st_1", status: "running", parent_session_id: "mine", host_pid: 10 }),
+      "st_2.json": JSON.stringify({ task_id: "st_2", status: "completed", parent_session_id: "mine", host_pid: 10 }),
+      "st_3.json": JSON.stringify({ task_id: "st_3", status: "running", parent_session_id: "other", host_pid: 10 }),
+      "st_4.json": JSON.stringify({ task_id: "st_4", status: "running", parent_session_id: "mine", host_pid: 99 }),
+      "st_5.json": JSON.stringify({ task_id: "st_5", status: "pending", parent_session_id: "mine" }),
+      "st_6.json": "{half",
+    });
     expect(Object.fromEntries(omoBackgroundTasks(cwd, (pid) => pid === 10))).toEqual({ mine: 2, other: 1 });
     expect(omoBackgroundTasks(join(root, "nowhere"), () => true, { env: {}, home: root }).size).toBe(0);
-  });
 
-  it("counts pending and running external tasks, with legacy records taking precedence", () => {
-    const cwd = join(root, "external-project");
-    const agentDir = join(root, "agent");
-    const options = { env: { OMO_CODING_AGENT_DIR: agentDir }, home: root };
-    const tasks = join(agentDir, "projects", projectStateKey(cwd), "senpi-task", "tasks");
-    mkdirSync(tasks, { recursive: true });
-    for (const [index, status] of ["pending", "running", "error", "interrupted"].entries()) {
-      writeFileSync(join(tasks, `st_${index}.json`), JSON.stringify({ status, parent_session_id: "mine", host_pid: 10 }));
-    }
-    expect(Object.fromEntries(omoBackgroundTasks(cwd, () => true, options))).toEqual({ mine: 2 });
-    expect(omoBackgroundTasks(cwd, () => false, options).size).toBe(0);
-    const legacy = join(cwd, ".omo", "senpi-task", "tasks");
-    mkdirSync(legacy, { recursive: true });
-    writeFileSync(join(legacy, "st_old.json"), JSON.stringify({ status: "pending", parent_session_id: "legacy" }));
-    expect(Object.fromEntries(omoBackgroundTasks(cwd, () => true, options))).toEqual({ legacy: 1 });
+    const extCwd = join(root, "external-project"), agentDir = join(root, "agent");
+    const opts = { env: { OMO_CODING_AGENT_DIR: agentDir }, home: root };
+    writeFiles(
+      join(agentDir, "projects", projectStateKey(extCwd), "senpi-task/tasks"),
+      Object.fromEntries(["pending", "running", "error", "interrupted"].map((status, i) => [`st_${i}.json`, JSON.stringify({ status, parent_session_id: "mine", host_pid: 10 })])),
+    );
+    expect(Object.fromEntries(omoBackgroundTasks(extCwd, () => true, opts))).toEqual({ mine: 2 });
+    expect(omoBackgroundTasks(extCwd, () => false, opts).size).toBe(0);
+    writeFiles(join(extCwd, ".omo/senpi-task/tasks"), { "st_old.json": JSON.stringify({ status: "pending", parent_session_id: "legacy" }) });
+    expect(Object.fromEntries(omoBackgroundTasks(extCwd, () => true, opts))).toEqual({ legacy: 1 });
+
+    withTempDir("omo-locked-", (parent) => {
+      const locked = join(parent, "project");
+      mkdirSync(locked);
+      chmodSync(parent, 0o000);
+      try { expect(omoBackgroundTasks(locked, () => true, { env: { HOME: parent } })).toEqual(new Map()); } finally { chmodSync(parent, 0o700); }
+    });
   });
 });
 
 describe("OmO panes' status in place of herdr's", () => {
   const pane = (id: string, agent: string | null, status: AgentStatus): HerdrPane => ({ pane_id: id, agent, agent_status: status, cwd: "/work" } as unknown as HerdrPane);
   const snapshotOf = (...panes: HerdrPane[]): SessionSnapshot => ({ panes, agents: panes.map((p) => ({ pane_id: p.pane_id, agent: p.agent, agent_status: p.agent_status })) } as unknown as SessionSnapshot);
-  /** herdr as #286 saw it: an OmO pane reads claude/idle whatever it does */
   const herdr = () => snapshotOf(pane("omo", "claude", "idle"), pane("lost", "claude", "idle"), pane("claude", "claude", "working"), pane("shell", null, "unknown"));
   const FILE = "/s/2026_01a0f88b-481c-7139-8125-c9cd453b9e17.jsonl";
+  const OTHER_FILE = "/s/2026_01a0f88b-0000-7139-8125-c9cd453b9e17.jsonl";
+  const statuses = (snap: SessionSnapshot) => Object.fromEntries(snap.panes.map((p) => [p.pane_id, `${p.agent}/${p.agent_status}`]));
 
   function setup(initial = lines(message("user"), message("assistant", "stop"))) {
-    const files: Record<string, string> = { [FILE]: initial };
-    const ids: Record<string, string> = {};
+    const files: Record<string, string> = { [FILE]: initial }, ids: Record<string, string> = {};
     const told: ([string, AgentStatus, number, boolean] | [string, AgentStatus, number, boolean, OmoRest])[] = [];
-    const found: string[] = [];
-    const again: boolean[] = [];
-    const backgroundCwds: string[] = [];
+    const found: string[] = [], again: boolean[] = [], backgroundCwds: string[] = [];
     const state = { background: 0, discovered: new Map<string, OmoPane>([["omo", { path: FILE, startedAt: null }], ["lost", { path: null, startedAt: null }]]), lookups: 0, clock: 0, failing: false, during: () => {} };
     const omo = new OmoStatus({
       discover: async () => { state.lookups += 1; state.during(); return new Map(state.discovered); },
@@ -148,611 +149,411 @@ describe("OmO panes' status in place of herdr's", () => {
       onChange: (id, status, count, turn, rest) => told.push(rest ? [id, status, count, turn, rest] : [id, status, count, turn]),
       onFound: (id, held) => { found.push(id); again.push(held); },
       file: {
-        stat: (path) => path in files ? { size: Buffer.byteLength(files[path]!), id: ids[path] ?? "1" } : null,
-        lines: (path, from, size, each) => { if (state.failing) return from; const text = Buffer.from(files[path]!).subarray(from, size).toString("utf8"); const whole = text.slice(0, text.lastIndexOf("\n") + 1); for (const line of whole.split("\n").slice(0, -1)) each({ text: line }); return from + Buffer.byteLength(whole); },
+        stat: (p) => (p in files ? { size: Buffer.byteLength(files[p]!), id: ids[p] ?? "1" } : null),
+        lines: (p, from, size, each) => { if (state.failing) return from; const t = Buffer.from(files[p]!).subarray(from, size).toString("utf8"); const whole = t.slice(0, t.lastIndexOf("\n") + 1); for (const l of whole.split("\n").slice(0, -1)) each({ text: l }); return from + Buffer.byteLength(whole); },
       },
       background: (cwd) => { backgroundCwds.push(cwd); return new Map([["01a0f88b-481c-7139-8125-c9cd453b9e17", state.background]]); },
       now: () => state.clock,
     });
     const append = (...entries: string[]) => { files[FILE] += lines(...entries); };
     const replace = (...entries: string[]) => { files[FILE] = lines(...entries); ids[FILE] = `${Number(ids[FILE] ?? 1) + 1}`; };
-    return { omo, told, found, again, append, replace, state, files, backgroundCwds };
+    const redisco = async (next: OmoPane | "delete", panes = herdr().panes) => {
+      if (next === "delete") state.discovered.delete("omo"); else state.discovered.set("omo", next);
+      state.clock += 10_000;
+      await omo.refresh(panes);
+    };
+    const settle = (completions: CompletionTracker) =>
+      told.splice(0).filter(([id, , , turn]) => id === "omo" && turn).map(([id, status, , , rest]) => completions.observe(id, status, "omo", rest));
+    return { omo, told, found, again, append, replace, redisco, settle, state, files, backgroundCwds };
   }
-  const statuses = (snapshot: SessionSnapshot) => Object.fromEntries(snapshot.panes.map((p) => [p.pane_id, `${p.agent}/${p.agent_status}`]));
 
   it("identifies successive native finishes even when herdr's status and seq never change", async () => {
     const { omo, append } = setup(lines(message("user")));
-    const completions = new CompletionTracker();
-    const finishes = new Finishes(() => "daemon-a");
+    const completions = new CompletionTracker(), finishes = new Finishes(() => "daemon-a");
     const served = async () => finishes.snapshot(await completions.readSnapshot(async () => {
       const raw = herdr();
-      for (const agent of raw.agents) agent.state_change_seq = 5;
+      for (const a of raw.agents) a.state_change_seq = 5;
       await omo.refresh(raw.panes);
       return omo.apply(raw);
     }), completions);
-    expect((await served()).panes.find((pane) => pane.pane_id === "omo")).toMatchObject({ agent_status: "working", finish_id: 0 });
-    append(message("assistant", "stop", LATER));
-    omo.poll();
+    expect((await served()).panes.find((p) => p.pane_id === "omo")).toMatchObject({ agent_status: "working", finish_id: 0 });
+    append(message("assistant", "stop", LATER)); omo.poll();
     const first = await served();
-    expect(first.panes.find((pane) => pane.pane_id === "omo")).toMatchObject({ agent_status: "done", finish_id: 1 });
-    expect(first.agents.find((agent) => agent.pane_id === "omo")?.state_change_seq).toBe(5);
-    append(runtime("omo-senpi:wake"));
-    omo.poll();
-    await served();
-    append(message("assistant", "stop", "2026-10-02T00:03:00.000Z"));
-    omo.poll();
-    expect((await served()).panes.find((pane) => pane.pane_id === "omo")).toMatchObject({ agent_status: "done", finish_id: 2 });
+    expect(first.panes.find((p) => p.pane_id === "omo")).toMatchObject({ agent_status: "done", finish_id: 1 });
+    expect(first.agents.find((a) => a.pane_id === "omo")?.state_change_seq).toBe(5);
+    append(runtime("omo-senpi:wake")); omo.poll(); await served();
+    append(message("assistant", "stop", "2026-10-02T00:03:00.000Z")); omo.poll();
+    expect((await served()).panes.find((p) => p.pane_id === "omo")).toMatchObject({ agent_status: "done", finish_id: 2 });
   });
 
-  const detached = (id = "cell-one", at = "2026-10-02T00:00:40.000Z", queued = false) => JSON.stringify({
-    type: "message", timestamp: at, message: { role: "toolResult", toolName: "eval", content: [{
-      type: "text", text: queued ? `Eval cell ${id} is queued behind cell-one in the js kernel and detached; it runs after cell-one and completes as one notification.`
-        : `Eval cell ${id} detached and is running in the js kernel (0 other live cells).`,
-    }] },
-  });
-  const cellEnded = (id: string, outcome = "completed") => JSON.stringify({
-    type: "custom_message", customType: "senpi-codemode:notification",
-    timestamp: "2026-10-02T00:01:00.000Z",
-    content: `<system-reminder>Detached eval cell ${id} (js) ${outcome}.\n(no output)</system-reminder>`,
+  it("tracks detached eval cells across background work, queuing, combined/image notices, replacement, stale start, monitors, and long records", async () => {
+    const s1 = setup(lines(message("user")));
+    s1.state.background = 1;
+    await s1.omo.refresh(herdr().panes);
+    s1.append(detached(), message("assistant", "stop", LATER)); s1.omo.poll();
+    expect(s1.told.at(-1)).toEqual(["omo", "idle", 2, true]);
+    expect(s1.omo.backgroundOf("omo")).toBe(2);
+
+    const s2 = setup(lines(message("user")));
+    await s2.omo.refresh(herdr().panes);
+    s2.append(detached(), detached("cell-two", undefined, true), detached(), message("assistant", "stop")); s2.omo.poll();
+    expect(s2.omo.backgroundOf("omo")).toBe(2);
+    s2.append(cellEnded("cell-one"), message("assistant", "stop", LATER)); s2.omo.poll();
+    expect(s2.told.at(-1)).toEqual(["omo", "idle", 1, false]);
+
+    const waiting = JSON.stringify({ type: "message", timestamp: "2026-10-02T00:00:40.000Z", message: { role: "toolResult", toolName: "eval", content: [{ type: "text", text: "Eval cell cell-wait is detached and waiting for the js kernel to be ready; it runs first once the kernel is ready and completes as one notification." }] } });
+    const queuedEmpty = JSON.stringify({ type: "message", timestamp: "2026-10-02T00:00:41.000Z", message: { role: "toolResult", toolName: "eval", content: [{ type: "text", text: "Eval cell cell-q is queued behind  in the py kernel and detached; it runs after them and completes as one notification." }] } });
+    expect([waiting, queuedEmpty].reduce((t, text) => omoTurnAfter(t, { text }), noTurn()).detached?.map((c) => c.id)).toEqual(["cell-wait", "cell-q"]);
+
+    const start = ["cell-one", "cell-two", "cell-three"].map((id) => detached(id)).reduce((t, text) => omoTurnAfter(t, { text }), noTurn());
+    const combined = JSON.stringify({ type: "custom_message", customType: "senpi-codemode:notification", timestamp: "2026-10-02T00:01:00.000Z", content: "<system-reminder>Detached eval cell cell-one (js) cancelled.\n(no output)</system-reminder>\n\n<system-reminder>Detached eval cell cell-two (js) cancelled.\n(no output)</system-reminder>" });
+    const withImage = JSON.stringify({ type: "custom_message", customType: "senpi-codemode:notification", timestamp: "2026-10-02T00:01:01.000Z", content: [{ type: "text", text: "<system-reminder>Detached eval cell cell-three (js) completed.</system-reminder>" }, { type: "image", data: "AAAA", mimeType: "image/png" }] });
+    const afterCombined = omoTurnAfter(start, { text: combined });
+    expect(afterCombined.detached?.map((c) => c.id)).toEqual(["cell-three"]);
+    expect(omoTurnAfter(afterCombined, { text: withImage }).detached).toEqual([]);
+
+    const sOld = setup(lines(detached(), message("assistant", "stop", LATER)));
+    sOld.state.discovered.set("omo", { path: FILE, startedAt: Date.parse("2026-10-02T00:00:40.001Z") });
+    await sOld.omo.refresh(herdr().panes);
+    expect(sOld.omo.backgroundOf("omo")).toBe(0);
+
+    const sMon = setup(lines(message("user")));
+    await sMon.omo.refresh(herdr().panes);
+    sMon.append(
+      message("user", undefined, undefined, "Eval cell fake detached and is running in the js kernel"),
+      JSON.stringify({ type: "message", message: { role: "toolResult", toolName: "monitor", content: [{ type: "text", text: "Eval cell fake detached and is running in the js kernel" }] } }),
+      runtime("senpi-monitor:notification"), message("assistant", "stop"),
+    );
+    sMon.omo.poll();
+    expect(sMon.told.at(-1)).toEqual(["omo", "idle", 0, true]);
+
+    const sRep = setup(lines(message("user"), detached(), message("assistant", "stop")));
+    await sRep.omo.refresh(herdr().panes);
+    expect(sRep.omo.backgroundOf("omo")).toBe(1);
+    sRep.replace(message("user"), detached(), cellEnded("cell-one"), message("assistant", "stop", LATER)); sRep.omo.poll();
+    expect(sRep.omo.backgroundOf("omo")).toBe(0);
+
+    const longPath = join(root, "detached-long.jsonl");
+    writeFileSync(longPath, lines(detached().replace("(0 other live cells).", "(0 other live cells)." + "x".repeat(200_000)), cellEnded("cell-one").replace("(no output)", "x".repeat(200_000))));
+    const fd = openSync(longPath, "r"), turns = [noTurn()];
+    try { readLines(fd, 0, statSync(longPath).size, (l) => { turns.push(omoTurnAfter(turns.at(-1) ?? noTurn(), l)); }); } finally { closeSync(fd); }
+    expect(turns.map((t) => t.detached?.length ?? 0)).toEqual([0, 1, 0]);
   });
 
-  it("reports background work when a detached eval cell outlives the turn", async () => {
-    const { omo, append, told, state } = setup(lines(message("user")));
-    state.background = 1;
-    await omo.refresh(herdr().panes);
-    append(detached(), message("assistant", "stop", LATER));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 2, true]);
-    expect(omo.backgroundOf("omo")).toBe(2);
-  });
-
-  for (const outcome of ["completed", "failed", "cancelled", "was killed at the 300s hard limit", "was killed after exhausting its 200s run budget (own execution time; host tool calls excluded)"]) {
-    it(`clears a detached eval cell when its notification says ${outcome}`, async () => {
+  it.each(["completed", "failed", "cancelled", "was killed at the 300s hard limit", "was killed after exhausting its 200s run budget (own execution time; host tool calls excluded)"])(
+    "clears a detached eval cell when its notification says %s",
+    async (outcome) => {
       const { omo, append, told } = setup(lines(message("user"), detached(), message("assistant", "stop")));
       await omo.refresh(herdr().panes);
       expect(omo.backgroundOf("omo")).toBe(1);
-      append(cellEnded("cell-one", outcome));
-      omo.poll();
-      append(message("assistant", "stop", LATER));
-      omo.poll();
+      append(cellEnded("cell-one", outcome)); omo.poll();
+      append(message("assistant", "stop", LATER)); omo.poll();
       expect(told.slice(-2)).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
       expect(omo.backgroundOf("omo")).toBe(0);
-    });
-  }
+    },
+  );
 
-  it("counts queued detached cells independently when one finishes", async () => {
-    const { omo, append, told } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    append(detached(), detached("cell-two", undefined, true), detached(), message("assistant", "stop"));
-    omo.poll();
-    expect(omo.backgroundOf("omo")).toBe(2);
-    append(cellEnded("cell-one"), message("assistant", "stop", LATER));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 1, false]);
-  });
-
-  it("tracks a cell that detached while waiting for its kernel or queued behind an empty list", () => {
-    const waiting = JSON.stringify({ type: "message", timestamp: "2026-10-02T00:00:40.000Z", message: { role: "toolResult", toolName: "eval", content: [
-      { type: "text", text: "Eval cell cell-wait is detached and waiting for the js kernel to be ready; it runs first once the kernel is ready and completes as one notification." },
-    ] } });
-    const queuedEmpty = JSON.stringify({ type: "message", timestamp: "2026-10-02T00:00:41.000Z", message: { role: "toolResult", toolName: "eval", content: [
-      { type: "text", text: "Eval cell cell-q is queued behind  in the py kernel and detached; it runs after them and completes as one notification." },
-    ] } });
-    const turn = [waiting, queuedEmpty].reduce((current, text) => omoTurnAfter(current, { text }), noTurn());
-    expect(turn.detached?.map((cell) => cell.id)).toEqual(["cell-wait", "cell-q"]);
-  });
-
-  it("settles every cell a combined or image-carrying notification reports", () => {
-    const open = ["cell-one", "cell-two", "cell-three"].map((id) => detached(id));
-    const start = open.reduce((current, text) => omoTurnAfter(current, { text }), noTurn());
-    const combined = JSON.stringify({ type: "custom_message", customType: "senpi-codemode:notification", timestamp: "2026-10-02T00:01:00.000Z",
-      content: "<system-reminder>Detached eval cell cell-one (js) cancelled.\n(no output)</system-reminder>\n\n<system-reminder>Detached eval cell cell-two (js) cancelled.\n(no output)</system-reminder>" });
-    const withImage = JSON.stringify({ type: "custom_message", customType: "senpi-codemode:notification", timestamp: "2026-10-02T00:01:01.000Z",
-      content: [{ type: "text", text: "<system-reminder>Detached eval cell cell-three (js) completed.</system-reminder>" }, { type: "image", data: "AAAA", mimeType: "image/png" }] });
-    expect(omoTurnAfter(start, { text: combined }).detached?.map((cell) => cell.id)).toEqual(["cell-three"]);
-    expect(omoTurnAfter(omoTurnAfter(start, { text: combined }), { text: withImage }).detached).toEqual([]);
-  });
-
-  it("ignores detached cells from before the process holding the session", async () => {
-    const { omo, state } = setup(lines(detached(), message("assistant", "stop", LATER)));
-    state.discovered.set("omo", { path: FILE, startedAt: Date.parse("2026-10-02T00:00:40.001Z") });
-    await omo.refresh(herdr().panes);
-    expect(omo.backgroundOf("omo")).toBe(0);
-  });
-
-  it("ignores monitors and quoted detach notices when a plain turn stops", async () => {
-    const { omo, append, told } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    append(
-      message("user", undefined, undefined, "Eval cell fake detached and is running in the js kernel"),
-      JSON.stringify({ type: "message", message: { role: "toolResult", toolName: "monitor", content: [
-        { type: "text", text: "Eval cell fake detached and is running in the js kernel" },
-      ] } }),
-      runtime("senpi-monitor:notification"), message("assistant", "stop"),
-    );
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 0, true]);
-  });
-
-  it("replays detached cells when a session file is replaced", async () => {
-    const { omo, replace } = setup(lines(message("user"), detached(), message("assistant", "stop")));
-    await omo.refresh(herdr().panes);
-    expect(omo.backgroundOf("omo")).toBe(1);
-    replace(message("user"), detached(), cellEnded("cell-one"), message("assistant", "stop", LATER));
-    omo.poll();
-    expect(omo.backgroundOf("omo")).toBe(0);
-  });
-
-  it("retains detached cell lifecycle through projected long records", () => {
-    const path = join(root, "detached-long.jsonl");
-    writeFileSync(path, lines(detached().replace("(0 other live cells).", "(0 other live cells)." + "x".repeat(200_000)),
-      cellEnded("cell-one").replace("(no output)", "x".repeat(200_000))));
-    const fd = openSync(path, "r");
-    const turns = [noTurn()];
-    try { readLines(fd, 0, statSync(path).size, (line) => {
-      turns.push(omoTurnAfter(turns.at(-1) ?? noTurn(), line));
-    }); } finally { closeSync(fd); }
-    expect(turns.map((turn) => turn.detached?.length ?? 0)).toEqual([0, 1, 0]);
-  });
-
-  it("uses the session header cwd for counts and lists, falling back to the pane cwd", async () => {
+  it("uses session header cwd (including incomplete headers), falls back to pane cwd, and distinguishes redisco", async () => {
     const { omo, replace, backgroundCwds } = setup(lines(JSON.stringify({ type: "session", cwd: "/session-project" }), message("assistant", "stop")));
     await omo.refresh(herdr().panes);
-    expect(omo.sessionOf("omo")?.cwd).toBe("/session-project");
-    expect(backgroundCwds.at(-1)).toBe("/session-project");
-    replace(JSON.stringify({ type: "session", cwd: "/another-project" }), message("assistant", "stop"));
-    omo.poll();
-    expect(omo.sessionOf("omo")?.cwd).toBe("/another-project");
-    expect(backgroundCwds.at(-1)).toBe("/another-project");
-    for (const header of ["{torn", JSON.stringify({ type: "session", cwd: 42 }), JSON.stringify({ type: "session", cwd: "" })]) {
-      replace(header, message("assistant", "stop"));
-      omo.poll();
-      expect(omo.sessionOf("omo")?.cwd).toBe("/work");
-      expect(backgroundCwds.at(-1)).toBe("/work");
+    expect([omo.sessionOf("omo")?.cwd, backgroundCwds.at(-1)]).toEqual(["/session-project", "/session-project"]);
+    replace(JSON.stringify({ type: "session", cwd: "/another-project" }), message("assistant", "stop")); omo.poll();
+    expect([omo.sessionOf("omo")?.cwd, backgroundCwds.at(-1)]).toEqual(["/another-project", "/another-project"]);
+    for (const h of ["{torn", JSON.stringify({ type: "session", cwd: 42 }), JSON.stringify({ type: "session", cwd: "" })]) {
+      replace(h, message("assistant", "stop")); omo.poll();
+      expect([omo.sessionOf("omo")?.cwd, backgroundCwds.at(-1)]).toEqual(["/work", "/work"]);
     }
+
+    const inc = setup('{"type":"session","cwd":');
+    await inc.omo.refresh(herdr().panes);
+    expect(inc.omo.sessionOf("omo")?.cwd).toBe("/work");
+    inc.append('"/session-project"}', message("assistant", "stop")); inc.omo.poll();
+    expect([inc.omo.sessionOf("omo")?.cwd, inc.backgroundCwds.at(-1)]).toEqual(["/session-project", "/session-project"]);
+
+    const f = setup();
+    await f.omo.refresh(herdr().panes);
+    await f.redisco("delete");
+    await f.redisco({ path: FILE, startedAt: null });
+    expect(f.found.filter((id) => id === "omo")).toEqual(["omo", "omo"]);
+    expect(f.again[f.found.indexOf("omo")]).toBe(false);
+    expect(f.again[f.found.lastIndexOf("omo")]).toBe(true);
   });
 
-  it("tells a pane found again after a missed lookup from one found for the first time", async () => {
-    const { omo, found, again, state } = setup();
-    await omo.refresh(herdr().panes);
-    state.discovered.delete("omo");
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(found.filter((id) => id === "omo")).toEqual(["omo", "omo"]);
-    expect(again.slice(found.indexOf("omo"), found.indexOf("omo") + 1)).toEqual([false]);
-    expect(again[found.lastIndexOf("omo")]).toBe(true);
-  });
-
-  it("counts nothing for a folder that cannot be resolved, rather than throwing from the poll", () => {
-    const parent = mkdtempSync(join(tmpdir(), "omo-locked-"));
-    const cwd = join(parent, "project");
-    mkdirSync(cwd);
-    chmodSync(parent, 0o000);
-    try {
-      expect(omoBackgroundTasks(cwd, () => true, { env: { HOME: parent } })).toEqual(new Map());
-    } finally {
-      chmodSync(parent, 0o700);
-      rmSync(parent, { recursive: true, force: true });
-    }
-  });
-
-  it("reads a session header that was incomplete when the pane was discovered", async () => {
-    const { omo, append, backgroundCwds } = setup('{"type":"session","cwd":');
-    await omo.refresh(herdr().panes);
-    expect(omo.sessionOf("omo")?.cwd).toBe("/work");
-    append('"/session-project"}', message("assistant", "stop"));
-    omo.poll();
-    expect(omo.sessionOf("omo")?.cwd).toBe("/session-project");
-    expect(backgroundCwds.at(-1)).toBe("/session-project");
-  });
-
-  it("reads RUN while a turn runs and DONE when it ends, in events and in every snapshot", async () => {
+  it("reads RUN/DONE in events and snapshots, suppresses DONE on model error until retry answers (#687)", async () => {
     const { omo, told, append, state } = setup();
     const completions = new CompletionTracker(null);
     const served = () => completions.readSnapshot(async () => { const raw = herdr(); await omo.refresh(raw.panes); return omo.apply(raw); });
     expect(statuses(await served())).toEqual({ omo: "omo/idle", lost: "omo/idle", claude: "claude/working", shell: "null/unknown" });
     expect([omo.tracks("omo"), omo.tracks("lost"), omo.runs("lost"), omo.runs("claude")]).toEqual([true, false, true, false]);
-    append(message("user"));
-    omo.poll();
+    append(message("user")); omo.poll();
     expect(told).toEqual([["omo", "working", 0, true]]);
     expect(completions.observe("omo", "working", "omo")).toBe("working");
     for (let i = 0; i < 3; i++) { state.clock += 10_000; expect(statuses(await served())["omo"]).toBe("omo/working"); }
-    append(message("assistant", "toolUse"), message("toolResult"));
-    omo.poll();
+    append(message("assistant", "toolUse"), message("toolResult")); omo.poll();
     expect(told).toHaveLength(1);
-    append(message("assistant", "stop"));
-    omo.poll();
+    append(message("assistant", "stop")); omo.poll();
     expect(told.at(-1)).toEqual(["omo", "idle", 0, true]);
     expect(completions.observe("omo", "idle", "omo")).toBe("done");
     for (let i = 0; i < 3; i++) { state.clock += 10_000; expect(statuses(await served())["omo"]).toBe("omo/done"); }
-    append(runtime("omo-senpi:wake"));
-    omo.poll();
+    append(runtime("omo-senpi:wake")); omo.poll();
     expect(completions.observe("omo", told.at(-1)![1], "omo")).toBe("working");
     expect(statuses(await served())["omo"]).toBe("omo/working");
-  });
 
-  it("reads no DONE for a turn that ended on a model error, and DONE once a retry answers it (#687)", async () => {
-    const { omo, told, append, state } = setup();
-    const completions = new CompletionTracker(null);
-    const served = () => completions.readSnapshot(async () => { const raw = herdr(); await omo.refresh(raw.panes); return omo.apply(raw); });
-    await served();
+    const e = setup(), c2 = new CompletionTracker(null);
+    const served2 = () => c2.readSnapshot(async () => { const raw = herdr(); await e.omo.refresh(raw.panes); return e.omo.apply(raw); });
+    await served2();
     const shown: AgentStatus[] = [];
-    const settle = () => { for (const [id, status, , turn, rest] of told.splice(0)) if (id === "omo" && turn) shown.push(completions.observe(id, status, "omo", rest)); };
     const fallback = JSON.stringify({ type: "model_change", timestamp: "2026-10-02T00:01:00.050Z", provider: "eons", modelId: "GLM-5.3", reason: "fallback", originalModelId: "DeepSeek-V4.1-Flash" });
-    append(message("user"), message("assistant", "toolUse"), message("toolResult"));
-    omo.poll(); settle();
-    append(failure("The model provider could not complete the request after 5 retries. Try again or choose another model with /model."), bookkeeping("senpi.hooks.stop-state"), fallback);
-    omo.poll(); settle();
-    append(message("assistant", "toolUse"), message("toolResult"));
-    omo.poll(); settle();
-    append(failure("Request timed out."), bookkeeping("senpi.hooks.stop-state"));
-    omo.poll(); settle();
-    // back at the prompt: READY, never DONE, so nothing alerts a finish; not in events and not in any snapshot
+    for (const batch of [
+      [message("user"), message("assistant", "toolUse"), message("toolResult")],
+      [failure("The model provider could not complete the request after 5 retries. Try again or choose another model with /model."), bookkeeping("senpi.hooks.stop-state"), fallback],
+      [message("assistant", "toolUse"), message("toolResult")],
+      [failure("Request timed out."), bookkeeping("senpi.hooks.stop-state")],
+    ]) { e.append(...batch); e.omo.poll(); shown.push(...e.settle(c2)); }
     expect(shown).toEqual(["working", "idle", "working", "idle"]);
-    for (let i = 0; i < 3; i++) { state.clock += 10_000; expect(statuses(await served())["omo"]).toBe("omo/idle"); }
-    expect(completions.current("omo")).toBe("idle");
-    // It
-    // goes straight to DONE: a RUN told just before would make it a turn of no length, which the
-    // default alerts (a finish after a long turn) leave untold; a turn whose start was not seen is told
-    append(message("assistant", "stop", LATER));
-    omo.poll(); settle();
+    for (let i = 0; i < 3; i++) { e.state.clock += 10_000; expect(statuses(await served2())["omo"]).toBe("omo/idle"); }
+    expect(c2.current("omo")).toBe("idle");
+    e.append(message("assistant", "stop", LATER)); e.omo.poll(); shown.push(...e.settle(c2));
     expect(shown.slice(4)).toEqual(["done"]);
-    expect(statuses(await served())["omo"]).toBe("omo/done");
-    append(message("user"));
-    omo.poll(); settle();
-    append(message("assistant", "stop"));
-    omo.poll(); settle();
+    expect(statuses(await served2())["omo"]).toBe("omo/done");
+    e.append(message("user")); e.omo.poll(); shown.push(...e.settle(c2));
+    e.append(message("assistant", "stop")); e.omo.poll(); shown.push(...e.settle(c2));
     expect(shown.slice(5)).toEqual(["working", "done"]);
   });
 
-  it("keeps running a turn whose run OmO's extension told began, through the errors OmO retries, until it told the run ended", async () => {
-    const { omo, told, append, state } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    expect(told).toEqual([["omo", "working", 0, true]]);
-    // OmO 5.1.81 retried a refused request five times over 33 s and then gave up (fixtures/omo-agent-runs-5.1.81.json)
-    omo.told("omo", "began");
-    for (let retry = 0; retry < 5; retry++) {
-      append(failure("Connection error."), bookkeeping("senpi.hooks.stop-state"));
-      state.clock += 9_000;
-      omo.poll();
-    }
-    expect(told).toHaveLength(1);
-    omo.told("omo", "ended");
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 0, true, "failed"]);
-    // a retry that answers: no failure is told at all
-    append(message("user"));
-    omo.told("omo", "began");
-    omo.poll();
-    append(failure("Connection error."));
-    omo.poll();
-    append(message("assistant", "stop", LATER));
-    omo.told("omo", "ended");
-    omo.poll();
-    expect(told.slice(2)).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
+  it("coordinates extension began/ended signals across retries, failed reads, late starts, session switches, and timeouts", async () => {
+    const s1 = setup(lines(message("user")));
+    await s1.omo.refresh(herdr().panes);
+    expect(s1.told).toEqual([["omo", "working", 0, true]]);
+    s1.omo.told("omo", "began");
+    for (let retry = 0; retry < 5; retry++) { s1.append(failure("Connection error."), bookkeeping("senpi.hooks.stop-state")); s1.state.clock += 9_000; s1.omo.poll(); }
+    expect(s1.told).toHaveLength(1);
+    s1.omo.told("omo", "ended"); s1.omo.poll();
+    expect(s1.told.at(-1)).toEqual(["omo", "idle", 0, true, "failed"]);
+    s1.append(message("user")); s1.omo.told("omo", "began"); s1.omo.poll();
+    s1.append(failure("Connection error.")); s1.omo.poll();
+    s1.append(message("assistant", "stop", LATER)); s1.omo.told("omo", "ended"); s1.omo.poll();
+    expect(s1.told.slice(2)).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
+
+    const s2 = setup(lines(message("user")));
+    await s2.omo.refresh(herdr().panes);
+    s2.omo.told("omo", "began"); s2.append(failure("Connection error.")); s2.omo.poll();
+    s2.append(message("assistant", "stop", LATER)); s2.state.failing = true; s2.omo.told("omo", "ended"); s2.omo.poll();
+    expect(s2.told).toEqual([["omo", "working", 0, true]]);
+    s2.state.failing = false; s2.omo.poll();
+    expect(s2.told).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
+
+    const s3 = setup(lines(message("user")));
+    await s3.omo.refresh(herdr().panes);
+    s3.append(message("assistant", "stop")); s3.omo.poll();
+    s3.omo.told("omo", "began"); s3.omo.poll(); s3.omo.told("omo", "ended"); s3.omo.poll();
+    expect(s3.told).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
+    s3.omo.told("omo", "began"); s3.append(message("user")); s3.omo.poll();
+    s3.append(failure("Connection error.")); s3.omo.poll();
+    expect(s3.told.slice(2)).toEqual([["omo", "working", 0, true]]);
+
+    const s4 = setup(lines(message("user")));
+    await s4.omo.refresh(herdr().panes);
+    s4.omo.told("omo", "began"); s4.append(failure("Connection error.")); s4.omo.poll();
+    for (let retry = 0; retry < 5; retry++) { s4.state.clock += 11_000; s4.omo.told("omo", "began"); s4.omo.poll(); }
+    s4.state.clock += 59_000; s4.omo.poll(); expect(s4.told).toHaveLength(1);
+    s4.state.clock += 1_000; s4.omo.poll(); expect(s4.told.at(-1)).toEqual(["omo", "idle", 0, true, "failed"]);
+
+    const s5 = setup(lines(message("user")));
+    await s5.omo.refresh(herdr().panes);
+    s5.omo.told("omo", "began"); s5.append(failure("Connection error.")); s5.omo.poll();
+    expect(s5.told).toHaveLength(1);
+    s5.files[OTHER_FILE] = lines(message("user"), message("assistant", "stop", LATER));
+    await s5.redisco({ path: OTHER_FILE, startedAt: null });
+    expect(statuses(s5.omo.apply(herdr()))["omo"]).toBe("omo/idle");
+
+    const s6 = setup(lines(message("user")));
+    await s6.omo.refresh(herdr().panes);
+    s6.omo.told("omo", "began"); s6.append(message("assistant", "stop")); s6.omo.poll();
+    s6.state.clock += 59_000; s6.omo.poll(); expect(s6.told).toEqual([["omo", "working", 0, true]]);
+    s6.state.clock += 1_000; s6.omo.poll(); expect(s6.told.at(-1)).toEqual(["omo", "idle", 0, true]);
+    s6.omo.told("omo", "began"); s6.omo.ended("omo");
+    await s6.omo.refresh(herdr().panes);
+    expect(statuses(s6.omo.apply(herdr()))["omo"]).toBe("omo/idle");
   });
 
-  it("holds the rest until a read of the file covers what it held when the run's end was told", async () => {
-    const { omo, told, append, state } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    omo.told("omo", "began");
-    append(failure("Connection error."));
-    omo.poll();
-    // the retry answered; the read after its end was told fails, and sees only the error
-    append(message("assistant", "stop", LATER));
-    state.failing = true;
-    omo.told("omo", "ended");
-    omo.poll();
-    expect(told).toEqual([["omo", "working", 0, true]]);
-    state.failing = false;
-    omo.poll();
-    expect(told).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
+  it("handles error/DONE transitions across lost lookups, switched sessions, and fresh adoption (#687)", async () => {
+    const s1 = setup(lines(message("user"))), c1 = new CompletionTracker(null);
+    await s1.omo.refresh(herdr().panes);
+    s1.append(message("assistant", "stop")); s1.omo.poll();
+    expect(s1.settle(c1)).toEqual(["working", "done"]);
+    s1.append(message("user"), failure("Request timed out.")); s1.omo.poll();
+    expect(s1.settle(c1)).toEqual(["idle"]);
+    expect(c1.present(herdr()).panes.find((p) => p.pane_id === "omo")!.agent_status).toBe("idle");
+
+    const s2 = setup(lines(message("user"), failure("Request timed out."))), c2 = new CompletionTracker(null);
+    await s2.omo.refresh(herdr().panes); expect(s2.settle(c2)).toEqual(["idle"]);
+    await s2.redisco({ path: null, startedAt: null });
+    s2.append(message("assistant", "stop", LATER));
+    await s2.redisco({ path: FILE, startedAt: null });
+    expect(s2.settle(c2)).toEqual(["done"]);
+
+    const s3 = setup(lines(message("user"), failure("Request timed out."))), c3 = new CompletionTracker(null);
+    await s3.omo.refresh(herdr().panes); expect(s3.settle(c3)).toEqual(["idle"]);
+    s3.files[OTHER_FILE] = lines(message("user"), message("assistant", "stop", LATER));
+    await s3.redisco({ path: OTHER_FILE, startedAt: null });
+    expect(s3.settle(c3)).not.toContain("done");
+    expect(c3.current("omo")).toBe("idle");
+
+    const s4 = setup(lines(message("user"), failure("Request timed out."))), c4 = new CompletionTracker(null);
+    await s4.omo.refresh(herdr().panes); expect(s4.settle(c4)).toEqual(["idle"]);
+    await s4.redisco({ path: null, startedAt: null });
+    expect(c4.observe("omo", "working", "omo")).toBe("working");
+    expect(c4.observe("omo", "idle", "omo")).toBe("done");
+    expect(c4.seen("omo")).toBe(true);
+    s4.append(message("assistant", "stop", LATER));
+    await s4.redisco({ path: FILE, startedAt: null });
+    expect(s4.settle(c4)).not.toContain("done");
+    expect(c4.current("omo")).toBe("idle");
+
+    const c5 = new CompletionTracker(null);
+    expect(c5.observe("omo", "working", "omo")).toBe("working");
+    expect(c5.observe("omo", "idle", "omo")).toBe("done");
+    const s5 = setup(lines(message("user"), failure("Request timed out.")));
+    await s5.omo.refresh(herdr().panes);
+    expect(s5.settle(c5)).not.toContain("idle");
+    expect(c5.current("omo")).toBe("done");
   });
 
-  it("holds no rest the file published before a run's start was told, until the file reads a turn running", async () => {
-    const { omo, told, append } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    append(message("assistant", "stop"));
-    omo.poll();
-    omo.told("omo", "began");
-    omo.poll();
-    omo.told("omo", "ended");
-    omo.poll();
-    expect(told).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
-    // a start told late in a turn that went on: its rest is held
-    omo.told("omo", "began");
-    append(message("user"));
-    omo.poll();
-    append(failure("Connection error."));
-    omo.poll();
-    expect(told.slice(2)).toEqual([["omo", "working", 0, true]]);
-  });
+  it("restores INPUT when an unanswered call predates the last megabyte and serves requests during a 16 MiB replay", async () => {
+    const small = setup(lines(asking("old", false), acceptedResult("old"), message("toolResult", undefined, undefined, "x".repeat(1_200_000)), message("assistant", "stop")));
+    await small.omo.refresh(herdr().panes);
+    expect(statuses(small.omo.apply(herdr()))["omo"]).toBe("omo/blocked");
 
-  it("counts the minute of rest from the start of OmO's latest retry, which may write nothing while it runs", async () => {
-    const { omo, told, append, state } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    omo.told("omo", "began");
-    append(failure("Connection error."));
-    omo.poll();
-    for (let retry = 0; retry < 5; retry++) {
-      state.clock += 11_000;
-      omo.told("omo", "began");
-      omo.poll();
-    }
-    state.clock += 59_000;
-    omo.poll();
-    expect(told).toHaveLength(1);
-    state.clock += 1_000;
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 0, true, "failed"]);
-  });
-
-  it("holds nothing of a run told for another session file than the pane's now", async () => {
-    const { omo, told, append, state, files } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    omo.told("omo", "began");
-    append(failure("Connection error."));
-    omo.poll();
-    expect(told).toHaveLength(1);
-    // OmO started anew in the pane, on another session file, which reads a turn that ran and ended
-    const other = "/s/2026_01a0f88b-0000-7139-8125-c9cd453b9e17.jsonl";
-    files[other] = lines(message("user"), message("assistant", "stop", LATER));
-    state.discovered.set("omo", { path: other, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/idle");
-  });
-
-  it("lets the session file's rest stand a minute after it, when the end of the run is never told", async () => {
-    const { omo, told, append, state } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    omo.told("omo", "began");
-    append(message("assistant", "stop"));
-    omo.poll();
-    state.clock += 59_000;
-    omo.poll();
-    expect(told).toEqual([["omo", "working", 0, true]]);
-    state.clock += 1_000;
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 0, true]);
-    // nor does a pane that ended keep what its extension told
-    omo.told("omo", "began");
-    omo.ended("omo");
-    await omo.refresh(herdr().panes);
-    expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/idle");
-  });
-
-  it("drops a DONE kept from before when the turn after it ended on a model error (#687)", async () => {
-    const { omo, told, append } = setup(lines(message("user")));
-    const completions = new CompletionTracker(null);
-    await omo.refresh(herdr().panes);
-    append(message("assistant", "stop"));
-    omo.poll();
-    const settle = () => told.splice(0).filter(([id, , , turn]) => id === "omo" && turn).map(([id, status, , , rest]) => completions.observe(id, status, "omo", rest));
-    expect(settle()).toEqual(["working", "done"]);
-    append(message("user"), failure("Request timed out."));
-    omo.poll();
-    expect(settle()).toEqual(["idle"]);
-    expect(completions.present(herdr()).panes.find((p) => p.pane_id === "omo")!.agent_status).toBe("idle");
-  });
-
-  it("finishes a retry that answered while the pane's session could not be told (#687)", async () => {
-    const { omo, told, append, state } = setup(lines(message("user"), failure("Request timed out.")));
-    const completions = new CompletionTracker(null);
-    await omo.refresh(herdr().panes);
-    const settle = () => told.splice(0).filter(([id, , , turn]) => id === "omo" && turn).map(([id, status, , , rest]) => completions.observe(id, status, "omo", rest));
-    expect(settle()).toEqual(["idle"]);
-    state.discovered.set("omo", { path: null, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    append(message("assistant", "stop", LATER));
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(settle()).toEqual(["done"]);
-  });
-
-  it("takes no finish from another session's history after a model error (#687)", async () => {
-    const { omo, told, files, state } = setup(lines(message("user"), failure("Request timed out.")));
-    const completions = new CompletionTracker(null);
-    await omo.refresh(herdr().panes);
-    const settle = () => told.splice(0).filter(([id, , , turn]) => id === "omo" && turn).map(([id, status, , , rest]) => completions.observe(id, status, "omo", rest));
-    expect(settle()).toEqual(["idle"]);
-    const other = "/s/2026_01a0f88b-0000-7139-8125-c9cd453b9e17.jsonl";
-    files[other] = lines(message("user"), message("assistant", "stop", LATER));
-    state.discovered.set("omo", { path: other, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(settle()).not.toContain("done");
-    expect(completions.current("omo")).toBe("idle");
-  });
-
-  it("does not finish a retry twice when herdr's word told it while the session could not be (#687)", async () => {
-    const { omo, told, append, state } = setup(lines(message("user"), failure("Request timed out.")));
-    const completions = new CompletionTracker(null);
-    await omo.refresh(herdr().panes);
-    const settle = () => told.splice(0).filter(([id, , , turn]) => id === "omo" && turn).map(([id, status, , , rest]) => completions.observe(id, status, "omo", rest));
-    expect(settle()).toEqual(["idle"]);
-    state.discovered.set("omo", { path: null, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(completions.observe("omo", "working", "omo")).toBe("working");
-    expect(completions.observe("omo", "idle", "omo")).toBe("done");
-    expect(completions.seen("omo")).toBe(true);
-    append(message("assistant", "stop", LATER));
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(settle()).not.toContain("done");
-    expect(completions.current("omo")).toBe("idle");
-  });
-
-  it("keeps another turn's DONE when a session found anew ends in an old error (#687)", async () => {
-    const completions = new CompletionTracker(null);
-    expect(completions.observe("omo", "working", "omo")).toBe("working");
-    expect(completions.observe("omo", "idle", "omo")).toBe("done");
-    const { omo, told } = setup(lines(message("user"), failure("Request timed out.")));
-    await omo.refresh(herdr().panes);
-    const shown = told.splice(0).filter(([id, , , turn]) => id === "omo" && turn).map(([id, status, , , rest]) => completions.observe(id, status, "omo", rest));
-    expect(shown).not.toContain("idle");
-    expect(completions.current("omo")).toBe("done");
-  });
-
-  it("restores INPUT when an unanswered call predates the last megabyte at startup", async () => {
-    const { omo } = setup(lines(asking("old", false), acceptedResult("old"), message("toolResult", undefined, undefined, "x".repeat(1_200_000)), message("assistant", "stop")));
-    await omo.refresh(herdr().panes);
-    expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/blocked");
-  });
-
-  it("serves a concurrent request before a large initial replay publishes its status", async () => {
     const path = join(root, "responsive_01a0f88b-481c-7139-8125-c9cd453b9e17.jsonl");
     writeFileSync(path, lines(message("user"), asking("old", false), acceptedResult("old"), message("toolResult", undefined, undefined, "x".repeat(16 * 1024 * 1024)), message("assistant", "stop")));
-    const started = Promise.withResolvers<void>();
-    const told: AgentStatus[] = [];
+    const started = Promise.withResolvers<void>(), told: AgentStatus[] = [];
     let finished = false;
     const omo = new OmoStatus({
       discover: async () => new Map([["omo", { path, startedAt: null }]]),
-      snapshot: async () => herdr(),
-      background: () => new Map(),
-      onChange: (_id, status) => told.push(status),
+      snapshot: async () => herdr(), background: () => new Map(),
+      onChange: (_id, s) => told.push(s),
       turnAfter: (turn, line) => { started.resolve(); return omoTurnAfter(turn, line); },
     });
-    const server = createServer({ hostname: "127.0.0.1", port: 0, stateDir: mkdtempSync(join(root, "server-")), token: "", machines: false, sidecar: false, tailscaleOwner: null });
-    const health = () => fetch(`http://127.0.0.1:${server.port}/api/health?scope=bridge`, { signal: AbortSignal.timeout(5000) });
-    expect((await health()).status).toBe(200);
-    const replay = omo.refresh(herdr().panes).then(() => { finished = true; });
-    try {
-      await started.promise;
-      const response = await health();
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ ok: true });
-      expect(finished).toBe(false);
-      expect(told).toEqual([]);
-      await replay;
-      expect(told).toEqual(["blocked"]);
-      expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/blocked");
-    } finally {
-      omo.stop();
-      await replay;
-      server.stop();
-    }
-  });
-
-  for (const agent of ["omo", "gjc"] as const) {
-    it(`publishes one ${agent} baseline and coalesces polls during a large replay`, async () => {
-      const path = join(root, `${agent}-baseline.jsonl`);
-      writeFileSync(path, lines(message("user"), message("assistant", "stop", undefined, "x".repeat(2 * 1024 * 1024))));
-      const started = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      const told: AgentStatus[] = [];
-      let reads = 0;
-      const deps = {
-        discover: async () => new Map([["omo", { path, startedAt: null }]]),
-        snapshot: async () => herdr(),
-        onChange: (_id: string, status: AgentStatus) => told.push(status),
-        background: () => new Map<string, number>(),
-        file: {
-          stat: () => ({ size: statSync(path).size, id: "1" }),
-          lines: async (_path: string, from: number, size: number, each: (line: OmoLine) => void) => {
-            reads++;
-            started.resolve();
-            await release.promise;
-            const fd = openSync(path, "r");
-            try { return readLines(fd, from, size, each); } finally { closeSync(fd); }
-          },
-        },
-      };
-      const tracker = agent === "omo" ? new OmoStatus(deps) : createGjcStatus(deps);
-      const replay = tracker.refresh(herdr().panes);
+    await withTestServer({ machines: false, sidecar: false, tailscaleOwner: null }, async (app) => {
+      const health = () => app.fetch("/api/health?scope=bridge", { signal: AbortSignal.timeout(5000) });
+      expect((await health()).status).toBe(200);
+      const replay = omo.refresh(herdr().panes).then(() => { finished = true; });
       try {
         await started.promise;
-        const poll = tracker.poll();
-        expect(reads).toBe(1);
+        const response = await health();
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ ok: true });
+        expect(finished).toBe(false);
         expect(told).toEqual([]);
-        if (agent === "gjc") expect(tracker.tracks("omo")).toBe(false);
-        release.resolve();
-        await Promise.all([replay, poll]);
-        expect(told).toEqual([]);
-        expect(tracker.tracks("omo")).toBe(true);
-        appendFileSync(path, lines(message("user")));
-        const append = tracker.poll();
-        if (agent === "gjc") {
-          expect(tracker.tracks("omo")).toBe(false);
-          expect(tracker.apply(snapshotOf(pane("omo", "gjc", "working"))).panes[0]?.agent_status).toBe("working");
-        }
-        await append;
-        expect(told).toEqual(["working"]);
-      } finally {
-        tracker.stop();
-        release.resolve();
         await replay;
-      }
+        expect(told).toEqual(["blocked"]);
+        expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/blocked");
+      } finally { omo.stop(); await replay; }
     });
-  }
+  });
 
-  it("does not start replay when stopped during discovery", async () => {
-    const discovery = Promise.withResolvers<Map<string, OmoPane>>();
-    const told: AgentStatus[] = [];
-    const omo = new OmoStatus({
-      discover: () => discovery.promise,
-      snapshot: async () => herdr(),
-      onChange: (_id, status) => told.push(status),
-      background: () => new Map(),
-    });
+  it.each(["omo", "gjc"] as const)("publishes one %s baseline and coalesces polls during a large replay", async (agent) => {
+    const path = join(root, `${agent}-baseline.jsonl`);
+    writeFileSync(path, lines(message("user"), message("assistant", "stop", undefined, "x".repeat(2 * 1024 * 1024))));
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), told: AgentStatus[] = [];
+    let reads = 0;
+    const deps = {
+      discover: async () => new Map([["omo", { path, startedAt: null }]]),
+      snapshot: async () => herdr(), onChange: (_id: string, s: AgentStatus) => told.push(s), background: () => new Map<string, number>(),
+      file: {
+        stat: () => ({ size: statSync(path).size, id: "1" }),
+        lines: async (_p: string, from: number, size: number, each: (l: OmoLine) => void) => {
+          reads++; started.resolve(); await release.promise;
+          const fd = openSync(path, "r");
+          try { return readLines(fd, from, size, each); } finally { closeSync(fd); }
+        },
+      },
+    };
+    const statusTracker = agent === "omo" ? new OmoStatus(deps) : createGjcStatus(deps);
+    const replay = statusTracker.refresh(herdr().panes);
+    try {
+      await started.promise;
+      const poll = statusTracker.poll();
+      expect(reads).toBe(1);
+      expect(told).toEqual([]);
+      if (agent === "gjc") expect(statusTracker.tracks("omo")).toBe(false);
+      release.resolve();
+      await Promise.all([replay, poll]);
+      expect(told).toEqual([]);
+      expect(statusTracker.tracks("omo")).toBe(true);
+      appendFileSync(path, lines(message("user")));
+      const append = statusTracker.poll();
+      if (agent === "gjc") {
+        expect(statusTracker.tracks("omo")).toBe(false);
+        expect(statusTracker.apply(snapshotOf(pane("omo", "gjc", "working"))).panes[0]?.agent_status).toBe("working");
+      }
+      await append;
+      expect(told).toEqual(["working"]);
+    } finally { statusTracker.stop(); release.resolve(); await replay; }
+  });
+
+  it("does not start replay when stopped during discovery and replays truncated appends from zero", async () => {
+    const discovery = Promise.withResolvers<Map<string, OmoPane>>(), told: AgentStatus[] = [];
+    const omo = new OmoStatus({ discover: () => discovery.promise, snapshot: async () => herdr(), onChange: (_id, s) => told.push(s), background: () => new Map() });
     const refresh = omo.refresh(herdr().panes);
     omo.stop();
     discovery.resolve(new Map([["omo", { path: FILE, startedAt: null }]]));
     await refresh;
     expect(omo.runs("omo")).toBe(false);
     expect(told).toEqual([]);
+
+    const path = join(root, "truncated-append.jsonl");
+    writeFileSync(path, lines(message("assistant", "stop")));
+    const started = Promise.withResolvers<void>(), told2: AgentStatus[] = [];
+    let appended = false;
+    const omo2 = new OmoStatus({
+      discover: async () => new Map([["omo", { path, startedAt: null }]]), snapshot: async () => herdr(),
+      onChange: (_id, s) => told2.push(s), background: () => new Map(),
+      turnAfter: (turn, line) => { if (appended) started.resolve(); return omoTurnAfter(turn, line); },
+    });
+    await omo2.refresh(herdr().panes);
+    appendFileSync(path, lines(message("user"), message("toolResult", undefined, undefined, "x".repeat(2 * 1024 * 1024))));
+    appended = true;
+    const replay = omo2.poll();
+    try {
+      await started.promise;
+      writeFileSync(path, lines(asking("replacement", false), bookkeeping("x".repeat(1024))));
+      await replay;
+      expect(told2).toEqual([]);
+      await omo2.poll();
+      expect(told2).toEqual(["blocked"]);
+    } finally { omo2.stop(); await replay; }
   });
 
-  for (const change of ["session", "removed", "agent", "stop", "replace", "truncate", "peer"] as const) {
-    it(`handles ${change} during an in-flight replay without stale publication`, async () => {
-      const path = join(root, `${change}_01a0f88b-481c-7139-8125-c9cd453b9e17.jsonl`);
-      const other = join(root, `${change}-other.jsonl`);
+  it.each(["session", "removed", "agent", "stop", "replace", "truncate", "peer"] as const)(
+    "handles %s during an in-flight replay without stale publication",
+    async (change) => {
+      const path = join(root, `${change}_01a0f88b-481c-7139-8125-c9cd453b9e17.jsonl`), other = join(root, `${change}-other.jsonl`);
       writeFileSync(path, lines(message("user"), message("toolResult", undefined, undefined, "x".repeat(2 * 1024 * 1024))));
       writeFileSync(other, lines(message("assistant", "stop")));
-      const started = Promise.withResolvers<void>();
-      const told: AgentStatus[] = [];
+      const started = Promise.withResolvers<void>(), told: AgentStatus[] = [];
       let reduced = 0;
       const found = new Map<string, OmoPane>([["omo", { path, startedAt: null }]]);
       if (change === "peer") found.set("peer", { path: null, startedAt: null });
       const omo = new OmoStatus({
-        discover: async () => new Map(found),
-        snapshot: async () => herdr(),
-        onChange: (_id, status) => told.push(status),
-        background: () => new Map(),
-        refreshMs: 0,
+        discover: async () => new Map(found), snapshot: async () => herdr(), onChange: (_id, s) => told.push(s),
+        background: () => new Map(), refreshMs: 0,
         turnAfter: (turn, line) => { reduced++; started.resolve(); return omoTurnAfter(turn, line); },
       });
       const replay = omo.refresh(herdr().panes);
       try {
         await started.promise;
-        switch (change) {
-          case "session":
-            found.set("omo", { path: other, startedAt: null });
-            await omo.refresh(herdr().panes);
-            break;
-          case "removed":
-            found.clear();
-            await omo.refresh(herdr().panes);
-            break;
-          case "agent": omo.named("omo", "codex"); break;
-          case "peer": omo.named("peer", "codex"); break;
-          case "stop": omo.stop(); break;
-          case "replace": renameSync(other, path); break;
-          case "truncate": writeFileSync(path, lines(message("assistant", "stop"))); break;
-        }
+        if (change === "session") { found.set("omo", { path: other, startedAt: null }); await omo.refresh(herdr().panes); }
+        else if (change === "removed") { found.clear(); await omo.refresh(herdr().panes); }
+        else if (change === "agent") omo.named("omo", "codex");
+        else if (change === "peer") omo.named("peer", "codex");
+        else if (change === "stop") omo.stop();
+        else if (change === "replace") renameSync(other, path);
+        else writeFileSync(path, lines(message("assistant", "stop")));
         await replay;
         expect(told).toEqual(change === "peer" ? ["working"] : []);
-        if (change === "session") {
-          expect(omo.pathOf("omo")).toBe(other);
-          expect(reduced).toBe(2);
-        }
+        if (change === "session") expect([omo.pathOf("omo"), reduced]).toEqual([other, 2]);
         if (change === "removed" || change === "agent") expect(omo.runs("omo")).toBe(false);
         if (change === "stop") expect(reduced).toBe(1);
         if (change === "replace" || change === "truncate") {
@@ -761,291 +562,172 @@ describe("OmO panes' status in place of herdr's", () => {
           expect(told).toEqual([]);
           expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/idle");
         }
-      } finally {
-        omo.stop();
-        await replay;
-      }
-    });
-  }
+      } finally { omo.stop(); await replay; }
+    },
+  );
 
-  it("replays a truncated append from zero even when it is longer than the old offset", async () => {
-    const path = join(root, "truncated-append.jsonl");
-    writeFileSync(path, lines(message("assistant", "stop")));
-    const started = Promise.withResolvers<void>();
-    const told: AgentStatus[] = [];
-    let appended = false;
-    const omo = new OmoStatus({
-      discover: async () => new Map([["omo", { path, startedAt: null }]]),
-      snapshot: async () => herdr(),
-      onChange: (_id, status) => told.push(status),
-      background: () => new Map(),
-      turnAfter: (turn, line) => { if (appended) started.resolve(); return omoTurnAfter(turn, line); },
-    });
-    await omo.refresh(herdr().panes);
-    appendFileSync(path, lines(message("user"), message("toolResult", undefined, undefined, "x".repeat(2 * 1024 * 1024))));
-    appended = true;
-    const replay = omo.poll();
-    try {
-      await started.promise;
-      writeFileSync(path, lines(asking("replacement", false), bookkeeping("x".repeat(1024))));
-      await replay;
-      expect(told).toEqual([]);
-      await omo.poll();
-      expect(told).toEqual(["blocked"]);
-    } finally {
-      omo.stop();
-      await replay;
-    }
-  });
+  it("reads INPUT for blocking/non-blocking questions, catches finishes across rediscovery/replacement, and adopts running turns", async () => {
+    const q = setup();
+    await q.omo.refresh(herdr().panes);
+    q.append(message("user"), asking("q1", true)); q.omo.poll();
+    expect(q.told.at(-1)).toEqual(["omo", "blocked", 0, true]);
+    expect(statuses(q.omo.apply(herdr()))["omo"]).toBe("omo/blocked");
+    q.append(result("q1")); q.omo.poll();
+    expect(q.told.at(-1)).toEqual(["omo", "working", 0, true]);
+    q.append(asking("q2", false), acceptedResult("q2"), message("assistant", "stop")); q.omo.poll();
+    expect(q.told.at(-1)).toEqual(["omo", "blocked", 0, true]);
+    q.append(settled("q2")); q.omo.poll();
+    expect(q.told.at(-1)).toEqual(["omo", "idle", 0, true]);
 
-  it("reads INPUT while a question waits on the user, whether OmO waits for it or goes on", async () => {
-    const { omo, told, append } = setup();
-    await omo.refresh(herdr().panes);
-    append(message("user"), asking("q1", true));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "blocked", 0, true]);
-    expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/blocked");
-    append(result("q1"));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "working", 0, true]);
-    append(asking("q2", false), acceptedResult("q2"), message("assistant", "stop"));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "blocked", 0, true]);
-    append(settled("q2"));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 0, true]);
-  });
+    const mid = setup(lines(message("user")));
+    await mid.omo.refresh(herdr().panes);
+    expect(mid.told).toEqual([["omo", "working", 0, true]]);
+    mid.state.clock += 10_000;
+    mid.state.during = () => mid.append(message("assistant", "stop"));
+    await mid.omo.refresh(herdr().panes);
+    expect(mid.told.slice(1)).toEqual([["omo", "idle", 0, true]]);
 
-  it("tells a turn that ended while the panes were being looked up again", async () => {
-    const { omo, told, append, state } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    expect(told).toEqual([["omo", "working", 0, true]]);
-    state.clock += 10_000;
-    state.during = () => append(message("assistant", "stop"));
-    await omo.refresh(herdr().panes);
-    expect(told.slice(1)).toEqual([["omo", "idle", 0, true]]);
-  });
+    const gap = setup(lines(message("user")));
+    await gap.omo.refresh(herdr().panes);
+    await gap.redisco("delete");
+    gap.append(message("assistant", "stop"));
+    await gap.redisco({ path: FILE, startedAt: null });
+    expect(gap.told).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
+    gap.append(message("user")); gap.omo.poll();
+    await gap.redisco({ path: null, startedAt: null });
+    gap.append(message("assistant", "stop"));
+    await gap.redisco({ path: FILE, startedAt: null });
+    expect(gap.told.slice(2)).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
+    gap.replace(message("user"), message("assistant", "stop"), message("user"), message("assistant", "toolUse")); gap.omo.poll();
+    expect(gap.told.at(-1)).toEqual(["omo", "working", 0, true]);
+    gap.replace(message("user"), message("assistant", "stop"), message("user"), message("assistant", "toolUse"), message("toolResult"), message("assistant", "stop")); gap.omo.poll();
+    expect(gap.told.at(-1)).toEqual(["omo", "idle", 0, true]);
 
-  it("tells a turn that ended while the pane's OmO could not be told, or in another session", async () => {
-    const { omo, told, append, replace, state } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    state.discovered.delete("omo");
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    append(message("assistant", "stop"));
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(told).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
-    append(message("user"));
-    omo.poll();
-    state.discovered.set("omo", { path: null, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    append(message("assistant", "stop"));
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(told.slice(2)).toEqual([["omo", "working", 0, true], ["omo", "idle", 0, true]]);
-    replace(message("user"), message("assistant", "stop"), message("user"), message("assistant", "toolUse"));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "working", 0, true]);
-    replace(message("user"), message("assistant", "stop"), message("user"), message("assistant", "toolUse"), message("toolResult"), message("assistant", "stop"));
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 0, true]);
-  });
+    const watch = setup(lines(message("user"))), wc = new CompletionTracker(null);
+    await watch.omo.refresh(herdr().panes);
+    watch.append(message("assistant", "stop")); watch.omo.poll();
+    expect(watch.told.map(([id, s]) => wc.observe(id, s, "omo"))).toEqual(["working", "done"]);
 
-  it("makes a finish of a turn found running by the watch alone, no snapshot served", async () => {
-    const { omo, told, append } = setup(lines(message("user")));
-    const completions = new CompletionTracker(null);
-    const settled = () => told.map(([id, status]) => completions.observe(id, status, "omo"));
-    await omo.refresh(herdr().panes);
-    append(message("assistant", "stop"));
-    omo.poll();
-    expect(settled()).toEqual(["working", "done"]);
-  });
-
-  it("finds a turn already running when the server starts, and takes over what herdr's name finished", async () => {
-    const { omo, told, found } = setup(lines(message("user")));
-    const completions = new CompletionTracker(null);
-    completions.observe("omo", "working", "claude");
-    expect(completions.observe("omo", "idle", "claude")).toBe("done");
+    const adopt = setup(lines(message("user"))), ac = new CompletionTracker(null);
+    ac.observe("omo", "working", "claude");
+    expect(ac.observe("omo", "idle", "claude")).toBe("done");
     const raw = herdr();
-    await omo.refresh(raw.panes);
-    completions.observe("lost", "working", "codex");
-    expect(completions.observe("lost", "unknown", "codex")).toBe("done");
-    for (const paneId of found) completions.adopt(paneId, "omo", OMO_ALIASES);
-    expect(found.sort()).toEqual(["lost", "omo"]);
-    expect(completions.current("lost")).toBeUndefined();
-    expect(completions.observe("lost", "idle", "omo")).toBe("idle");
-    expect(told).toEqual([["omo", "working", 0, true]]);
-    expect(statuses(completions.present(omo.apply(raw)))["omo"]).toBe("omo/working");
-    completions.observe("lost", "working", "omo");
-    expect(completions.observe("lost", "idle", "omo")).toBe("done");
-    expect(statuses(completions.present(omo.apply(herdr())))["lost"]).toBe("omo/done");
+    await adopt.omo.refresh(raw.panes);
+    ac.observe("lost", "working", "codex");
+    expect(ac.observe("lost", "unknown", "codex")).toBe("done");
+    for (const id of adopt.found) ac.adopt(id, "omo", OMO_ALIASES);
+    expect(adopt.found.sort()).toEqual(["lost", "omo"]);
+    expect(ac.current("lost")).toBeUndefined();
+    expect(ac.observe("lost", "idle", "omo")).toBe("idle");
+    expect(adopt.told).toEqual([["omo", "working", 0, true]]);
+    expect(statuses(ac.present(adopt.omo.apply(raw)))["omo"]).toBe("omo/working");
+    ac.observe("lost", "working", "omo");
+    expect(ac.observe("lost", "idle", "omo")).toBe("done");
+    expect(statuses(ac.present(adopt.omo.apply(herdr())))["lost"]).toBe("omo/done");
   });
 
-  it("does not take an unfinished turn of a process that is gone for a running one", async () => {
-    const { omo, state, append, told } = setup(lines(message("user", undefined, "2026-10-02T00:00:10.000Z"), message("assistant", "toolUse", "2026-10-02T00:00:12.000Z")));
-    state.discovered.set("omo", { path: FILE, startedAt: Date.parse("2026-10-02T00:05:00.000Z") });
+  it("respects process start times, agent switches, failed reads, background updates, and remote frames", async () => {
+    const stale = setup(lines(message("user", undefined, "2026-10-02T00:00:10.000Z"), message("assistant", "toolUse", "2026-10-02T00:00:12.000Z")));
+    stale.state.discovered.set("omo", { path: FILE, startedAt: Date.parse("2026-10-02T00:05:00.000Z") });
     const raw = herdr();
-    await omo.refresh(raw.panes);
-    expect(statuses(omo.apply(raw))["omo"]).toBe("omo/idle");
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(raw.panes);
-    expect(statuses(omo.apply(raw))["omo"]).toBe("omo/idle");
-    expect(told).toEqual([]);
-    state.discovered.delete("omo");
-    state.clock += 10_000;
-    await omo.refresh(raw.panes);
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(raw.panes);
-    expect(statuses(omo.apply(raw))["omo"]).toBe("omo/idle");
-    expect(told).toEqual([]);
-    append(message("user", undefined, "2026-10-02T00:06:00.000Z"));
-    omo.poll();
-    expect(told).toEqual([["omo", "working", 0, true]]);
-  });
+    await stale.omo.refresh(raw.panes);
+    expect(statuses(stale.omo.apply(raw))["omo"]).toBe("omo/idle");
+    await stale.redisco({ path: FILE, startedAt: null }, raw.panes);
+    expect([statuses(stale.omo.apply(raw))["omo"], stale.told]).toEqual(["omo/idle", []]);
+    await stale.redisco("delete", raw.panes);
+    await stale.redisco({ path: FILE, startedAt: null }, raw.panes);
+    expect([statuses(stale.omo.apply(raw))["omo"], stale.told]).toEqual(["omo/idle", []]);
+    stale.append(message("user", undefined, "2026-10-02T00:06:00.000Z")); stale.omo.poll();
+    expect(stale.told).toEqual([["omo", "working", 0, true]]);
 
-  it("lets go of a pane at once when herdr names another agent in it", async () => {
-    const { omo, state } = setup();
-    await omo.refresh(herdr().panes);
-    for (const name of [null, "claude", "pi", "omo"]) expect(omo.named("omo", name)).toBe(false);
-    expect(omo.tracks("omo")).toBe(true);
-    expect(omo.named("omo", "codex")).toBe(true);
-    expect(omo.named("omo", "codex")).toBe(false);
-    expect([omo.tracks("omo"), omo.runs("omo")]).toEqual([false, false]);
-    state.discovered.delete("omo");
-    await omo.refresh(herdr().panes);
-    expect(state.lookups).toBe(2);
-  });
+    const earlyStart = setup(lines(message("user", undefined, "2026-10-02T00:00:10.000Z"), message("assistant", "toolUse", "2026-10-02T00:00:12.000Z")));
+    earlyStart.state.discovered.set("omo", { path: null, startedAt: Date.parse("2026-10-02T00:05:00.000Z") });
+    await earlyStart.omo.refresh(herdr().panes);
+    await earlyStart.redisco({ path: FILE, startedAt: null });
+    expect([statuses(earlyStart.omo.apply(herdr()))["omo"], earlyStart.told]).toEqual(["omo/idle", []]);
 
-  it("does not take a pane back from a lookup that began before another agent was named in it", async () => {
-    const { omo, told, state } = setup(lines(message("user")));
-    await omo.refresh(herdr().panes);
-    state.clock += 10_000;
-    state.during = () => { omo.named("omo", "codex"); };
-    await omo.refresh(herdr().panes);
-    expect(omo.runs("omo")).toBe(false);
-    expect(told).toEqual([["omo", "working", 0, true]]);
-    state.during = () => {};
-    await omo.refresh(herdr().panes);
-    state.discovered.delete("omo");
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(omo.named("omo", "codex")).toBe(true);
-  });
+    const sw = setup();
+    await sw.omo.refresh(herdr().panes);
+    for (const name of [null, "claude", "pi", "omo"]) expect(sw.omo.named("omo", name)).toBe(false);
+    expect(sw.omo.tracks("omo")).toBe(true);
+    expect(sw.omo.named("omo", "codex")).toBe(true);
+    expect(sw.omo.named("omo", "codex")).toBe(false);
+    expect([sw.omo.tracks("omo"), sw.omo.runs("omo")]).toEqual([false, false]);
+    sw.state.discovered.delete("omo");
+    await sw.omo.refresh(herdr().panes);
+    expect(sw.state.lookups).toBe(2);
 
-  it("tells a turn still running anew once herdr's status stood for the pane a while", async () => {
-    const { omo, told, state } = setup(lines(message("user")));
-    const completions = new CompletionTracker(null);
-    const settle = () => { const [id, status] = told.at(-1)!; return completions.observe(id, status, "omo"); };
-    await omo.refresh(herdr().panes);
-    expect(settle()).toBe("working");
-    state.discovered.set("omo", { path: null, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(completions.observe("omo", "idle", "omo")).toBe("done");
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(told).toHaveLength(2);
-    expect(settle()).toBe("working");
-  });
+    const race = setup(lines(message("user")));
+    await race.omo.refresh(herdr().panes);
+    race.state.clock += 10_000;
+    race.state.during = () => { race.omo.named("omo", "codex"); };
+    await race.omo.refresh(herdr().panes);
+    expect([race.omo.runs("omo"), race.told]).toEqual([false, [["omo", "working", 0, true]]]);
+    race.state.during = () => {};
+    await race.omo.refresh(herdr().panes);
+    await race.redisco("delete");
+    expect(race.omo.named("omo", "codex")).toBe(true);
 
-  it("keeps another agent's status out of a snapshot being read when OmO takes the pane", async () => {
-    const completions = new CompletionTracker(null);
+    const again = setup(lines(message("user"))), ac = new CompletionTracker(null);
+    await again.omo.refresh(herdr().panes);
+    expect(ac.observe(again.told.at(-1)![0], again.told.at(-1)![1], "omo")).toBe("working");
+    await again.redisco({ path: null, startedAt: null });
+    expect(ac.observe("omo", "idle", "omo")).toBe("done");
+    await again.redisco({ path: FILE, startedAt: null });
+    expect(again.told).toHaveLength(2);
+    expect(ac.observe(again.told.at(-1)![0], again.told.at(-1)![1], "omo")).toBe("working");
+
+    const cSnap = new CompletionTracker(null);
     let release = (_: SessionSnapshot) => {};
-    const reading = completions.readSnapshot(() => new Promise<SessionSnapshot>((resolve) => { release = resolve; }));
-    completions.observe("omo", "blocked", "codex");
-    completions.adopt("omo", "omo", OMO_ALIASES);
+    const reading = cSnap.readSnapshot(() => new Promise<SessionSnapshot>((r) => { release = r; }));
+    cSnap.observe("omo", "blocked", "codex");
+    cSnap.adopt("omo", "omo", OMO_ALIASES);
     release(snapshotOf(pane("omo", "omo", "idle")));
     expect(statuses(await reading)["omo"]).toBe("omo/idle");
-    completions.observe("omo", "done", "codex");
-    completions.adopt("omo", "omo", OMO_ALIASES);
-    expect(completions.current("omo")).toBeUndefined();
-  });
+    cSnap.observe("omo", "done", "codex");
+    cSnap.adopt("omo", "omo", OMO_ALIASES);
+    expect(cSnap.current("omo")).toBeUndefined();
 
-  it("reads again what a failed read left", async () => {
-    const { omo, told, append, replace, state } = setup();
-    await omo.refresh(herdr().panes);
-    state.failing = true;
-    append(message("user"));
-    omo.poll();
-    expect(told).toEqual([]);
-    state.failing = false;
-    omo.poll();
-    expect(told).toEqual([["omo", "working", 0, true]]);
-    state.failing = true;
-    replace(message("user"));
-    omo.poll();
-    state.failing = false;
-    omo.poll();
-    expect(told).toHaveLength(1);
-    append(message("assistant", "stop"));
-    omo.poll();
-    expect(told.slice(1)).toEqual([["omo", "idle", 0, true]]);
-  });
+    const failRead = setup();
+    await failRead.omo.refresh(herdr().panes);
+    failRead.state.failing = true; failRead.append(message("user")); failRead.omo.poll();
+    expect(failRead.told).toEqual([]);
+    failRead.state.failing = false; failRead.omo.poll();
+    expect(failRead.told).toEqual([["omo", "working", 0, true]]);
+    failRead.state.failing = true; failRead.replace(message("user")); failRead.omo.poll();
+    failRead.state.failing = false; failRead.omo.poll();
+    expect(failRead.told).toHaveLength(1);
+    failRead.append(message("assistant", "stop")); failRead.omo.poll();
+    expect(failRead.told.slice(1)).toEqual([["omo", "idle", 0, true]]);
 
-  it("keeps the start of a process known before its session was", async () => {
-    const { omo, told, state } = setup(lines(message("user", undefined, "2026-10-02T00:00:10.000Z"), message("assistant", "toolUse", "2026-10-02T00:00:12.000Z")));
-    state.discovered.set("omo", { path: null, startedAt: Date.parse("2026-10-02T00:05:00.000Z") });
-    await omo.refresh(herdr().panes);
-    state.discovered.set("omo", { path: FILE, startedAt: null });
-    state.clock += 10_000;
-    await omo.refresh(herdr().panes);
-    expect(statuses(omo.apply(herdr()))["omo"]).toBe("omo/idle");
-    expect(told).toEqual([]);
-  });
+    const bg = setup();
+    await bg.omo.refresh(herdr().panes);
+    bg.state.background = 2; bg.omo.poll();
+    expect([bg.told, bg.omo.backgroundOf("omo")]).toEqual([[["omo", "idle", 2, false]], 2]);
+    bg.state.background = 0; bg.omo.poll();
+    expect(bg.told.at(-1)).toEqual(["omo", "idle", 0, false]);
 
-  it("tells a change in background tasks as that, not as a turn", async () => {
-    const { omo, told, state } = setup();
-    await omo.refresh(herdr().panes);
-    state.background = 2;
-    omo.poll();
-    expect(told).toEqual([["omo", "idle", 2, false]]);
-    expect(omo.backgroundOf("omo")).toBe(2);
-    state.background = 0;
-    omo.poll();
-    expect(told.at(-1)).toEqual(["omo", "idle", 0, false]);
-  });
-
-  it("reads a process's start from the record OmO keeps of it, where the system tells none", () => {
     const dir = join(root, "sessions");
-    mkdirSync(join(dir, "session-holders", "01a0f88b"), { recursive: true });
-    writeFileSync(join(dir, "session-holders", "01a0f88b", "4242.json"), JSON.stringify({ pid: 4242, processStartedAtMs: 1_790_000_000_000 }));
-    expect(holderStartedAt(dir, 4242)).toBe(1_790_000_000_000);
-    expect(holderStartedAt(dir, 4243)).toBeNull();
-    expect(holderStartedAt(join(root, "nowhere"), 4242)).toBeNull();
-    expect(earliestStart([1_790_000_000_000, null])).toBe(1_790_000_000_000);
-    expect(earliestStart([5, 3])).toBe(3);
-    expect(earliestStart([null])).toBeNull();
-  });
+    writeFiles(dir, { "session-holders/01a0f88b/4242.json": JSON.stringify({ pid: 4242, processStartedAtMs: 1_790_000_000_000 }) });
+    expect([holderStartedAt(dir, 4242), holderStartedAt(dir, 4243), holderStartedAt(join(root, "nowhere"), 4242)]).toEqual([1_790_000_000_000, null, null]);
+    expect([earliestStart([1_790_000_000_000, null]), earliestStart([5, 3]), earliestStart([null])]).toEqual([1_790_000_000_000, 3, null]);
 
-  it("keeps a remote PC's count of background tasks as its frames say", () => {
     const frame = (background_tasks?: number) => ({ type: "pane-status" as const, pane_id: "omo", agent_status: "working" as const, ...(background_tasks === undefined ? {} : { background_tasks }) });
     const two = paneAfterStatus(pane("omo", "omo", "idle"), frame(2));
     expect(two).toMatchObject({ agent_status: "working", background_tasks: 2 });
     expect(paneAfterStatus(two, frame())).toMatchObject({ background_tasks: 2 });
     expect("background_tasks" in paneAfterStatus(two, frame(0))).toBe(false);
-  });
-
-  it("takes whether a remote pane waits on its turn's background work from every frame", () => {
     const waiting = paneAfterStatus(pane("omo", "claude", "working"), { type: "pane-status", pane_id: "omo", agent_status: "done", background_tasks: 1, background_wait: true });
     expect(waiting).toMatchObject({ agent_status: "done", background_tasks: 1, background_wait: true });
     const over = paneAfterStatus(waiting, { type: "pane-status", pane_id: "omo", agent_status: "done", background_tasks: 1 });
     expect(["background_wait" in over, over.background_tasks]).toEqual([false, 1]);
-  });
 
-  it("looks the panes up once per refresh, and not again while nothing changed", async () => {
-    const { omo, state } = setup();
-    await omo.refresh(herdr().panes);
-    await omo.refresh(herdr().panes);
-    expect(state.lookups).toBe(1);
-    state.clock += 6000;
-    await omo.refresh(herdr().panes);
-    expect(state.lookups).toBe(2);
+    const cached = setup();
+    await cached.omo.refresh(herdr().panes);
+    await cached.omo.refresh(herdr().panes);
+    expect(cached.state.lookups).toBe(1);
+    cached.state.clock += 6000;
+    await cached.omo.refresh(herdr().panes);
+    expect(cached.state.lookups).toBe(2);
   });
 });

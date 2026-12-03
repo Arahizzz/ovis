@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { appendFileSync, chmodSync, readFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, posix, win32 } from "node:path";
+import { dirname, join, posix, win32 } from "node:path";
 import { Database } from "bun:sqlite";
-import { codexCallFailed, codexLastTurnEnd, codexTurnEnd, codexHistoryTail, CodexStoreChanged, openCodexStore, codexHomeInPsLine, codexRolloutPath, interactiveCodexRollout, processCodexHome, forgetHistoryChains, matchCodexFirstExchange, matchCodexTranscript, matchShortCodexAnswers, parseCodexTranscript, codexPeersIn, resumedThread, rolloutInsideStore, sameDirectory, storedCwdCondition, storedCwds, unansweredCodexQuestions, footedShortTranscript, footedTailTranscript, withoutVerbatimPrefix } from "./codex.ts";
+import { codexCallFailed, codexHistoryTail, codexHomeInPsLine, codexLastTurnEnd, codexPeersIn, codexRolloutPath, CodexStoreChanged, codexTurnEnd, createCodexTranscriptParser, footedShortTranscript, footedTailTranscript, forgetHistoryChains, interactiveCodexRollout, matchCodexFirstExchange, matchCodexTranscript, matchShortCodexAnswers, openCodexStore, parseCodexTranscript, processCodexHome, resumedThread, rolloutInsideStore, sameDirectory, storedCwdCondition, storedCwds, unansweredCodexQuestions, withoutVerbatimPrefix } from "./codex.ts";
 import type { HerdrPane } from "../shared/protocol.ts";
 import { splitTurn } from "../src/lib/workBlocks.ts";
 import rolloutHeaders from "./fixtures/codex-rollout-headers.json";
+import { tempTracker, withTempDir } from "./server-test-helpers.ts";
 
 const ts = "2026-09-22T01:00:00.000Z";
 const item = (payload: unknown, timestamp = ts) => ({ type: "response_item", timestamp, payload });
@@ -15,14 +16,22 @@ const event = (payload: unknown, timestamp = ts) => ({ type: "event_msg", timest
 const message = (role: string, text: string, phase?: string) => item({
   type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }], ...(phase ? { phase } : {}),
 });
-const jsonl = (...records: unknown[]) => records.map((record) => JSON.stringify(record)).join("\n");
+const fnCall = (call_id: string, name: string, args: unknown) => item({ type: "function_call", call_id, name, arguments: typeof args === "string" ? args : JSON.stringify(args) });
+const fnOut = (call_id: string, output: unknown) => item({ type: "function_call_output", call_id, output });
+const customCall = (call_id: string, name: string, input: string) => item({ type: "custom_tool_call", call_id, name, input });
+const customOut = (call_id: string, output: string) => item({ type: "custom_tool_call_output", call_id, output });
+const jsonl = (...records: unknown[]) => records.map((r) => JSON.stringify(r)).join("\n");
+const parse = (...records: unknown[]) => parseCodexTranscript(jsonl(...records));
+const firstParts = (...records: unknown[]) => parse(...records)[0]?.parts;
+const toolsOf = (text: string) => parseCodexTranscript(text).flatMap((t) => t.parts).filter((p) => p.kind === "tool");
+const writeAt = (path: string, content: string): string => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, content); return path; };
+const cand = (path: string, ...records: unknown[]) => ({ path, text: jsonl(...records) });
 
-const CLOCK_THREAD_CPUTIME_ID_LINUX = 3;
-const CLOCK_THREAD_CPUTIME_ID_DARWIN = 16;
+const temps = tempTracker("ovis-codex-test-");
+afterEach(() => temps.cleanup());
 
-/** This thread's CPU time in milliseconds, where the system keeps a clock for it (Linux, macOS), or null. */
 const threadClock = ((): (() => number) | null => {
-  const id = process.platform === "linux" ? CLOCK_THREAD_CPUTIME_ID_LINUX : process.platform === "darwin" ? CLOCK_THREAD_CPUTIME_ID_DARWIN : null;
+  const id = process.platform === "linux" ? 3 : process.platform === "darwin" ? 16 : null;
   if (id === null) return null;
   try {
     const { symbols } = dlopen(process.platform === "linux" ? "libc.so.6" : "libSystem.B.dylib", { clock_gettime: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 } });
@@ -34,90 +43,66 @@ const threadClock = ((): (() => number) | null => {
   } catch { return null; }
 })();
 
-/**
- * A budget in wall-clock milliseconds failed on loaded GitHub runners (1,013 to 1,062 ms against
- * 1,000, #2142) with nothing slower in the code: a busy host stretches the clock while the work
- * waits for a core. CPU time does not stretch that way, but any budget in milliseconds still
- * depends on the runner's processor, and the growth from a small input to a five times larger one
- * still moved on a busy runner (3 times as written read 10.8).
- */
 const cpuRatio = <K, T>(make: (input: K) => () => T, reference: K, subject: K): { result: T; ratio: number } => {
-  const now = (): number => {
-    if (threadClock !== null) return threadClock();
-    const { user, system } = process.cpuUsage();
-    return (user + system) / 1000;
-  };
-  const runReference = make(reference);
-  const runSubject = make(subject);
-  runReference();
-  const result = runSubject();
-  // a run of a fraction of a millisecond is timed over as many runs as take two; a hundred where
-  // the process's clock may count in steps of about 16 ms (Windows), so a step is a small part
-  // of what any reference reads. The least reference of the three is checked too, not only the
-  // first: runs that got faster after it may read less, or none on that clock, so the whole set
-  // is timed again over twice the runs
+  const now = (): number => threadClock !== null ? threadClock() : (({ user, system }) => (user + system) / 1000)(process.cpuUsage());
+  const runRef = make(reference), runSub = make(subject);
+  runRef();
+  const result = runSub();
   const shortest = threadClock === null ? 100 : 2;
   let runs = 1;
-  const timed = (run: () => T): number => {
-    const start = now();
-    for (let index = 0; index < runs; index += 1) run();
-    return now() - start;
-  };
-  while (timed(runReference) < shortest) runs *= 2;
+  const timed = (run: () => T): number => { const s = now(); for (let i = 0; i < runs; i += 1) run(); return now() - s; };
+  while (timed(runRef) < shortest) runs *= 2;
   for (;; runs *= 2) {
-    let leastReference = Infinity;
-    let leastSubject = Infinity;
-    for (let round = 0; round < 3; round += 1) {
-      leastReference = Math.min(leastReference, timed(runReference));
-      leastSubject = Math.min(leastSubject, timed(runSubject));
-    }
-    if (leastReference >= shortest) return { result, ratio: leastSubject / leastReference };
+    let leastRef = Infinity, leastSub = Infinity;
+    for (let r = 0; r < 3; r += 1) { leastRef = Math.min(leastRef, timed(runRef)); leastSub = Math.min(leastSub, timed(runSub)); }
+    if (leastRef >= shortest) return { result, ratio: leastSub / leastRef };
   }
 };
 
 describe("a Codex process's own store", () => {
+  const spawnReady = (env: Record<string, string | undefined>) =>
+    Bun.spawn([process.execPath, "-e", "process.stdin.resume(); console.log('up')"], { env, stdin: "pipe", stdout: "pipe" });
+
   it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("reads CODEX_HOME from the process's environment, and nothing from one without it", async () => {
-    // not a system binary: macOS shows no environment of those (Codex is not one)
-    const sleeper = (env: Record<string, string | undefined>) =>
-      Bun.spawn([process.execPath, "-e", "console.log('up'); await Bun.sleep(5000)"], { env, stdout: "pipe" });
-    // the stores are directories that are there: a value that names none is no store (macOS reads it from `ps`)
-    const withHome = sleeper({ ...process.env, CODEX_HOME: tmpdir() });
-    const without = sleeper(Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "CODEX_HOME")));
-    // a macOS home folder can hold a space; a variable after it ends the value
-    const spaced = sleeper({ ...process.env, CODEX_HOME: join(tmpdir(), "harness codex test"), AFTER_CODEX_HOME: "x" });
-    mkdirSync(join(tmpdir(), "harness codex test"), { recursive: true });
+    const spacedDir = join(temps.make("codex-home-"), "harness codex test");
+    mkdirSync(spacedDir, { recursive: true });
+    const children = [
+      spawnReady({ ...process.env, CODEX_HOME: tmpdir() }),
+      spawnReady(Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "CODEX_HOME"))),
+      spawnReady({ ...process.env, CODEX_HOME: spacedDir, AFTER_CODEX_HOME: "x" }),
+    ] as const;
     try {
-      for (const child of [withHome, without, spaced]) await child.stdout.getReader().read();
-      expect(await processCodexHome(withHome.pid)).toBe(tmpdir());
-      expect(await processCodexHome(without.pid)).toBeNull();
-      expect(await processCodexHome(spaced.pid)).toBe(join(tmpdir(), "harness codex test"));
-    } finally { withHome.kill(); without.kill(); spaced.kill(); }
+      for (const child of children) await child.stdout.getReader().read();
+      expect(await processCodexHome(children[0].pid)).toBe(tmpdir());
+      expect(await processCodexHome(children[1].pid)).toBeNull();
+      expect(await processCodexHome(children[2].pid)).toBe(spacedDir);
+    } finally { for (const child of children) { child.kill(); await child.exited; } }
   });
 
   it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("keeps a process's store under its pid and argv, and reads it again for other arguments", async () => {
-    const home = mkdtempSync(join(tmpdir(), "herdr-codex-home-"));
-    const child = Bun.spawn([process.execPath, "-e", "console.log('up'); await Bun.sleep(5000)"], { env: { ...process.env, CODEX_HOME: home }, stdout: "pipe" });
+    const home = temps.make("herdr-codex-home-");
+    const child = spawnReady({ ...process.env, CODEX_HOME: home });
     try {
       await child.stdout.getReader().read();
       expect(await processCodexHome(child.pid, ["codex", "--first"])).toBe(home);
       rmSync(home, { recursive: true, force: true });
       expect(await processCodexHome(child.pid, ["codex", "--first"])).toBe(home);
       expect(await processCodexHome(child.pid, ["codex", "--second"])).toBeNull();
-      const expiredAt = Date.now() + 30_001;
-      const clock = spyOn(Date, "now").mockReturnValue(expiredAt);
-      try {
-        expect(await processCodexHome(child.pid, ["codex", "--first"])).toBeNull();
-      } finally { clock.mockRestore(); }
-    } finally { child.kill(); rmSync(home, { recursive: true, force: true }); }
+      const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 30_001);
+      try { expect(await processCodexHome(child.pid, ["codex", "--first"])).toBeNull(); }
+      finally { clock.mockRestore(); }
+    } finally { child.kill(); await child.exited; }
   });
 });
 
 describe("CODEX_HOME in a ps -E line", () => {
   it("takes the last assignment, keeps spaces in it, and ends it at the next variable", () => {
-    expect(codexHomeInPsLine("node /opt/codex/bin/codex.js --model x PATH=/usr/bin CODEX_HOME=/Users/alice/Codex Profiles/work TERM=xterm")).toBe("/Users/alice/Codex Profiles/work");
-    expect(codexHomeInPsLine("codex CODEX_HOME=/tmp/arg HOME=/Users/alice CODEX_HOME=/Users/alice/.codex-work")).toBe("/Users/alice/.codex-work");
-    expect(codexHomeInPsLine("codex exec HOME=/Users/alice TERM=xterm")).toBeNull();
-    expect(codexHomeInPsLine("codex CODEX_HOME= HOME=/Users/alice")).toBeNull();
+    for (const [line, expected] of [
+      ["node /opt/codex/bin/codex.js --model x PATH=/usr/bin CODEX_HOME=/Users/alice/Codex Profiles/work TERM=xterm", "/Users/alice/Codex Profiles/work"],
+      ["codex CODEX_HOME=/tmp/arg HOME=/Users/alice CODEX_HOME=/Users/alice/.codex-work", "/Users/alice/.codex-work"],
+      ["codex exec HOME=/Users/alice TERM=xterm", null],
+      ["codex CODEX_HOME= HOME=/Users/alice", null],
+    ] as const) expect(codexHomeInPsLine(line)).toBe(expected);
   });
 });
 
@@ -127,37 +112,29 @@ describe("Codex conversation records", () => {
     for (const reverse of [false, true]) {
       const pair = [message("assistant", `Done\n${citation}`, "final_answer"), event({ type: "agent_message", message: "Done" })];
       if (reverse) pair.reverse();
-      expect(parseCodexTranscript(jsonl(...pair))).toEqual([
-        { role: "assistant", ts, end_ts: ts, parts: [{ kind: "text", text: "Done", phase: "final_answer" }] },
-      ]);
+      expect(parse(...pair)).toEqual([{ role: "assistant", ts, end_ts: ts, parts: [{ kind: "text", text: "Done", phase: "final_answer" }] }]);
     }
   });
 
   it("hides multiple and unfinished memory blocks without dropping surrounding prose", () => {
-    expect(parseCodexTranscript(jsonl(
+    expect(firstParts(
       message("assistant", "Before<oai-mem-citation>one</oai-mem-citation> after<oai-mem-citation>two</oai-mem-citation>", "final_answer"),
       event({ type: "agent_message", message: "Next\n<oai-mem-citation>unfinished" }),
       message("assistant", "<oai-mem-citation>metadata only</oai-mem-citation>"),
-    ))[0]?.parts).toEqual([
-      { kind: "text", text: "Before after", phase: "final_answer" },
-      { kind: "text", text: "Next" },
-    ]);
-    expect(parseCodexTranscript(jsonl(message("assistant", "<oai-mem-citation>unfinished")))).toEqual([]);
+    )).toEqual([{ kind: "text", text: "Before after", phase: "final_answer" }, { kind: "text", text: "Next" }]);
+    expect(parse(message("assistant", "<oai-mem-citation>unfinished"))).toEqual([]);
   });
 
   it("preserves memory markup quoted by a user or returned by a tool", () => {
     const text = "<oai-mem-citation>quoted metadata</oai-mem-citation>";
-    const turns = parseCodexTranscript(jsonl(
-      message("user", text),
-      item({ type: "function_call", call_id: "read", name: "read", arguments: "{}" }),
-      item({ type: "function_call_output", call_id: "read", output: text }),
-    ));
+    const turns = parse(message("user", text), fnCall("read", "read", "{}"), fnOut("read", text));
     expect(turns[0]?.parts).toEqual([{ kind: "text", text }]);
     expect(turns[1]?.parts[0]).toMatchObject({ kind: "tool", output: text });
   });
 
-  it("preserves literal memory tags in inline code and code fences", () => {
-    const examples = [
+  it("preserves literal memory tags in inline code, code fences, and container-scoped quotes/lists", () => {
+    const hidden = "<oai-mem-citation>actual metadata</oai-mem-citation>";
+    for (const text of [
       "Match the literal tag `<oai-mem-citation>` in the parser.\nKeep this explanatory paragraph.",
       "The block is `<oai-mem-citation>sample</oai-mem-citation>`.",
       "Use `` `<oai-mem-citation>` `` to quote the tag.",
@@ -167,35 +144,23 @@ describe("Codex conversation records", () => {
       "Example:\n````xml\n<oai-mem-citation>sample</oai-mem-citation>\n```\nStill code.\n````\nExplanation follows.",
       "An unfinished example:\n```xml\n<oai-mem-citation>literal tag",
       "An unfinished example:\n~~~xml\n<oai-mem-citation>literal tag",
-    ];
-    for (const text of examples) {
-      expect(parseCodexTranscript(jsonl(message("assistant", text, "final_answer")))[0]?.parts).toEqual([
-        { kind: "text", text, phase: "final_answer" },
-      ]);
-    }
-  });
+    ]) expect(firstParts(message("assistant", text, "final_answer"))).toEqual([{ kind: "text", text, phase: "final_answer" }]);
 
-  it("removes metadata around code examples before pairing their display records", () => {
     const example = "Before `<oai-mem-citation>` after\n~~~xml\n<oai-mem-citation>sample</oai-mem-citation>\n~~~\nDone";
-    const response = "<oai-mem-citation>first</oai-mem-citation>" + example + "\n<oai-mem-citation>unfinished";
+    const response = `<oai-mem-citation>first</oai-mem-citation>${example}\n<oai-mem-citation>unfinished`;
     for (const reverse of [false, true]) {
       const pair = [message("assistant", response, "final_answer"), event({ type: "agent_message", message: example })];
       if (reverse) pair.reverse();
-      expect(parseCodexTranscript(jsonl(...pair))[0]?.parts).toEqual([
-        { kind: "text", text: example, phase: "final_answer" },
-      ]);
+      expect(firstParts(...pair)).toEqual([{ kind: "text", text: example, phase: "final_answer" }]);
     }
-    const mixed = "Before\n<oai-mem-citation>hidden</oai-mem-citation>\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```\n<oai-mem-citation>also hidden</oai-mem-citation>\nAfter";
-    expect(parseCodexTranscript(jsonl(message("assistant", mixed)))[0]?.parts).toEqual([
-      { kind: "text", text: "Before\n\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```\n\nAfter" },
-    ]);
-    const payload = "Before<oai-mem-citation>\n~~~xml\n`unclosed\n</oai-mem-citation>After\n<oai-mem-citation>hidden too</oai-mem-citation>";
-    expect(parseCodexTranscript(jsonl(message("assistant", payload)))[0]?.parts).toEqual([{ kind: "text", text: "BeforeAfter" }]);
-  });
+    for (const [input, expected] of [
+      ["Before\n<oai-mem-citation>hidden</oai-mem-citation>\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```\n<oai-mem-citation>also hidden</oai-mem-citation>\nAfter", "Before\n\n```xml\n<oai-mem-citation>literal</oai-mem-citation>\n```\n\nAfter"],
+      ["Before<oai-mem-citation>\n~~~xml\n`unclosed\n</oai-mem-citation>After\n<oai-mem-citation>hidden too</oai-mem-citation>", "BeforeAfter"],
+      [`> > \`\`\`xml\n> > <oai-mem-citation>literal tag\n> Parent quote\n> ${hidden}`, "> > ```xml\n> > <oai-mem-citation>literal tag\n> Parent quote\n>"],
+      [`> \`\`\`xml\r\n> <oai-mem-citation>literal tag\r\nOutside\r\n${hidden}`, "> ```xml\r\n> <oai-mem-citation>literal tag\r\nOutside"],
+    ] as const) expect(firstParts(message("assistant", input))).toEqual([{ kind: "text", text: expected }]);
 
-  it("preserves fences inside quotes and lists only within their containers", () => {
-    const hidden = "<oai-mem-citation>actual metadata</oai-mem-citation>";
-    const examples = [
+    for (const block of [
       "> ```xml\n> <oai-mem-citation>literal tag\n> explanation",
       "> > ~~~xml\n> > <oai-mem-citation>literal tag\n> > explanation",
       "> > ```xml\n> > <oai-mem-citation>literal tag\n> > ```\n> Quote continues.",
@@ -203,37 +168,17 @@ describe("Codex conversation records", () => {
       "- ~~~xml\n  <oai-mem-citation>literal tag\n  ~~~\n  Item continues.",
       "1. Example:\n   - ```xml\n     <oai-mem-citation>literal tag\n     explanation",
       "> - Example:\n>   ```xml\n>   <oai-mem-citation>literal tag\n>   explanation",
-    ];
-    for (const example of examples) {
-      const text = `${example}\nOutside\n${hidden}`;
-      expect(parseCodexTranscript(jsonl(message("assistant", text)))[0]?.parts).toEqual([{ kind: "text", text: `${example}\nOutside` }]);
-    }
-    const nested = "> > ```xml\n> > <oai-mem-citation>literal tag\n> Parent quote\n> " + hidden;
-    expect(parseCodexTranscript(jsonl(message("assistant", nested)))[0]?.parts).toEqual([
-      { kind: "text", text: "> > ```xml\n> > <oai-mem-citation>literal tag\n> Parent quote\n>" },
-    ]);
-    const crlf = "> ```xml\r\n> <oai-mem-citation>literal tag\r\nOutside\r\n" + hidden;
-    expect(parseCodexTranscript(jsonl(message("assistant", crlf)))[0]?.parts).toEqual([
-      { kind: "text", text: "> ```xml\r\n> <oai-mem-citation>literal tag\r\nOutside" },
-    ]);
-  });
+    ]) expect(firstParts(message("assistant", `${block}\nOutside\n${hidden}`))).toEqual([{ kind: "text", text: `${block}\nOutside` }]);
 
-  it("does not let escaped, unmatched or cross-paragraph backticks hide metadata", () => {
     for (const text of [
       "An unmatched ` delimiter.\n<oai-mem-citation>hidden</oai-mem-citation>",
       "An escaped \\` delimiter.\n<oai-mem-citation>hidden</oai-mem-citation>\nA second \\` delimiter.",
       "First `\n\n<oai-mem-citation>hidden</oai-mem-citation>\n\nSecond `",
-    ]) {
-      const expected = text.replace("<oai-mem-citation>hidden</oai-mem-citation>", "").trimEnd();
-      expect(parseCodexTranscript(jsonl(message("assistant", text)))[0]?.parts).toEqual([{ kind: "text", text: expected }]);
-    }
+    ]) expect(firstParts(message("assistant", text))).toEqual([{ kind: "text", text: text.replace("<oai-mem-citation>hidden</oai-mem-citation>", "").trimEnd() }]);
   });
 
   it("bounds citation parsing with many unmatched backtick lengths", () => {
-    const delimiters = (count: number) => "Unmatched delimiters: " + Array.from({ length: count }, (_, i) => "`".repeat(i + 1) + " x ").join("");
-    const text = delimiters(1000);
-    // the text against one as long with no backticks: about 1.3 times the CPU time as written, over
-    // 600 when each unmatched delimiter looks for its match in the rest of the text
+    const text = "Unmatched delimiters: " + Array.from({ length: 1000 }, (_, i) => "`".repeat(i + 1) + " x ").join("");
     const { result, ratio } = cpuRatio((ticks: boolean) => {
       const transcript = jsonl(message("assistant", `${ticks ? text : text.replaceAll("`", "'")}<oai-mem-citation>hidden</oai-mem-citation>`));
       return () => parseCodexTranscript(transcript);
@@ -242,8 +187,8 @@ describe("Codex conversation records", () => {
     expect(ratio).toBeLessThan(20);
   }, 30_000);
 
-  it("hides injected context, metadata and developer messages while preserving the real request", () => {
-    const turns = parseCodexTranscript(jsonl(
+  it("hides injected context, metadata, developer messages and complete AGENTS envelopes while preserving real requests", () => {
+    const turns = parse(
       { type: "session_meta", payload: { base_instructions: "internal system prompt" } },
       message("developer", "internal developer prompt"),
       message("user", "# AGENTS.md instructions for /project\n<INSTRUCTIONS>internal rules</INSTRUCTIONS>\n<environment_context>cwd</environment_context>"),
@@ -252,603 +197,400 @@ describe("Codex conversation records", () => {
       event({ type: "user_message", kind: "internal", message: "injected reminder" }),
       event({ type: "token_count", info: { total: 10 } }),
       message("assistant", "Fixed", "final_answer"),
-    ));
+    );
     expect(turns).toHaveLength(2);
     expect(turns[0]?.parts).toEqual([{ kind: "text", text: "Fix chat" }]);
     expect(turns[1]?.parts).toEqual([{ kind: "text", text: "Fixed", phase: "final_answer" }]);
-  });
 
-  it("hides complete directory-less AGENTS envelopes in event and model records", () => {
     for (const newline of ["\n", "\r\n"]) {
       const injected = ["# AGENTS.md instructions", "", "<INSTRUCTIONS>", "Synthetic rules", "</INSTRUCTIONS>"].join(newline);
-      const turns = parseCodexTranscript(jsonl(
-        message("user", injected), event({ type: "user_message", message: injected }),
-        message("user", "Check fixture"), message("assistant", "Ready", "final_answer"),
-      ));
-      expect(turns.map((turn) => turn.role)).toEqual(["user", "assistant"]);
-      expect(turns[0]?.parts).toEqual([{ kind: "text", text: "Check fixture" }]);
+      const t = parse(message("user", injected), event({ type: "user_message", message: injected }), message("user", "Check fixture"), message("assistant", "Ready", "final_answer"));
+      expect(t.map((x) => x.role)).toEqual(["user", "assistant"]);
+      expect(t[0]?.parts).toEqual([{ kind: "text", text: "Check fixture" }]);
     }
-  });
-
-  it("preserves incomplete, similar and user-extended AGENTS messages", () => {
     for (const text of [
       "# AGENTS.md instructions\nExplain this",
       "# AGENTS.md instructions-extra\n<INSTRUCTIONS>example</INSTRUCTIONS>",
       "# AGENTS.md instructions\nexample</INSTRUCTIONS>",
       "# AGENTS.md instructions\n<INSTRUCTIONS>example</INSTRUCTIONS>\nPlease explain why this rule is wrong.",
       "# AGENTS.md instructions for /project\n<INSTRUCTIONS>example</INSTRUCTIONS>\nPlease explain.",
-    ]) {
-      for (const record of [message("user", text), event({ type: "user_message", message: text })]) {
-        expect(parseCodexTranscript(jsonl(record))[0]?.parts).toEqual([{ kind: "text", text }]);
-      }
+    ]) for (const record of [message("user", text), event({ type: "user_message", message: text })]) {
+      expect(firstParts(record)).toEqual([{ kind: "text", text }]);
     }
   });
 
-  it("pairs duplicate display/model records in either order but keeps genuine repeated prompts", () => {
+  it("pairs duplicate display/model records in either order, keeps repeated prompts and separate turns", () => {
     for (const reverse of [false, true]) {
       const pair = [message("user", "continue"), event({ type: "user_message", message: "continue" })];
       if (reverse) pair.reverse();
-      const turns = parseCodexTranscript(jsonl(
-        ...pair,
-        event({ type: "agent_message", message: "Done" }), message("assistant", "Done", "final_answer"),
-        message("user", "continue"), message("user", "continue"),
-      ));
+      const turns = parse(...pair, event({ type: "agent_message", message: "Done" }), message("assistant", "Done", "final_answer"), message("user", "continue"), message("user", "continue"));
       expect(turns.map((turn) => turn.role)).toEqual(["user", "assistant", "user", "user"]);
       expect(turns[1]?.parts).toEqual([{ kind: "text", text: "Done", phase: "final_answer" }]);
     }
+    expect(parse(message("user", "continue"), event({ type: "user_message", message: "continue" }, "2026-09-22T01:00:02.000Z"))).toHaveLength(2);
   });
 
-  it("does not deduplicate identical messages in separate turns", () => {
-    expect(parseCodexTranscript(jsonl(
-      message("user", "continue"),
-      event({ type: "user_message", message: "continue" }, "2026-09-22T01:00:02.000Z"),
-    ))).toHaveLength(2);
-  });
-
-  it("folds matched function/freeform tool output and commentary, keeping only the final answer outside", () => {
-    const turns = parseCodexTranscript(jsonl(
-      message("user", "Check"),
-      message("assistant", "Checking", "commentary"),
-      item({ type: "function_call", call_id: "read", name: "exec_command", arguments: '{"cmd":"git status"}' }),
-      item({ type: "custom_tool_call", call_id: "patch", name: "apply_patch", input: "*** Begin Patch\n*** End Patch" }),
-      item({ type: "custom_tool_call_output", call_id: "patch", output: "applied" }),
-      item({ type: "function_call_output", call_id: "read", output: [{ type: "text", text: "clean" }] }),
-      item({ type: "function_call_output", call_id: "unknown", output: "not a chat message" }),
-      message("assistant", "Verifying", "commentary"),
-      message("assistant", "All fixed", "final_answer"),
-    ));
+  it("folds matched tool output and commentary, retains reasoning summaries, uses task timestamps and bounds output", () => {
+    const turns = parse(
+      message("user", "Check"), message("assistant", "Checking", "commentary"),
+      fnCall("read", "exec_command", { cmd: "git status" }), customCall("patch", "apply_patch", "*** Begin Patch\n*** End Patch"),
+      customOut("patch", "applied"), fnOut("read", [{ type: "text", text: "clean" }]), fnOut("unknown", "not a chat message"),
+      message("assistant", "Verifying", "commentary"), message("assistant", "All fixed", "final_answer"),
+    );
     const split = splitTurn(turns[1]!.parts);
     expect(split.work.map((part) => part.kind)).toEqual(["text", "tool", "tool", "text"]);
     expect(split.work[1]).toMatchObject({ summary: "git status", output: "clean" });
     expect(split.work[2]).toMatchObject({ name: "apply_patch", output: "applied" });
     expect(split.answer).toEqual([{ kind: "text", text: "All fixed", phase: "final_answer" }]);
-  });
 
-  it("retains reasoning summaries as thinking without decoding encrypted context", () => {
-    const turns = parseCodexTranscript(jsonl(
+    const reasoned = parse(
       item({ type: "reasoning", summary: [{ type: "summary_text", text: "Considering options" }], encrypted_content: "secret" }),
       item({ type: "message", role: "assistant", channel: "analysis", content: [{ type: "output_text", text: "Analysis text" }] }),
       message("assistant", "Answer", "final_answer"),
-    ));
-    expect(turns[0]?.parts.map((part) => part.kind)).toEqual(["thinking", "thinking", "text"]);
-    expect(JSON.stringify(turns)).not.toContain("secret");
-  });
+    );
+    expect(reasoned[0]?.parts.map((part) => part.kind)).toEqual(["thinking", "thinking", "text"]);
+    expect(JSON.stringify(reasoned)).not.toContain("secret");
 
-  it("uses task timestamps rather than idle time before the next user prompt", () => {
-    const turns = parseCodexTranscript(jsonl(
-      event({ type: "task_started", started_at: ts }),
-      message("user", "Check"),
+    const timed = parse(
+      event({ type: "task_started", started_at: ts }), message("user", "Check"),
       item({ type: "message", role: "assistant", content: [{ type: "output_text", text: "Done" }], phase: "final_answer" }, "2026-09-22T01:00:06.000Z"),
-      event({ type: "task_complete" }, "2026-09-22T01:00:07.000Z"),
-      event({ type: "user_message", message: "Next" }, "2026-09-22T02:00:00.000Z"),
-    ));
-    expect(turns[1]).toMatchObject({ ts, end_ts: "2026-09-22T01:00:07.000Z" });
-  });
+      event({ type: "task_complete" }, "2026-09-22T01:00:07.000Z"), event({ type: "user_message", message: "Next" }, "2026-09-22T02:00:00.000Z"),
+    );
+    expect(timed[1]).toMatchObject({ ts, end_ts: "2026-09-22T01:00:07.000Z" });
 
-  it("bounds tool output and history and tolerates malformed or partially written records", () => {
-    const text = jsonl(null, 1, { type: "response_item", payload: null },
-      item({ type: "function_call", call_id: "c", name: "exec_command", arguments: "{bad json" }),
-      item({ type: "function_call_output", call_id: "c", output: "x".repeat(10_000) }));
+    const text = jsonl(null, 1, { type: "response_item", payload: null }, fnCall("c", "exec_command", "{bad json"), fnOut("c", "x".repeat(10_000)));
     const part = parseCodexTranscript(`${text}\n{"type":`)[0]?.parts[0];
     expect(part?.kind === "tool" ? part.output.length : 0).toBeGreaterThan(4000);
     expect(part?.kind === "tool" ? part.output.length : 0).toBeLessThan(4100);
-    expect(parseCodexTranscript(jsonl(...Array.from({ length: 150 }, (_, i) => message("user", `request ${i}`))))).toHaveLength(100);
+    expect(parse(...Array.from({ length: 150 }, (_, i) => message("user", `request ${i}`)))).toHaveLength(100);
   });
 });
 
 describe("Codex queued questions (request_user_input_async)", () => {
-  const ask = (callId: string, questions: unknown[]) => item({
-    type: "function_call", name: "request_user_input_async", call_id: callId, arguments: JSON.stringify({ questions }),
-  });
+  const ask = (callId: string, questions: unknown[]) => fnCall(callId, "request_user_input_async", { questions });
   const reply = (...answers: { callId: string; index: number; question: string; answer: string }[]) => message("user",
-    `<send_user_message_question_reply>\n${JSON.stringify(answers.map((answer) => ({
-      answer: answer.answer, question: answer.question,
-      questionItemId: JSON.stringify(["request_user_input_async", answer.callId, answer.index]),
-    })))}\n</send_user_message_question_reply>`);
-  const asked = ask("call_a", [
-    { title: "Which dataset?", options: ["LM-O", "YCB-V"] },
-    { title: "Any notes?" },
-  ]);
-  let dir: string | undefined;
-  afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); dir = undefined; });
+    `<send_user_message_question_reply>\n${JSON.stringify(answers.map((a) => ({ answer: a.answer, question: a.question, questionItemId: JSON.stringify(["request_user_input_async", a.callId, a.index]) })))}\n</send_user_message_question_reply>`);
+  const asked = ask("call_a", [{ title: "Which dataset?", options: ["LM-O", "YCB-V"] }, { title: "Any notes?" }]);
 
   it("shows only what was answered, and the questions asked as the tool's summary", () => {
-    const turns = parseCodexTranscript(jsonl(
-      message("user", "Clean up the outputs"),
-      asked,
-      item({ type: "function_call_output", call_id: "call_a", output: "{\"accepted\":true}" }),
+    const turns = parse(
+      message("user", "Clean up the outputs"), asked, fnOut("call_a", '{"accepted":true}'),
       reply({ callId: "call_a", index: 0, question: "Which dataset?", answer: "YCB-V" }),
       reply({ callId: "call_a", index: 1, question: "Any notes?", answer: "keep the logs" }, { callId: "call_b", index: 0, question: "Split?", answer: "test" }),
       message("user", "<send_user_message_question_reply>not json</send_user_message_question_reply>"),
-    ));
-    expect(turns.filter((turn) => turn.role === "user").map((turn) => turn.parts[0])).toEqual([
-      { kind: "text", text: "Clean up the outputs" },
-      { kind: "text", text: "YCB-V" },
-      { kind: "text", text: "keep the logs\ntest" },
-      { kind: "text", text: "<send_user_message_question_reply>not json</send_user_message_question_reply>" },
+    );
+    expect(turns.filter((t) => t.role === "user").map((t) => t.parts[0])).toEqual([
+      { kind: "text", text: "Clean up the outputs" }, { kind: "text", text: "YCB-V" },
+      { kind: "text", text: "keep the logs\ntest" }, { kind: "text", text: "<send_user_message_question_reply>not json</send_user_message_question_reply>" },
     ]);
     expect(turns[1]!.parts[0]).toMatchObject({ kind: "tool", name: "request_user_input_async", summary: "Which dataset? · Any notes?" });
   });
 
-  it("scans a rollout once however many ask at the same time", async () => {
-    dir = mkdtempSync(join(tmpdir(), "ovis-codex-questions-"));
-    const path = join(dir, "rollout.jsonl");
-    writeFileSync(path, `${jsonl(message("user", "go"), ask("call_x", [{ title: "First?", options: ["a"] }]))}\n`);
-    await unansweredCodexQuestions(path);
-    appendFileSync(path, `${jsonl(ask("call_y", [{ title: "Second?", options: ["b"] }]))}\n`);
-    const [one, two] = await Promise.all([unansweredCodexQuestions(path), unansweredCodexQuestions(path)]);
-    expect(one.map((question) => question.title)).toEqual(["First?", "Second?"]);
+  it("scans a rollout once concurrently and tracks incrementally appended questions", () => withTempDir("ovis-codex-questions-", async (dir) => {
+    const p1 = writeAt(join(dir, "concurrent.jsonl"), `${jsonl(message("user", "go"), ask("call_x", [{ title: "First?", options: ["a"] }]))}\n`);
+    await unansweredCodexQuestions(p1);
+    appendFileSync(p1, `${jsonl(ask("call_y", [{ title: "Second?", options: ["b"] }]))}\n`);
+    const [one, two] = await Promise.all([unansweredCodexQuestions(p1), unansweredCodexQuestions(p1)]);
+    expect(one.map((q) => q.title)).toEqual(["First?", "Second?"]);
     expect(two).toEqual(one);
-    expect((await unansweredCodexQuestions(path)).map((question) => question.title)).toEqual(["First?", "Second?"]);
-  });
+    expect((await unansweredCodexQuestions(p1)).map((q) => q.title)).toEqual(["First?", "Second?"]);
 
-  it("lists the questions still unanswered, reading only what the rollout appends", async () => {
-    dir = mkdtempSync(join(tmpdir(), "ovis-codex-questions-"));
-    const path = join(dir, "rollout.jsonl");
-    writeFileSync(path, `${jsonl(message("user", "go"), asked)}\n`);
-    expect(await unansweredCodexQuestions(path)).toEqual([
-      { key: "call_a:0", title: "Which dataset?", options: ["LM-O", "YCB-V"] },
-      { key: "call_a:1", title: "Any notes?", options: [] },
-    ]);
-    appendFileSync(path, `${jsonl(reply({ callId: "call_a", index: 0, question: "Which dataset?", answer: "LM-O" }))}\n`);
-    appendFileSync(path, JSON.stringify(ask("call_b", [{ title: "Split?", options: [{ label: "train" }, { label: "test" }] }])).slice(0, 40));
-    expect((await unansweredCodexQuestions(path)).map((question) => question.key)).toEqual(["call_a:1"]);
-    appendFileSync(path, `${JSON.stringify(ask("call_b", [{ title: "Split?", options: [{ label: "train" }, { label: "test" }] }])).slice(40)}\n`);
-    expect(await unansweredCodexQuestions(path)).toEqual([
-      { key: "call_a:1", title: "Any notes?", options: [] },
-      { key: "call_b:0", title: "Split?", options: ["train", "test"] },
-    ]);
-  });
+    const p2 = writeAt(join(dir, "append.jsonl"), `${jsonl(message("user", "go"), asked)}\n`);
+    expect(await unansweredCodexQuestions(p2)).toEqual([{ key: "call_a:0", title: "Which dataset?", options: ["LM-O", "YCB-V"] }, { key: "call_a:1", title: "Any notes?", options: [] }]);
+    const splitAsk = JSON.stringify(ask("call_b", [{ title: "Split?", options: [{ label: "train" }, { label: "test" }] }]));
+    appendFileSync(p2, `${jsonl(reply({ callId: "call_a", index: 0, question: "Which dataset?", answer: "LM-O" }))}\n${splitAsk.slice(0, 40)}`);
+    expect((await unansweredCodexQuestions(p2)).map((q) => q.key)).toEqual(["call_a:1"]);
+    appendFileSync(p2, `${splitAsk.slice(40)}\n`);
+    expect(await unansweredCodexQuestions(p2)).toEqual([{ key: "call_a:1", title: "Any notes?", options: [] }, { key: "call_b:0", title: "Split?", options: ["train", "test"] }]);
+  }));
 });
 
 describe("Codex rollout resolution", () => {
+  const mkCodexDay = (prefix: string) => {
+    const root = realpathSync(temps.make(prefix)), home = join(root, "codex"), day = join(home, "sessions", "2026", "10", "20");
+    mkdirSync(day, { recursive: true });
+    return { root, home, day };
+  };
+
   it("reads the thread a TUI was resumed on from its command line", () => {
     const thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
-    expect(resumedThread([["node", "/usr/bin/codex", "resume", thread, "--yolo"], ["/vendor/codex", "resume"]])).toBe(thread);
-    expect(resumedThread([["codex", "resume", "--last"], ["codex"]])).toBeNull();
-    expect(resumedThread([["codex", "exec", "resume"]])).toBeNull();
-    expect(resumedThread([])).toBeNull();
+    for (const [argvs, expected] of [
+      [[["node", "/usr/bin/codex", "resume", thread, "--yolo"], ["/vendor/codex", "resume"]], thread],
+      [[["codex", "resume", "--last"], ["codex"]], null], [[["codex", "exec", "resume"]], null], [[], null],
+    ] as const) expect(resumedThread(argvs.map((a) => [...a]))).toBe(expected);
   });
 
-  const roots: string[] = [];
-  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-
-  it("accepts files inside the store and rejects traversal, external symlinks, missing files and directories", () => {
-    // macOS's tmpdir is a symlink into /private
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-codex-path-"))); roots.push(root);
-    const home = join(root, "codex"); const sessions = join(home, "sessions");
-    mkdirSync(sessions, { recursive: true });
-    const path = join(sessions, "rollout.jsonl"); writeFileSync(path, JSON.stringify({ type: "session_meta", payload: { source: "cli", thread_source: "user" } }));
-    const outside = join(root, "other.jsonl"); writeFileSync(outside, "");
+  it("accepts files inside the store, checks symlink targets, and rejects traversal, subagents and cut headers", () => {
+    const { root, home, day } = mkCodexDay("herdr-codex-path-");
+    const sessions = join(home, "sessions");
+    const path = writeAt(join(sessions, "rollout.jsonl"), JSON.stringify({ type: "session_meta", payload: { source: "cli", thread_source: "user" } }));
+    const outside = writeAt(join(root, "other.jsonl"), "");
     symlinkSync(outside, join(sessions, "escape.jsonl"));
     expect(codexRolloutPath(path, home)).toBe(path);
-    for (const candidate of [outside, join(sessions, "escape.jsonl"), join(sessions, "missing.jsonl"), sessions]) {
-      expect(codexRolloutPath(candidate, home)).toBeNull();
+    for (const c of [outside, join(sessions, "escape.jsonl"), join(sessions, "missing.jsonl"), sessions]) expect(codexRolloutPath(c, home)).toBeNull();
+    for (const payload of [{ source: { subagent: { parent_thread_id: "parent" } } }, { source: "cli", thread_source: "subagent" }]) {
+      writeFileSync(path, JSON.stringify({ type: "session_meta", payload }));
+      expect(codexRolloutPath(path, home)).toBeNull();
     }
-    writeFileSync(path, JSON.stringify({ type: "session_meta", payload: { source: { subagent: { parent_thread_id: "parent" } } } }));
-    expect(codexRolloutPath(path, home)).toBeNull();
-    writeFileSync(path, JSON.stringify({ type: "session_meta", payload: { source: "cli", thread_source: "subagent" } }));
-    expect(codexRolloutPath(path, home)).toBeNull();
+
+    const thread = "01a0d000-0000-7000-8000-0000000000bb", other = "01a0d000-0000-7000-8000-0000000000cc";
+    const header = `${JSON.stringify({ type: "session_meta", payload: { id: thread, session_id: thread, source: "cli" } })}\n`;
+    const real = writeAt(join(day, `rollout-2026-10-20T09-00-00-${thread}.jsonl`), header);
+    const alias = join(day, `rollout-2026-10-20T09-00-00-${other}.jsonl`);
+    symlinkSync(real, alias);
+    expect(codexRolloutPath(alias, home)).toBe(real);
+    const outsideValid = writeAt(join(root, `rollout-2026-10-20T09-00-00-${thread}.jsonl`), header);
+    symlinkSync(outsideValid, join(day, "escape.jsonl"));
+    expect(codexRolloutPath(outsideValid, home)).toBeNull();
+    expect(codexRolloutPath(join(day, "escape.jsonl"), home)).toBeNull();
+
+    const check = (body: string) => { writeFileSync(real, body); return codexRolloutPath(real, home); };
+    const padded = (padding: number, marker: boolean) => `${JSON.stringify({ type: "session_meta", payload: { id: thread, source: "cli", base_instructions: { text: "i".repeat(padding) }, ...(marker ? { thread_source: "subagent" } : {}) } })}\n{"type":"event_msg"}\n`;
+    const line = JSON.stringify({ type: "session_meta", payload: { id: thread, source: "cli" } });
+    for (const [body, expected] of [
+      [padded(200 * 1024, false), real], [padded(200 * 1024, true), null], [padded(256 * 1024, true), null], [padded(256 * 1024, false), null],
+      [`${line.padEnd(256 * 1024 - 1, " ")}\n{"type":"event_msg"}\n`, real], [`${line.padEnd(256 * 1024, " ")}\n{"type":"event_msg"}\n`, null],
+      [`${line.padEnd(256 * 1024 + 1, " ")}\n`, null], [`${line.padEnd(256 * 1024, " ")}{"parent_thread_id":"${thread}"}\n`, null], [line.padEnd(256 * 1024 - 1, " "), real],
+    ] as const) expect(check(body)).toBe(expected);
   });
 
-  it("the live reader takes each fixture rollout header as the shared table says", () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-codex-eligible-"))); roots.push(root);
-    const home = join(root, "codex"); const day = join(home, "sessions", "2026", "10", "20");
-    mkdirSync(day, { recursive: true });
+  it("the live reader takes each fixture rollout header and validates canonical filename UUIDs", () => {
+    const { root, home, day } = mkCodexDay("herdr-codex-eligible-");
     for (const fixture of rolloutHeaders.cases) {
-      const path = join(day, fixture.file);
-      writeFileSync(path, `${JSON.stringify({ type: "session_meta", payload: fixture.payload }).replaceAll('"{{CWD}}"', JSON.stringify(root))}\n`);
+      const path = writeAt(join(day, fixture.file), `${JSON.stringify({ type: "session_meta", payload: fixture.payload }).replaceAll('"{{CWD}}"', JSON.stringify(root))}\n`);
       expect([fixture.name, interactiveCodexRollout(fixture.payload, fixture.file)]).toEqual([fixture.name, fixture.interactive]);
       expect([fixture.name, codexRolloutPath(path, home)]).toEqual([fixture.name, fixture.interactive ? path : null]);
     }
-  });
-
-  it("present rollout identities match the canonical filename UUID", () => {
-    const thread = "01a0d000-0000-7000-8000-0000000000bb";
-    const other = "01a0d000-0000-7000-8000-0000000000cc";
+    const thread = "01a0d000-0000-7000-8000-0000000000bb", other = "01a0d000-0000-7000-8000-0000000000cc";
     const name = `rollout-2026-10-20T09-00-00-${thread}.jsonl`;
-    const interactive = (payload: unknown, file = name) => interactiveCodexRollout(payload, file);
-    expect(interactive({ id: thread, session_id: thread })).toBe(true);
-    expect(interactive({ id: thread.toUpperCase(), session_id: thread }, name.toUpperCase().replace(".JSONL", ".jsonl"))).toBe(true);
-    expect(interactive({ id: other, session_id: thread })).toBe(false);
-    expect(interactive({ id: thread, session_id: other })).toBe(false);
-    expect(interactive({ session_id: other })).toBe(false);
-    expect(interactive({ id: thread }, `rollout-2026-10-20T09-00-00-${thread}_${other}.jsonl`)).toBe(true);
-    expect(interactive({ id: other }, `rollout-2026-10-20T09-00-00-${thread}_${other}.jsonl`)).toBe(false);
-    for (const payload of [{ id: 1 }, { id: "" }, { id: "not-a-thread" }, { id: [thread] }, { session_id: { id: thread } },
-      { id: null }, { id: null, session_id: thread }, { id: thread, session_id: null }, [], "header", null, undefined]) {
-      expect([payload, interactive(payload)]).toEqual([payload, false]);
+    for (const [payload, expected, file = name] of [
+      [{ id: thread, session_id: thread }, true],
+      [{ id: thread.toUpperCase(), session_id: thread }, true, name.toUpperCase().replace(".JSONL", ".jsonl")],
+      [{ id: other, session_id: thread }, false], [{ id: thread, session_id: other }, false], [{ session_id: other }, false],
+      [{ id: thread }, true, `rollout-2026-10-20T09-00-00-${thread}_${other}.jsonl`], [{ id: other }, false, `rollout-2026-10-20T09-00-00-${thread}_${other}.jsonl`],
+      [{ id: "legacy" }, true, "rollout-legacy.jsonl"], [{ id: thread, session_id: thread.toUpperCase() }, true, "rollout-legacy.jsonl"],
+      [{ id: thread, session_id: other }, false, "rollout-legacy.jsonl"], [{ id: 7 }, false, "rollout-legacy.jsonl"],
+      [{ id: thread, session_id: thread, parent_thread_id: other }, false], [{ id: thread, session_id: thread, agent_role: "" }, false],
+      [{ id: thread, session_id: thread, forked_from_id: other, source: "cli", thread_source: "user", history_base: { thread_id: other, end_ordinal_exclusive: 3, end_byte_offset: 400 } }, true],
+    ] as [unknown, boolean, string?][]) expect(interactiveCodexRollout(payload, file)).toBe(expected);
+    for (const payload of [{ id: 1 }, { id: "" }, { id: "not-a-thread" }, { id: [thread] }, { session_id: { id: thread } }, { id: null }, { id: null, session_id: thread }, { id: thread, session_id: null }, [], "header", null, undefined]) {
+      expect([payload, interactiveCodexRollout(payload, name)]).toEqual([payload, false]);
     }
-    // a name without a UUID has nothing to contradict, but the ids still must agree
-    expect(interactive({ id: "legacy" }, "rollout-legacy.jsonl")).toBe(true);
-    expect(interactive({ id: thread, session_id: thread.toUpperCase() }, "rollout-legacy.jsonl")).toBe(true);
-    expect(interactive({ id: thread, session_id: other }, "rollout-legacy.jsonl")).toBe(false);
-    expect(interactive({ id: 7 }, "rollout-legacy.jsonl")).toBe(false);
-    // a self-consistent child is still a child: the name proves integrity, not parenthood
-    expect(interactive({ id: thread, session_id: thread, parent_thread_id: other })).toBe(false);
-    expect(interactive({ id: thread, session_id: thread, agent_role: "" })).toBe(false);
-    expect(interactive({ id: thread, session_id: thread, forked_from_id: other, source: "cli", thread_source: "user",
-      history_base: { thread_id: other, end_ordinal_exclusive: 3, end_byte_offset: 400 } })).toBe(true);
   });
 
-  it("checks the identity against the file a link inside the store names, and refuses a link out of it", () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-codex-link-"))); roots.push(root);
-    const home = join(root, "codex"); const day = join(home, "sessions", "2026", "10", "20");
-    mkdirSync(day, { recursive: true });
-    const thread = "01a0d000-0000-7000-8000-0000000000bb";
-    const other = "01a0d000-0000-7000-8000-0000000000cc";
-    const header = `${JSON.stringify({ type: "session_meta", payload: { id: thread, session_id: thread, source: "cli" } })}\n`;
-    const real = join(day, `rollout-2026-10-20T09-00-00-${thread}.jsonl`);
-    writeFileSync(real, header);
-    // the link's own name contradicts the header, the file it resolves to does not
-    symlinkSync(real, join(day, `rollout-2026-10-20T09-00-00-${other}.jsonl`));
-    expect(codexRolloutPath(join(day, `rollout-2026-10-20T09-00-00-${other}.jsonl`), home)).toBe(real);
-    // and a well-named, self-consistent rollout outside the store stays out
-    const outside = join(root, `rollout-2026-10-20T09-00-00-${thread}.jsonl`);
-    writeFileSync(outside, header);
-    symlinkSync(outside, join(day, "escape.jsonl"));
-    expect(codexRolloutPath(outside, home)).toBeNull();
-    expect(codexRolloutPath(join(day, "escape.jsonl"), home)).toBeNull();
-  });
-
-  it("a cut header cannot hide a child marker from the live reader", () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-codex-cut-"))); roots.push(root);
-    const home = join(root, "codex"); const day = join(home, "sessions", "2026", "10", "20");
-    mkdirSync(day, { recursive: true });
-    const thread = "01a0d000-0000-7000-8000-0000000000bb";
-    const path = join(day, `rollout-2026-10-20T09-00-00-${thread}.jsonl`);
-    const write = (padding: number, marker: boolean) => writeFileSync(path, `${JSON.stringify({ type: "session_meta", payload: {
-      id: thread, source: "cli", base_instructions: { text: "i".repeat(padding) }, ...(marker ? { thread_source: "subagent" } : {}) } })}\n{"type":"event_msg"}\n`);
-    write(200 * 1024, false);
-    expect(codexRolloutPath(path, home)).toBe(path);
-    write(200 * 1024, true);
-    expect(codexRolloutPath(path, home)).toBeNull();
-    write(256 * 1024, true);
-    expect(codexRolloutPath(path, home)).toBeNull();
-    write(256 * 1024, false);
-    expect(codexRolloutPath(path, home)).toBeNull();
-    // byte boundaries: whole JSON that fills the read is not proof its line ends there
-    const line = `${JSON.stringify({ type: "session_meta", payload: { id: thread, source: "cli" } })}`;
-    const exact = (body: string) => { writeFileSync(path, body); return codexRolloutPath(path, home); };
-    expect(exact(`${line.padEnd(256 * 1024 - 1, " ")}\n{"type":"event_msg"}\n`)).toBe(path);
-    expect(exact(`${line.padEnd(256 * 1024, " ")}\n{"type":"event_msg"}\n`)).toBeNull();
-    expect(exact(`${line.padEnd(256 * 1024 + 1, " ")}\n`)).toBeNull();
-    expect(exact(`${line.padEnd(256 * 1024, " ")}{"parent_thread_id":"${thread}"}\n`)).toBeNull();
-    expect(exact(line.padEnd(256 * 1024 - 1, " "))).toBe(path);
-  });
-
-  it("reads the Windows paths Codex stores with the \\\\?\\ prefix as the plain ones herdr reports (#518)", () => {
+  it("handles Windows verbatim prefixes, store boundaries, SQLite cwd index queries, and peer matching (#518, #587)", () => {
     expect(withoutVerbatimPrefix("\\\\?\\D:\\work\\app")).toBe("D:\\work\\app");
     expect(withoutVerbatimPrefix("\\\\?\\UNC\\host\\share\\app")).toBe("\\\\host\\share\\app");
-    for (const path of ["D:\\work\\app", "\\\\host\\share\\app", "/home/user/app", "relative\\\\?\\app", "", "\\\\?\\Volume{0a1b}\\codex", "\\\\?\\GLOBALROOT\\Device\\x", "\\\\?\\out.jsonl"]) {
-      expect(withoutVerbatimPrefix(path)).toBe(path);
-    }
-    expect(storedCwds("D:\\work\\app")).toEqual(["D:\\work\\app", "\\\\?\\D:\\work\\app"]);
-    expect(storedCwds("\\\\?\\D:\\work\\app")).toEqual(["D:\\work\\app", "\\\\?\\D:\\work\\app"]);
-    expect(storedCwds("\\\\host\\share\\app")).toEqual(["\\\\host\\share\\app", "\\\\?\\UNC\\host\\share\\app"]);
-    expect(storedCwds("/home/user/app")).toEqual(["/home/user/app", "/home/user/app"]);
-    expect(storedCwds("\\\\.\\pipe\\x")).toEqual(["\\\\.\\pipe\\x", "\\\\.\\pipe\\x"]);
-  });
+    for (const p of ["D:\\work\\app", "\\\\host\\share\\app", "/home/user/app", "relative\\\\?\\app", "", "\\\\?\\Volume{0a1b}\\codex", "\\\\?\\GLOBALROOT\\Device\\x", "\\\\?\\out.jsonl"]) expect(withoutVerbatimPrefix(p)).toBe(p);
+    for (const [input, expected] of [
+      ["D:\\work\\app", ["D:\\work\\app", "\\\\?\\D:\\work\\app"]], ["\\\\?\\D:\\work\\app", ["D:\\work\\app", "\\\\?\\D:\\work\\app"]],
+      ["\\\\host\\share\\app", ["\\\\host\\share\\app", "\\\\?\\UNC\\host\\share\\app"]], ["/home/user/app", ["/home/user/app", "/home/user/app"]],
+      ["\\\\.\\pipe\\x", ["\\\\.\\pipe\\x", "\\\\.\\pipe\\x"]],
+    ] as const) expect(storedCwds(input)).toEqual([...expected]);
 
-  it("keeps a rollout inside a store whose root alone carries the \\\\?\\ prefix, or whose rollout alone does (#587)", () => {
-    const root = "D:\\codex\\sessions";
-    const rollout = "D:\\codex\\sessions\\2026\\10\\10\\rollout.jsonl";
-    expect(rolloutInsideStore(`\\\\?\\${root}`, rollout, win32)).toBe(true);
-    expect(rolloutInsideStore(root, `\\\\?\\${rollout}`, win32)).toBe(true);
-    expect(rolloutInsideStore("\\\\?\\UNC\\host\\share\\codex\\sessions", "\\\\host\\share\\codex\\sessions\\x.jsonl", win32)).toBe(true);
-    for (const outside of ["D:\\codex\\other.jsonl", "\\\\?\\D:\\codex\\sessions\\..\\other.jsonl", "E:\\codex\\sessions\\x.jsonl", root]) {
-      expect(rolloutInsideStore(`\\\\?\\${root}`, outside, win32)).toBe(false);
+    const root = "D:\\codex\\sessions", rollout = `${root}\\2026\\10\\10\\rollout.jsonl`;
+    for (const [r, c, p] of [
+      [`\\\\?\\${root}`, rollout, win32], [root, `\\\\?\\${rollout}`, win32], ["\\\\?\\UNC\\host\\share\\codex\\sessions", "\\\\host\\share\\codex\\sessions\\x.jsonl", win32],
+      ["\\\\?\\c:\\codex\\sessions", "C:\\codex\\sessions\\x.jsonl", win32], ["/home/u/.codex/sessions", "/home/u/.codex/sessions/x.jsonl", posix],
+    ] as const) expect(rolloutInsideStore(r, c, p)).toBe(true);
+    for (const o of ["D:\\codex\\other.jsonl", "\\\\?\\D:\\codex\\sessions\\..\\other.jsonl", "E:\\codex\\sessions\\x.jsonl", root]) expect(rolloutInsideStore(`\\\\?\\${root}`, o, win32)).toBe(false);
+    for (const o of ["C:\\codex\\Sessions\\other.jsonl", "C:\\Codex\\sessions\\other.jsonl", "C:\\codex\\sessions2\\x.jsonl"]) {
+      expect(rolloutInsideStore("\\\\?\\C:\\codex\\sessions", o, win32)).toBe(false);
+      expect(rolloutInsideStore("C:\\codex\\sessions", o, win32)).toBe(false);
     }
-    // only the prefix and the drive letter's case are one spelling: past it a case-sensitive
-    // directory may be another one, and a sibling that shares the name's start is outside
-    expect(rolloutInsideStore("\\\\?\\c:\\codex\\sessions", "C:\\codex\\sessions\\x.jsonl", win32)).toBe(true);
-    for (const outside of ["C:\\codex\\Sessions\\other.jsonl", "C:\\Codex\\sessions\\other.jsonl", "C:\\codex\\sessions2\\x.jsonl"]) {
-      expect(rolloutInsideStore("\\\\?\\C:\\codex\\sessions", outside, win32)).toBe(false);
-      expect(rolloutInsideStore("C:\\codex\\sessions", outside, win32)).toBe(false);
-    }
-    expect(rolloutInsideStore("/home/u/.codex/sessions", "/home/u/.codex/sessions/x.jsonl", posix)).toBe(true);
-    for (const outside of ["/home/u/.codex/x.jsonl", "/home/u/.codex/sessions", "/home/u/.Codex/sessions/x.jsonl", "/home/u/.codex/sessions2/x.jsonl", "/home/u/.codex/sessions/../x.jsonl"]) {
-      expect(rolloutInsideStore("/home/u/.codex/sessions", outside, posix)).toBe(false);
-    }
-  });
+    for (const o of ["/home/u/.codex/x.jsonl", "/home/u/.codex/sessions", "/home/u/.Codex/sessions/x.jsonl", "/home/u/.codex/sessions2/x.jsonl", "/home/u/.codex/sessions/../x.jsonl"]) expect(rolloutInsideStore("/home/u/.codex/sessions", o, posix)).toBe(false);
 
-  const threadsDb = () => {
     const db = new Database(":memory:");
-    // Codex's own cwd index (state migration 0027), binary collation
-    db.run("CREATE TABLE threads (id TEXT, cwd TEXT, archived INTEGER, updated_at_ms INTEGER)");
-    db.run("CREATE INDEX idx_threads_archived_cwd_updated_at_ms ON threads(archived, cwd, updated_at_ms DESC, id DESC)");
-    const rows: [string, string][] = [["a", "\\\\?\\d:\\work\\app"], ["b", "d:\\work\\app"], ["c", "D:\\work\\app2"], ["d", "/home/u/app"], ["e", "/home/u/App"], ["f", "\\\\?\\UNC\\host\\share\\app"], ["g", "\\\\?\\d:\\Work\\app"], ["h", "D:\\WORK\\APP"]];
-    for (let n = 0; n < 33; n++) rows.push([`x${String(n).padStart(2, "0")}`, "D:\\work\\App"]);
-    for (const [id, cwd] of rows) db.run("INSERT INTO threads VALUES (?, ?, 0, ?)", [id, cwd, id.startsWith("x") ? 2 : 1]);
-    return db;
-  };
-
-  it("finds the threads of a Windows cwd stored with another drive-letter case, never another directory's (#587)", () => {
-    const db = threadsDb();
     try {
-      const ids = (cwd: string) => {
-        const { where, params } = storedCwdCondition(cwd);
-        return db.query<{ id: string }, string[]>(`SELECT id FROM threads WHERE ${where} ORDER BY updated_at_ms DESC, id LIMIT 32`).all(...params).map((row) => row.id).sort();
-      };
-      expect(ids("D:\\work\\app")).toEqual(["a", "b"]);
-      expect(ids("\\\\?\\D:\\work\\app")).toEqual(["a", "b"]);
-      expect(ids("d:\\work\\app")).toEqual(["a", "b"]);
-      // another letter case past the drive may be another, case-sensitive directory: no answer
-      // rather than its conversation, and its 33 newer threads do not crowd out the 32
+      db.run("CREATE TABLE threads (id TEXT, cwd TEXT, archived INTEGER, updated_at_ms INTEGER)");
+      db.run("CREATE INDEX idx_threads_archived_cwd_updated_at_ms ON threads(archived, cwd, updated_at_ms DESC, id DESC)");
+      const rows: [string, string][] = [["a", "\\\\?\\d:\\work\\app"], ["b", "d:\\work\\app"], ["c", "D:\\work\\app2"], ["d", "/home/u/app"], ["e", "/home/u/App"], ["f", "\\\\?\\UNC\\host\\share\\app"], ["g", "\\\\?\\d:\\Work\\app"], ["h", "D:\\WORK\\APP"]];
+      for (let n = 0; n < 33; n++) rows.push([`x${String(n).padStart(2, "0")}`, "D:\\work\\App"]);
+      for (const [id, cwd] of rows) db.run("INSERT INTO threads VALUES (?, ?, 0, ?)", [id, cwd, id.startsWith("x") ? 2 : 1]);
+      const ids = (cwd: string) => { const { where, params } = storedCwdCondition(cwd); return db.query<{ id: string }, string[]>(`SELECT id FROM threads WHERE ${where} ORDER BY updated_at_ms DESC, id LIMIT 32`).all(...params).map((r) => r.id).sort(); };
+      for (const [cwd, expected] of [
+        ["D:\\work\\app", ["a", "b"]], ["\\\\?\\D:\\work\\app", ["a", "b"]], ["d:\\work\\app", ["a", "b"]],
+        ["\\\\host\\share\\app", ["f"]], ["\\\\HOST\\share\\app", []], ["/home/u/app", ["d"]], ["/home/u/APP", []],
+      ] as const) expect(ids(cwd)).toEqual([...expected]);
       expect(ids("D:\\work\\App")).toHaveLength(32);
       expect(ids("D:\\work\\App").every((id) => id.startsWith("x"))).toBe(true);
-      expect(ids("\\\\host\\share\\app")).toEqual(["f"]);
-      expect(ids("\\\\HOST\\share\\app")).toEqual([]);
-      expect(ids("/home/u/app")).toEqual(["d"]);
-      expect(ids("/home/u/APP")).toEqual([]);
-    } finally { db.close(); }
-  });
-
-  it("looks threads up on Codex's binary cwd index, not by a scan of every thread (#587)", () => {
-    const db = threadsDb();
-    try {
       for (const cwd of ["D:\\work\\app", "/home/u/app"]) {
         const { where, params } = storedCwdCondition(cwd);
-        const plan = db.query<{ detail: string }, string[]>(`EXPLAIN QUERY PLAN SELECT id FROM threads WHERE ${where} AND archived = 0 ORDER BY updated_at_ms DESC LIMIT 33`)
-          .all(...params).map((row) => row.detail).join("\n");
+        const plan = db.query<{ detail: string }, string[]>(`EXPLAIN QUERY PLAN SELECT id FROM threads WHERE ${where} AND archived = 0 ORDER BY updated_at_ms DESC LIMIT 33`).all(...params).map((r) => r.detail).join("\n");
         expect(plan).toMatch(/SEARCH threads USING (?:COVERING )?INDEX idx_threads_archived_cwd_updated_at_ms \(archived=\? AND cwd=\?\)/);
       }
     } finally { db.close(); }
-  });
 
-  it("counts a Codex pane in another spelling of the same Windows directory as a peer, by the same rule as the queries (#587)", () => {
-    const pane = (pane_id: string, cwd: string | null) => ({ pane_id, workspace_id: "w", tab_id: "t", terminal_id: pane_id, agent: "codex", agent_status: "idle", cwd, focused: false, revision: 0 }) as HerdrPane;
-    const panes = [pane("self", "D:\\work\\app"), pane("drive", "d:\\work\\app"), pane("prefixed", "\\\\?\\d:\\work\\app"), pane("sibling", "D:\\work\\App"), pane("unknown", null), { ...pane("shell", "D:\\work\\app"), agent: "shell" } as HerdrPane];
-    expect(codexPeersIn(panes, "self", "D:\\work\\app").map((peer) => peer.pane_id)).toEqual(["drive", "prefixed"]);
-    expect(codexPeersIn([pane("self", "/home/u/app"), pane("posix", "/home/u/App"), pane("twin", "/home/u/app")], "self", "/home/u/app").map((peer) => peer.pane_id)).toEqual(["twin"]);
+    const pane = (pane_id: string, cwd: string | null, agent = "codex") => ({ pane_id, workspace_id: "w", tab_id: "t", terminal_id: pane_id, agent, agent_status: "idle", cwd, focused: false, revision: 0 }) as HerdrPane;
+    const panes = [pane("self", "D:\\work\\app"), pane("drive", "d:\\work\\app"), pane("prefixed", "\\\\?\\d:\\work\\app"), pane("sibling", "D:\\work\\App"), pane("unknown", null), pane("shell", "D:\\work\\app", "shell")];
+    expect(codexPeersIn(panes, "self", "D:\\work\\app").map((p) => p.pane_id)).toEqual(["drive", "prefixed"]);
+    expect(codexPeersIn([pane("self", "/home/u/app"), pane("posix", "/home/u/App"), pane("twin", "/home/u/app")], "self", "/home/u/app").map((p) => p.pane_id)).toEqual(["twin"]);
     expect(sameDirectory("d:\\work\\app", "\\\\?\\D:\\work\\app")).toBe(true);
     expect(sameDirectory("D:\\work\\app", "D:\\Work\\app")).toBe(false);
   });
 
-  /** Rollouts as Codex 0.156 writes them: one record per line, ordinals running on from the cut a rollout starts at. */
   type Cut = { thread: string; ordinal: number; byte: number };
-  const store = () => {
-    const root = mkdtempSync(join(tmpdir(), "herdr-codex-chain-")); roots.push(root);
-    const home = join(root, "codex");
-    const rollout = (day: string, name: string, thread: string, records: unknown[], base?: Cut) => {
-      const header = { type: "session_meta", payload: { source: "cli", thread_source: "user",
-        ...(base ? { history_base: { thread_id: base.thread, end_ordinal_exclusive: base.ordinal, end_byte_offset: base.byte } } : {}) } };
-      const lines = [header, ...records].map((record) => `${JSON.stringify(record)}\n`);
-      mkdirSync(join(home, "sessions", "2026", "09", day), { recursive: true });
-      const path = join(home, "sessions", "2026", "09", day, name);
-      writeFileSync(path, lines.join(""));
+  const chainStore = () => {
+    const home = join(temps.make("herdr-codex-chain-"), "codex");
+    const rollout = (day: string, name: string, id: string, records: unknown[], base?: Cut) => {
+      const header = { type: "session_meta", payload: { source: "cli", thread_source: "user", ...(base ? { history_base: { thread_id: base.thread, end_ordinal_exclusive: base.ordinal, end_byte_offset: base.byte } } : {}) } };
+      const lines = [header, ...records].map((r) => `${JSON.stringify(r)}\n`);
+      const path = writeAt(join(home, "sessions", "2026", "09", day, name), lines.join(""));
       const first = base?.ordinal ?? 0;
-      return {
-        path, size: Buffer.byteLength(lines.join("")),
-        cutBefore: (index: number): Cut => ({ thread, ordinal: first + 1 + index, byte: Buffer.byteLength(lines.slice(0, index + 1).join("")) }),
-      };
+      return { path, size: Buffer.byteLength(lines.join("")), cutBefore: (index: number): Cut => ({ thread: id, ordinal: first + 1 + index, byte: Buffer.byteLength(lines.slice(0, index + 1).join("")) }) };
     };
-    const texts = (path: string, budget = 1024 * 1024) => parseCodexTranscript(codexHistoryTail(path, budget, home))
-      .map((turn) => turn.parts.map((part) => part.kind === "text" ? part.text : "").join(""));
+    const texts = (path: string, budget = 1024 * 1024) =>
+      parseCodexTranscript(codexHistoryTail(path, budget, home)).map((t) => t.parts.map((p) => p.kind === "text" ? p.text : "").join(""));
     return { rollout, texts };
   };
-  const parent = "01a09a35-5c5f-7830-94f7-4a1854613531";
-  const thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
+  const parent = "01a09a35-5c5f-7830-94f7-4a1854613531", thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
 
-  it("reads a paginated rollout through the history it continues, without the turns a backtrack discarded", () => {
-    const { rollout, texts } = store();
-    const forked = rollout("13", `rollout-2026-09-13T18-59-43-${parent}.jsonl`, parent, [message("user", "parent question"), message("assistant", "parent answer")]);
-    const original = rollout("15", `rollout-2026-09-15T12-58-12-${thread}.jsonl`, thread,
-      [message("user", "첫 질문"), message("assistant", "첫 답"), message("user", "discarded"), message("assistant", "discarded answer")], forked.cutBefore(2));
-    // an unrelated later rollout of the same thread must not be taken for the base
-    rollout("24", `rollout-2026-09-24T09-00-00-${thread}_01a0cc00-0000-7000-8000-000000000000.jsonl`, thread, [message("user", "future")]);
-    const segment = rollout("23", `rollout-2026-09-23T10-46-43-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`, thread,
-      [message("user", "다시 묻기"), message("assistant", "새 답")], original.cutBefore(2));
+  it("reads paginated rollouts through forks, backtracks, archives, and missing cuts", () => {
+    const s1 = chainStore();
+    const forked = s1.rollout("13", `rollout-2026-09-13T18-59-43-${parent}.jsonl`, parent, [message("user", "parent question"), message("assistant", "parent answer")]);
+    const original = s1.rollout("15", `rollout-2026-09-15T12-58-12-${thread}.jsonl`, thread, [message("user", "첫 질문"), message("assistant", "첫 답"), message("user", "discarded"), message("assistant", "discarded answer")], forked.cutBefore(2));
+    s1.rollout("24", `rollout-2026-09-24T09-00-00-${thread}_01a0cc00-0000-7000-8000-000000000000.jsonl`, thread, [message("user", "future")]);
+    const seg1 = s1.rollout("23", `rollout-2026-09-23T10-46-43-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`, thread, [message("user", "다시 묻기"), message("assistant", "새 답")], original.cutBefore(2));
+    expect(s1.texts(seg1.path)).toEqual(["parent question", "parent answer", "첫 질문", "첫 답", "다시 묻기", "새 답"]);
+    expect(s1.texts(seg1.path, seg1.size + Buffer.byteLength(JSON.stringify(message("assistant", "첫 답"))) + 11)).toEqual(["첫 답", "다시 묻기", "새 답"]);
 
-    expect(texts(segment.path)).toEqual(["parent question", "parent answer", "첫 질문", "첫 답", "다시 묻기", "새 답"]);
-    const answerLine = Buffer.byteLength(JSON.stringify(message("assistant", "첫 답"))) + 1;
-    expect(texts(segment.path, segment.size + answerLine + 10)).toEqual(["첫 답", "다시 묻기", "새 답"]);
-  });
-
-  it("follows each backtrack to the rollout that holds its cut, however many there were", () => {
-    const { rollout, texts } = store();
-    const turns = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => [
-      message("user", `${prefix}${index}? ${"x".repeat(200)}`), message("assistant", `${prefix}${index}.`),
-    ]).flat();
-    const first = rollout("15", `rollout-2026-09-15T12-00-00-${thread}.jsonl`, thread, turns("a", 6));
-    const second = rollout("20", `rollout-2026-09-20T12-00-00-${thread}_01a0c000-0000-7000-8000-000000000001.jsonl`, thread, turns("b", 2), first.cutBefore(8));
-    const third = rollout("21", `rollout-2026-09-21T12-00-00-${thread}_01a0c000-0000-7000-8000-000000000002.jsonl`, thread, turns("c", 1), first.cutBefore(4));
-    const fourth = rollout("22", `rollout-2026-09-22T12-00-00-${thread}_01a0c000-0000-7000-8000-000000000003.jsonl`, thread, turns("d", 1), second.cutBefore(2));
-    // the second rollout is newer and larger than the third one's cut: a name-and-size guess would take it
+    const s2 = chainStore();
+    const turns = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => [message("user", `${prefix}${i}? ${"x".repeat(200)}`), message("assistant", `${prefix}${i}.`)]).flat();
+    const first = s2.rollout("15", `rollout-2026-09-15T12-00-00-${thread}.jsonl`, thread, turns("a", 6));
+    const second = s2.rollout("20", `rollout-2026-09-20T12-00-00-${thread}_01a0c000-0000-7000-8000-000000000001.jsonl`, thread, turns("b", 2), first.cutBefore(8));
+    const third = s2.rollout("21", `rollout-2026-09-21T12-00-00-${thread}_01a0c000-0000-7000-8000-000000000002.jsonl`, thread, turns("c", 1), first.cutBefore(4));
+    const fourth = s2.rollout("22", `rollout-2026-09-22T12-00-00-${thread}_01a0c000-0000-7000-8000-000000000003.jsonl`, thread, turns("d", 1), second.cutBefore(2));
     expect(second.size).toBeGreaterThan(first.cutBefore(4).byte);
-    const answers = (path: string) => texts(path).filter((text) => text.endsWith("."));
-    expect(answers(second.path)).toEqual(["a0.", "a1.", "a2.", "a3.", "b0.", "b1."]);
-    expect(answers(third.path)).toEqual(["a0.", "a1.", "c0."]);
-    expect(answers(fourth.path)).toEqual(["a0.", "a1.", "a2.", "a3.", "b0.", "d0."]);
-  });
+    const ans = (p: string) => s2.texts(p).filter((t) => t.endsWith("."));
+    expect(ans(second.path)).toEqual(["a0.", "a1.", "a2.", "a3.", "b0.", "b1."]);
+    expect(ans(third.path)).toEqual(["a0.", "a1.", "c0."]);
+    expect(ans(fourth.path)).toEqual(["a0.", "a1.", "a2.", "a3.", "b0.", "d0."]);
 
-  it("reads a remembered chain again once a rollout in it is archived, instead of failing the read", () => {
-    const { rollout, texts } = store();
-    const first = rollout("22", `rollout-2026-09-22T12-00-00-${thread}.jsonl`, thread, [message("user", "earlier question"), message("assistant", "earlier answer")]);
-    const segment = rollout("23", `rollout-2026-09-23T12-00-00-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`, thread,
-      [message("user", "later question"), message("assistant", "later answer")], { thread, ordinal: 3, byte: first.size });
+    const s3 = chainStore();
+    const earlier = s3.rollout("22", `rollout-2026-09-22T12-00-00-${thread}.jsonl`, thread, [message("user", "earlier question"), message("assistant", "earlier answer")]);
+    const seg3 = s3.rollout("23", `rollout-2026-09-23T12-00-00-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`, thread, [message("user", "later question"), message("assistant", "later answer")], { thread, ordinal: 3, byte: earlier.size });
     forgetHistoryChains();
-    expect(texts(segment.path)).toEqual(["earlier question", "earlier answer", "later question", "later answer"]);
-    const archive = join(first.path, "..", "..", "..", "..", "..", "archived_sessions");
+    expect(s3.texts(seg3.path)).toEqual(["earlier question", "earlier answer", "later question", "later answer"]);
+    const archive = join(earlier.path, "..", "..", "..", "..", "..", "archived_sessions");
     mkdirSync(archive, { recursive: true });
-    renameSync(first.path, join(archive, `rollout-2026-09-22T12-00-00-${thread}.jsonl`));
-    expect(texts(segment.path)).toEqual(["later question", "later answer"]);
-  });
+    renameSync(earlier.path, join(archive, `rollout-2026-09-22T12-00-00-${thread}.jsonl`));
+    expect(s3.texts(seg3.path)).toEqual(["later question", "later answer"]);
 
-  it("shows less history, never the wrong one, when no rollout holds a cut, and finds it once one does", () => {
-    const { rollout, texts } = store();
-    const other = "01a0d000-0000-7000-8000-00000000000a";
-    const cut = { thread: other, ordinal: 3, byte: 0 };
+    const s4 = chainStore(), other = "01a0d000-0000-7000-8000-00000000000a";
     const pending = [message("user", "earlier question"), message("assistant", "earlier answer")];
-    const lines = [{ type: "session_meta", payload: { source: "cli", thread_source: "user" } }, ...pending].map((record) => `${JSON.stringify(record)}\n`);
-    cut.byte = Buffer.byteLength(lines.join(""));
-    const segment = rollout("23", `rollout-2026-09-23T12-00-00-${thread}.jsonl`, thread, [message("user", "later question"), message("assistant", "later answer")], cut);
-    expect(texts(segment.path)).toEqual(["later question", "later answer"]);
-    rollout("22", `rollout-2026-09-22T12-00-00-${other}.jsonl`, other, pending);
-    expect(texts(segment.path)).toEqual(["later question", "later answer"]);
+    const byte = Buffer.byteLength([{ type: "session_meta", payload: { source: "cli", thread_source: "user" } }, ...pending].map((r) => `${JSON.stringify(r)}\n`).join(""));
+    const seg4 = s4.rollout("23", `rollout-2026-09-23T12-00-00-${thread}.jsonl`, thread, [message("user", "later question"), message("assistant", "later answer")], { thread: other, ordinal: 3, byte });
+    expect(s4.texts(seg4.path)).toEqual(["later question", "later answer"]);
+    s4.rollout("22", `rollout-2026-09-22T12-00-00-${other}.jsonl`, other, pending);
+    expect(s4.texts(seg4.path)).toEqual(["later question", "later answer"]);
     forgetHistoryChains();
-    expect(texts(segment.path)).toEqual(["earlier question", "earlier answer", "later question", "later answer"]);
+    expect(s4.texts(seg4.path)).toEqual(["earlier question", "earlier answer", "later question", "later answer"]);
   });
 
   const answer = "The chat parser now reads native session records, removes internal context, and keeps assistant commentary inside the expandable work section.";
-  it("requires a unique substantial rendered assistant match and handles terminal wrapping", () => {
-    const candidates = [
-      { path: "correct", text: jsonl(message("assistant", answer, "final_answer")) },
-      { path: "newer-unrelated", text: jsonl(message("assistant", "Another conversation")) },
-    ];
-    expect(matchCodexTranscript(`• ${answer.replaceAll(" ", "\n  ")}`, candidates)).toBe("correct");
-    expect(matchCodexTranscript("Different pane", candidates)).toBeNull();
-    expect(matchCodexTranscript(answer, [...candidates, { ...candidates[0]!, path: "ambiguous-copy" }])).toBeNull();
-    expect(matchCodexTranscript("Done", [{ path: "short", text: jsonl(message("assistant", "Done")) }])).toBeNull();
-  });
-
-  // a finished turn as herdr read Codex 0.163.0 on macOS: the answer, then Codex's "Worked for" footer and the composer
   const recordedScreen = "\r\n  >_ OpenAI Codex (v0.163.0)\r\n     /private/tmp/kiro2420-qa/proj\r\n\r\n\r\n› Write one paragraph of about 90 words about a ferryman named Oskar on the Elbe who counts swans at noon, with three\r\n  invented dates.\r\n\r\n\r\n• At noon, Oskar the ferryman rested his oars beside the Elbe and counted the swans as they drifted past: one, two,\r\n  then seven, whenever a ripple made him lose his place. He kept a little calendar in his coat, marked with three dates\r\n  nobody else had heard of: 31 Frostwake, 8 Swanrise, and 46 Lanternfall. Each was a day he swore the river had changed\r\n  its tune. When the last white neck slipped beneath the bridge, Oskar smiled, shut the calendar, and rowed toward the\r\n  far bank, carrying his strange year with him.\r\n\r\n  Worked for 4s • 7:05 PM                                                                                              \r\n\r\n\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6-Luna low · /private/tmp/kiro2420-qa/proj · Write Oskar’s Elbe paragraph\r\n  ← for agents · ? for shortcuts";
   const recordedAnswer = "At noon, Oskar the ferryman rested his oars beside the Elbe and counted the swans as they drifted past: one, two, then seven, whenever a ripple made him lose his place. He kept a little calendar in his coat, marked with three dates nobody else had heard of: 31 Frostwake, 8 Swanrise, and 46 Lanternfall. Each was a day he swore the river had changed its tune. When the last white neck slipped beneath the bridge, Oskar smiled, shut the calendar, and rowed toward the far bank, carrying his strange year with him.";
-  it("matches an answer above Codex's completed-turn footer, and only that footer (regression)", () => {
-    // a turn as Codex 0.163 records it: the message asked, then the answer it finished on, by the turn's id
-    const turn = (id: string, asked: string, answer: string) => [
-      event({ type: "item_completed", turn_id: id, item: { type: "UserMessage", content: [{ type: "text", text: asked }] } }),
-      message("assistant", answer, "final_answer"),
-      event({ type: "task_complete", turn_id: id, last_agent_message: answer }),
+
+  it("matches substantial assistant answers, footers, and rendered file links without false positives", () => {
+    const baseCands = [cand("correct", message("assistant", answer, "final_answer")), cand("newer-unrelated", message("assistant", "Another conversation"))];
+    expect(matchCodexTranscript(`• ${answer.replaceAll(" ", "\n  ")}`, baseCands)).toBe("correct");
+    expect(matchCodexTranscript("Different pane", baseCands)).toBeNull();
+    expect(matchCodexTranscript(answer, [...baseCands, { ...baseCands[0]!, path: "ambiguous-copy" }])).toBeNull();
+    expect(matchCodexTranscript("Done", [cand("short", message("assistant", "Done"))])).toBeNull();
+    expect(matchCodexTranscript(answer, [cand("user", message("user", answer))])).toBeNull();
+    expect(matchCodexTranscript(`${answer}\nOpenAI Codex (v1.0)\nNew session`, [cand("old", message("assistant", answer))])).toBeNull();
+
+    const turn = (id: string, prompt: string, reply: string) => [
+      event({ type: "item_completed", turn_id: id, item: { type: "UserMessage", content: [{ type: "text", text: prompt }] } }),
+      message("assistant", reply, "final_answer"),
+      event({ type: "task_complete", turn_id: id, last_agent_message: reply }),
     ];
-    const asked = "Write one paragraph of about 90 words about a ferryman named Oskar on the Elbe who counts swans at noon, with three invented dates.";
-    const said = (path: string, ...records: unknown[]) => ({ path, text: jsonl(...records) });
-    const own = said("own", ...turn("t1", asked, recordedAnswer));
-    const other = said("other", message("assistant", "Another conversation's answer, long enough to be looked for on any screen that shows it."));
-    expect(matchCodexTranscript(recordedScreen, [other, own])).toBe("own");
-    // as Codex shows a turn: its prompt, the answer's first line after the bullet and each further line
-    // indented, its footer, then the composer idle and empty with Codex's own status rows below
-    const shownAs = (answer: string) => `\u2022 ${answer.replaceAll("\n", "\n  ")}`;
+    const prompt = "Write one paragraph of about 90 words about a ferryman named Oskar on the Elbe who counts swans at noon, with three invented dates.";
+    const own = cand("own", ...turn("t1", prompt, recordedAnswer));
+    const other = cand("other", message("assistant", "Another conversation's answer, long enough to be looked for on any screen that shows it."));
+    const shownAs = (t: string) => `\u2022 ${t.replaceAll("\n", "\n  ")}`;
     const footer = "  Worked for 4s \u2022 7:05 PM";
     const idle = "\u203a Ask Codex to do anything\n\n  GPT-6-Luna low \u00b7 ~/proj\n  \u2190 for agents \u00b7 ? for shortcuts";
-    const done = (answer: string, below = footer, composer = idle) => `\u203a ${asked}\n\n${shownAs(answer)}\n\n${below}\n\n${composer}`;
+    const ultra = idle.replace("\u203a", "\u00bb").replace("low", "ultra");
+    const done = (t: string, below = footer, composer = idle) => `\u203a ${prompt}\n\n${shownAs(t)}\n\n${below}\n\n${composer}`;
+    const plainTwin = cand("plain-twin", ...turn("r2", prompt, recordedAnswer));
+    const second = "A second answer of this pane, long enough to be looked for on any screen that shows it.";
+    const twoTurns = `${done(recordedAnswer, footer, "")}\n\u203a Second prompt\n\n${shownAs(second)}\n\n${footer}\n\n${idle}`.replace("\n\n\n\u203a Second", "\n\n\u203a Second");
+    const starred = "The ferryman kept every count in one ledger column he called base*value, beside the river's tide table.";
+    const literal = `${recordedAnswer}\n\n${footer.trim()}`;
+
+    expect(matchCodexTranscript(recordedScreen, [other, own])).toBe("own");
     for (const below of ["  Worked for <1s \u2022 11:19", "  Worked for 2m 14s \u2022 16:11", "  Worked for 0s", "  Worked for 4s \u2022 Oct 29 at 7:05 PM"]) {
       expect(matchCodexTranscript(done(recordedAnswer, below), [own])).toBe("own");
     }
     expect(matchCodexTranscript(done(recordedAnswer, footer, "\u203a\n  GPT-6-Luna low \u00b7 ~/proj"), [own])).toBe("own");
-    // at Ultra reasoning effort Codex marks its composer "\u00bb" (0.164 on): the same turn, idle or with a draft in the box
-    const ultra = idle.replace("\u203a", "\u00bb").replace("low", "ultra");
     expect(matchCodexTranscript(done(recordedAnswer, footer, ultra), [own])).toBe("own");
-    const quoting = ultra.replace("Ask Codex to do anything", "Another conversation's answer, long enough to be looked for on any screen that shows it.");
-    expect(matchCodexTranscript(done(recordedAnswer, footer, quoting), [other])).toBeNull();
+    expect(matchCodexTranscript(done(recordedAnswer, footer, ultra.replace("Ask Codex to do anything", "Another conversation's answer, long enough to be looked for on any screen that shows it.")), [other])).toBeNull();
     expect(matchCodexTranscript(recordedScreen, [own], new Set(), new Map(), false, new Set(["another-own"]))).toBeNull();
     expect(matchCodexTranscript(recordedScreen, [own], new Set(), new Map(), false, new Set(["own"]))).toBe("own");
-    expect(matchCodexTranscript(recordedScreen, [own, said("twin", ...turn("t2", asked, recordedAnswer))])).toBeNull();
-    expect(matchCodexTranscript(recordedScreen, [said("elsewhere", ...turn("t9", "Something else entirely", recordedAnswer))])).toBeNull();
-    expect(matchCodexTranscript(recordedScreen, [said("moved-on", ...turn("t3", asked, recordedAnswer), ...turn("t4", "A later question", "A later answer, long enough to be looked for on a screen."))])).toBeNull();
-    expect(matchCodexTranscript(recordedScreen, [said("unfinished", message("assistant", recordedAnswer))])).toBeNull();
-    expect(matchCodexTranscript(recordedScreen, [said("unasked", message("assistant", recordedAnswer), event({ type: "task_complete", turn_id: "u", last_agent_message: recordedAnswer }))])).toBeNull();
-    const rendered = said("own-bold", ...turn("r1", asked, recordedAnswer.replace("31 Frostwake", "**31 Frostwake**")));
-    expect(matchCodexTranscript(recordedScreen, [rendered, said("plain-twin", ...turn("r2", asked, recordedAnswer))])).toBeNull();
-    const coded = said("own-code", ...turn("r3", asked, recordedAnswer.replace("31 Frostwake", "`31 Frostwake`")));
-    expect(matchCodexTranscript(recordedScreen, [coded, said("plain-twin", ...turn("r2", asked, recordedAnswer))])).toBeNull();
-    const cut = said("own-cut", message("assistant", recordedAnswer), event({ type: "task_complete", turn_id: "r4", last_agent_message: recordedAnswer }));
-    expect(matchCodexTranscript(recordedScreen, [cut, said("plain-twin", ...turn("r2", asked, recordedAnswer))])).toBeNull();
-    const steered = said("own-steered", event({ type: "item_completed", turn_id: "r5", item: { type: "UserMessage", content: [{ type: "text", text: "First thought." }] } }),
-      ...turn("r5", asked, recordedAnswer));
-    expect(matchCodexTranscript(recordedScreen, [steered, said("plain-twin", ...turn("r2", asked, recordedAnswer))])).toBeNull();
-    expect(matchCodexTranscript(done(recordedAnswer.replace("46 Lanternfall", "462 Lanternfall")), [said("squared", ...turn("r6", asked, recordedAnswer.replace("46 Lanternfall", "46\u00b2 Lanternfall")))])).toBeNull();
-    const second = "A second answer of this pane, long enough to be looked for on any screen that shows it.";
-    const twoTurns = `${done(recordedAnswer, footer, "")}\n\u203a Second prompt\n\n${shownAs(second)}\n\n${footer}\n\n${idle}`.replace("\n\n\n\u203a Second", "\n\n\u203a Second");
-    expect(matchCodexTranscript(twoTurns, [said("crossed", ...turn("x", asked, second))])).toBeNull();
-    expect(matchCodexTranscript(twoTurns, [said("own2", ...turn("y", "Second prompt", second))])).toBe("own2");
-    expect(matchCodexTranscript(recordedScreen, [said("spaced-prompt", ...turn("s1", asked.replace("the Elbe", "theElbe"), recordedAnswer))])).toBeNull();
-    expect(matchCodexTranscript(recordedScreen, [said("spaced-answer", ...turn("s2", asked, recordedAnswer.replace("the Elbe", "theElbe")))])).toBeNull();
-    const starred = "The ferryman kept every count in one ledger column he called base*value, beside the river's tide table.";
-    expect(matchCodexTranscript(done(starred.replace("*", "")), [said("starred", ...turn("u3", asked, starred))])).toBeNull();
-    expect(matchCodexTranscript(done(starred), [said("starred", ...turn("u3", asked, starred))])).toBe("starred");
-    const literal = `${recordedAnswer}\n\n${footer.trim()}`;
-    expect(matchCodexTranscript(done(recordedAnswer), [own, said("ends-in-it", message("assistant", literal))])).toBe("ends-in-it");
-    expect(matchCodexTranscript(done(recordedAnswer), [own, said("ends-in-it", ...turn("t5", asked, literal))])).toBe("ends-in-it");
-    expect(matchCodexTranscript(done(recordedAnswer), [own, said("recorded-only", event({ type: "item_completed", turn_id: "t6", item: { type: "UserMessage", content: [{ type: "text", text: asked }] } }), event({ type: "task_complete", turn_id: "t6", last_agent_message: literal }))])).toBeNull();
-    expect(matchCodexTranscript(done(recordedAnswer), [said("folded-prompt", ...turn("n1", asked.replace("Oskar", "\uff2fskar"), recordedAnswer))])).toBeNull();
-    expect(matchCodexTranscript(done(recordedAnswer), [said("folded-answer", ...turn("n2", asked, recordedAnswer.replace("swans", "swan\u017f")))])).toBeNull();
-    expect(matchCodexTranscript(`${done(recordedAnswer, footer, "\u203a Next question\n\n\u2022 Working (3s \u2022 esc to interrupt)\n\n" + idle)}`, [own])).toBeNull();
-    expect(matchCodexTranscript(done(recordedAnswer, footer, "\u203a Ask Codex to do anything\n  Working (3s \u2022 esc to interrupt)"), [own])).toBeNull();
-    expect(matchCodexTranscript(done(recordedAnswer, footer, "\u203a Next question\n\n  GPT-6-Luna low \u00b7 ~/proj"), [own])).toBeNull();
-    expect(matchCodexTranscript(done(recordedAnswer, footer, "\u203a Ask Codex to do anything"), [own])).toBeNull();
-    expect(matchCodexTranscript(`${done(recordedAnswer)}\n\nToken usage so far: total=10,360\nuser@host proj % codex`, [own])).toBeNull();
-    expect(matchCodexTranscript(`${done(recordedAnswer)}\n\n  >_ OpenAI Codex (v0.163.0)\n\n${idle}`, [own])).toBeNull();
+    for (const cands of [
+      [own, cand("twin", ...turn("t2", prompt, recordedAnswer))],
+      [cand("elsewhere", ...turn("t9", "Something else entirely", recordedAnswer))],
+      [cand("moved-on", ...turn("t3", prompt, recordedAnswer), ...turn("t4", "A later question", "A later answer, long enough to be looked for on a screen."))],
+      [cand("unfinished", message("assistant", recordedAnswer))],
+      [cand("unasked", message("assistant", recordedAnswer), event({ type: "task_complete", turn_id: "u", last_agent_message: recordedAnswer }))],
+      [cand("own-bold", ...turn("r1", prompt, recordedAnswer.replace("31 Frostwake", "**31 Frostwake**"))), plainTwin],
+      [cand("own-code", ...turn("r3", prompt, recordedAnswer.replace("31 Frostwake", "`31 Frostwake`"))), plainTwin],
+      [cand("own-cut", message("assistant", recordedAnswer), event({ type: "task_complete", turn_id: "r4", last_agent_message: recordedAnswer })), plainTwin],
+      [cand("own-steered", event({ type: "item_completed", turn_id: "r5", item: { type: "UserMessage", content: [{ type: "text", text: "First thought." }] } }), ...turn("r5", prompt, recordedAnswer)), plainTwin],
+      [cand("spaced-prompt", ...turn("s1", prompt.replace("the Elbe", "theElbe"), recordedAnswer))],
+      [cand("spaced-answer", ...turn("s2", prompt, recordedAnswer.replace("the Elbe", "theElbe")))],
+    ]) expect(matchCodexTranscript(recordedScreen, cands)).toBeNull();
+    expect(matchCodexTranscript(done(recordedAnswer.replace("46 Lanternfall", "462 Lanternfall")), [cand("squared", ...turn("r6", prompt, recordedAnswer.replace("46 Lanternfall", "46\u00b2 Lanternfall")))])).toBeNull();
+    expect(matchCodexTranscript(twoTurns, [cand("crossed", ...turn("x", prompt, second))])).toBeNull();
+    expect(matchCodexTranscript(twoTurns, [cand("own2", ...turn("y", "Second prompt", second))])).toBe("own2");
+    expect(matchCodexTranscript(done(starred.replace("*", "")), [cand("starred", ...turn("u3", prompt, starred))])).toBeNull();
+    expect(matchCodexTranscript(done(starred), [cand("starred", ...turn("u3", prompt, starred))])).toBe("starred");
+    expect(matchCodexTranscript(done(recordedAnswer), [own, cand("ends-in-it", message("assistant", literal))])).toBe("ends-in-it");
+    expect(matchCodexTranscript(done(recordedAnswer), [own, cand("ends-in-it", ...turn("t5", prompt, literal))])).toBe("ends-in-it");
+    expect(matchCodexTranscript(done(recordedAnswer), [own, cand("recorded-only", event({ type: "item_completed", turn_id: "t6", item: { type: "UserMessage", content: [{ type: "text", text: prompt }] } }), event({ type: "task_complete", turn_id: "t6", last_agent_message: literal }))])).toBeNull();
+    expect(matchCodexTranscript(done(recordedAnswer), [cand("folded-prompt", ...turn("n1", prompt.replace("Oskar", "\uff2fskar"), recordedAnswer))])).toBeNull();
+    expect(matchCodexTranscript(done(recordedAnswer), [cand("folded-answer", ...turn("n2", prompt, recordedAnswer.replace("swans", "swan\u017f")))])).toBeNull();
     for (const shown of [
+      done(recordedAnswer, footer, `\u203a Next question\n\n\u2022 Working (3s \u2022 esc to interrupt)\n\n${idle}`),
+      done(recordedAnswer, footer, "\u203a Ask Codex to do anything\n  Working (3s \u2022 esc to interrupt)"),
+      done(recordedAnswer, footer, "\u203a Next question\n\n  GPT-6-Luna low \u00b7 ~/proj"),
+      done(recordedAnswer, footer, "\u203a Ask Codex to do anything"),
+      `${done(recordedAnswer)}\n\nToken usage so far: total=10,360\nuser@host proj % codex`,
+      `${done(recordedAnswer)}\n\n  >_ OpenAI Codex (v0.163.0)\n\n${idle}`,
       done(recordedAnswer, "  Worked for 4s \u2022 31:05 PM"),
       done(recordedAnswer, "  Worked for 4s \u2022 this is part of the answer"),
       done(recordedAnswer, "  Worked for 4s \u2022\n  7:05 PM"),
-      `\u203a ${asked}\n\n${shownAs(recordedAnswer)}\n${footer}\n\n${idle}`,
-      `\u203a ${asked}\n\n${shownAs(recordedAnswer)}\n\n${footer}\n  and more of the answer\n\n${idle}`,
+      `\u203a ${prompt}\n\n${shownAs(recordedAnswer)}\n${footer}\n\n${idle}`,
+      `\u203a ${prompt}\n\n${shownAs(recordedAnswer)}\n\n${footer}\n  and more of the answer\n\n${idle}`,
     ]) expect(matchCodexTranscript(shown, [own])).toBeNull();
-  });
 
-  it("matches an answer that links a file, which Codex shows as the label and a path relative to the cwd", () => {
-    const linked = `${answer} [The report](/home/user/repo/output/test/REPORT.md)`;
-    const candidates = [{ path: "linked", text: jsonl(message("assistant", linked, "final_answer")) }];
-    expect(matchCodexTranscript(`• ${answer} The report (output/test/REPORT.md)`, candidates)).toBe("linked");
-    const middle = `See [the report](/home/user/repo/REPORT.md) for the numbers. ${answer}`;
-    expect(matchCodexTranscript(`• See the report (REPORT.md) for the numbers. ${answer}`, [{ path: "middle", text: jsonl(message("assistant", middle)) }])).toBe("middle");
-    expect(matchCodexTranscript("• The report (output/test/REPORT.md)", candidates)).toBeNull();
-  });
-
-  it("matches rendered local file links containing spaces without selecting an ambiguous conversation", () => {
-    for (const target of ["/home/user/My Project/Daily notes/report.md", "C:/Users/User/My Project/report.md",
-      "C:\\Users\\User\\My Project\\report.md", "</home/user/My Project/Daily notes/report.md>",
-      "<C:/Users/User/My Project/report.md>", "<C:\\Users\\User\\My Project\\report.md>"]) {
-      const linked = `${answer} [Daily report](${target})`;
-      const candidates = [{ path: "own", text: jsonl(message("assistant", linked, "final_answer")) }];
+    const linkedCands = [cand("linked", message("assistant", `${answer} [The report](/home/user/repo/output/test/REPORT.md)`, "final_answer"))];
+    expect(matchCodexTranscript(`• ${answer} The report (output/test/REPORT.md)`, linkedCands)).toBe("linked");
+    expect(matchCodexTranscript(`• See the report (REPORT.md) for the numbers. ${answer}`, [cand("middle", message("assistant", `See [the report](/home/user/repo/REPORT.md) for the numbers. ${answer}`))])).toBe("middle");
+    expect(matchCodexTranscript("• The report (output/test/REPORT.md)", linkedCands)).toBeNull();
+    for (const target of ["/home/user/My Project/Daily notes/report.md", "C:/Users/User/My Project/report.md", "C:\\Users\\User\\My Project\\report.md", "</home/user/My Project/Daily notes/report.md>", "<C:/Users/User/My Project/report.md>", "<C:\\Users\\User\\My Project\\report.md>"]) {
+      const c = [cand("own", message("assistant", `${answer} [Daily report](${target})`, "final_answer"))];
       const screen = `• ${answer} Daily report (Daily notes/report.md)`;
-      expect(matchCodexTranscript(screen, candidates)).toBe("own");
-      expect(matchCodexTranscript(screen, [...candidates, { ...candidates[0]!, path: "copy" }])).toBeNull();
-      expect(matchCodexTranscript("• Daily report (Daily notes/report.md)", candidates)).toBeNull();
+      expect(matchCodexTranscript(screen, c)).toBe("own");
+      expect(matchCodexTranscript(screen, [...c, { ...c[0]!, path: "copy" }])).toBeNull();
+      expect(matchCodexTranscript("• Daily report (Daily notes/report.md)", c)).toBeNull();
     }
-  });
-
-  it("does not select a conversation from only an angle-wrapped file link containing parentheses", () => {
     const filename = "report (old) with detailed quarterly analysis and supporting documentation for project milestones.md";
-    const linked = `${answer} [Daily report](</home/user/My Project/${filename}>)`;
-    const candidates = [{ path: "own", text: jsonl(message("assistant", linked, "final_answer")) }];
-    expect(matchCodexTranscript(`• Daily report (${filename})`, candidates)).toBeNull();
-    expect(matchCodexTranscript(`• ${answer} Daily report (${filename})`, candidates)).toBe("own");
-  });
-
-  it("keeps local link destinations containing a line break as literal answer text", () => {
+    const parenCands = [cand("own", message("assistant", `${answer} [Daily report](</home/user/My Project/${filename}>)`, "final_answer"))];
+    expect(matchCodexTranscript(`• Daily report (${filename})`, parenCands)).toBeNull();
+    expect(matchCodexTranscript(`• ${answer} Daily report (${filename})`, parenCands)).toBe("own");
     for (const newline of ["\n", "\r", "\r\n"]) {
-      for (const target of [`/home/user/My Project${newline}Daily notes/report.md`,
-        `</home/user/My Project${newline}Daily notes/report (old).md>`]) {
-        const literal = `${answer} [Daily report](${target})`;
-        const candidates = [{ path: "own", text: jsonl(message("assistant", literal, "final_answer")) }];
-        expect(matchCodexTranscript(`• ${answer} Daily report`, candidates)).toBeNull();
-        // as Codex shows the answer: its second line indented below the bullet
-        expect(matchCodexTranscript(`• ${literal.replace(/\r?\n/g, "\n  ")}`, candidates)).toBe("own");
+      for (const target of [`/home/user/My Project${newline}Daily notes/report.md`, `</home/user/My Project${newline}Daily notes/report (old).md>`]) {
+        const lit = `${answer} [Daily report](${target})`, c = [cand("own", message("assistant", lit, "final_answer"))];
+        expect(matchCodexTranscript(`• ${answer} Daily report`, c)).toBeNull();
+        expect(matchCodexTranscript(`• ${lit.replace(/\r?\n/g, "\n  ")}`, c)).toBe("own");
       }
     }
-  });
-
-  it("keeps unclosed local file links as literal answer text", () => {
-    for (const target of ["/home/user/My Project/Daily notes/report.md", "</home/user/My Project/Daily notes/report.md>",
-      "</home/user/My Project/Daily notes/report (old).md)"]) {
-      const literal = `${answer} [Daily report](${target}`;
-      const candidates = [{ path: "own", text: jsonl(message("assistant", literal, "final_answer")) }];
-      expect(matchCodexTranscript(`• ${answer} Daily report`, candidates)).toBeNull();
-      expect(matchCodexTranscript(`• ${literal}`, candidates)).toBe("own");
+    for (const target of ["/home/user/My Project/Daily notes/report.md", "</home/user/My Project/Daily notes/report.md>", "</home/user/My Project/Daily notes/report (old).md)"]) {
+      const lit = `${answer} [Daily report](${target}`, c = [cand("own", message("assistant", lit, "final_answer"))];
+      expect(matchCodexTranscript(`• ${answer} Daily report`, c)).toBeNull();
+      expect(matchCodexTranscript(`• ${lit}`, c)).toBe("own");
     }
   });
 
@@ -857,10 +599,7 @@ describe("Codex rollout resolution", () => {
     "세 화면이 모두 보이도록, 올려주신 순서대로 가로로 나란히 배치할게요.",
     "imagegen으로 세 사진을 올려주신 순서대로 가로로 합쳤어요.\n\n[합친 이미지 다운로드](/home/user/repo/.ovis/combined-20261002.png)",
   ];
-  const shortRollout = jsonl(
-    message("user", "이거 세개 사진 합처서 하나의 이미지로 만들어줘."),
-    message("assistant", short[0]!, "commentary"), message("assistant", short[1]!, "commentary"), message("assistant", short[2]!, "final_answer"),
-  );
+  const shortRollout = jsonl(message("user", "이거 세개 사진 합처서 하나의 이미지로 만들어줘."), message("assistant", short[0]!, "commentary"), message("assistant", short[1]!, "commentary"), message("assistant", short[2]!, "final_answer"));
   const shortScreen = [
     "› 이거 세개 사진 합처서 하나의 이미지로 만들어줘.",
     "• 세 사진을 확인하고 한 장으로 합칠게요. 이미지 편집을 위해 imagegen\n  스킬을 사용할게요.",
@@ -868,411 +607,248 @@ describe("Codex rollout resolution", () => {
     "• imagegen으로 세 사진을 올려주신 순서대로 가로로 합쳤어요.\n\n  합친 이미지 다운로드 (.herdr-web-ui/combined-20261002.png)",
   ];
   const asked = "Work through the fixture task";
-  const answered = (...texts: string[]) => jsonl(message("user", asked), ...texts.map((text) => message("assistant", text)));
-  const bullets = (...texts: string[]) => [`› ${asked}`, ...texts.map((text) => `• ${text}`)].join("\n");
+  const answered = (...texts: string[]) => jsonl(message("user", asked), ...texts.map((t) => message("assistant", t)));
+  const bullets = (...texts: string[]) => [`› ${asked}`, ...texts.map((t) => `• ${t}`)].join("\n");
+  const looked = "I'll look at the file and run the tests.", changed = "I'll make the change and verify the result.";
+  const migrated = "The migration script now rewrites every legacy record in place.", inspect = "I'll inspect the file and run the tests.";
 
-  it("still ties a session to its screen after failed turns, whose errors Codex shows in its own words", () => {
+  it("matches short-answer sessions by newest answers, handling failed turns, forks, links, prompts and cuts", () => {
     const failedTurn = jsonl(message("user", "Retry"), event({ type: "task_complete", turn_id: "t", last_agent_message: null, error: { message: "You've hit your usage limit." } }));
-    const candidates = [{ path: "short", text: `${shortRollout}\n${failedTurn}\n${failedTurn}` }, { path: "other", text: jsonl(message("assistant", answer, "final_answer")) }];
-    const screen = [...shortScreen, "› Retry", "■ You've hit your usage limit.", "› Retry", "■ You've hit your usage limit."].join("\n\n");
-    expect(matchShortCodexAnswers(screen, candidates)).toBe("short");
-  });
+    const otherLong = cand("other", message("assistant", answer, "final_answer"));
+    expect(matchShortCodexAnswers([...shortScreen, "› Retry", "■ You've hit your usage limit.", "› Retry", "■ You've hit your usage limit."].join("\n\n"), [{ path: "short", text: `${shortRollout}\n${failedTurn}\n${failedTurn}` }, otherLong])).toBe("short");
 
-  it("reads a session whose answers are all short by its newest answers shown together, in order", () => {
-    const candidates = [
-      { path: "short", text: shortRollout },
-      { path: "other", text: jsonl(message("assistant", answer, "final_answer")) },
-    ];
-    expect(matchCodexTranscript(shortScreen.join("\n\n"), candidates)).toBeNull();
-    expect(matchShortCodexAnswers(shortScreen.join("\n\n"), candidates)).toBe("short");
-    expect(matchShortCodexAnswers(shortScreen.slice(0, 3).join("\n\n"), candidates)).toBe("short");
-    expect(matchShortCodexAnswers(shortScreen[2]!, candidates)).toBeNull();
-    expect(matchShortCodexAnswers([shortScreen[3], shortScreen[2], shortScreen[1]].join("\n\n"), candidates)).toBeNull();
-    expect(matchShortCodexAnswers(shortScreen.slice(0, 2).join("\n\n"), candidates)).toBeNull();
-  });
+    const shortCands = [{ path: "short", text: shortRollout }, otherLong];
+    expect(matchCodexTranscript(shortScreen.join("\n\n"), shortCands)).toBeNull();
+    expect(matchShortCodexAnswers(shortScreen.join("\n\n"), shortCands)).toBe("short");
+    expect(matchShortCodexAnswers(shortScreen.slice(0, 3).join("\n\n"), shortCands)).toBe("short");
+    for (const s of [shortScreen[2]!, [shortScreen[3], shortScreen[2], shortScreen[1]].join("\n\n"), shortScreen.slice(0, 2).join("\n\n")]) expect(matchShortCodexAnswers(s, shortCands)).toBeNull();
 
-  it("does not read short answers that two rollouts share, or ones above the welcome card", () => {
-    const shared = [{ path: "one", text: shortRollout }, { path: "two", text: jsonl(message("user", "다시 해줘"), ...short.map((text) => message("assistant", text))) }];
+    const shared = [{ path: "one", text: shortRollout }, cand("two", message("user", "다시 해줘"), ...short.map((t) => message("assistant", t)))];
     expect(matchShortCodexAnswers(shortScreen.join("\n\n"), shared)).toBeNull();
     expect(matchShortCodexAnswers(`${shortScreen.join("\n\n")}\nOpenAI Codex (v1.0)\nNew session`, [shared[0]!])).toBeNull();
-  });
 
-  const looked = "I'll look at the file and run the tests.";
-  const changed = "I'll make the change and verify the result.";
-  it("does not take a fork's inherited answers for its parent", () => {
-    const fixes = Array.from({ length: 8 }, (_, index) => `Fixed test ${index}.`);
-    const candidates = [{ path: "parent", text: answered(looked, changed) }, { path: "fork", text: answered(looked, changed, ...fixes) }];
-    const screen = bullets(looked, changed, ...fixes);
-    expect(matchCodexTranscript(screen, candidates)).toBeNull();
-    expect(matchShortCodexAnswers(screen, candidates)).toBeNull();
-  });
+    const fixes = Array.from({ length: 8 }, (_, i) => `Fixed test ${i}.`);
+    const forkCands = [{ path: "parent", text: answered(looked, changed) }, { path: "fork", text: answered(looked, changed, ...fixes) }];
+    expect(matchCodexTranscript(bullets(looked, changed, ...fixes), forkCands)).toBeNull();
+    expect(matchShortCodexAnswers(bullets(looked, changed, ...fixes), forkCands)).toBeNull();
 
-  it("does not count the links of one answer as several answers, wherever they point", () => {
-    const linked = "[Open the project report](/other/0.md)\n[Download the updated image](/other/1.md)\n[Review the verification results](/other/2.md)";
-    const candidates = [{ path: "linked", text: answered(linked) }];
-    const screen = "• Open the project report (my/0.md)\n  Download the updated image (my/1.md)\n  Review the verification results (my/2.md)";
-    expect(matchCodexTranscript(screen, candidates)).toBeNull();
-    expect(matchShortCodexAnswers(screen, candidates)).toBeNull();
-  });
+    const linkOnlyCands = [{ path: "linked", text: answered("[Open the project report](/other/0.md)\n[Download the updated image](/other/1.md)\n[Review the verification results](/other/2.md)") }];
+    const linkOnlyScreen = "• Open the project report (my/0.md)\n  Download the updated image (my/1.md)\n  Review the verification results (my/2.md)";
+    expect(matchCodexTranscript(linkOnlyScreen, linkOnlyCands)).toBeNull();
+    expect(matchShortCodexAnswers(linkOnlyScreen, linkOnlyCands)).toBeNull();
+    expect(matchCodexTranscript(bullets(looked, changed, answer), [{ path: "real", text: answered(looked, changed, answer) }, { path: "unrelated", text: answered(looked, changed) }])).toBe("real");
 
-  it("keeps a unique long-answer match when another rollout shares its short answers", () => {
-    const candidates = [{ path: "real", text: answered(looked, changed, answer) }, { path: "unrelated", text: answered(looked, changed) }];
-    expect(matchCodexTranscript(bullets(looked, changed, answer), candidates)).toBe("real");
-  });
+    const readShort = (...texts: string[]) => matchShortCodexAnswers(bullets(...texts), [{ path: "short", text: answered(...texts) }]);
+    expect(readShort("The build finished without errors.", "All checks on the feature branch pass now.")).toBeNull();
+    expect(readShort("The build finished without errors.", "All checks on the feature branch pass again.")).toBe("short");
+    expect(readShort("Updated the docs", migrated)).toBeNull();
+    expect(readShort("Updated the README", migrated)).toBe("short");
+    expect(readShort("The tests have passed.", "Tests passed. The tests have passed.", "Ha, the tests passed; these have passed.")).toBeNull();
 
-  const migrated = "The migration script now rewrites every legacy record in place.";
-  it("needs 64 letters and digits together, 16 in each answer and 12 distinct", () => {
-    const read = (...texts: string[]) => matchShortCodexAnswers(bullets(...texts), [{ path: "short", text: answered(...texts) }]);
-    expect(read("The build finished without errors.", "All checks on the feature branch pass now.")).toBeNull();
-    expect(read("The build finished without errors.", "All checks on the feature branch pass again.")).toBe("short");
-    expect(read("Updated the docs", migrated)).toBeNull();
-    expect(read("Updated the README", migrated)).toBe("short");
-    expect(read("The tests have passed.", "Tests passed. The tests have passed.", "Ha, the tests passed; these have passed.")).toBeNull();
-  });
+    expect(matchShortCodexAnswers(bullets(`Sure. ${inspect}`, `Sure. ${changed}`, "Done.", "Done."), [{ path: "wrong", text: answered(inspect, changed) }, { path: "real", text: answered(`Sure. ${inspect}`, `Sure. ${changed}`, "Done.", "Done.") }])).toBeNull();
 
-  const inspect = "I'll inspect the file and run the tests.";
-  it("does not read short answers another rollout said inside longer ones", () => {
-    const candidates = [
-      { path: "wrong", text: answered(inspect, changed) },
-      { path: "real", text: answered(`Sure. ${inspect}`, `Sure. ${changed}`, "Done.", "Done.") },
-    ];
-    expect(matchShortCodexAnswers(bullets(`Sure. ${inspect}`, `Sure. ${changed}`, "Done.", "Done."), candidates)).toBeNull();
-  });
-
-  it("does not take a fork for its parent however many turns ago it inherited the answers", () => {
     const later = Array.from({ length: 51 }, () => [message("user", "continue"), message("assistant", "Done.")]).flat();
-    const candidates = [
-      { path: "parent", text: answered(inspect, changed) },
-      { path: "fork", text: jsonl(message("assistant", inspect), message("assistant", changed), ...later) },
-    ];
-    const screen = [bullets(inspect, changed), ...Array.from({ length: 51 }, () => "› continue\n• Done.")].join("\n");
-    expect(matchShortCodexAnswers(screen, candidates)).toBeNull();
-    expect(matchShortCodexAnswers(bullets(inspect, changed), [candidates[0]!, { path: "fork", text: answered("Done."), cut: true }])).toBeNull();
-    expect(matchShortCodexAnswers(bullets(inspect, changed), [candidates[0]!, { path: "fork", text: answered("Done.") }])).toBe("parent");
-  });
+    const parentCand = { path: "parent", text: answered(inspect, changed) };
+    expect(matchShortCodexAnswers([bullets(inspect, changed), ...Array.from({ length: 51 }, () => "› continue\n• Done.")].join("\n"), [parentCand, cand("fork", message("assistant", inspect), message("assistant", changed), ...later)])).toBeNull();
+    expect(matchShortCodexAnswers(bullets(inspect, changed), [parentCand, { path: "fork", text: answered("Done."), cut: true }])).toBeNull();
+    expect(matchShortCodexAnswers(bullets(inspect, changed), [parentCand, { path: "fork", text: answered("Done.") }])).toBe("parent");
 
-  it("takes no answer with a link for evidence: the screen shows its target its own way", () => {
     const linked = ["The [build results](reports/build-results.md) are ready for review.", "All [feature branch checks](reports/check-results.md) passed the verification."];
-    const own = ["are ready for review.", "passed the verification.", "Done.", "Done."];
-    const screen = "› The build results?\n• are ready for review.\n› All feature branch checks?\n• passed the verification.\n› next\n• Done.\n› next\n• Done.";
-    expect(matchShortCodexAnswers(screen, [{ path: "linked", text: answered(...linked) }, { path: "own", text: answered(...own) }])).toBeNull();
+    expect(matchShortCodexAnswers("› The build results?\n• are ready for review.\n› All feature branch checks?\n• passed the verification.\n› next\n• Done.\n› next\n• Done.", [{ path: "linked", text: answered(...linked) }, { path: "own", text: answered("are ready for review.", "passed the verification.", "Done.", "Done.") }])).toBeNull();
     expect(matchShortCodexAnswers("• The build results (reports/build-results.md) are ready for review.\n• All feature branch checks (reports/check-results.md) passed the verification.", [{ path: "linked", text: answered(...linked) }])).toBeNull();
     const report = ["The build finished without errors this time.", "All checks on the feature branch pass again.", "Here is [the image](out/merged.png)."];
     expect(matchShortCodexAnswers(bullets(report[0]!, report[1]!, "Here is the image (out/merged.png)."), [{ path: "report", text: answered(...report) }])).toBe("report");
-  });
 
-  it("reads no short answers that another rollout's linked answers show as", () => {
-    // the pane's own rollout says them with links, which Codex shows as "label (path)": the screen
-    // reads exactly like an older rollout's plain answers
     const live = ["The [build results](/repo/reports/build.md) are ready for review.", "All [feature checks](/repo/reports/check.md) passed verification."];
     const older = ["The build results (reports/build.md) are ready for review.", "All feature checks (reports/check.md) passed verification."];
-    const screen = bullets(...older);
-    expect(matchShortCodexAnswers(screen, [{ path: "older", text: answered(...older) }])).toBe("older");
-    expect(matchShortCodexAnswers(screen, [{ path: "older", text: answered(...older) }, { path: "live", text: answered(...live) }])).toBeNull();
+    const olderScreen = bullets(...older), olderCand = { path: "older", text: answered(...older) };
+    expect(matchShortCodexAnswers(olderScreen, [olderCand])).toBe("older");
+    expect(matchShortCodexAnswers(olderScreen, [olderCand, { path: "live", text: answered(...live) }])).toBeNull();
     const terse = ["[Build](/repo/reports/feature-branch-build-results.md)", "[Checks](/repo/reports/feature-branch-check-results.md)"];
     const shownTerse = ["Build (reports/feature-branch-build-results.md)", "Checks (reports/feature-branch-check-results.md)"];
     expect(matchShortCodexAnswers(bullets(...shownTerse), [{ path: "older", text: answered(...shownTerse) }, { path: "live", text: answered(...terse) }])).toBeNull();
-    expect(matchShortCodexAnswers(screen, [{ path: "older", text: answered(...older) }, { path: "live", text: answered(...live, ...Array.from({ length: 220 }, () => "Done.")) }])).toBeNull();
-    expect(matchShortCodexAnswers(screen, [{ path: "older", text: answered(...older) }, { path: "else", text: answered("See [the notes](docs/notes.md) for the migration plan.") }])).toBe("older");
-  });
+    expect(matchShortCodexAnswers(olderScreen, [olderCand, { path: "live", text: answered(...live, ...Array.from({ length: 220 }, () => "Done.")) }])).toBeNull();
+    expect(matchShortCodexAnswers(olderScreen, [olderCand, { path: "else", text: answered("See [the notes](docs/notes.md) for the migration plan.") }])).toBe("older");
 
-  it("reads no short answers whose prompt is past the top of the read: another conversation may have said them to another", () => {
     const texts = ["The build finished without errors this time.", "All checks on the feature branch pass again."];
-    expect(matchShortCodexAnswers(bullets(...texts), [{ path: "only", text: answered(...texts) }])).toBe("only");
-    expect(matchShortCodexAnswers(texts.map((text) => `• ${text}`).join("\n"), [{ path: "only", text: answered(...texts) }])).toBeNull();
-    expect(matchShortCodexAnswers(`  ↳ ${asked}\n${texts.map((text) => `• ${text}`).join("\n")}`, [{ path: "only", text: answered(...texts) }])).toBeNull();
-  });
+    const only = { path: "only", text: answered(...texts) };
+    expect(matchShortCodexAnswers(bullets(...texts), [only])).toBe("only");
+    expect(matchShortCodexAnswers(texts.map((t) => `• ${t}`).join("\n"), [only])).toBeNull();
+    expect(matchShortCodexAnswers(`  ↳ ${asked}\n${texts.map((t) => `• ${t}`).join("\n")}`, [only])).toBeNull();
+    expect(matchShortCodexAnswers(bullets(...texts), [only])).toBe("only");
+    expect(matchShortCodexAnswers(bullets(...texts), [{ ...only, cut: true }])).toBeNull();
+    expect(matchShortCodexAnswers(bullets(...texts), [only, { path: "other", text: answered("Done."), cut: true }])).toBeNull();
 
-  it("reads no short answers below a prompt that differs from theirs only in punctuation, and reads a prompt wrapped over lines", () => {
     const replies = ["The condition evaluates to true in this example.", "All checks on the feature branch pass again."];
-    const rollout = (prompt: string) => jsonl(message("user", prompt), ...replies.map((text) => message("assistant", text)));
-    const screen = (...prompt: string[]) => [`› ${prompt[0]}`, ...prompt.slice(1).map((line) => `  ${line}`), ...replies.map((text) => `• ${text}`)].join("\n");
+    const rollout = (prompt: string) => jsonl(message("user", prompt), ...replies.map((t) => message("assistant", t)));
+    const pScreen = (...p: string[]) => [`› ${p[0]}`, ...p.slice(1).map((l) => `  ${l}`), ...replies.map((t) => `• ${t}`)].join("\n");
     for (const [said, shown] of [["Check whether a < b for these inputs", "Check whether a > b for these inputs"], ["Check the branch named feature-one", "Check the branch named feature_one"]] as const) {
-      expect(matchShortCodexAnswers(screen(shown), [{ path: "peer", text: rollout(said) }])).toBeNull();
-      expect(matchShortCodexAnswers(screen(said), [{ path: "peer", text: rollout(said) }])).toBe("peer");
+      expect(matchShortCodexAnswers(pScreen(shown), [{ path: "peer", text: rollout(said) }])).toBeNull();
+      expect(matchShortCodexAnswers(pScreen(said), [{ path: "peer", text: rollout(said) }])).toBe("peer");
     }
-    const long = "Check the branch named feature-one, then compare a < b against the release branch";
-    expect(matchShortCodexAnswers(screen("Check the branch named feature-one, then compare", "a < b against the release branch"), [{ path: "own", text: rollout(long) }])).toBe("own");
+    expect(matchShortCodexAnswers(pScreen("Check the branch named feature-one, then compare", "a < b against the release branch"), [{ path: "own", text: rollout("Check the branch named feature-one, then compare a < b against the release branch") }])).toBe("own");
+
+    const first = ["The build finished without errors.", "All checks on the feature branch pass again."], second = ["Updated the README", migrated];
+    const disjoint = [{ path: "first", text: answered(...first) }, { path: "second", text: answered(...second) }];
+    expect(matchShortCodexAnswers(bullets(first[0]!, second[0]!, first[1]!, second[1]!), disjoint)).toBeNull();
+    expect(matchShortCodexAnswers(bullets(second[0]!, second[1]!), disjoint)).toBe("second");
   });
 
-  it("reads no short answers when a rollout was not read whole, the one that shows them included", () => {
-    const texts = ["The build finished without errors this time.", "All checks on the feature branch pass again."];
-    const screen = bullets(...texts);
-    expect(matchShortCodexAnswers(screen, [{ path: "only", text: answered(...texts) }])).toBe("only");
-    expect(matchShortCodexAnswers(screen, [{ path: "only", text: answered(...texts), cut: true }])).toBeNull();
-    expect(matchShortCodexAnswers(screen, [{ path: "only", text: answered(...texts) }, { path: "other", text: answered("Done."), cut: true }])).toBeNull();
-  });
-
-  it("does not read short answers when two rollouts show that way, sharing nothing", () => {
-    const first = ["The build finished without errors.", "All checks on the feature branch pass again."];
-    const second = ["Updated the README", migrated];
-    const candidates = [{ path: "first", text: answered(...first) }, { path: "second", text: answered(...second) }];
-    expect(matchShortCodexAnswers(bullets(first[0]!, second[0]!, first[1]!, second[1]!), candidates)).toBeNull();
-    expect(matchShortCodexAnswers(bullets(second[0]!, second[1]!), candidates)).toBe("second");
-  });
-
-  it("reads short answers in bounded time however many unclosed links the answers hold", () => {
+  it.each([
+    ["many unclosed links", 32, (v: boolean) => answered(...Array.from({ length: 5 }, () => v ? "](".repeat(4000) : `](${"a".repeat(7997)})`)), 10],
+    ["many links in a large answer", 8, (v: boolean) => answered(v ? "[abcdefghijklmnop](/a)".repeat(40_000) : `${"[abcdefghijklmnop] /a)".repeat(39_999)}[abcdefghijklmnop](/a)`), 20],
+  ] as const)("reads short answers in bounded time with %s", (_label, count, makeText, maxRatio) => {
     const screen = Array.from({ length: 400 }, () => "q".repeat(120)).join("\n");
-    // answers of 8,000 characters, all unclosed "](", against answers as long with one closed link:
-    // about 1.5 times the CPU time as written, over 400 when cutting at /\]\([^)\s]*\)/ rescans from
-    // every unclosed "]("
-    const { result, ratio } = cpuRatio((unclosed: boolean) => {
-      const text = unclosed ? "](".repeat(4000) : `](${"a".repeat(7997)})`;
-      const many = answered(...Array.from({ length: 5 }, () => text));
-      const candidates = Array.from({ length: 32 }, (_, index) => ({ path: `unclosed-${index}`, text: many }));
+    const { result, ratio } = cpuRatio((subject: boolean) => {
+      const text = makeText(subject);
+      const candidates = Array.from({ length: count }, (_, i) => ({ path: `cand-${i}`, text }));
       return () => matchShortCodexAnswers(screen, candidates);
     }, false, true);
     expect(result).toBeNull();
-    expect(ratio).toBeLessThan(10);
+    expect(ratio).toBeLessThan(maxRatio);
   }, 30_000);
-
-  it("reads short answers in bounded time however many links a large answer has", () => {
-    const screen = Array.from({ length: 400 }, () => "q".repeat(120)).join("\n");
-    // 40,000 links against an answer as long with one: about 4 times the CPU time as written, over
-    // 200 when the work per link grows with the links before it (an unshift)
-    const { result, ratio } = cpuRatio((links: boolean) => {
-      const huge = answered(links ? "[abcdefghijklmnop](/a)".repeat(40_000) : `${"[abcdefghijklmnop] /a)".repeat(39_999)}[abcdefghijklmnop](/a)`);
-      const candidates = Array.from({ length: 8 }, (_, index) => ({ path: `large-${index}`, text: huge }));
-      return () => matchShortCodexAnswers(screen, candidates);
-    }, false, true);
-    expect(result).toBeNull();
-    expect(ratio).toBeLessThan(20);
-  }, 30_000);
-
-  it("does not bind using user context, tool output or a previous session above the welcome card", () => {
-    expect(matchCodexTranscript(answer, [{ path: "user", text: jsonl(message("user", answer)) }])).toBeNull();
-    expect(matchCodexTranscript(`${answer}\nOpenAI Codex (v1.0)\nNew session`, [{ path: "old", text: jsonl(message("assistant", answer)) }])).toBeNull();
-  });
 });
 
 describe("Codex submitted first exchange", () => {
   const started = Date.parse("2026-10-03T00:00:00Z");
-  const prompt = "Check fixture";
-  const answer = "The fixture is ready for inspection.";
+  const prompt = "Check fixture", answer = "The fixture is ready for inspection.";
   const screen = `OpenAI Codex (v1.0)\n\n› ${prompt}\n\n• ${answer}\n\n› `;
   const row = (path = "new", createdAtMs = started, firstUserMessage = prompt, reply = answer) => ({
-    path, createdAtMs, firstUserMessage,
-    text: jsonl(message("user", firstUserMessage), message("assistant", reply, "final_answer")),
+    path, createdAtMs, firstUserMessage, text: jsonl(message("user", firstUserMessage), message("assistant", reply, "final_answer")),
   });
 
-  it("matches a complete first prompt and one answer, including whitespace wrapping", () => {
+  it("matches valid first exchanges including wrapping, Ultra composer, greetings, tiny replies, footers and notices", () => {
     expect(matchCodexFirstExchange(screen, [row()], started)).toBe("new");
     expect(matchCodexFirstExchange(screen.replace(prompt, "Check\n  fixture"), [row()], started)).toBe("new");
     expect(matchCodexFirstExchange(screen, [row(), row("old", started - 60_000, "Other fixture", "Different answer")], started)).toBe("new");
-  });
-
-  it("ends the first answer at the composer also at Ultra reasoning effort, where its mark is \u00bb", () => {
     const ultra = screen.replace(/\u203a $/, "\u00bb Ask Codex to do anything\n\n  GPT-6-Sol ultra \u00b7 ~/proj\n  \u2190 for agents \u00b7 ? for shortcuts");
     expect(matchCodexFirstExchange(ultra, [row()], started)).toBe("new");
     expect(matchCodexFirstExchange(ultra.replace("Ask Codex to do anything", "a draft"), [row()], started)).toBe("new");
-  });
 
-  it("matches a short greeting only when the complete exchange is unique", () => {
-    const greeting = screen.replace(prompt, "hello");
-    const own = row("new", started, "hello");
+    const greeting = screen.replace(prompt, "hello"), own = row("new", started, "hello");
     expect(matchCodexFirstExchange(greeting, [own], started)).toBe("new");
     expect(matchCodexFirstExchange(greeting, [own, row("old", started - 60_000, "hello")], started)).toBeNull();
     expect(matchCodexFirstExchange(greeting.replace("hello", " "), [{ ...own, firstUserMessage: " " }], started)).toBeNull();
-  });
 
-  it("requires exact prompt punctuation and the full answer", () => {
-    for (const shown of [
-      screen.replace(prompt, "Check-fixture"), screen.replace(prompt, "Check fixture again"),
-      screen.replace(answer, "The fixture is ready"), screen.replace(answer, "Ready"),
-    ]) expect(matchCodexFirstExchange(shown, [row()], started)).toBeNull();
-  });
-
-  it("rejects composers, indented quotes, later turns and a missing welcome card", () => {
-    for (const shown of [
-      `OpenAI Codex (v1.0)\n› ${prompt}`,
-      screen.replace(`› ${prompt}`, `    › ${prompt}`),
-      screen.replace(`› ${prompt}`, `• Earlier output\n› ${prompt}`),
-      screen.replace(`› ${prompt}`, `› Earlier prompt\n• Earlier reply\n› ${prompt}`),
-      screen.slice(screen.indexOf("›")),
-      `${screen}\nOpenAI Codex (v1.0)\n› Other fixture`,
-    ]) expect(matchCodexFirstExchange(shown, [row()], started)).toBeNull();
-  });
-
-  it("keeps older later exchanges and longer answers as competing evidence", () => {
-    const old = {
-      ...row("old", started - 60_000, "Original request", "Original reply"),
-      text: jsonl(message("user", "Original request"), message("assistant", "Original reply"),
-        message("user", prompt), message("assistant", answer)),
-    };
-    expect(matchCodexFirstExchange(screen, [row(), old], started)).toBeNull();
-    expect(matchCodexFirstExchange(screen, [old], started)).toBeNull();
-    expect(matchCodexFirstExchange(screen, [row(), row("old", started - 60_000, prompt, `${answer} More details.`)], started)).toBeNull();
-    expect(matchCodexFirstExchange(screen, [row(), row("other")], started)).toBeNull();
-  });
-
-  it("does not admit pre-start timestamps or missing prompt metadata (control)", () => {
-    for (const time of [started - 1, Infinity, NaN]) {
-      expect(matchCodexFirstExchange(screen, [row("new", time)], started)).toBeNull();
-    }
-    for (const time of [Infinity, NaN]) expect(matchCodexFirstExchange(screen, [row()], time)).toBeNull();
-    expect(matchCodexFirstExchange(screen, [{ ...row(), firstUserMessage: "" }], started)).toBeNull();
-  });
-
-  it("matches tiny first answers only with the exact submitted exchange (regression)", () => {
-    for (const reply of ["42", "Ready", "Y"]) {
-      expect(matchCodexFirstExchange(screen.replace(answer, reply), [row("new", started, prompt, reply)], started)).toBe("new");
-    }
+    for (const reply of ["42", "Ready", "Y"]) expect(matchCodexFirstExchange(screen.replace(answer, reply), [row("new", started, prompt, reply)], started)).toBe("new");
     expect(matchCodexFirstExchange(screen.replace(answer, ""), [row("new", started, prompt, "")], started)).toBeNull();
-    expect(matchCodexFirstExchange(screen.replace(answer, "42"), [
-      row("new", started, prompt, "42"), row("old", started - 1, prompt, "42"),
-    ], started)).toBeNull();
-  });
+    expect(matchCodexFirstExchange(screen.replace(answer, "42"), [row("new", started, prompt, "42"), row("old", started - 1, prompt, "42")], started)).toBeNull();
 
-  it("matches the first short reply before Codex's completed-turn footer", () => {
     for (const footer of ["Worked for <1s • 11:19", "Worked for 1s • 11:11 AM", "Worked for 2m 14s • 16:11", "Worked for 0s"]) {
-      const completed = screen.replace(answer, answer + "\n\n  " + footer);
+      const completed = screen.replace(answer, `${answer}\n\n  ${footer}`);
       expect(matchCodexFirstExchange(completed, [row()], started)).toBe("new");
       expect(matchCodexFirstExchange(completed, [row(), row("old", started - 1)], started)).toBeNull();
     }
-  });
-
-  it("does not discard answer text or an unrecognized completion footer", () => {
-    for (const suffix of [
-      "Worked for a while on this.",
-      "Worked for 1s • unknown time",
-      "Worked for 1s • 11:11 AM\nMore answer text",
-      // a line Codex 0.166 writes for a turn of another day, which this reader never took for its footer
-      "Worked for 1s • Oct 29 at 7:05 PM",
-    ]) {
-      expect(matchCodexFirstExchange(screen.replace(answer, answer + "\n\n" + suffix), [row()], started)).toBeNull();
-    }
-    const literal = "Worked for 1s • 11:11 AM";
-    expect(matchCodexFirstExchange(screen.replace(answer, literal), [row("new", started, prompt, literal)], started)).toBe("new");
-    const completed = screen.replace(answer, answer + "\n\nWorked for 1s • 11:11 AM");
-    expect(matchCodexFirstExchange(completed, [
-      row(), row("old", started - 1, prompt, answer + "\n\nWorked for 1s • 11:11 AM"),
-    ], started)).toBeNull();
-  });
-
-  it("preserves a literal footer-shaped final paragraph without native chrome", () => {
-    const literal = answer + "\n\nWorked for 1s • 11:11 AM";
-    const completed = screen.replace(answer, literal);
-    expect(matchCodexFirstExchange(completed, [row("new", started, prompt, literal)], started)).toBe("new");
-    expect(matchCodexFirstExchange(completed, [
-      row("new", started, prompt, literal), row("old", started - 1),
-    ], started)).toBeNull();
-  });
-
-  it("skips known Codex notices before the submitted prompt (regression)", () => {
     for (const notice of ["Model changed to gpt-5", "Unrecognized command '/wat'", "Working directory changed to /tmp"]) {
       expect(matchCodexFirstExchange(screen.replace(`› ${prompt}`, `• ${notice}\n\n› ${prompt}`), [row()], started)).toBe("new");
     }
   });
+
+  it("rejects mismatched punctuation, bad structure, competing evidence, bad timestamps and unknown footers", () => {
+    for (const shown of [
+      screen.replace(prompt, "Check-fixture"), screen.replace(prompt, "Check fixture again"),
+      screen.replace(answer, "The fixture is ready"), screen.replace(answer, "Ready"),
+      `OpenAI Codex (v1.0)\n› ${prompt}`, screen.replace(`› ${prompt}`, `    › ${prompt}`),
+      screen.replace(`› ${prompt}`, `• Earlier output\n› ${prompt}`), screen.replace(`› ${prompt}`, `› Earlier prompt\n• Earlier reply\n› ${prompt}`),
+      screen.slice(screen.indexOf("›")), `${screen}\nOpenAI Codex (v1.0)\n› Other fixture`,
+    ]) expect(matchCodexFirstExchange(shown, [row()], started)).toBeNull();
+
+    const old = { ...row("old", started - 60_000, "Original request", "Original reply"), text: jsonl(message("user", "Original request"), message("assistant", "Original reply"), message("user", prompt), message("assistant", answer)) };
+    for (const rows of [[row(), old], [old], [row(), row("old", started - 60_000, prompt, `${answer} More details.`)], [row(), row("other")]]) expect(matchCodexFirstExchange(screen, rows, started)).toBeNull();
+    for (const time of [started - 1, Infinity, NaN]) expect(matchCodexFirstExchange(screen, [row("new", time)], started)).toBeNull();
+    for (const time of [Infinity, NaN]) expect(matchCodexFirstExchange(screen, [row()], time)).toBeNull();
+    expect(matchCodexFirstExchange(screen, [{ ...row(), firstUserMessage: "" }], started)).toBeNull();
+
+    for (const suffix of ["Worked for a while on this.", "Worked for 1s • unknown time", "Worked for 1s • 11:11 AM\nMore answer text", "Worked for 1s • Oct 29 at 7:05 PM"]) {
+      expect(matchCodexFirstExchange(screen.replace(answer, `${answer}\n\n${suffix}`), [row()], started)).toBeNull();
+    }
+    const literalFooter = "Worked for 1s • 11:11 AM";
+    expect(matchCodexFirstExchange(screen.replace(answer, literalFooter), [row("new", started, prompt, literalFooter)], started)).toBe("new");
+    const literal = `${answer}\n\n${literalFooter}`, completed = screen.replace(answer, literal);
+    expect(matchCodexFirstExchange(completed, [row(), row("old", started - 1, prompt, literal)], started)).toBeNull();
+    expect(matchCodexFirstExchange(completed, [row("new", started, prompt, literal)], started)).toBe("new");
+    expect(matchCodexFirstExchange(completed, [row("new", started, prompt, literal), row("old", started - 1)], started)).toBeNull();
+  });
 });
 
-describe("Codex tool calls that failed, and patches", () => {
-  it("reads a failure from the output Codex records, judging a completed script as a whole", () => {
-    expect(codexCallFailed("Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 1\nOutput:\n")).toBe(true);
-    expect(codexCallFailed("Process exited with code 0\nOutput:\nok")).toBe(false);
-    expect(codexCallFailed('{"output":"boom","metadata":{"exit_code":2}}')).toBe(true);
-    expect(codexCallFailed("Script failed\nError: x")).toBe(true);
-    expect(codexCallFailed("apply_patch verification failed: Failed to find expected lines in /x")).toBe(true);
-    expect(codexCallFailed("Script completed\nProcess exited with code 1")).toBe(false);
-    expect(codexCallFailed("{\"accepted\":true}")).toBe(false);
-  });
+describe("Codex tool calls, call ids, state and incremental parsing", () => {
+  const plan = (id: string) => fnCall(id, "update_plan", { plan: [{ step: "Read", status: "completed" }] });
 
-  it("marks the failed call and sums a patch up by its files", () => {
+  it("detects failed tool outputs and summarizes apply_patch by its files", () => {
+    for (const [output, failed] of [
+      ["Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 1\nOutput:\n", true],
+      ["Process exited with code 0\nOutput:\nok", false],
+      ['{"output":"boom","metadata":{"exit_code":2}}', true],
+      ["Script failed\nError: x", true],
+      ["apply_patch verification failed: Failed to find expected lines in /x", true],
+      ["Script completed\nProcess exited with code 1", false],
+      ['{"accepted":true}', false],
+    ] as const) expect(codexCallFailed(output)).toBe(failed);
+
     const patch = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** End Patch\n";
-    const turns = parseCodexTranscript(jsonl(
-      { type: "response_item", payload: { type: "custom_tool_call", call_id: "p", name: "apply_patch", input: patch } },
-      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "p", output: "Success. Updated the following files:\nM src/a.ts" } },
-      { type: "response_item", payload: { type: "function_call", call_id: "c", name: "exec_command", arguments: JSON.stringify({ cmd: "false" }) } },
-      { type: "response_item", payload: { type: "function_call_output", call_id: "c", output: "Process exited with code 1\nOutput:\n" } },
-    ));
-    const tools = turns.flatMap((turn) => turn.parts).filter((part) => part.kind === "tool");
-    expect(tools.map((tool) => [tool.summary, tool.error === true])).toEqual([["src/a.ts", false], ["false", true]]);
-  });
-});
-
-describe("Codex native call id and state", () => {
-  const plan = (id: string) => item({ type: "function_call", call_id: id, name: "update_plan", arguments: JSON.stringify({ plan: [{ step: "Read", status: "completed" }] }) });
-  const tools = (text: string) => parseCodexTranscript(text).flatMap((turn) => turn.parts).filter((part) => part.kind === "tool");
-
-  it("pending without matching output retains call_id and pending state", () => {
-    expect(tools(jsonl(message("user", "Plan"), plan("call_a"), item({ type: "function_call_output", call_id: "call_other", output: "Plan updated" }))))
-      .toMatchObject([{ call_id: "call_a", state: "pending", output: "" }]);
+    const tools = toolsOf(jsonl(customCall("p", "apply_patch", patch), customOut("p", "Success. Updated the following files:\nM src/a.ts"), fnCall("c", "exec_command", { cmd: "false" }), fnOut("c", "Process exited with code 1\nOutput:\n")));
+    expect(tools.map((t) => [t.summary, t.error === true])).toEqual([["src/a.ts", false], ["false", true]]);
   });
 
-  it("completed function_call_output omits state and retains call_id", () => {
+  it("tracks call_id and pending/completed state across function calls, custom tools, duplicates and incremental polls", () => {
+    expect(toolsOf(jsonl(message("user", "Plan"), plan("call_a"), fnOut("call_other", "Plan updated")))).toMatchObject([{ call_id: "call_a", state: "pending", output: "" }]);
     for (const output of ["Plan updated", "", "Error: plan update failed", "Process exited with code 1\nOutput:\n"]) {
-      const [part] = tools(jsonl(message("user", "Plan"), plan("call_a"), item({ type: "function_call_output", call_id: "call_a", output })));
+      const [part] = toolsOf(jsonl(message("user", "Plan"), plan("call_a"), fnOut("call_a", output)));
       expect(part).toMatchObject({ call_id: "call_a" });
       expect(part && "state" in part).toBe(false);
     }
-  });
-
-  it("completed custom_tool_call_output omits state and retains call_id", () => {
     for (const output of ["applied", "", "apply_patch verification failed: Failed to find expected lines"]) {
-      const [part] = tools(jsonl(item({ type: "custom_tool_call", call_id: "call_p", name: "apply_patch", input: "*** Begin Patch\n*** End Patch" }), item({ type: "custom_tool_call_output", call_id: "call_p", output })));
+      const [part] = toolsOf(jsonl(customCall("call_p", "apply_patch", "*** Begin Patch\n*** End Patch"), customOut("call_p", output)));
       expect(part).toMatchObject({ call_id: "call_p" });
       expect(part && "state" in part).toBe(false);
     }
-  });
-
-  it("repeated identical calls retain distinct ids", () => {
-    const parts = tools(jsonl(message("user", "Plan"), plan("call_a"), item({ type: "function_call_output", call_id: "call_a", output: "Plan updated" }),
-      plan("call_b"), item({ type: "function_call_output", call_id: "call_b", output: "Plan updated" })));
-    expect(parts.map((part) => part.kind === "tool" && part.call_id)).toEqual(["call_a", "call_b"]);
+    const parts = toolsOf(jsonl(message("user", "Plan"), plan("call_a"), fnOut("call_a", "Plan updated"), plan("call_b"), fnOut("call_b", "Plan updated")));
+    expect(parts.map((p) => p.kind === "tool" && p.call_id)).toEqual(["call_a", "call_b"]);
     expect(parts[0]?.kind === "tool" && parts[1]?.kind === "tool" && [parts[0].input === parts[1].input, parts[0].output === parts[1].output]).toEqual([true, true]);
-  });
 
-  it("append and full poll replacement preserve call id and update or omit state", async () => {
-    const { createCodexTranscriptParser } = await import("./codex.ts");
     const parser = createCodexTranscriptParser();
     const first = jsonl(message("user", "Plan"), plan("call_a"), plan("call_b"));
     parser.write(first);
     const pending = parser.snapshot();
-    const ids = (turns: ReturnType<typeof parseCodexTranscript>) => turns.flatMap((turn) => turn.parts).flatMap((part) => part.kind === "tool" ? [[part.call_id, part.state ?? "omitted"]] : []);
+    const ids = (turns: ReturnType<typeof parseCodexTranscript>) => turns.flatMap((t) => t.parts).flatMap((p) => p.kind === "tool" ? [[p.call_id, p.state ?? "omitted"]] : []);
     expect(ids(pending)).toEqual([["call_a", "pending"], ["call_b", "pending"]]);
-    const second = jsonl(item({ type: "function_call_output", call_id: "call_a", output: "" }));
+    const second = jsonl(fnOut("call_a", ""));
     expect(ids(parser.snapshot(second))).toEqual([["call_a", "omitted"], ["call_b", "pending"]]);
     parser.write(second);
     expect(ids(parser.snapshot())).toEqual([["call_a", "omitted"], ["call_b", "pending"]]);
     expect(parser.snapshot()).toEqual(parseCodexTranscript(`${first}\n${second}`));
     expect(ids(pending)).toEqual([["call_a", "pending"], ["call_b", "pending"]]);
-    const long = tools(jsonl(plan("call_c"), item({ type: "function_call_output", call_id: "call_c", output: "x".repeat(5000) })))[0];
+    const long = toolsOf(jsonl(plan("call_c"), fnOut("call_c", "x".repeat(5000))))[0];
     expect(long).toMatchObject({ call_id: "call_c", output_ref: "call_c", output_size: 5000 });
     expect(long && "state" in long).toBe(false);
   });
-});
 
-describe("incremental Codex records", () => {
-  it("pairs citation-bearing answers across writes and previews without changing earlier snapshots", async () => {
-    const { createCodexTranscriptParser } = await import("./codex.ts");
-    const parser = createCodexTranscriptParser();
+  it("pairs citations, duplicates and tool results across incremental writes without mutating earlier snapshots", () => {
+    const p1 = createCodexTranscriptParser();
     const text = "Match `<oai-mem-citation>` literally.\nThe answer continues.";
-    parser.write(jsonl(event({ type: "agent_message", message: text })));
-    const earlier = parser.snapshot();
+    p1.write(jsonl(event({ type: "agent_message", message: text })));
+    const earlier = p1.snapshot();
     const response = jsonl(message("assistant", `${text}\n<oai-mem-citation>internal metadata</oai-mem-citation>`, "final_answer"));
     const expected: ReturnType<typeof parseCodexTranscript> = [{ role: "assistant", ts, end_ts: ts, parts: [{ kind: "text", text, phase: "final_answer" }] }];
-    expect(parser.snapshot(response)).toEqual(expected);
+    expect(p1.snapshot(response)).toEqual(expected);
     expect(earlier[0]?.parts).toEqual([{ kind: "text", text }]);
-    expect(parser.snapshot()).toEqual(earlier);
-    parser.write(response);
-    expect(parser.snapshot()).toEqual(expected);
-  });
+    expect(p1.snapshot()).toEqual(earlier);
+    p1.write(response);
+    expect(p1.snapshot()).toEqual(expected);
 
-  it("pairs duplicates and tool results across writes without mutating earlier snapshots", async () => {
-    const { createCodexTranscriptParser } = await import("./codex.ts");
-    const parser = createCodexTranscriptParser();
-    const first = jsonl(event({ type: "task_started" }), message("user", "Inspect"), item({ type: "function_call", call_id: "long", name: "exec_command", arguments: '{"cmd":"pwd"}' }));
-    parser.write(first);
-    const previous = parser.snapshot();
-    const previousJSON = JSON.stringify(previous);
-    const second = jsonl(item({ type: "function_call_output", call_id: "long", output: "done" }), event({ type: "agent_message", message: "Finished" }));
-    parser.write(second);
+    const p2 = createCodexTranscriptParser();
+    const first = jsonl(event({ type: "task_started" }), message("user", "Inspect"), fnCall("long", "exec_command", { cmd: "pwd" }));
+    p2.write(first);
+    const previous = p2.snapshot(), previousJSON = JSON.stringify(previous);
+    const second = jsonl(fnOut("long", "done"), event({ type: "agent_message", message: "Finished" }));
+    p2.write(second);
     const final = jsonl(message("assistant", "Finished", "final_answer"), event({ type: "task_complete" }));
-    expect(parser.snapshot(final)).toEqual(parseCodexTranscript(`${first}\n${second}\n${final}`));
+    expect(p2.snapshot(final)).toEqual(parseCodexTranscript(`${first}\n${second}\n${final}`));
     expect(JSON.stringify(previous)).toBe(previousJSON);
-    expect(parser.snapshot()).toEqual(parseCodexTranscript(`${first}\n${second}`));
-    parser.write(final);
-    expect(parser.snapshot()).toEqual(parseCodexTranscript(`${first}\n${second}\n${final}`));
-    expect(parser.snapshot().at(-1)?.parts.at(-1)).toMatchObject({ phase: "final_answer", text: "Finished" });
+    expect(p2.snapshot()).toEqual(parseCodexTranscript(`${first}\n${second}`));
+    p2.write(final);
+    expect(p2.snapshot()).toEqual(parseCodexTranscript(`${first}\n${second}\n${final}`));
+    expect(p2.snapshot().at(-1)?.parts.at(-1)).toMatchObject({ phase: "final_answer", text: "Finished" });
   });
 });
 
@@ -1282,481 +858,266 @@ describe("Codex's store, read whether or not a Codex holds it (#2444)", () => {
     writer.exec("PRAGMA journal_mode = WAL; CREATE TABLE threads (id TEXT, note TEXT); INSERT INTO threads (id) VALUES ('t1');");
     return writer;
   };
+  const withOpened = (home: string, fn: (opened: ReturnType<typeof openCodexStore>) => void) => {
+    const opened = openCodexStore(home);
+    try { fn(opened); } finally { opened.db.close(); }
+  };
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("reads a WAL-mode store left with no -wal or -shm, making nothing beside it", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
+    const home = temps.make("ovis-codex-store-");
+    made(home).close();
+    expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
+    chmodSync(home, 0o555);
     try {
-      made(home).close();
-      // as Codex leaves it once no Codex holds it: the store alone, which SQLite may not open read-only when
-      // it cannot make the -shm (macOS's SQLite; here a folder it may not write into)
-      expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
-      chmodSync(home, 0o555);
       expect(() => new Database(join(home, "state_5.sqlite"), { readonly: true, create: false }).query("SELECT id FROM threads").all()).toThrow();
-      const { db, immutable, settled } = openCodexStore(home);
-      try {
+      withOpened(home, ({ db, immutable, settled }) => {
         expect(immutable).toBe(true);
         expect(db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
         expect(settled).not.toThrow();
-      } finally { db.close(); }
+      });
       expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
-    } finally {
-      chmodSync(home, 0o755);
-      rmSync(home, { recursive: true, force: true });
+    } finally { chmodSync(home, 0o755); }
+  });
+
+  it("refuses what it read once a Codex wrote the store (open or checkpointed-and-closed)", () => {
+    for (const checkpoint of [false, true]) {
+      const home = temps.make("ovis-codex-store-");
+      made(home).close();
+      withOpened(home, (opened) => {
+        expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
+        const writer = new Database(join(home, "state_5.sqlite"));
+        try {
+          if (checkpoint) {
+            writer.query("INSERT INTO threads VALUES ('t2', ?)").run("x".repeat(64 * 1024));
+            writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+            writer.close();
+            expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
+          } else {
+            writer.exec("INSERT INTO threads (id) VALUES ('t2')");
+          }
+          expect(opened.settled).toThrow(CodexStoreChanged);
+        } finally { if (!checkpoint) writer.close(); }
+      });
     }
   });
 
-  it("refuses what it read once a Codex opened the store or wrote it meanwhile", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
-    try {
-      made(home).close();
-      const opened = openCodexStore(home);
-      try {
-        expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
-        // a Codex opens the store and writes a thread: its -wal appears beside it
-        const writer = new Database(join(home, "state_5.sqlite"));
-        try {
-          writer.exec("INSERT INTO threads (id) VALUES ('t2')");
-          expect(opened.settled).toThrow(CodexStoreChanged);
-        } finally { writer.close(); }
-      } finally { opened.db.close(); }
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  });
-
-  it("refuses what it read once a Codex wrote the store and closed it again meanwhile", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
-    try {
-      made(home).close();
-      const opened = openCodexStore(home);
-      try {
-        expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
-        // Codex opens the store, writes, checkpoints and closes it: no side file is left, the file itself moved
-        const writer = new Database(join(home, "state_5.sqlite"));
-        // a row larger than a page, so the file surely grows: timestamps alone may not move within one tick
-        writer.query("INSERT INTO threads VALUES ('t2', ?)").run("x".repeat(64 * 1024));
-        writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        writer.close();
-        expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
-        expect(opened.settled).toThrow(CodexStoreChanged);
-      } finally { opened.db.close(); }
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  });
-
-  it.skipIf(process.platform === "win32")("reads a store behind a link as the store a Codex holds, rows not yet checkpointed included", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
-    const target = mkdtempSync(join(tmpdir(), "ovis-codex-store-target-"));
+  it.each([false, true])("reads an open store with uncheckpointed rows (symlinked=%p)", (linked) => {
+    if (linked && process.platform === "win32") return;
+    const home = temps.make("ovis-codex-store-"), target = linked ? temps.make("ovis-codex-store-target-") : home;
     const writer = made(target);
     try {
-      symlinkSync(join(target, "state_5.sqlite"), join(home, "state_5.sqlite"));
+      if (linked) symlinkSync(join(target, "state_5.sqlite"), join(home, "state_5.sqlite"));
       writer.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO threads (id) VALUES ('t2');");
-      // the live -wal lies beside the store, not beside the link to it
-      expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
-      const { db, immutable, settled } = openCodexStore(home);
-      try {
+      if (linked) expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
+      withOpened(home, ({ db, immutable, settled }) => {
         expect(immutable).toBe(false);
         expect(db.query("SELECT id FROM threads ORDER BY id").all()).toEqual([{ id: "t1" }, { id: "t2" }]);
         expect(settled).not.toThrow();
-      } finally { db.close(); }
-    } finally {
-      writer.close();
-      rmSync(home, { recursive: true, force: true });
-      rmSync(target, { recursive: true, force: true });
-    }
+      });
+    } finally { writer.close(); }
   });
 
   it.skipIf(process.platform === "win32")("refuses what it read once the link to the store was pointed at another store", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
-    const first = mkdtempSync(join(tmpdir(), "ovis-codex-store-a-"));
-    const second = mkdtempSync(join(tmpdir(), "ovis-codex-store-b-"));
-    try {
-      made(first).close();
-      made(second).close();
-      const link = join(home, "state_5.sqlite");
-      symlinkSync(join(first, "state_5.sqlite"), link);
-      const opened = openCodexStore(home);
-      try {
-        expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
-        rmSync(link);
-        symlinkSync(join(second, "state_5.sqlite"), link);
-        expect(opened.settled).toThrow(CodexStoreChanged);
-      } finally { opened.db.close(); }
-    } finally {
-      for (const dir of [home, first, second]) rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("reads a store a Codex holds open, rows not yet checkpointed included", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
-    const writer = made(home);
-    try {
-      writer.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO threads (id) VALUES ('t2');");
-      const { db, immutable, settled } = openCodexStore(home);
-      try {
-        expect(immutable).toBe(false);
-        expect(db.query("SELECT id FROM threads ORDER BY id").all()).toEqual([{ id: "t1" }, { id: "t2" }]);
-        expect(settled).not.toThrow();
-      } finally { db.close(); }
-    } finally {
-      writer.close();
-      rmSync(home, { recursive: true, force: true });
-    }
+    const home = temps.make("ovis-codex-store-"), first = temps.make("ovis-codex-store-a-"), second = temps.make("ovis-codex-store-b-");
+    made(first).close();
+    made(second).close();
+    const link = join(home, "state_5.sqlite");
+    symlinkSync(join(first, "state_5.sqlite"), link);
+    withOpened(home, (opened) => {
+      expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
+      rmSync(link);
+      symlinkSync(join(second, "state_5.sqlite"), link);
+      expect(opened.settled).toThrow(CodexStoreChanged);
+    });
   });
 });
 
-const shortTurn = (turn: string, prompt: string, answer: string): string => [
-  JSON.stringify({ timestamp: ts, type: "event_msg", payload: { type: "item_completed", turn_id: turn, item: { type: "UserMessage", content: [{ type: "input_text", text: prompt }] } } }),
-  JSON.stringify({ timestamp: ts, type: "event_msg", payload: { type: "task_complete", turn_id: turn, last_agent_message: answer } }),
-].join("\n");
-
-/**
- * A Codex pane that answered a short word, as Codex 0.164 draws it: a Stop hook's message under the answer, the
- * hint row under the idle composer, which a split pane cuts short.
- */
-const shortAnswerScreen = (prompt: string, answer: string, options: { hook?: boolean; hint?: string } = {}): string => [
-  "  >_ OpenAI Codex (v0.164.0)",
-  "     /tmp/proj",
-  "",
-  `› ${prompt}`,
-  "",
-  "",
-  `• ${answer}`,
-  "",
-  ...(options.hook ? ["  ↳ Hook · Stop completed", "  ran the project's stop-check", ""] : []),
-  "  Worked for 1s • 7:05 PM",
-  "",
-  "",
-  "",
-  "› Ask Codex to do anything",
-  "",
-  "  GPT-6-Luna low · /tmp/proj · Reply with one word",
+const shortTurn = (turn: string, prompt: string, answer: string): string => jsonl(
+  event({ type: "item_completed", turn_id: turn, item: { type: "UserMessage", content: [{ type: "input_text", text: prompt }] } }),
+  event({ type: "task_complete", turn_id: turn, last_agent_message: answer }),
+);
+const codexTurnScreen = (asked: string | null, body: readonly string[], options: { footer?: string; hint?: string; title?: string } = {}): string => [
+  ...(asked === null ? [] : ["  >_ OpenAI Codex (v0.164.0)", "     /tmp/proj", "", `› ${asked}`, ""]),
+  ...body, "", options.footer ?? "  Worked for 12s • 7:05 PM", "", "", "",
+  "› Ask Codex to do anything", "",
+  `  GPT-6-Luna low · /tmp/proj · ${options.title ?? "Write a script"}`,
   `  ${options.hint ?? "← for agents · ? for shortcuts"}`,
 ].join("\n");
+const shortAnswerScreen = (prompt: string, answer: string, options: { hook?: boolean; hint?: string } = {}): string =>
+  codexTurnScreen(prompt, ["", `• ${answer}`, ...(options.hook ? ["", "  ↳ Hook · Stop completed", "  ran the project's stop-check"] : [])], { footer: "  Worked for 1s • 7:05 PM", title: "Reply with one word", hint: options.hint });
+const finishedOn = (answer: string): string => JSON.stringify(event({ type: "task_complete", last_agent_message: answer }));
 
 describe("a Codex pane whose last answer is shorter than 64 letters and digits (#3262 case 2)", () => {
   const prompt = "Do not run any tools. Reply with just the word ok and nothing else.";
-  const path = "/tmp/rollouts/short.jsonl";
-  const other = "/tmp/rollouts/other.jsonl";
-  const owners = new Set([path]);
-  const both = new Set([path, other]);
+  const path = "/tmp/rollouts/short.jsonl", other = "/tmp/rollouts/other.jsonl";
+  const owners = new Set([path]), both = new Set([path, other]);
   const candidates = [{ path, text: shortTurn("t1", prompt, "ok") }];
+  const okScreen = shortAnswerScreen(prompt, "ok");
 
-  it("binds the one conversation whose last finished turn the screen shows footed", () => {
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), candidates, owners)).toBe(path);
+  it.each([
+    ["footed last finished turn", okScreen, candidates, owners, path],
+    ["past a Stop hook's message", shortAnswerScreen(prompt, "ok", { hook: true }), candidates, owners, path],
+    ["split pane with cut hint row", shortAnswerScreen(prompt, "ok", { hint: "← for agents · ? for shortcu" }), candidates, owners, path],
+    ["another finished on the same word", okScreen, [...candidates, { path: other, text: shortTurn("t9", "Say ok.", "ok") }], both, null],
+    ["another read shows no prompt", okScreen, [...candidates, { path: other, text: JSON.stringify({ timestamp: ts, type: "session_meta", payload: { id: "t", cwd: "/tmp/proj" } }) }], both, null],
+    ["answer shaped like a hook row beside plain ok", okScreen.replace("• ok\n", "• ok\n\n  ↳ Hook · Stop completed\n  extra\n"), [{ path, text: shortTurn("t1", prompt, "ok\n\n↳ Hook · Stop completed\nextra") }, { path: other, text: shortTurn("t9", prompt, "ok") }], both, null],
+    ["answer long enough for matchCodexTranscript", shortAnswerScreen(prompt, "The migration rewrote every legacy record in place, and all of the remaining verification steps completed."), [{ path, text: shortTurn("t1", prompt, "The migration rewrote every legacy record in place, and all of the remaining verification steps completed.") }], owners, null],
+    ["last turn answered another word", okScreen, [{ path, text: shortTurn("t1", prompt, "done") }], owners, null],
+    ["last turn was asked another prompt", okScreen, [{ path, text: shortTurn("t1", "Say ok.", "ok") }], owners, null],
+    ["conversation not owned by folder", okScreen, candidates, new Set<string>(), null],
+  ] as const)("footedShortTranscript: %s", (_label, screen, cands, own, expected) => {
+    expect(footedShortTranscript(screen, [...cands], own)).toBe(expected);
   });
 
-  it("binds past a Stop hook's message between the answer and its footer", () => {
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok", { hook: true }), candidates, owners)).toBe(path);
-  });
-
-  it("binds in a split pane whose hint row is cut", () => {
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok", { hint: "← for agents · ? for shortcu" }), candidates, owners)).toBe(path);
-  });
-
-  it("binds a prompt or an answer the pane wraps, inside a word too", () => {
+  it("handles wrapped prompts/answers, punctuation mismatches, rival turns, unfinished screens and whole-read checks", () => {
     const long = "Reply with just the word ok about electroencephalography and nothing else.";
-    const wrappedPrompt = shortAnswerScreen(long, "ok").replace(`› ${long}`, "› Reply with just the word ok about electroencephalo\n  graphy and nothing else.");
-    expect(footedShortTranscript(wrappedPrompt, [{ path, text: shortTurn("t1", long, "ok") }], owners)).toBe(path);
-    const word = shortAnswerScreen(prompt, "electroencephalography").replace("• electroencephalography", "• electroencephalo\n  graphy");
-    expect(footedShortTranscript(word, [{ path, text: shortTurn("t1", prompt, "electroencephalography") }], owners)).toBe(path);
-    const sentence = shortAnswerScreen(prompt, "The fixture is ready for inspection.").replace("• The fixture is ready for inspection.", "• The fixture is ready\n  for inspection.");
-    expect(footedShortTranscript(sentence, [{ path, text: shortTurn("t1", prompt, "The fixture is ready for inspection.") }], owners)).toBe(path);
-  });
-
-  it("takes no answer that differs from the shown one in its punctuation, nor a prompt that does", () => {
+    expect(footedShortTranscript(shortAnswerScreen(long, "ok").replace(`› ${long}`, "› Reply with just the word ok about electroencephalo\n  graphy and nothing else."), [{ path, text: shortTurn("t1", long, "ok") }], owners)).toBe(path);
+    expect(footedShortTranscript(shortAnswerScreen(prompt, "electroencephalography").replace("• electroencephalography", "• electroencephalo\n  graphy"), [{ path, text: shortTurn("t1", prompt, "electroencephalography") }], owners)).toBe(path);
+    expect(footedShortTranscript(shortAnswerScreen(prompt, "The fixture is ready for inspection.").replace("• The fixture is ready for inspection.", "• The fixture is ready\n  for inspection."), [{ path, text: shortTurn("t1", prompt, "The fixture is ready for inspection.") }], owners)).toBe(path);
     expect(footedShortTranscript(shortAnswerScreen(prompt, "a < b"), [{ path, text: shortTurn("t1", prompt, "a > b") }], owners)).toBeNull();
     expect(footedShortTranscript(shortAnswerScreen("Is a < b? Reply ok.", "ok"), [{ path, text: shortTurn("t1", "Is a > b? Reply ok.", "ok") }], owners)).toBeNull();
-  });
-
-  it("takes no conversation when another one also finished on that word", () => {
-    const two = [...candidates, { path: other, text: shortTurn("t9", "Say ok.", "ok") }];
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), two, both)).toBeNull();
-  });
-
-  it("takes no conversation while another's latest turn was asked the prompt shown, whatever it recorded", () => {
     for (const theirs of [shortTurn("t9", prompt, "[ok](/tmp/proj/ok)"), shortTurn("t9", prompt, "ok").split("\n")[0]!, shortTurn("t9", prompt, "ok\n\n↳ Hook · Stop completed\nextra")]) {
-      expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), [...candidates, { path: other, text: theirs }], both)).toBeNull();
+      expect(footedShortTranscript(okScreen, [...candidates, { path: other, text: theirs }], both)).toBeNull();
     }
-  });
-
-  it("takes no conversation while another's read shows no prompt at all: it may have cut the one asked", () => {
-    const unread = JSON.stringify({ timestamp: ts, type: "session_meta", payload: { id: "t", cwd: "/tmp/proj" } });
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), [...candidates, { path: other, text: unread }], both)).toBeNull();
-  });
-
-  it("takes no conversation whose answer goes on in a paragraph shaped like a hook row, beside one that answered the word alone", () => {
-    const screen = shortAnswerScreen(prompt, "ok").replace("• ok\n", "• ok\n\n  ↳ Hook · Stop completed\n  extra\n");
-    const own = { path, text: shortTurn("t1", prompt, "ok\n\n↳ Hook · Stop completed\nextra") };
-    expect(footedShortTranscript(screen, [own, { path: other, text: shortTurn("t9", prompt, "ok") }], both)).toBeNull();
-  });
-
-  it("leaves a thread that was only started out of the doubt once its read is known whole", () => {
+    expect(footedShortTranscript(okScreen.replace("  Worked for 1s • 7:05 PM", ""), candidates, owners)).toBeNull();
+    expect(footedShortTranscript(`${okScreen}\n$ codex\n  >_ OpenAI Codex (v0.164.0)\n     /tmp/proj\n\n› Ask Codex to do anything\n\n  GPT-6-Luna low · /tmp/proj\n  ← for agents · ? for shortcuts`, candidates, owners)).toBeNull();
     const started = { path: other, text: JSON.stringify({ timestamp: ts, type: "session_meta", payload: { id: "t", cwd: "/tmp/proj" } }) };
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), [...candidates, started], both)).toBeNull();
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), [...candidates, started], both, (read) => read === other)).toBe(path);
-    const begun = { path: other, text: `${started.text}\n${JSON.stringify({ timestamp: ts, type: "event_msg", payload: { type: "task_started", turn_id: "t9" } })}` };
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), [...candidates, begun], both, () => true)).toBeNull();
-  });
-
-  it("leaves an answer long enough for an anchor to matchCodexTranscript", () => {
-    const long = "The migration rewrote every legacy record in place, and all of the remaining verification steps completed.";
-    expect(footedShortTranscript(shortAnswerScreen(prompt, long), [{ path, text: shortTurn("t1", prompt, long) }], owners)).toBeNull();
-  });
-
-  it("takes no conversation whose last turn answered another word", () => {
-    const done = [{ path, text: shortTurn("t1", prompt, "done") }];
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), done, owners)).toBeNull();
-  });
-
-  it("takes no conversation whose last turn was asked another prompt", () => {
-    const asked = [{ path, text: shortTurn("t1", "Say ok.", "ok") }];
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), asked, owners)).toBeNull();
-  });
-
-  it("reads nothing from a screen whose turn has not finished, nor from an earlier Codex above the header", () => {
-    const screen = shortAnswerScreen(prompt, "ok").replace("  Worked for 1s • 7:05 PM", "");
-    expect(footedShortTranscript(screen, candidates, owners)).toBeNull();
-    const restarted = `${shortAnswerScreen(prompt, "ok")}\n$ codex\n  >_ OpenAI Codex (v0.164.0)\n     /tmp/proj\n\n› Ask Codex to do anything\n\n  GPT-6-Luna low · /tmp/proj\n  ← for agents · ? for shortcuts`;
-    expect(footedShortTranscript(restarted, candidates, owners)).toBeNull();
-  });
-
-  it("never takes a conversation that is not this folder's: one only a title or herdr's report offered", () => {
-    expect(footedShortTranscript(shortAnswerScreen(prompt, "ok"), candidates, new Set())).toBeNull();
+    expect(footedShortTranscript(okScreen, [...candidates, started], both)).toBeNull();
+    expect(footedShortTranscript(okScreen, [...candidates, started], both, (read) => read === other)).toBe(path);
+    expect(footedShortTranscript(okScreen, [...candidates, { path: other, text: `${started.text}\n${JSON.stringify(event({ type: "task_started", turn_id: "t9" }))}` }], both, () => true)).toBeNull();
   });
 });
 
-/**
- * A Codex screen with one finished turn as Codex 0.164 draws it on macOS, for the cases in #3262 where herdr
- * reports no thread for the pane and only the screen binds it.
- */
-const codexTurnScreen = (asked: string | null, body: readonly string[]): string => [
-  ...(asked === null ? [] : ["  >_ OpenAI Codex (v0.164.0)", "     /tmp/proj", "", `› ${asked}`, ""]),
-  ...body,
-  "",
-  "  Worked for 12s • 7:05 PM",
-  "",
-  "",
-  "",
-  "› Ask Codex to do anything",
-  "",
-  "  GPT-6-Luna low · /tmp/proj · Write a script",
-  "  ← for agents · ? for shortcuts",
-].join("\n");
-
-const finishedOn = (answer: string): string => JSON.stringify({ timestamp: ts, type: "event_msg", payload: { type: "task_complete", last_agent_message: answer } });
-
 describe("a Codex pane whose last answer the screen never shows whole (#3262 case 1)", () => {
-  // a code block Codex draws indented, without its fences and without a bullet, 60 lines long: the screen read
-  // is 40 rows, so only its tail is on screen when the turn finishes
   const script = Array.from({ length: 60 }, (_, at) => `value_${at} = compute_step(${at}) + carried_${at}`).join("\n");
   const fenced = `\`\`\`python\n${script}\n\`\`\``;
   const tail = script.split("\n").slice(-14).map((line) => `  ${line}`);
-  const path = "/tmp/rollouts/aa.jsonl";
-  const other = "/tmp/rollouts/bb.jsonl";
+  const path = "/tmp/rollouts/aa.jsonl", other = "/tmp/rollouts/bb.jsonl";
   const candidates = [{ path, text: finishedOn(fenced) }];
-  const owners = new Set([path]);
-  const both = new Set([path, other]);
+  const owners = new Set([path]), both = new Set([path, other]);
   const asked = "Print a Python script of about 60 lines in one fenced code block and nothing else.";
-  const elsewhere = (...records: Record<string, unknown>[]) => ({ path: other, text: [...records.map((payload) => JSON.stringify({ timestamp: ts, type: "event_msg", payload })), finishedOn("Unrelated.")].join("\n") });
+  const elsewhere = (...records: Record<string, unknown>[]) => ({ path: other, text: [...records.map((payload) => JSON.stringify(event(payload))), finishedOn("Unrelated.")].join("\n") });
+  const tailScreen = codexTurnScreen(null, tail);
 
-  it("binds the one conversation whose finished answer ends above the footer, its start scrolled off the screen", () => {
-    expect(footedTailTranscript(codexTurnScreen(null, tail), candidates, owners)).toBe(path);
-    const wrapped = tail.flatMap((line) => [line.slice(0, 24), `  ${line.slice(24)}`]);
-    expect(footedTailTranscript(codexTurnScreen(null, wrapped), candidates, owners)).toBe(path);
+  it.each([
+    ["scrolled-off tail", tailScreen, candidates, owners, path],
+    ["wrapped scrolled-off tail", codexTurnScreen(null, tail.flatMap((l) => [l.slice(0, 24), `  ${l.slice(24)}`])), candidates, owners, path],
+    ["Ultra idle composer", tailScreen.replace("› Ask Codex to do anything", "» Ask Codex to do anything").replace("GPT-6-Luna low", "GPT-6-Luna ultra"), candidates, owners, path],
+    ["Ultra non-idle draft", tailScreen.replace("› Ask Codex to do anything", "» and then").replace("GPT-6-Luna low", "GPT-6-Luna ultra"), candidates, owners, null],
+    ["different answer on screen", codexTurnScreen(null, tail.map((l) => l.replace(/compute_step/g, "describe_page"))), candidates, owners, null],
+    ["earlier Codex above new header", [tailScreen.split("\n› Ask Codex")[0], "$ codex", "  >_ OpenAI Codex (v0.164.0)", "     /tmp/proj", "", "› Ask Codex to do anything", "", "  GPT-6-Luna low · /tmp/proj", "  ← for agents · ? for shortcuts"].join("\n"), candidates, owners, null],
+    ["scrolled tail below prompt header", codexTurnScreen(asked, tail), candidates, owners, null],
+    ["scrolled tail below earlier turn", `• An earlier answer.\n\n  Worked for 3s • 7:01 PM\n\n${tailScreen}`, candidates, owners, null],
+    ["two candidates finished on same text", tailScreen, [{ path: other, text: finishedOn(fenced) }, ...candidates], both, null],
+    ["conversation not owned by folder", tailScreen, candidates, new Set<string>(), null],
+    ["unfinished turn without footer", tailScreen.replace("  Worked for 12s • 7:05 PM", ""), candidates, owners, null],
+    ["draft in standard composer", tailScreen.replace("› Ask Codex to do anything", "› and then"), candidates, owners, null],
+    ["answer too short to tell", codexTurnScreen(null, tail.slice(-1)), candidates, owners, null],
+  ] as const)("footedTailTranscript: %s", (_label, screen, cands, own, expected) => {
+    expect(footedTailTranscript(screen, [...cands], own)).toBe(expected);
   });
 
-  it("reads the idle composer under the footer also at Ultra reasoning effort, where its mark is »", () => {
-    const ultra = codexTurnScreen(null, tail).replace("› Ask Codex to do anything", "» Ask Codex to do anything").replace("GPT-6-Luna low", "GPT-6-Luna ultra");
-    expect(footedTailTranscript(ultra, candidates, owners)).toBe(path);
-    expect(footedTailTranscript(ultra.replace("» Ask Codex to do anything", "» and then"), candidates, owners)).toBeNull();
-  });
-
-  it("binds an answer with a code block shown whole under its bullet, which matchCodexTranscript cannot read", () => {
-    const short = script.split("\n").slice(0, 8);
-    const answer = `Here is the script:\n\n\`\`\`python\n${short.join("\n")}\n\`\`\``;
-    const screen = codexTurnScreen(asked, ["• Here is the script:", "", ...short.map((line) => `  ${line}`)]);
+  it("handles whole code blocks, tool-like starts, operator diffs, quoted output, competing reads, fences and lists", () => {
+    const short = script.split("\n").slice(0, 8), answer = `Here is the script:\n\n\`\`\`python\n${short.join("\n")}\n\`\`\``;
+    const codeScreen = codexTurnScreen(asked, ["• Here is the script:", "", ...short.map((l) => `  ${l}`)]);
     const own = (reply: string, prompt = asked) => [{ path, text: shortTurn("t1", prompt, reply) }];
-    expect(matchCodexTranscript(screen, own(answer))).toBeNull();
-    expect(footedTailTranscript(screen, own(answer), owners)).toBe(path);
-    expect(footedTailTranscript(screen.replace("• Here is the script:", "• Note. Here is the script:"), own(answer), owners)).toBeNull();
-    expect(footedTailTranscript(screen, own(`Note.\n\n${answer}`), owners)).toBeNull();
-    expect(footedTailTranscript(screen, own(answer.replace("Here is the script:\n\n", "")), owners)).toBeNull();
-    expect(footedTailTranscript(screen, own(answer, "Print the script once more."), owners)).toBeNull();
-    expect(footedTailTranscript(screen, [{ path, text: finishedOn(answer) }], owners)).toBeNull();
-    expect(footedTailTranscript(screen, [...own(answer), { path: other, text: shortTurn("t9", asked, "Here is [the script](/tmp/proj/script.py).") }], both)).toBeNull();
-  });
+    expect(matchCodexTranscript(codeScreen, own(answer))).toBeNull();
+    expect(footedTailTranscript(codeScreen, own(answer), owners)).toBe(path);
+    for (const [s, c, o] of [
+      [codeScreen.replace("• Here is the script:", "• Note. Here is the script:"), own(answer), owners],
+      [codeScreen, own(`Note.\n\n${answer}`), owners], [codeScreen, own(answer.replace("Here is the script:\n\n", "")), owners],
+      [codeScreen, own(answer, "Print the script once more."), owners], [codeScreen, [{ path, text: finishedOn(answer) }], owners],
+      [codeScreen, [...own(answer), { path: other, text: shortTurn("t9", asked, "Here is [the script](/tmp/proj/script.py).") }], both],
+    ] as const) expect(footedTailTranscript(s, [...c], o)).toBeNull();
 
-  it("takes no answer that starts like a tool's call, as matchCodexTranscript takes none", () => {
     const said = "Ran the full test suite and verified that all checks pass successfully across the migrated legacy records and reports.";
-    const screen = codexTurnScreen(asked, [`• ${said}`]);
-    expect(matchCodexTranscript(screen, [{ path, text: finishedOn(said) }])).toBeNull();
-    expect(footedTailTranscript(screen, [{ path, text: shortTurn("t1", asked, said) }], owners)).toBeNull();
-    expect(footedTailTranscript(screen.replace("• Ran the full", "• We ran the full"), [{ path, text: shortTurn("t1", asked, `We r${said.slice(1)}`) }], owners)).toBe(path);
-  });
+    const toolLikeScreen = codexTurnScreen(asked, [`• ${said}`]);
+    expect(matchCodexTranscript(toolLikeScreen, [{ path, text: finishedOn(said) }])).toBeNull();
+    expect(footedTailTranscript(toolLikeScreen, [{ path, text: shortTurn("t1", asked, said) }], owners)).toBeNull();
+    expect(footedTailTranscript(toolLikeScreen.replace("• Ran the full", "• We ran the full"), [{ path, text: shortTurn("t1", asked, `We r${said.slice(1)}`) }], owners)).toBe(path);
 
-  it("leaves the terminal standing when the screen shows another answer", () => {
-    const shown = tail.map((line) => line.replace(/compute_step/g, "describe_page"));
-    expect(footedTailTranscript(codexTurnScreen(null, shown), candidates, owners)).toBeNull();
-  });
-
-  it("takes no answer that differs from the shown one in an operator", () => {
     const strict = Array.from({ length: 12 }, (_, at) => `if (check_permission(user_${at}) && is_admin(user_${at})) { execute_sensitive_operation(${at}); }`);
-    const said = [{ path, text: finishedOn(`\`\`\`js\n${strict.join("\n")}\n\`\`\``) }];
-    const rows = (lines: string[]) => lines.map((line) => `  ${line}`);
-    expect(footedTailTranscript(codexTurnScreen(null, rows(strict)), said, owners)).toBe(path);
-    expect(footedTailTranscript(codexTurnScreen(null, rows(strict.map((line) => line.replace("&&", "||")))), said, owners)).toBeNull();
-  });
+    const strictCand = [{ path, text: finishedOn(`\`\`\`js\n${strict.join("\n")}\n\`\`\``) }];
+    expect(footedTailTranscript(codexTurnScreen(null, strict.map((l) => `  ${l}`)), strictCand, owners)).toBe(path);
+    expect(footedTailTranscript(codexTurnScreen(null, strict.map((l) => `  ${l.replace("&&", "||")}`)), strictCand, owners)).toBeNull();
 
-  it("takes no conversation the pane only quotes in a prompt or shows as a tool's output, above its own short answer", () => {
     const quoted = `Another agent proposed this, answer yes or no:\n${tail.join("\n")}`;
-    expect(footedTailTranscript(codexTurnScreen(quoted, ["• Yes."]), candidates, owners)).toBeNull();
-    expect(footedTailTranscript(codexTurnScreen("Show the notes", ["• Ran cat notes.txt", `  └ ${tail[0]!.trim()}`, ...tail.slice(1).map((line) => `  ${line}`), "", "• Yes."]), candidates, owners)).toBeNull();
-    expect(footedTailTranscript(codexTurnScreen(quoted, []).replace("\n\n\n  Worked", "\n\n  Worked"), candidates, owners)).toBeNull();
-    expect(footedTailTranscript(codexTurnScreen("Show the notes", ["• Ran cat notes.txt", `  └ ${tail[0]!.trim()}`, ...tail.slice(1).map((line) => `  ${line}`)]), candidates, owners)).toBeNull();
-  });
+    const toolLines = ["• Ran cat notes.txt", `  └ ${tail[0]!.trim()}`, ...tail.slice(1).map((l) => `  ${l}`)];
+    for (const s of [codexTurnScreen(quoted, ["• Yes."]), codexTurnScreen("Show the notes", [...toolLines, "", "• Yes."]), codexTurnScreen(quoted, []).replace("\n\n\n  Worked", "\n\n  Worked"), codexTurnScreen("Show the notes", toolLines)]) {
+      expect(footedTailTranscript(s, candidates, owners)).toBeNull();
+    }
+    for (const rec of [{ type: "agent_message", message: fenced }, { type: "user_message", message: `Review this:\n${script}` }, { type: "item_completed", turn_id: "t3", item: { type: "CommandExecution", aggregated_output: script } }]) {
+      expect(footedTailTranscript(tailScreen, [...candidates, elsewhere(rec)], both)).toBeNull();
+    }
+    expect(footedTailTranscript(tailScreen, [...candidates, elsewhere()], both)).toBe(path);
+    expect(footedTailTranscript(tailScreen, [...candidates, { path: other, text: `${finishedOn("Unrelated.")}\n${JSON.stringify(event({ type: "task_started", turn_id: "t4" }))}` }], both)).toBeNull();
+    expect(footedTailTranscript(tailScreen, [{ path, text: `${finishedOn(fenced)}\n${JSON.stringify(event({ type: "user_message", message: "And now?" }))}` }], owners)).toBeNull();
 
-  it("reads no turn of an earlier Codex above the header of the one shown now", () => {
-    const restarted = [codexTurnScreen(null, tail).split("\n› Ask Codex")[0], "$ codex", "  >_ OpenAI Codex (v0.164.0)", "     /tmp/proj", "", "› Ask Codex to do anything", "",
-      "  GPT-6-Luna low · /tmp/proj", "  ← for agents · ? for shortcuts"].join("\n");
-    expect(footedTailTranscript(restarted, candidates, owners)).toBeNull();
-  });
+    const checkAns = "Run the fast checks from the repository root before every push, with a temp folder of your own:\n\n```bash\nmkdir -p $HOME/.cache/ovis-tmp/checks && TMPDIR=$HOME/.cache/ovis-tmp/checks bun run check fast\n```";
+    const checkScreen = codexTurnScreen("How do I run the fast checks?", ["• Run the fast checks from the repository root before every push, with a temp folder of your own:", "", "  mkdir -p $HOME/.cache/ovis-tmp/checks && TMPDIR=$HOME/.cache/ovis-tmp/checks bun run check fast"]);
+    const checkOwn = [{ path, text: shortTurn("t1", "How do I run the fast checks?", checkAns) }];
+    expect(footedTailTranscript(checkScreen, checkOwn, owners)).toBe(path);
+    expect(footedTailTranscript(checkScreen, [...checkOwn, elsewhere({ type: "agent_message", message: checkAns })], both)).toBeNull();
+    expect(footedTailTranscript(checkScreen, [...checkOwn, { path: other, text: finishedOn(checkAns) }], owners)).toBeNull();
 
-  it("takes an answer whose start scrolled off only from the top of a read: not below a header, a prompt or an earlier turn", () => {
-    expect(footedTailTranscript(codexTurnScreen(asked, tail), candidates, owners)).toBeNull();
-    expect(footedTailTranscript(`• An earlier answer.\n\n  Worked for 3s • 7:01 PM\n\n${codexTurnScreen(null, tail)}`, candidates, owners)).toBeNull();
-  });
-
-  it("takes no conversation when two candidates finished on that same text", () => {
-    const fork = [{ path: other, text: finishedOn(fenced) }, ...candidates];
-    expect(footedTailTranscript(codexTurnScreen(null, tail), fork, both)).toBeNull();
-  });
-
-  it("takes no conversation while another candidate's read holds that text anywhere, or has a turn under way", () => {
-    const screen = codexTurnScreen(null, tail);
-    for (const record of [
-      { type: "agent_message", message: fenced },
-      { type: "user_message", message: `Review this:\n${script}` },
-      { type: "item_completed", turn_id: "t3", item: { type: "CommandExecution", aggregated_output: script } },
-    ]) expect(footedTailTranscript(screen, [...candidates, elsewhere(record)], both)).toBeNull();
-    expect(footedTailTranscript(screen, [...candidates, elsewhere()], both)).toBe(path);
-    const running = { path: other, text: `${finishedOn("Unrelated.")}\n${JSON.stringify({ timestamp: ts, type: "event_msg", payload: { type: "task_started", turn_id: "t4" } })}` };
-    expect(footedTailTranscript(screen, [...candidates, running], both)).toBeNull();
-    const moved = [{ path, text: `${finishedOn(fenced)}\n${JSON.stringify({ timestamp: ts, type: "event_msg", payload: { type: "user_message", message: "And now?" } })}` }];
-    expect(footedTailTranscript(screen, moved, owners)).toBeNull();
-  });
-
-  it("counts what another candidate said as Codex draws it: a fence's language is in its read, not on screen", () => {
-    const answer = "Run the fast checks from the repository root before every push, with a temp folder of your own:\n\n```bash\nmkdir -p $HOME/.cache/ovis-tmp/checks && TMPDIR=$HOME/.cache/ovis-tmp/checks bun run check fast\n```";
-    const screen = codexTurnScreen("How do I run the fast checks?", ["• Run the fast checks from the repository root before every push, with a temp folder of your own:", "",
-      "  mkdir -p $HOME/.cache/ovis-tmp/checks && TMPDIR=$HOME/.cache/ovis-tmp/checks bun run check fast"]);
-    const own = [{ path, text: shortTurn("t1", "How do I run the fast checks?", answer) }];
-    expect(footedTailTranscript(screen, own, owners)).toBe(path);
-    expect(footedTailTranscript(screen, [...own, elsewhere({ type: "agent_message", message: answer })], both)).toBeNull();
-    expect(footedTailTranscript(screen, [...own, { path: other, text: finishedOn(answer) }], owners)).toBeNull();
-  });
-
-  it("counts what another candidate said where Codex draws every stretch of it its own way: a list it numbers, a language on each fence", () => {
     const items = Array.from({ length: 40 }, (_, at) => `${"abcdefghij"[at % 10]}${"klmnopqrst"[(at * 3) % 10]} region read`);
-    const counted = items.map((item, at) => `${at + 1}. ${item}`);
-    const list = codexTurnScreen(null, counted.slice(-30).map((row) => `  ${row}`));
-    const relayed = [{ path, text: finishedOn(counted.join("\n")) }];
-    expect(footedTailTranscript(list, relayed, owners)).toBe(path);
-    expect(footedTailTranscript(list, [...relayed, elsewhere({ type: "agent_message", message: items.map((item) => `1. ${item}`).join("\n") })], both)).toBeNull();
+    const counted = items.map((x, at) => `${at + 1}. ${x}`);
+    const listScreen = codexTurnScreen(null, counted.slice(-30).map((r) => `  ${r}`)), relayed = [{ path, text: finishedOn(counted.join("\n")) }];
+    expect(footedTailTranscript(listScreen, relayed, owners)).toBe(path);
+    expect(footedTailTranscript(listScreen, [...relayed, elsewhere({ type: "agent_message", message: items.map((x) => `1. ${x}`).join("\n") })], both)).toBeNull();
+
     const steps = Array.from({ length: 40 }, (_, at) => `run step ${"abcdefghij"[at % 10]}${"klmnopqrst"[(at * 7) % 10]} of the check`);
-    const blocks = codexTurnScreen(null, steps.slice(-30).map((row) => `  ${row}`));
-    const plain = [{ path, text: finishedOn(steps.join("\n\n")) }];
+    const blocks = codexTurnScreen(null, steps.slice(-30).map((r) => `  ${r}`)), plain = [{ path, text: finishedOn(steps.join("\n\n")) }];
     expect(footedTailTranscript(blocks, plain, owners)).toBe(path);
-    expect(footedTailTranscript(blocks, [...plain, elsewhere({ type: "agent_message", message: steps.map((step) => `\`\`\`sh\n${step}\n\`\`\``).join("\n") })], both)).toBeNull();
-  });
-
-  it("never takes a conversation that is not this folder's: one only a title or herdr's report offered", () => {
-    expect(footedTailTranscript(codexTurnScreen(null, tail), candidates, new Set())).toBeNull();
-  });
-
-  it("reads nothing from a screen whose turn has not finished, nor from an answer too short to tell", () => {
-    expect(footedTailTranscript(codexTurnScreen(null, tail).replace("  Worked for 12s • 7:05 PM", ""), candidates, owners)).toBeNull();
-    expect(footedTailTranscript(codexTurnScreen(null, tail).replace("› Ask Codex to do anything", "› and then"), candidates, owners)).toBeNull();
-    expect(footedTailTranscript(codexTurnScreen(null, tail.slice(-1)), candidates, owners)).toBeNull();
+    expect(footedTailTranscript(blocks, [...plain, elsewhere({ type: "agent_message", message: steps.map((s) => `\`\`\`sh\n${s}\n\`\`\``).join("\n") })], both)).toBeNull();
   });
 });
 
 describe("a Codex turn that ended in an error", () => {
-  // codex-cli 0.167.0 at its usage limit, as recorded: the turn ends on task_complete with an error and no answer
   const recorded = readFileSync(new URL("./fixtures/codex-usage-limit-0.167.0-rollout.jsonl", import.meta.url), "utf8");
 
-  it("shows the error Codex recorded under the message, as a failed request", () => {
+  it("shows failed request errors, ignores sub-agent/clean/interrupted turns, and reads codexLastTurnEnd from the file end", async () => {
     const turns = parseCodexTranscript(recorded);
-    expect(turns.map((turn) => turn.role)).toEqual(["user", "assistant"]);
-    expect(turns[1]!.parts).toEqual([{ kind: "text", failed: true,
-      text: "Error: You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 13th, 2026 6:05 PM." }]);
-  });
+    expect(turns.map((t) => t.role)).toEqual(["user", "assistant"]);
+    expect(turns[1]!.parts).toEqual([{ kind: "text", failed: true, text: "Error: You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 13th, 2026 6:05 PM." }]);
+    expect(codexTurnEnd(`${jsonl(event({ type: "task_complete", turn_id: "sub", root_turn_id: "main", last_agent_message: null, error: { message: "Sub-agent failed" } }))}\n`)).toBeNull();
+    expect(JSON.stringify(parse(event({ type: "task_started", turn_id: "main" }), message("user", "Hi"), event({ type: "task_complete", turn_id: "subagent", last_agent_message: null, error: { message: "Sub-agent failed" } })))).not.toContain("Sub-agent failed");
+    const doneEvt = event({ type: "task_complete", last_agent_message: "Done", error: null });
+    expect(parse(message("user", "Hi"), message("assistant", "Done"), doneEvt).at(-1)!.parts).toEqual([{ kind: "text", text: "Done" }]);
 
-  it("takes no error of a sub-agent's turn for this turn's, though the read began after this turn did", () => {
-    const sub = jsonl(event({ type: "task_complete", turn_id: "sub", root_turn_id: "main", last_agent_message: null, error: { message: "Sub-agent failed" } }));
-    expect(codexTurnEnd(`${sub}\n`)).toBeNull();
-  });
-
-  it("shows no error another turn's end recorded under this one", () => {
-    const started = event({ type: "task_started", turn_id: "main" });
-    const other = event({ type: "task_complete", turn_id: "subagent", last_agent_message: null, error: { message: "Sub-agent failed" } });
-    expect(JSON.stringify(parseCodexTranscript(jsonl(started, message("user", "Hi"), other)))).not.toContain("Sub-agent failed");
-  });
-
-  it("adds nothing for a turn that ended well", () => {
-    const done = event({ type: "task_complete", last_agent_message: "Done", error: null });
-    expect(parseCodexTranscript(jsonl(message("user", "Hi"), message("assistant", "Done"), done)).at(-1)!.parts).toEqual([{ kind: "text", text: "Done" }]);
-  });
-
-  it("shows a stopped divider after an interrupted Codex prompt with no answer", () => {
     // Codex 0.171.0: Esc before the model produced any text, retaining only the relevant rollout entries.
-    const rollout = readFileSync(new URL("./fixtures/codex-interrupted-0.171.0-rollout.jsonl", import.meta.url), "utf8");
-    const turns = parseCodexTranscript(rollout);
-    expect(turns.map(({ parts }) => parts)).toEqual([
+    const interrupted = parseCodexTranscript(readFileSync(new URL("./fixtures/codex-interrupted-0.171.0-rollout.jsonl", import.meta.url), "utf8"));
+    expect(interrupted.map(({ parts }) => parts)).toEqual([
       [{ kind: "text", text: "Write the numbers from 1 to 400, one per line, as plain text. Do not run any commands." }],
       [{ kind: "notice", text: "Stopped", source: "stopped" }],
     ]);
-    expect(turns[1]).toMatchObject({ role: "user", ts: "2026-12-02T13:15:41.894Z" });
-  });
-
-  it.each([
-    { turn_id: "main", reason: "replaced" },
-    { turn_id: "child", reason: "interrupted" },
-    // a sub-agent whose own start the rollout records, interrupted under the parent's turn
-    { turn_id: "child", root_turn_id: "main", reason: "interrupted", childStarted: true },
-  ])("shows no stopped divider for an abort marked $reason on turn $turn_id", ({ childStarted, ...abort }) => {
-    const started = [event({ type: "task_started", turn_id: "main" }), ...childStarted ? [event({ type: "task_started", turn_id: "child", root_turn_id: "main" })] : []];
-    const ended = event({ type: "turn_aborted", ...abort });
-    expect(parseCodexTranscript(jsonl(...started, message("user", "Hi"), ended)).map(({ parts }) => parts)).toEqual([
-      [{ kind: "text", text: "Hi" }],
-    ]);
-  });
-
-  it("shows the stopped divider for the person's turn interrupted after a sub-agent's turn started in it", () => {
-    const records = [
-      event({ type: "task_started", turn_id: "main", root_turn_id: "main" }),
-      message("user", "Hi"),
+    expect(interrupted[1]).toMatchObject({ role: "user", ts: "2026-12-02T13:15:41.894Z" });
+    for (const { childStarted, ...abort } of [
+      { turn_id: "main", reason: "replaced" },
+      { turn_id: "child", reason: "interrupted" },
+      { turn_id: "child", root_turn_id: "main", reason: "interrupted", childStarted: true },
+    ]) {
+      const started = [event({ type: "task_started", turn_id: "main" }), ...childStarted ? [event({ type: "task_started", turn_id: "child", root_turn_id: "main" })] : []];
+      expect(parse(...started, message("user", "Hi"), event({ type: "turn_aborted", ...abort })).map(({ parts }) => parts)).toEqual([[{ kind: "text", text: "Hi" }]]);
+    }
+    expect(parse(
+      event({ type: "task_started", turn_id: "main", root_turn_id: "main" }), message("user", "Hi"),
       event({ type: "task_started", turn_id: "child", root_turn_id: "main" }),
       event({ type: "turn_aborted", turn_id: "main", root_turn_id: "main", reason: "interrupted" }),
-    ];
-    expect(parseCodexTranscript(jsonl(...records)).map(({ parts }) => parts)).toEqual([
-      [{ kind: "text", text: "Hi" }],
-      [{ kind: "notice", text: "Stopped", source: "stopped" }],
-    ]);
-  });
+    ).map(({ parts }) => parts)).toEqual([[{ kind: "text", text: "Hi" }], [{ kind: "notice", text: "Stopped", source: "stopped" }]]);
 
-  it("tells whether the rollout's last ended turn failed, from the file's end", async () => {
+    const done = jsonl(doneEvt);
     expect(codexTurnEnd(recorded)).toBe("failed");
-    const done = jsonl(event({ type: "task_complete", last_agent_message: "Done", error: null }));
     expect(codexTurnEnd(`${recorded}${done}\n`)).toBe("answered");
     expect(codexTurnEnd(`${recorded}${jsonl(event({ type: "turn_aborted", reason: "interrupted" }))}\n`)).toBe("answered");
     expect(codexTurnEnd(`${recorded}${jsonl(event({ type: "task_started", turn_id: "next" }))}\n`)).toBe("running");
     const started = jsonl(event({ type: "task_started", turn_id: "main" }), event({ type: "task_complete", turn_id: "main", last_agent_message: "Done", error: null }));
     expect(codexTurnEnd(`${started}\n${jsonl(event({ type: "task_complete", turn_id: "sub", last_agent_message: null, error: { message: "Sub-agent failed" } }))}\n`)).toBe("answered");
-    const dir = mkdtempSync(join(tmpdir(), "codex-failed-"));
-    try {
-      const path = join(dir, "rollout.jsonl");
-      writeFileSync(path, `${"x".repeat(4096)}\n${recorded}`);
+    await withTempDir("codex-failed-", async (dir) => {
+      const path = writeAt(join(dir, "rollout.jsonl"), `${"x".repeat(4096)}\n${recorded}`);
       expect(await codexLastTurnEnd(path, 2048)).toBe("failed");
       appendFileSync(path, `${done}\n`);
       expect(await codexLastTurnEnd(path, 2048)).toBe("answered");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
   });
 });

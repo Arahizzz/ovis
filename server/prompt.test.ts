@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { omoEditorRows } from "./dialogs/omo.ts";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HerdrPane, InteractivePrompt } from "../shared/protocol.ts";
@@ -13,15 +12,24 @@ import { gjcCustomEditorMatches } from "./dialogs/fallback.ts";
 import { ompCustomEditorMatches } from "./dialogs/omp.ts";
 import { ANSI_RE, parsedByPublicPrompt, type TypedEditorAnswer } from "./dialogs/shared.ts";
 import { hermesLauncherArgv } from "./fixtures/hermes-installed-launcher.ts";
+import { withEnv, withFakeUnixRpc, withTempDir, writeFiles } from "./server-test-helpers.ts";
 
 const EARLIER_BRIDGE_CARD_ID = "cb779b7d598a";
+const OK = { status: 200, code: undefined };
+const CHANGED = { status: 409, code: "prompt_changed" };
+const INVALID = { status: 400, code: "invalid_answer" };
 
 const labels = (prompt: InteractivePrompt | null) => prompt?.options.map((option) => option.label);
-// Real omo-ai 5.1.30 pane.read captures at 120 and 45 columns, with the recorded open calls.
-const omoPendingFixture = (name: string) => readFileSync(new URL(`./fixtures/omo-pending-5.1.30-${name}`, import.meta.url), "utf8");
+const stripAnsi = (text: string) => text.replace(ANSI_RE, "");
+const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+const keys = (...steps: (string | { text: string } | { pick: true })[]) =>
+  steps.map((step) => typeof step === "string" ? { keys: [step] } : step);
+const t = (text: string) => ({ text });
+
+// Real omo-ai 5.1.30 and 5.1.48 pane.read captures at 120 and 45 columns, with recorded open calls.
+const omoPendingFixture = (name: string) => fixture(`omo-pending-5.1.30-${name}`);
 const omoExtensionTail = omoPendingFixture("extension-tail.txt");
-// Real omo-ai 5.1.48 captures of a two-question widget at 120 and 45 columns, with the recorded call.
-const omo48PendingFixture = (name: string) => readFileSync(new URL(`./fixtures/omo-pending-5.1.48-${name}`, import.meta.url), "utf8");
+const omo48PendingFixture = (name: string) => fixture(`omo-pending-5.1.48-${name}`);
 const withOmoExtensionTail = (screen: string) => screen.replace(/(❯\n─+\n)/, `$1${omoExtensionTail}`);
 // OmO's omo-task widget rows under the input box, as a live pane shows them: a live row wrapped onto a
 // second line, a live row, a finished row and the `+N more` line
@@ -57,269 +65,132 @@ const claudeBackgroundApproval = (selected: number, footer = CLAUDE_BACKGROUND_A
 };
 
 describe("interactive prompt parsing", () => {
+  const ompAsk = (question: string, rows: string[], footer: string, opts?: { title?: string; tabs?: string; suffix?: string; width?: number }) => {
+    const w = opts?.width ?? 32;
+    const bar = "─".repeat(w);
+    const pad = (line: string) => `│${line}│`;
+    return `\n╭─ ${opts?.title ?? "Ask"} ${"─".repeat(Math.max(4, w - (opts?.title ?? "Ask").length - 3))}╮\n` +
+      `${opts?.tabs ? `${opts.tabs}\n` : ""}${pad(question)}\n├${bar}┤\n${rows.map(pad).join("\n")}\n├${bar}┤\n│ ${footer}\n╰${bar}╯${opts?.suffix ?? ""}\n`;
+  };
+  const claudeRule = "─".repeat(40);
+  const claudeHeld = (body: string[], opts?: { before?: string; options?: string[] }) =>
+    `\n${opts?.before ? `${opts.before}\n` : ""}${claudeRule}\n${body.join("\n")}\n Do you want to proceed?\n${(opts?.options ?? ["   Yes", " ❯ No"]).join("\n")}\n Esc to cancel\n`;
+
   test("invalidates approvals when their command changes, including text beyond the display cap", () => {
-    const screen = (command: string, secondSelected = false) => `
-Would you like to run the following command?
-${command}
-${secondSelected ? " " : "›"} 1. Yes, proceed
-${secondSelected ? "›" : " "} 2. No, cancel
-Press enter to confirm or esc to cancel
-`;
+    const screen = (command: string, secondSelected = false) =>
+      `\nWould you like to run the following command?\n${command}\n${secondSelected ? " " : "›"} 1. Yes, proceed\n${secondSelected ? "›" : " "} 2. No, cancel\nPress enter to confirm or esc to cancel\n`;
     const first = parseInteractivePrompt("codex", screen("echo first"))!;
     expect(first).not.toBeNull();
     expect(parseInteractivePrompt("codex", screen("echo second"))!.id).not.toBe(first.id);
     expect(parseInteractivePrompt("codex", screen("echo first", true))!.id).toBe(first.id);
     const prefix = "x".repeat(12_010);
-    expect(parseInteractivePrompt("codex", screen(prefix + "a"))!.id)
-      .not.toBe(parseInteractivePrompt("codex", screen(prefix + "b"))!.id);
+    expect(parseInteractivePrompt("codex", screen(prefix + "a"))!.id).not.toBe(parseInteractivePrompt("codex", screen(prefix + "b"))!.id);
   });
 
   test("parses Claude questions, approvals, and plans", () => {
-    const questionScreen = `
-☐ Dataset
-
-Which evaluation dataset should we use?
-
-❯ 1. LM-O
-     Occlusion benchmark.
-  2. YCB-V
-     Household objects.
-  3. T-LESS
-     Texture-less objects.
-  4. Type something.
-────────────────────────────
-  5. Chat about this
-
-Enter to select · ↑/↓ to navigate · Esc to cancel
-`;
+    const questionScreen = "\n☐ Dataset\n\nWhich evaluation dataset should we use?\n\n❯ 1. LM-O\n     Occlusion benchmark.\n  2. YCB-V\n     Household objects.\n  3. T-LESS\n     Texture-less objects.\n  4. Type something.\n────────────────────────────\n  5. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n";
     const question = parseInteractivePrompt("claude", questionScreen);
-    expect(question).toMatchObject({
-      agent: "claude",
-      kind: "question",
-      title: "Dataset",
-      question: "Which evaluation dataset should we use?",
-      multi_select: false,
-      custom_option_index: 3,
-    });
+    expect(question).toMatchObject({ agent: "claude", kind: "question", title: "Dataset", question: "Which evaluation dataset should we use?", multi_select: false, custom_option_index: 3 });
     expect(labels(question)).toEqual(["LM-O", "YCB-V", "T-LESS"]);
     expect(question?.options[0]?.description).toBe("Occlusion benchmark.");
     expect(parseInteractivePrompt("claude", questionScreen)?.id).toBe(question?.id);
 
-    const approval = parseInteractivePrompt("claude", `
-Bash command
-
-  curl -I https://example.com
-  Fetch HTTP headers.
-
-This command requires approval
-
-Do you want to proceed?
-❯ 1. Yes
-  2. Yes, and don’t ask again for: curl *
-  3. No
-
-Esc to cancel · Tab to amend · ctrl+e to explain
-`);
+    const approval = parseInteractivePrompt("claude", "\nBash command\n\n  curl -I https://example.com\n  Fetch HTTP headers.\n\nThis command requires approval\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and don’t ask again for: curl *\n  3. No\n\nEsc to cancel · Tab to amend · ctrl+e to explain\n");
     expect(approval?.kind).toBe("approval");
     expect(approval?.title).toBe("Fetch HTTP headers.");
     expect(labels(approval)).toEqual(["Yes", "Yes, and don’t ask again for: curl *", "No"]);
 
-    const plan = parseInteractivePrompt("claude", `
-Ready to code?
-
-Here is Claude's plan:
-Add a heading to the README file.
-
-Claude has written up a plan and is ready to execute. Would you like to proceed?
-
-❯ 1. Yes, auto-accept edits
-  2. Yes, manually approve edits
-  3. No, refine with Ultraplan on Claude Code on the web
-  4. Tell Claude what to change
-     shift+tab to approve with this feedback
-`);
+    const plan = parseInteractivePrompt("claude", "\nReady to code?\n\nHere is Claude's plan:\nAdd a heading to the README file.\n\nClaude has written up a plan and is ready to execute. Would you like to proceed?\n\n❯ 1. Yes, auto-accept edits\n  2. Yes, manually approve edits\n  3. No, refine with Ultraplan on Claude Code on the web\n  4. Tell Claude what to change\n     shift+tab to approve with this feedback\n");
     expect(plan).toMatchObject({ kind: "plan", title: "Ready to code?", custom_option_index: 3 });
     expect(plan?.body).toContain("Add a heading");
-    expect(answerKeys(plan!, { custom_text: "Keep the existing introduction" })).toEqual([
-      { keys: ["down"] }, { keys: ["down"] }, { keys: ["down"] },
-      { text: "Keep the existing introduction" },
-      // Enter keeps planning: shift+tab approves the plan with the feedback
-      { keys: ["enter"] },
-    ]);
+    expect(answerKeys(plan!, { custom_text: "Keep the existing introduction" })).toEqual(keys("down", "down", "down", t("Keep the existing introduction"), "enter"));
   });
 
   test("parses omp single, multi-select, and approval prompts", () => {
-    const single = parseInteractivePrompt("omp", `
-╭─ Ask ───────────────────╮
-│ Which target?           │
-├─────────────────────────┤
-│❯ ○ Jetson Orin         │
-│  ○ RK3588               │
-│  ○ Other (type your own)│
-├─────────────────────────┤
-│ Enter select · n note · ↑/↓ move · Esc cancel
-╰─────────────────────────╯
-`);
+    const single = parseInteractivePrompt("omp", ompAsk(" Which target?           ", ["❯ ○ Jetson Orin         ", "  ○ RK3588               ", "  ○ Other (type your own)"], "Enter select · n note · ↑/↓ move · Esc cancel", { width: 25 }));
     expect(single).toMatchObject({ kind: "question", question: "Which target?", custom_option_index: 2 });
     expect(labels(single)).toEqual(["Jetson Orin", "RK3588"]);
 
-    const multi = parseInteractivePrompt("omp", `
-╭─ Ask ───────────────────╮
-│ Which checks?           │
-├─────────────────────────┤
-│❯ ☐ Lint                │
-│  ☐ Tests                │
-│  ☐ Build                │
-│  ☐ Other (type your own)│
-├─────────────────────────┤
-│ Space/Enter toggle · n note · ↑/↓ move · Tab/←/→ · Esc cancel
-╰─────────────────────────╯
-`);
+    const multi = parseInteractivePrompt("omp", ompAsk(" Which checks?           ", ["❯ ☐ Lint                ", "  ☐ Tests                ", "  ☐ Build                ", "  ☐ Other (type your own)"], "Space/Enter toggle · n note · ↑/↓ move · Tab/←/→ · Esc cancel", { width: 25 }));
     expect(multi).toMatchObject({ kind: "question", title: "Multiple choice", multi_select: true, custom_option_index: null });
-    expect(answerKeys(multi!, { option_indices: [0, 2] })).toEqual([
-      { keys: ["space"] },
-      { keys: ["down"] },
-      { keys: ["down"] },
-      { keys: ["space"] },
-      { keys: ["tab"] },
-      { keys: ["enter"] },
-    ]);
+    expect(answerKeys(multi!, { option_indices: [0, 2] })).toEqual(keys("space", "down", "down", "space", "tab", "enter"));
 
-    const approval = parseInteractivePrompt("omp", `
-╭─ Permission ────────────╮
-│ Allow tool: bash        │
-│ curl -I example.com     │
-│❯ Approve               │
-│  Deny                  │
-╰─────────────────────────╯
-`);
+    const approval = parseInteractivePrompt("omp", "\n╭─ Permission ────────────╮\n│ Allow tool: bash        │\n│ curl -I example.com     │\n│❯ Approve               │\n│  Deny                  │\n╰─────────────────────────╯\n");
     expect(approval?.kind).toBe("approval");
     expect(labels(approval)).toEqual(["Approve", "Deny"]);
   });
 
   test("recognizes OMP's clipped legacy single-select footer only with its full menu identity", () => {
-    const screen = (footer = "Enter select · n note · ↑/↓ move · Tab/←/→ · Esc can…", rows = ["❯ ○ Local socket", "  ○ Remote relay", "  ○ Other (type your own)"], suffix = "") => `
-╭─ Ask ─────────────────────────────────────────────────╮
-│ Which route should carry the fictional session?       │
-├───────────────────────────────────────────────────────┤
-${rows.map((row) => `│ ${row.padEnd(52)}│`).join("\n")}
-├───────────────────────────────────────────────────────┤
-│ ${footer.padEnd(52)}│
-╰───────────────────────────────────────────────────────╯${suffix}
-`;
+    const screen = (footer = "Enter select · n note · ↑/↓ move · Tab/←/→ · Esc can…", rows = ["❯ ○ Local socket", "  ○ Remote relay", "  ○ Other (type your own)"], suffix = "") =>
+      ompAsk(" Which route should carry the fictional session?       ", rows.map((row) => ` ${row.padEnd(52)}`), `${footer.padEnd(52)}│`, { width: 55, suffix });
     const prompt = parseInteractivePrompt("omp", screen());
     expect(prompt).toMatchObject({ kind: "question", question: "Which route should carry the fictional session?", custom_option_index: 2 });
     expect(labels(prompt)).toEqual(["Local socket", "Remote relay"]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-    for (const clipped of ["c…", "ca…", "can…", "canc…", "cance…"]) {
-      expect(parseInteractivePrompt("omp", screen(`Enter select · n note · ↑/↓ move · Tab/←/→ · Esc ${clipped}`))).not.toBeNull();
-    }
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Esc ca…"))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Esc…"))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→…"))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→..."))).not.toBeNull();
-
-    expect(parseInteractivePrompt("omp", screen("Enter select · ↑/↓ move · Tab/←/→ · Esc can…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · Tab/←/→ · Esc can…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · ↑/↓ move · Tab/←/→…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/…"))).toBeNull();
-    for (const unmarked of ["c", "ca", "can"]) {
-      expect(parseInteractivePrompt("omp", screen(`Enter select · n note · ↑/↓ move · Tab/←/→ · Esc ${unmarked}`))).toBeNull();
-    }
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Esc"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→ · Esc cypress…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", "❯ ○ Remote relay", "  ○ Other (type your own)"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay", "  Other (type your own)"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", " ○ Remote relay", "  ○ Other (type your own)"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["   ❯ ○ Local socket", "     ○ Remote relay", "     ○ Other (type your own)"]))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, undefined, "\nUnrelated output\n"))).toBeNull();
+    expect(answerKeys(prompt!, { option_index: 1 })).toEqual(keys("down", "enter"));
+    for (const valid of [
+      ...["c…", "ca…", "can…", "canc…", "cance…"].map((c) => screen(`Enter select · n note · ↑/↓ move · Tab/←/→ · Esc ${c}`)),
+      screen("Enter select · n note · ↑/↓ move · Esc ca…"),
+      screen("Enter select · n note · ↑/↓ move · Esc…"),
+      screen("Enter select · n note · ↑/↓ move · Tab/←/→…"),
+      screen("Enter select · n note · ↑/↓ move · Tab/←/→..."),
+      screen(undefined, ["   ❯ ○ Local socket", "     ○ Remote relay", "     ○ Other (type your own)"]),
+    ]) expect(parseInteractivePrompt("omp", valid)).not.toBeNull();
+    for (const invalid of [
+      screen("Enter select · ↑/↓ move · Tab/←/→ · Esc can…"),
+      screen("Enter select · n note · Tab/←/→ · Esc can…"),
+      screen("Enter select · ↑/↓ move · Tab/←/→…"),
+      screen("Enter select · n note · ↑/↓ move · Tab/←/→"),
+      screen("Enter select · n note · ↑/↓ move · Tab/←/…"),
+      ...["c", "ca", "can"].map((u) => screen(`Enter select · n note · ↑/↓ move · Tab/←/→ · Esc ${u}`)),
+      screen("Enter select · n note · ↑/↓ move · Esc"),
+      screen("Enter select · n note · ↑/↓ move · Tab/←/→ · Esc cypress…"),
+      screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay"]),
+      screen(undefined, ["❯ ○ Local socket", "❯ ○ Remote relay", "  ○ Other (type your own)"]),
+      screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay", "  Other (type your own)"]),
+      screen(undefined, ["❯ ○ Local socket", " ○ Remote relay", "  ○ Other (type your own)"]),
+      screen(undefined, undefined, "\nUnrelated output\n"),
+    ]) expect(parseInteractivePrompt("omp", invalid)).toBeNull();
   });
 
-
-  test("parses current OMP question hints and keeps descriptions out of the answer rows", () => {
-    const screen = `
-╭─ Ask ───────────────────────────╮
-│ Which deployment target?       │
-├────────────────────────────────┤
-│❯ ○ ARM server                   │
-│      Runs on the lab machine     │
-│  ○ x86 runner                   │
-│      ○ supports the hosted runner│
-│      for Linux builds            │
-│  ○ Other (type your own)        │
-├────────────────────────────────┤
-│ ⏎ select · n note · ↑/↓ move · ⎋ cancel │
-╰────────────────────────────────╯
-`;
-    const prompt = parseInteractivePrompt("omp", screen);
+  test.each([
+    [
+      "parses current OMP question hints and keeps descriptions out of the answer rows",
+      ["❯ ○ ARM server                   ", "      Runs on the lab machine     ", "  ○ x86 runner                   ", "      ○ supports the hosted runner", "      for Linux builds            ", "  ○ Other (type your own)        "],
+      [{ label: "ARM server", description: "Runs on the lab machine" }, { label: "x86 runner", description: "○ supports the hosted runner for Linux builds" }],
+      true,
+    ],
+    [
+      "keeps glyphs in wrapped OMP labels and descriptions out of the option column",
+      ["❯ ○ ARM server with an           ", "    ○ unusually long label       ", "      ☑ supports the hosted image", "  ○ x86 runner                   ", "  ○ Other (type your own)        "],
+      [{ label: "ARM server with an ○ unusually long label", description: "☑ supports the hosted image" }, { label: "x86 runner", description: null }],
+      false,
+    ],
+    [
+      "anchors option markers to the selected row in OMP's padded panel",
+      [" ❯ ○ ARM server                  ", "       ○ supports ARM builds     ", "   ○ x86 runner                  ", "       Hosted Linux builds       ", "   ○ Other (type your own)       "],
+      [{ label: "ARM server", description: "○ supports ARM builds" }, { label: "x86 runner", description: "Hosted Linux builds" }],
+      false,
+    ],
+  ])("%s", (_, rows, expectedOptions, checkCustom) => {
+    const prompt = parseInteractivePrompt("omp", ompAsk(" Which deployment target?       ", rows, "⏎ select · n note · ↑/↓ move · ⎋ cancel │"));
     expect(prompt).toMatchObject({ kind: "question", question: "Which deployment target?", multi_select: false, custom_option_index: 2 });
-    expect(prompt?.options).toEqual([
-      { label: "ARM server", description: "Runs on the lab machine" },
-      { label: "x86 runner", description: "○ supports the hosted runner for Linux builds" },
-    ]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-    expect(answerKeys(prompt!, { custom_text: "A local test runner" })).toEqual([
-      { keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] },
-      { text: "A local test runner" }, { keys: ["enter"] },
-    ]);
-  });
-
-  test("keeps glyphs in wrapped OMP labels and descriptions out of the option column", () => {
-    const prompt = parseInteractivePrompt("omp", `
-╭─ Ask ───────────────────────────╮
-│ Which deployment target?       │
-├────────────────────────────────┤
-│❯ ○ ARM server with an           │
-│    ○ unusually long label       │
-│      ☑ supports the hosted image│
-│  ○ x86 runner                   │
-│  ○ Other (type your own)        │
-├────────────────────────────────┤
-│ ⏎ select · n note · ↑/↓ move · ⎋ cancel │
-╰────────────────────────────────╯
-`);
-    expect(prompt?.options).toEqual([
-      { label: "ARM server with an ○ unusually long label", description: "☑ supports the hosted image" },
-      { label: "x86 runner", description: null },
-    ]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-  });
-
-  test("anchors option markers to the selected row in OMP's padded panel", () => {
-    const prompt = parseInteractivePrompt("omp", `
-╭─ Ask ───────────────────────────╮
-│ Which deployment target?       │
-├────────────────────────────────┤
-│ ❯ ○ ARM server                  │
-│       ○ supports ARM builds     │
-│   ○ x86 runner                  │
-│       Hosted Linux builds       │
-│   ○ Other (type your own)       │
-├────────────────────────────────┤
-│ ⏎ select · n note · ↑/↓ move · ⎋ cancel │
-╰────────────────────────────────╯
-`);
-    expect(prompt?.options).toEqual([
-      { label: "ARM server", description: "○ supports ARM builds" },
-      { label: "x86 runner", description: "Hosted Linux builds" },
-    ]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(prompt?.options).toEqual(expectedOptions);
+    expect(answerKeys(prompt!, { option_index: 1 })).toEqual(keys("down", "enter"));
+    if (checkCustom) expect(answerKeys(prompt!, { custom_text: "A local test runner" })).toEqual(keys("down", "down", "enter", t("A local test runner"), "enter"));
   });
 
   test("keeps OMP's native question tab strip out of the question title", () => {
     const screen = `
-───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+${"─".repeat(119)}
  Update Available
  New version 18.11.1 is available. Run: omp update
-───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+${"─".repeat(119)}
 
   ⎋ Working…
-╭─ Ask ───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+╭─ Ask ${"─".repeat(111)}╮
 │  Transport    Targets    Notes    Narrow view    Submit                                                             │
 │ Which route should carry the fictional session?                                                                     │
-├─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+├${"─".repeat(117)}┤
 │ ❯ ○ Local socket                                                                                                    │
 │       Keeps the session on this PC.                                                                                 │
 │   ○ Remote relay                                                                                                    │
@@ -327,693 +198,231 @@ ${rows.map((row) => `│ ${row.padEnd(52)}│`).join("\n")}
 │   ○ Other (type your own)                                                                                           │
 │                                                                                                                     │
 │                                                                                                                     │
-├─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+├${"─".repeat(117)}┤
 │ ⏎ select · n note · ↑/↓ move · ⇥/←/→ question · ⎋ cancel · Alt+H hide                                               │
-╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╰${"─".repeat(117)}╯
 `;
     const prompt = parseInteractivePrompt("omp", screen);
     expect(prompt).toMatchObject({ question: "Which route should carry the fictional session?", custom_option_index: 2 });
     expect(labels(prompt)).toEqual(["Local socket", "Remote relay"]);
-    expect(prompt?.options.map((option) => option.description)).toEqual([
-      "Keeps the session on this PC.", "Uses the fictional remote endpoint.",
-    ]);
-    expect(parseInteractivePrompt("omp", screen.replace(
-      "Which route should carry the fictional session?",
-      "Should we choose   Submit\n│ or Cancel for the fictional task?",
-    ))?.question).toBe("Should we choose Submit or Cancel for the fictional task?");
-    expect(parseInteractivePrompt("omp", screen.replace(
-      "Transport    Targets    Notes    Narrow view    Submit",
-      "Transport    Targets    Notes\n│  Narrow view    Submit",
-    ))?.question).toBe("Which route should carry the fictional session?");
-    expect(parseInteractivePrompt("omp", screen.replace(
-      "Transport    Targets    Notes    Narrow view    Submit",
-      "Transport\n│  Targets\n│  Notes\n│  Narrow view\n│  Submit",
-    ))?.question).toBe("Which route should carry the fictional session?");
-    expect(parseInteractivePrompt("omp", screen.replace(
-      "Transport    Targets    Notes    Narrow view    Submit",
-      "Transport    Targ…",
-    ))?.question).toBe("Which route should carry the fictional session?");
-    expect(parseInteractivePrompt("omp", screen.replace(
-      "Which route should carry the fictional session?",
-      "Submit\n│    Cancel\n│ Which action should run?",
-    ))?.question).toBe("Submit Cancel Which action should run?");
+    expect(prompt?.options.map((option) => option.description)).toEqual(["Keeps the session on this PC.", "Uses the fictional remote endpoint."]);
+    for (const [from, to, expected] of [
+      ["Which route should carry the fictional session?", "Should we choose   Submit\n│ or Cancel for the fictional task?", "Should we choose Submit or Cancel for the fictional task?"],
+      ["Transport    Targets    Notes    Narrow view    Submit", "Transport    Targets    Notes\n│  Narrow view    Submit", "Which route should carry the fictional session?"],
+      ["Transport    Targets    Notes    Narrow view    Submit", "Transport\n│  Targets\n│  Notes\n│  Narrow view\n│  Submit", "Which route should carry the fictional session?"],
+      ["Transport    Targets    Notes    Narrow view    Submit", "Transport    Targ…", "Which route should carry the fictional session?"],
+      ["Which route should carry the fictional session?", "Submit\n│    Cancel\n│ Which action should run?", "Submit Cancel Which action should run?"],
+    ] as const) expect(parseInteractivePrompt("omp", screen.replace(from, to))?.question).toBe(expected);
   });
 
   test("recognizes OMP's clipped single-question footer only with its question controls", () => {
-    const screen = `
-╭─ Ask ─────────────────────────────────────────────────╮
-│  Transport    Targets    Notes    Narrow view         │
-│  Submit                                               │
-│ Which deliberately long answer should remain readable │
-│ when the native question wraps across a narrow        │
-│ terminal?                                             │
-├───────────────────────────────────────────────────────┤
-│ ❯ ○ Local socket                                      │
-│   ○ Remote relay                                      │
-│   ○ Other (type your own)                             │
-├───────────────────────────────────────────────────────┤
-│ ⏎ select · n note · ↑/↓ move · ⇥/←/→ question · ↓ sc… │
-╰───────────────────────────────────────────────────────╯
-`;
+    const screen = ompAsk(
+      " Which deliberately long answer should remain readable │\n│ when the native question wraps across a narrow        │\n│ terminal?                                             ",
+      [" ❯ ○ Local socket                                      ", "   ○ Remote relay                                      ", "   ○ Other (type your own)                             "],
+      "⏎ select · n note · ↑/↓ move · ⇥/←/→ question · ↓ sc… │",
+      { width: 55, tabs: "│  Transport    Targets    Notes    Narrow view         │\n│  Submit                                               │" },
+    );
     const prompt = parseInteractivePrompt("omp", screen);
-    expect(prompt).toMatchObject({
-      kind: "question", question: "Which deliberately long answer should remain readable when the native question wraps across a narrow terminal?",
-    });
+    expect(prompt).toMatchObject({ kind: "question", question: "Which deliberately long answer should remain readable when the native question wraps across a narrow terminal?" });
     expect(labels(prompt)).toEqual(["Local socket", "Remote relay"]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-    expect(parseInteractivePrompt("omp", screen.replace("n note · ", ""))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen.replace("⇥/←/→ question", "⇥/←/→ navigate"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen.replace("│   ○ Other (type your own)                             │\n", ""))).toBeNull();
+    expect(answerKeys(prompt!, { option_index: 1 })).toEqual(keys("down", "enter"));
+    for (const [from, to] of [["n note · ", ""], ["⇥/←/→ question", "⇥/←/→ navigate"], ["│   ○ Other (type your own)                             │\n", ""]] as const) {
+      expect(parseInteractivePrompt("omp", screen.replace(from, to))).toBeNull();
+    }
   });
 
   test("recognizes OMP's question hint when the word itself is clipped", () => {
-    const screen = `
-╭─ Ask ───────────────────────────────────────╮
-│  Transport    Targets    Notes              │
-│  Narrow view    Submit                      │
-│ Which fictional answer should remain        │
-│ readable when this question wraps across a  │
-│ narrow terminal?                            │
-├─────────────────────────────────────────────┤
-│ ❯ ○ A fictional answer that wraps across    │
-│     the narrow native terminal              │
-│       A synthetic description that also     │
-│       wraps at narrow terminal widths.      │
-│   ○ Other (type your own)                   │
-├─────────────────────────────────────────────┤
-│ ⏎ select · n note · ↑/↓ move · ⇥/←/→ quest… │
-╰─────────────────────────────────────────────╯
-`;
+    const screen = ompAsk(
+      " Which fictional answer should remain        │\n│ readable when this question wraps across a  │\n│ narrow terminal?                            ",
+      [" ❯ ○ A fictional answer that wraps across    ", "     the narrow native terminal              ", "       A synthetic description that also     ", "       wraps at narrow terminal widths.      ", "   ○ Other (type your own)                   "],
+      "⏎ select · n note · ↑/↓ move · ⇥/←/→ quest… │",
+      { width: 45, tabs: "│  Transport    Targets    Notes              │\n│  Narrow view    Submit                      │" },
+    );
     const prompt = parseInteractivePrompt("omp", screen);
     expect(prompt).toMatchObject({
       question: "Which fictional answer should remain readable when this question wraps across a narrow terminal?",
-      options: [{
-        label: "A fictional answer that wraps across the narrow native terminal",
-        description: "A synthetic description that also wraps at narrow terminal widths.",
-      }],
+      options: [{ label: "A fictional answer that wraps across the narrow native terminal", description: "A synthetic description that also wraps at narrow terminal widths." }],
     });
-    expect(answerKeys(prompt!, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
+    expect(answerKeys(prompt!, { option_index: 0 })).toEqual(keys("enter"));
     for (const prefix of ["q", "qu", "que", "ques", "questi", "questio", "question"]) {
       expect(parseInteractivePrompt("omp", screen.replace("quest…", `${prefix}…`))?.question).toBe(prompt?.question);
     }
-    for (const unrelated of ["quest", "query…", "questions…"]) {
-      expect(parseInteractivePrompt("omp", screen.replace("quest…", unrelated))).toBeNull();
-    }
-    expect(parseInteractivePrompt("omp", screen.replace("n note · ", ""))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen.replace("│   ○ Other (type your own)                   │\n", ""))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen + "\nAgent resumed")).toBeNull();
+    for (const invalid of [
+      ...["quest", "query…", "questions…"].map((w) => screen.replace("quest…", w)),
+      screen.replace("n note · ", ""),
+      screen.replace("│   ○ Other (type your own)                   │\n", ""),
+      screen + "\nAgent resumed",
+    ]) expect(parseInteractivePrompt("omp", invalid)).toBeNull();
   });
 
   test("parses OMP's review tab as an explicit submit or cancel prompt", () => {
-    const screen = `
-╭─ Ask ──────────────────────────────────────────────────────────╮
-│  Transport    Targets    Submit                                │
-│ Review answers                                                  │
-├────────────────────────────────────────────────────────────────┤
-│ 1. Transport: Remote relay                                      │
-│ 2. Targets: ARM server                                          │
-│                                                                 │
-│ ❯ Submit                                                        │
-│                                                                 │
-├────────────────────────────────────────────────────────────────┤
-│ ⏎ submit · ↑/↓ scroll · ⎋ cancel · Alt+H hide                  │
-╰────────────────────────────────────────────────────────────────╯
-`;
+    const screen = ompAsk(
+      " Review answers                                                  ",
+      [" 1. Transport: Remote relay                                      ", " 2. Targets: ARM server                                          ", "                                                                 ", " ❯ Submit                                                        ", "                                                                 "],
+      "⏎ submit · ↑/↓ scroll · ⎋ cancel · Alt+H hide                  │",
+      { width: 64, tabs: "│  Transport    Targets    Submit                                │" },
+    );
     const prompt = parseInteractivePrompt("omp", screen);
-    expect(prompt).toMatchObject({
-      kind: "menu", title: "Review answers", question: "Submit these answers?", custom_option_index: null,
-    });
-    expect(prompt?.answers).toEqual([
-      { question: "Transport", answer: "Remote relay" },
-      { question: "Targets", answer: "ARM server" },
-    ]);
-    expect(prompt?.body).toBeNull();
+    expect(prompt).toMatchObject({ kind: "menu", title: "Review answers", question: "Submit these answers?", custom_option_index: null, body: null });
+    expect(prompt?.answers).toEqual([{ question: "Transport", answer: "Remote relay" }, { question: "Targets", answer: "ARM server" }]);
     expect(labels(prompt)).toEqual(["Submit", "Cancel"]);
     const noted = parseInteractivePrompt("omp", screen
       .replace("│ 1. Transport: Remote relay                                      │\n", "│ 1 unanswered question; Enter still submits.                     │\n│                                                                 │\n│ 1. Transport: Remote relay                                      │\n│    Note: keep the old relay                                     │\n")
       .replace("2. Targets: ARM server        ", "2. Targets:                    "));
-    expect(noted?.answers).toEqual([
-      { question: "Transport", answer: "Remote relay", note: "keep the old relay" },
-      { question: "Targets", answer: null },
-    ]);
+    expect(noted?.answers).toEqual([{ question: "Transport", answer: "Remote relay", note: "keep the old relay" }, { question: "Targets", answer: null }]);
     expect(noted?.body).toBe("1 unanswered question; Enter still submits.");
-    expect(answerKeys(prompt!, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["esc"] }]);
+    expect(answerKeys(prompt!, { option_index: 0 })).toEqual(keys("enter"));
+    expect(answerKeys(prompt!, { option_index: 1 })).toEqual(keys("esc"));
     expect(() => answerKeys(prompt!, { custom_text: "submit now" })).toThrow();
     expect(parseInteractivePrompt("omp", screen.replace("❯ Submit", "  Submit"))).toBeNull();
     expect(parseInteractivePrompt("omp", screen.replace("Review answers", "Ordinary title"))).toBeNull();
   });
 
   test("parses current OMP multi-select hints with checked choices and safe option indices", () => {
-    const screen = `
-╭─ Ask ───────────────────────────╮
-│ Which checks should run?        │
-├────────────────────────────────┤
-│  ☒ Lint                         │
-│❯ ☐ Unit tests                   │
-│      ☑ runs without external     │
-│      tools                      │
-│  ☐ Browser checks               │
-│  ○ Other (type your own)        │
-├────────────────────────────────┤
-│ ␠ toggle · ⏎ submit · ↑/↓ move · Tab/←/→ question · ⎋ cancel │
-╰────────────────────────────────╯
-`;
-    const prompt = parseInteractivePrompt("omp", screen);
+    const prompt = parseInteractivePrompt("omp", ompAsk(
+      " Which checks should run?        ",
+      ["  ☒ Lint                         ", "❯ ☐ Unit tests                   ", "      ☑ runs without external     ", "      tools                      ", "  ☐ Browser checks               ", "  ○ Other (type your own)        "],
+      "␠ toggle · ⏎ submit · ↑/↓ move · Tab/←/→ question · ⎋ cancel │",
+    ));
     expect(prompt).toMatchObject({ kind: "question", multi_select: true });
-    expect(prompt?.options).toEqual([
-      { label: "Lint", description: null },
-      { label: "Unit tests", description: "☑ runs without external tools" },
-      { label: "Browser checks", description: null },
-    ]);
-    expect(answerKeys(prompt!, { option_indices: [1, 2] })).toEqual([
-      { keys: ["up"] }, { keys: ["space"] },
-      { keys: ["down"] }, { keys: ["space"] },
-      { keys: ["down"] }, { keys: ["space"] },
-      { keys: ["enter"] },
-    ]);
+    expect(prompt?.options).toEqual([{ label: "Lint", description: null }, { label: "Unit tests", description: "☑ runs without external tools" }, { label: "Browser checks", description: null }]);
+    expect(answerKeys(prompt!, { option_indices: [1, 2] })).toEqual(keys("up", "space", "down", "space", "down", "space", "enter"));
   });
 
-  test("advances a current OMP multi question without switching to the next question", () => {
-    const prompt = parseInteractivePrompt("omp", `
-╭─ Ask ───────────────────────────╮
-│ Which platforms should run?     │
-├────────────────────────────────┤
-│  ☑ Linux                         │
-│❯ ☐ macOS                         │
-│  ☐ Other (type your own)        │
-├────────────────────────────────┤
-│ ␠ toggle · ⏎ next · ↑/↓ move · Tab/←/→ question · ⎋ cancel │
-╰────────────────────────────────╯
-`);
+  test.each([
+    ["advances a current OMP multi question without switching to the next question", ["  ☑ Linux                         ", "❯ ☐ macOS                         ", "  ☐ Other (type your own)        "], [0, 1], ["space", "enter"]],
+    ["leaves the Other row before advancing a current OMP multi question", ["  ☑ Linux                         ", "  ☐ macOS                         ", "❯ ☐ Other (type your own)        "], [0], ["up", "enter"]],
+  ])("%s", (_, rows, indices, expectedKeys) => {
+    const prompt = parseInteractivePrompt("omp", ompAsk(" Which platforms should run?     ", rows, "␠ toggle · ⏎ next · ↑/↓ move · Tab/←/→ question · ⎋ cancel │"));
     expect(prompt).toMatchObject({ multi_select: true, custom_option_index: null });
-    expect(answerKeys(prompt!, { option_indices: [0, 1] })).toEqual([
-      { keys: ["space"] }, { keys: ["enter"] },
-    ]);
-  });
-
-  test("leaves the Other row before advancing a current OMP multi question", () => {
-    const prompt = parseInteractivePrompt("omp", `
-╭─ Ask ───────────────────────────╮
-│ Which platforms should run?     │
-├────────────────────────────────┤
-│  ☑ Linux                         │
-│  ☐ macOS                         │
-│❯ ☐ Other (type your own)        │
-├────────────────────────────────┤
-│ ␠ toggle · ⏎ next · ↑/↓ move · Tab/←/→ question · ⎋ cancel │
-╰────────────────────────────────╯
-`);
-    expect(prompt).toMatchObject({ multi_select: true, custom_option_index: null });
-    expect(answerKeys(prompt!, { option_indices: [0] })).toEqual([{ keys: ["up"] }, { keys: ["enter"] }]);
+    expect(answerKeys(prompt!, { option_indices: indices })).toEqual(keys(...expectedKeys));
   });
 
   test("parses Codex continue, question, async question, and approval prompts", () => {
-    const menu = parseInteractivePrompt("codex", `
-✨ Update available! 0.146.0 -> 0.146.1
-
-› 1. Update now
-  2. Skip
-  3. Skip until next version
-
-Press enter to continue
-`);
+    const menu = parseInteractivePrompt("codex", "\n✨ Update available! 0.146.0 -> 0.146.1\n\n› 1. Update now\n  2. Skip\n  3. Skip until next version\n\nPress enter to continue\n");
     expect(menu).toMatchObject({ kind: "menu", title: "Codex", question: "Choose how to continue" });
-    expect(answerKeys(menu!, { option_index: 2 })).toEqual([
-      { keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] },
-    ]);
+    expect(answerKeys(menu!, { option_index: 2 })).toEqual(keys("down", "down", "enter"));
 
     // Codex's update menu, as its start drew it on a herdr-core terminal: the footer does not say "Press enter to continue"
-    const update = parseInteractivePrompt("codex", `
-  Update available · 0.167.0 → 0.167.2
-  Release notes: https://github.com/openai/codex/releases/latest
-
-› 1. Update now (runs \`npm install -g @openai/codex\`)
-  2. Skip
-  3. Skip until next version
-
-  enter continue · esc skip
-`);
+    const update = parseInteractivePrompt("codex", "\n  Update available · 0.167.0 → 0.167.2\n  Release notes: https://github.com/openai/codex/releases/latest\n\n› 1. Update now (runs `npm install -g @openai/codex`)\n  2. Skip\n  3. Skip until next version\n\n  enter continue · esc skip\n");
     expect(update).toMatchObject({ kind: "menu", title: "Codex", question: "Choose how to continue" });
     expect(labels(update)).toEqual(["Update now (runs `npm install -g @openai/codex`)", "Skip", "Skip until next version"]);
-    expect(answerKeys(update!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(answerKeys(update!, { option_index: 1 })).toEqual(keys("down", "enter"));
 
-    const question = parseInteractivePrompt("codex", `
-Question 1/1 (1 unanswered)
-Which export format should we use?
-
-› 1. ONNX               Export a portable ONNX model.
-  2. TensorRT           Build an NVIDIA TensorRT engine.
-  3. RKNN               Build an RKNN model.
-  4. None of the above  Optionally, add details in notes (tab).
-
-tab to add notes | enter to submit answer | esc to interrupt
-`);
+    const question = parseInteractivePrompt("codex", "\nQuestion 1/1 (1 unanswered)\nWhich export format should we use?\n\n› 1. ONNX               Export a portable ONNX model.\n  2. TensorRT           Build an NVIDIA TensorRT engine.\n  3. RKNN               Build an RKNN model.\n  4. None of the above  Optionally, add details in notes (tab).\n\ntab to add notes | enter to submit answer | esc to interrupt\n");
     expect(question).toMatchObject({ kind: "question", custom_option_index: 3 });
     expect(labels(question)).toEqual(["ONNX", "TensorRT", "RKNN"]);
     expect(question?.options[0]?.description).toBe("Export a portable ONNX model.");
 
-    const asyncQuestion = parseInteractivePrompt("codex", `
-Which accelerator?
-
-› 1. CUDA
-  2. CPU
-  3. NPU
-  4. Other
-
-enter submit   ctrl + ] skip
-option 1/4   shift + → main prompt
-`);
+    const asyncQuestion = parseInteractivePrompt("codex", "\nWhich accelerator?\n\n› 1. CUDA\n  2. CPU\n  3. NPU\n  4. Other\n\nenter submit   ctrl + ] skip\noption 1/4   shift + → main prompt\n");
     expect(asyncQuestion).toMatchObject({ kind: "question", question: "Which accelerator?", custom_option_index: 3 });
     expect(labels(asyncQuestion)).toEqual(["CUDA", "CPU", "NPU"]);
 
-    const approval = parseInteractivePrompt("codex", `
-Would you like to run the following command?
-
-Environment: local
-$ curl -I https://example.com
-
-› 1. Yes, proceed (y)
-  2. Yes, and don't ask again for commands that start with curl
-  3. No, and tell Codex what to do differently (esc)
-
-Press enter to confirm or esc to cancel
-`);
+    const approval = parseInteractivePrompt("codex", "\nWould you like to run the following command?\n\nEnvironment: local\n$ curl -I https://example.com\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with curl\n  3. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel\n");
     expect(approval?.kind).toBe("approval");
     expect(approval?.body).toContain("curl -I");
-    expect(answerKeys(approval!, { option_index: 2 })).toEqual([{ keys: ["esc"] }]);
+    expect(answerKeys(approval!, { option_index: 2 })).toEqual(keys("esc"));
   });
 
   // screens captured from Claude Code 2.1.280 and Codex 0.156.0 (paths shortened)
   test("parses Claude Code 2.1 question tabs, their review, and tool approvals without the old markers", () => {
-    const first = parseInteractivePrompt("claude", `
-←  ☐ Route  ☐ Author  ✔ Submit  →
-Which way should the PR go?
-❯ 1. Log in as owner
-     Authenticate as the repository owner and open the PR directly on the repo.
-  2. Fork
-     Push the branch to a fork and open the PR from there.
-  3. Type something.
-────────────────────────────────────────
-  4. Chat about this
-Enter to select · Tab/Arrow keys to navigate · Esc to cancel
-`);
+    const first = parseInteractivePrompt("claude", `\n←  ☐ Route  ☐ Author  ✔ Submit  →\nWhich way should the PR go?\n❯ 1. Log in as owner\n     Authenticate as the repository owner and open the PR directly on the repo.\n  2. Fork\n     Push the branch to a fork and open the PR from there.\n  3. Type something.\n${claudeRule}\n  4. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n`);
     expect(first).toMatchObject({ kind: "question", title: "Route · 1 of 2", question: "Which way should the PR go?", custom_option_index: 2 });
     expect(labels(first)).toEqual(["Log in as owner", "Fork"]);
 
-    const sets = parseInteractivePrompt("claude", `
-←  ☒ Route  ☐ Sets  ✔ Submit  →
-Which datasets?
-❯ 1. [ ] LM-O
-         Include the LM-O dataset.
-  2. [ ] YCB-V
-         Include the YCB-V dataset.
-  3. [ ] T-LESS
-         Include the T-LESS dataset.
-  4. [ ] Type something
-     Next
-────────────────────────────────────────
-  5. Chat about this
-Enter to select · Tab/Arrow keys to navigate · Esc to cancel
-`);
+    const sets = parseInteractivePrompt("claude", `\n←  ☒ Route  ☐ Sets  ✔ Submit  →\nWhich datasets?\n❯ 1. [ ] LM-O\n         Include the LM-O dataset.\n  2. [ ] YCB-V\n         Include the YCB-V dataset.\n  3. [ ] T-LESS\n         Include the T-LESS dataset.\n  4. [ ] Type something\n     Next\n${claudeRule}\n  5. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n`);
     expect(sets).toMatchObject({ title: "Sets · 2 of 2", multi_select: true });
-    // → moves on to the next tab: an enter there would pick its first option
-    expect(answerKeys(sets!, { option_indices: [0, 2] })).toEqual([
-      { keys: ["enter"] }, { keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] }, { keys: ["right"] },
-    ]);
+    expect(answerKeys(sets!, { option_indices: [0, 2] })).toEqual(keys("enter", "down", "down", "enter", "right"));
 
-    const review = parseInteractivePrompt("claude", `
-←  ☒ Route  ☒ Author  ✔ Submit  →
-Review your answers
- ● Which way should the PR go?
-   → Log in as owner
- ● Who should author the commits?
-   → Repo owner
-Ready to submit your answers?
-❯ 1. Submit answers
-  2. Cancel
-`);
-    // a menu: a typed pick submits every answer at once, so the chat asks for Confirm
-    expect(review).toMatchObject({ kind: "menu", title: "Review your answers", question: "Ready to submit your answers?", custom_option_index: null });
-    expect(review?.answers).toEqual([
-      { question: "Which way should the PR go?", answer: "Log in as owner" },
-      { question: "Who should author the commits?", answer: "Repo owner" },
-    ]);
-    expect(review?.body).toBeNull();
+    const review = parseInteractivePrompt("claude", "\n←  ☒ Route  ☒ Author  ✔ Submit  →\nReview your answers\n ● Which way should the PR go?\n   → Log in as owner\n ● Who should author the commits?\n   → Repo owner\nReady to submit your answers?\n❯ 1. Submit answers\n  2. Cancel\n");
+    expect(review).toMatchObject({ kind: "menu", title: "Review your answers", question: "Ready to submit your answers?", custom_option_index: null, body: null });
+    expect(review?.answers).toEqual([{ question: "Which way should the PR go?", answer: "Log in as owner" }, { question: "Who should author the commits?", answer: "Repo owner" }]);
     expect(labels(review)).toEqual(["Submit answers", "Cancel"]);
 
-    const bash = parseInteractivePrompt("claude", `
-● Deleting the junk directory
-  ⎿  $ rm -rf junk
-────────────────────────────────────────
- Bash command
- Tip: auto mode handles these prompts for you — choose "switch to auto mode" below
-   rm -rf junk
-   Delete the junk directory
- Do you want to proceed?
- ❯ 1. Yes
-   2. Yes, and always allow access to /tmp/prompt-lab/junk from this project
-   3. Yes, and switch to auto mode · auto mode handles these prompts for you
-   4. No
- Esc to cancel · Tab to amend
-`);
+    const bash = parseInteractivePrompt("claude", `\n● Deleting the junk directory\n  ⎿  $ rm -rf junk\n${claudeRule}\n Bash command\n Tip: auto mode handles these prompts for you — choose "switch to auto mode" below\n   rm -rf junk\n   Delete the junk directory\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/prompt-lab/junk from this project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n Esc to cancel · Tab to amend\n`);
     expect(bash).toMatchObject({ kind: "approval", title: "Bash command", question: "Do you want to proceed?", body: "rm -rf junk\nDelete the junk directory" });
     expect(labels(bash)).toEqual(["Yes", "Yes, and always allow access to /tmp/prompt-lab/junk from this project", "Yes, and switch to auto mode · auto mode handles these prompts for you", "No"]);
+    expect(answerKeys(bash!, { option_index: 3 })).toEqual(keys("down", "down", "down", "enter"));
+
+    const SAFETY = " Claude Code's automatic safety check flagged this action, so the action hasn't run.";
     // a safety-check hold hides the numbers and opens on No: the card still offers both
-    const held = parseInteractivePrompt("claude", `
-● claude.ai Claude Docs - batch (MCP)(container: {"kind":"project"})
-────────────────────────────────────────
- Tool use
-   claude.ai Claude Docs - batch (MCP)
- A save or delete of a project doc. It needs a person's approval.
- Claude Code's automatic safety check flagged this action, so the action hasn't run.
- Do you want to proceed?
-   Yes
- ❯ No
- Esc to cancel
-`);
+    const held = parseInteractivePrompt("claude", claudeHeld([" Tool use", "   claude.ai Claude Docs - batch (MCP)", " A save or delete of a project doc. It needs a person's approval.", SAFETY], { before: '● claude.ai Claude Docs - batch (MCP)(container: {"kind":"project"})' }));
     expect(held).toMatchObject({ kind: "approval", title: "Tool use", question: "Do you want to proceed?" });
     expect(labels(held)).toEqual(["Yes", "No"]);
-    expect(answerKeys(held!, { option_index: 0 })).toEqual([{ keys: ["up"] }, { keys: ["enter"] }]);
-    // other unnumbered lines under the question are no such menu
-    expect(parseInteractivePrompt("claude", `
-────────────────────────────────────────
- Tool use
- Claude Code's automatic safety check flagged this action, so the action hasn't run.
- Do you want to proceed?
-   Something else
- ❯ No
- Esc to cancel
-`)).toBeNull();
-    // nor is a Yes/No list without the safety check's words over it (an example in Claude's text)
-    expect(parseInteractivePrompt("claude", `
-────────────────────────────────────────
- Example dialog
- Do you want to proceed?
-   Yes
- > No
- Esc to cancel
-`)).toBeNull();
-    // the words of an earlier asking above a later panel name neither its title nor its action
-    const later = parseInteractivePrompt("claude", `
-● Bash(rm -rf old)
-  This command requires approval
-  ⎿ done
+    expect(answerKeys(held!, { option_index: 0 })).toEqual(keys("up", "enter"));
 
-● Write(notes.md)
-────────────────────────────────────────
- Create file
-   notes.md
- Claude Code's automatic safety check flagged this action, so the action hasn't run.
- Do you want to proceed?
-   Yes
- ❯ No
- Esc to cancel
-`);
+    // rejected held-like shapes: non-Yes/No, missing safety check, two paragraphs, quoted inside box, quoted above rule
+    for (const bad of [
+      claudeHeld([" Tool use", SAFETY], { options: ["   Something else", " ❯ No"] }),
+      claudeHeld([" Example dialog"], { options: ["   Yes", " > No"] }),
+      claudeHeld([" About the automatic safety check", "", " Flagged this action? Here is how it looks:"], { options: ["   Yes", " > No"] }),
+      `\n${claudeRule}\n Bash command\n   │${SAFETY}\n   │ Do you want to proceed?\n   │   Yes\n   │ ❯ No\n   │ Esc to cancel\n`,
+      claudeHeld([" Example dialog"], { before: '● The safety check says "Claude Code\'s automatic safety check flagged this action" when it holds one.', options: ["   Yes", " > No"] }),
+    ]) expect(parseInteractivePrompt("claude", bad)).toBeNull();
+
+    // earlier asking above a later panel names neither its title nor its action
+    const prior = "● Bash(rm -rf old)\n  This command requires approval\n  ⎿ done\n";
+    const later = parseInteractivePrompt("claude", claudeHeld([" Create file", "   notes.md", SAFETY], { before: `${prior}\n● Write(notes.md)` }));
     expect(later).toMatchObject({ kind: "approval", title: "Create file" });
     expect(later!.body).toContain("notes.md");
     expect(later!.body).not.toContain("rm -rf old");
-    const laterMcp = parseInteractivePrompt("claude", `
-● Bash(rm -rf old)
-  This command requires approval
-  ⎿ done
-
-● plugin/thing - do (MCP)(id: 1)
-────────────────────────────────────────
- Tool use
-   plugin/thing - do (MCP)
- Claude Code's automatic safety check flagged this action, so the action hasn't run.
- Do you want to proceed?
-   Yes
- ❯ No
- Esc to cancel
-`);
+    const laterMcp = parseInteractivePrompt("claude", claudeHeld([" Tool use", "   plugin/thing - do (MCP)", SAFETY], { before: `${prior}\n● plugin/thing - do (MCP)(id: 1)` }));
     expect(laterMcp).toMatchObject({ kind: "approval", title: "Tool use" });
     expect(laterMcp!.body).not.toContain("rm -rf old");
-    // a narrow pane wraps the safety check's words
-    expect(labels(parseInteractivePrompt("claude", `
-────────────────────────────────────────
- Tool use
- Claude Code's automatic safety check
- flagged this action, so the action
- hasn't run.
- Do you want to proceed?
-   Yes
- ❯ No
- Esc to cancel
-`))).toEqual(["Yes", "No"]);
-    // nor do two paragraphs that only together read as the words
-    expect(parseInteractivePrompt("claude", `
-────────────────────────────────────────
- About the automatic safety check
+    // wrapped safety check, boxed call preview, and call-less held approval under an earlier finished MCP panel
+    expect(labels(parseInteractivePrompt("claude", claudeHeld([" Tool use", " Claude Code's automatic safety check", " flagged this action, so the action", " hasn't run."])))).toEqual(["Yes", "No"]);
+    expect(parseInteractivePrompt("claude", claudeHeld([" Bash command", "   │ cat <<'EOF' > notes.md", "   │ ● plugin/thing - do (MCP)(id: 1)", "   │ EOF"], { before: "● Bash(cat <<'EOF' > notes.md)", options: [" ❯ 1. Yes", "   2. No"] }))).toMatchObject({ kind: "approval", title: "Bash command" });
+    expect(parseInteractivePrompt("claude", claudeHeld([" Bash command", "   sleep 100", SAFETY], { before: `● plugin/thing - do (MCP)(id: 1)\n${claudeRule}\n Tool use\n   plugin/thing - do (MCP)\n  ⎿ done` }))).toMatchObject({ kind: "approval", title: "Bash command" });
 
- Flagged this action? Here is how it looks:
- Do you want to proceed?
-   Yes
- > No
- Esc to cancel
-`)).toBeNull();
-    // a call quoted in a boxed preview is not the panel's call: the approval keeps its card
-    const boxed = parseInteractivePrompt("claude", `
-● Bash(cat <<'EOF' > notes.md)
-────────────────────────────────────────
- Bash command
-   │ cat <<'EOF' > notes.md
-   │ ● plugin/thing - do (MCP)(id: 1)
-   │ EOF
- Do you want to proceed?
- ❯ 1. Yes
-   2. No
- Esc to cancel
-`);
-    expect(boxed).toMatchObject({ kind: "approval", title: "Bash command" });
-    // a held menu quoted inside a boxed preview is the command's text, not Claude's dialog
-    expect(parseInteractivePrompt("claude", `
-────────────────────────────────────────
- Bash command
-   │ Claude Code's automatic safety check flagged this action, so the action hasn't run.
-   │ Do you want to proceed?
-   │   Yes
-   │ ❯ No
-   │ Esc to cancel
-`)).toBeNull();
-    // a call-less held approval under an earlier, finished MCP panel keeps its own title
-    expect(parseInteractivePrompt("claude", `
-● plugin/thing - do (MCP)(id: 1)
-────────────────────────────────────────
- Tool use
-   plugin/thing - do (MCP)
-  ⎿ done
-────────────────────────────────────────
- Bash command
-   sleep 100
- Claude Code's automatic safety check flagged this action, so the action hasn't run.
- Do you want to proceed?
-   Yes
- ❯ No
- Esc to cancel
-`)).toMatchObject({ kind: "approval", title: "Bash command" });
-    // the words quoted above a rule do not make an example under it a held approval
-    expect(parseInteractivePrompt("claude", `
-● The safety check says "Claude Code's automatic safety check flagged this action" when it holds one.
-────────────────────────────────────────
- Example dialog
- Do you want to proceed?
-   Yes
- > No
- Esc to cancel
-`)).toBeNull();
-    const wrapped = parseInteractivePrompt("claude", `
-────────────────────────────────────────
- Bash command
-   rm -rf junk
- Do you want to proceed?
- ❯ 1. Yes
-   2. Yes, and always allow access to
-   /tmp/prompt-lab/junk from this project
-   3. No
- Esc to cancel · Tab to amend
-`);
+    const wrapped = parseInteractivePrompt("claude", `\n${claudeRule}\n Bash command\n   rm -rf junk\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n   /tmp/prompt-lab/junk from this project\n   3. No\n Esc to cancel · Tab to amend\n`);
     expect(labels(wrapped)).toEqual(["Yes", "Yes, and always allow access to /tmp/prompt-lab/junk from this project", "No"]);
     // Claude's own text opens with ● as well: a rule in its table is not the approval's panel
-    const underText = parseInteractivePrompt("claude", `
-● Results table follows:
-────────────────────────────────────────
-  run   AR
-────────────────────────────────────────
-  a     0.66
-────────────────────────────────────────
- Bash command
-   rm -rf junk
-   Delete the junk directory
- Do you want to proceed?
- ❯ 1. Yes
-   2. No
- Esc to cancel · Tab to amend
-`);
+    const underText = parseInteractivePrompt("claude", `\n● Results table follows:\n${claudeRule}\n  run   AR\n${claudeRule}\n  a     0.66\n${claudeRule}\n Bash command\n   rm -rf junk\n   Delete the junk directory\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n`);
     expect(underText).toMatchObject({ kind: "approval", title: "Bash command", body: "rm -rf junk\nDelete the junk directory" });
-    const mcp = parseInteractivePrompt("claude", `
-● github - create_issue (MCP)(title: "Flaky test")
-────────────────────────────────────────
- Tool use
-   github - create_issue(title: "Flaky test")
-────────────────────────────────────────
- Do you want to proceed?
- ❯ 1. Yes
-   2. No
- Esc to cancel · Tab to amend
-`);
+    const mcp = parseInteractivePrompt("claude", `\n● github - create_issue (MCP)(title: "Flaky test")\n${claudeRule}\n Tool use\n   github - create_issue(title: "Flaky test")\n${claudeRule}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n`);
     expect(mcp).toMatchObject({ kind: "approval", title: "Tool use" });
-    expect(answerKeys(bash!, { option_index: 3 })).toEqual([{ keys: ["down"] }, { keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] }]);
 
-    const write = parseInteractivePrompt("claude", `
-● Write(hello.txt)
-────────────────────────────────────────
- Create file
- hello.txt
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-  1 hi
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
- Do you want to create hello.txt?
- ❯ 1. Yes
-   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)
-   3. No
- Esc to cancel · Tab to amend
-`);
+    const write = parseInteractivePrompt("claude", `\n● Write(hello.txt)\n${claudeRule}\n Create file\n hello.txt\n${"╌".repeat(40)}\n  1 hi\n${"╌".repeat(40)}\n Do you want to create hello.txt?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)\n   3. No\n Esc to cancel · Tab to amend\n`);
     expect(write).toMatchObject({ kind: "approval", title: "Create file", question: "Do you want to create hello.txt?", body: "hello.txt\n1 hi" });
   });
 
   test("finds Claude's question tabs over a wrapped question and a cut-off bar, and never answers the next question", () => {
-    const wrapped = parseInteractivePrompt("claude", `
-────────────────────────────
-←  ☒ Route  ☐ Author  ✔ Su
-Who should author the
-commits that go into the
-pull request, given that
-the fork belongs to the
-lab account and the
-upstream repository to
-its owner?
-❯ 1. Keep local
-     The local git identity.
-  2. Repo owner
-     The repository owner.
-  3. Type something.
-────────────────────────────
-  4. Chat about this
-Enter to select · Tab/Arrow keys to navigate · Esc to cancel
-`);
-    expect(wrapped).toMatchObject({
-      kind: "question", title: "Author",
-      question: "Who should author the commits that go into the pull request, given that the fork belongs to the lab account and the upstream repository to its owner?",
-    });
-    expect(answerKeys(wrapped!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    const wrapped = parseInteractivePrompt("claude", "\n────────────────────────────\n←  ☒ Route  ☐ Author  ✔ Su\nWho should author the\ncommits that go into the\npull request, given that\nthe fork belongs to the\nlab account and the\nupstream repository to\nits owner?\n❯ 1. Keep local\n     The local git identity.\n  2. Repo owner\n     The repository owner.\n  3. Type something.\n────────────────────────────\n  4. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n");
+    expect(wrapped).toMatchObject({ kind: "question", title: "Author", question: "Who should author the commits that go into the pull request, given that the fork belongs to the lab account and the upstream repository to its owner?" });
+    expect(answerKeys(wrapped!, { option_index: 1 })).toEqual(keys("down", "enter"));
 
-    // a multiple choice alone: → reaches the review of the answers, which has its own card
-    const alone = parseInteractivePrompt("claude", `
-←  ☐ Sets  ✔ Submit  →
-Which datasets?
-❯ 1. [ ] LM-O
-  2. [ ] YCB-V
-  3. [ ] T-LESS
-  4. [ ] Type something
-     Submit
-────────────────────────────
-  5. Chat about this
-Enter to select · ↑/↓ to navigate · Esc to cancel
-`);
+    const alone = parseInteractivePrompt("claude", "\n←  ☐ Sets  ✔ Submit  →\nWhich datasets?\n❯ 1. [ ] LM-O\n  2. [ ] YCB-V\n  3. [ ] T-LESS\n  4. [ ] Type something\n     Submit\n────────────────────────────\n  5. Chat about this\nEnter to select · ↑/↓ to navigate · Esc to cancel\n");
     expect(alone).toMatchObject({ title: "Sets", multi_select: true });
-    expect(answerKeys(alone!, { option_indices: [1] })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }, { keys: ["right"] }]);
+    expect(answerKeys(alone!, { option_indices: [1] })).toEqual(keys("down", "enter", "right"));
   });
 
   test("titles a Claude approval from its panel, not from rules in a file preview, and joins labels wrapped over lines", () => {
-    const edit = parseInteractivePrompt("claude", `
-● Write(notes.md)
-────────────────────────────────────────
- Create file
- notes.md
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-  1 # Notes
-  2 ────────────────────────────────────────
-  3 Results below the rule
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
- Do you want to create notes.md?
- ❯ 1. Yes
-   2. Yes, and switch to accept edits
-   (auto-approve file edits and common
-   file commands) for this session
-   3. No
- Esc to cancel · Tab to amend
-`);
+    const edit = parseInteractivePrompt("claude", `\n● Write(notes.md)\n${claudeRule}\n Create file\n notes.md\n${"╌".repeat(40)}\n  1 # Notes\n  2 ${claudeRule}\n  3 Results below the rule\n${"╌".repeat(40)}\n Do you want to create notes.md?\n ❯ 1. Yes\n   2. Yes, and switch to accept edits\n   (auto-approve file edits and common\n   file commands) for this session\n   3. No\n Esc to cancel · Tab to amend\n`);
     expect(edit).toMatchObject({ kind: "approval", title: "Create file", question: "Do you want to create notes.md?" });
-    expect(labels(edit)).toEqual([
-      "Yes", "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session", "No",
-    ]);
+    expect(labels(edit)).toEqual(["Yes", "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session", "No"]);
   });
 
   test("parses the last of several Codex 0.156 questions and its folder trust prompt", () => {
-    const last = parseInteractivePrompt("codex", `
-  Question 2/2 (1 unanswered)
-  Which split?
-  › 1. train (Recommended)  Use the training split.
-    2. test                 Use the test split.
-    3. None of the above    Optionally, add details in notes (tab).
-  tab to add notes | enter to submit all | ←/→ to navigate questions | esc to interrupt
-`);
+    const last = parseInteractivePrompt("codex", "\n  Question 2/2 (1 unanswered)\n  Which split?\n  › 1. train (Recommended)  Use the training split.\n    2. test                 Use the test split.\n    3. None of the above    Optionally, add details in notes (tab).\n  tab to add notes | enter to submit all | ←/→ to navigate questions | esc to interrupt\n");
     expect(last).toMatchObject({ kind: "question", title: "Question 2 of 2", question: "Which split?", custom_option_index: 2 });
     expect(labels(last)).toEqual(["train (Recommended)", "test"]);
 
-    const trust = parseInteractivePrompt("codex", `
-  Folder access
-  /tmp/prompt-lab-codex
-  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.
-› 1. Trust and continue
-  2. Back to Agent Command Center
-  enter continue · esc back
-`);
-    expect(trust).toMatchObject({ kind: "approval", title: "Trust this folder?", body: "Codex can read, edit, and run files here, subject to your permission settings." });
-    expect(labels(trust)).toEqual(["Trust and continue", "Back to Agent Command Center"]);
-    expect(answerKeys(trust!, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
-  });
-
-  test("parses Codex's folder trust prompt when its hint ends with esc quit", () => {
-    const trust = parseInteractivePrompt("codex", `
-  Folder access
-  /tmp/prompt-lab-codex
-  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.
-› 1. Trust and continue
-  2. Open restricted
-  enter continue · esc quit
-`);
-    expect(trust).toMatchObject({ kind: "approval", title: "Trust this folder?" });
-    expect(labels(trust)).toEqual(["Trust and continue", "Open restricted"]);
-    expect(answerKeys(trust!, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
+    for (const [second, footer] of [["Back to Agent Command Center", "esc back"], ["Open restricted", "esc quit"]] as const) {
+      const trust = parseInteractivePrompt("codex", `\n  Folder access\n  /tmp/prompt-lab-codex\n  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.\n› 1. Trust and continue\n  2. ${second}\n  enter continue · ${footer}\n`);
+      expect(trust).toMatchObject({ kind: "approval", title: "Trust this folder?", body: "Codex can read, edit, and run files here, subject to your permission settings." });
+      expect(labels(trust)).toEqual(["Trust and continue", second]);
+      expect(answerKeys(trust!, { option_index: 0 })).toEqual(keys("enter"));
+    }
   });
 
   test("does not read Codex's update prompt as an approval under a question-like line", () => {
-    expect(parseInteractivePrompt("codex", `
-• Would you like to continue with the tests next?
-
-  Update available! 0.162.1 -> 0.163.0
-› 1. Update now
-  2. Skip
-  3. Skip until next version
-  enter continue · esc skip
-`)).toMatchObject({ kind: "menu", title: "Codex", question: "Choose how to continue" });
+    expect(parseInteractivePrompt("codex", "\n• Would you like to continue with the tests next?\n\n  Update available! 0.162.1 -> 0.163.0\n› 1. Update now\n  2. Skip\n  3. Skip until next version\n  enter continue · esc skip\n")).toMatchObject({ kind: "menu", title: "Codex", question: "Choose how to continue" });
   });
 
   test("ignores unknown agents, stale transcript menus, and ordinary output", () => {
     expect(parseInteractivePrompt("other", "Enter to select · ↑/↓ to navigate · Esc to cancel")).toBeNull();
     expect(parseInteractivePrompt("claude", "No response requested. The task is complete.")).toBeNull();
-    expect(parseInteractivePrompt("codex", `
-Would you like to run the following command?
-› 1. Yes, proceed
-  2. No, and tell Codex what to do differently
-Press enter to confirm or esc to cancel
-
-• Command completed successfully.
-› Ask Codex to do something
-`)).toBeNull();
+    expect(parseInteractivePrompt("codex", "\nWould you like to run the following command?\n› 1. Yes, proceed\n  2. No, and tell Codex what to do differently\nPress enter to confirm or esc to cancel\n\n• Command completed successfully.\n› Ask Codex to do something\n")).toBeNull();
   });
 });
 
@@ -1323,70 +732,34 @@ describe("Codex's queue of questions (request_user_input_async)", () => {
   const status = "  GPT-6-Sol xhigh · ~/lab · Context 97% left · weekly 56% left";
 
   test("reads an open question: its position, a wrapped title, wrapped options and the typed-answer row", () => {
-    const prompt = parseInteractivePrompt("codex", `
-• WAITING
-• Queued follow-up inputs
-  1 of 2
-  정리 범위를 현재 Q255 학습 출력과 연결된 산출물로 한정할까요, 아니면
-  output/test 전체 실험까지 포함할까요?
-  › 1. 현재 Q255 관련 산출물만
-    2. output/test 전체 실험까지 포함해서 모두 정리하고
-       결과를 표로 남기기
-    3. Other
-  enter submit   ctrl+] skip   alt+↓ main prompt   alt+↑ next question
-`);
+    const prompt = parseInteractivePrompt("codex", "\n• WAITING\n• Queued follow-up inputs\n  1 of 2\n  정리 범위를 현재 Q255 학습 출력과 연결된 산출물로 한정할까요, 아니면\n  output/test 전체 실험까지 포함할까요?\n  › 1. 현재 Q255 관련 산출물만\n    2. output/test 전체 실험까지 포함해서 모두 정리하고\n       결과를 표로 남기기\n    3. Other\n  enter submit   ctrl+] skip   alt+↓ main prompt   alt+↑ next question\n");
     expect(prompt).toMatchObject({
       kind: "question", title: "Question 1 of 2", queued: "open",
       question: "정리 범위를 현재 Q255 학습 출력과 연결된 산출물로 한정할까요, 아니면 output/test 전체 실험까지 포함할까요?",
       custom_option_index: 2,
     });
     expect(labels(prompt)).toEqual(["현재 Q255 관련 산출물만", "output/test 전체 실험까지 포함해서 모두 정리하고 결과를 표로 남기기"]);
-    expect(answerKeys(prompt!, { custom_text: "Q255 only, keep logs" })).toEqual([
-      { keys: ["down"] }, { keys: ["down"] }, { text: "Q255 only, keep logs" }, { keys: ["enter"] },
-    ]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(answerKeys(prompt!, { custom_text: "Q255 only, keep logs" })).toEqual(keys("down", "down", t("Q255 only, keep logs"), "enter"));
+    expect(answerKeys(prompt!, { option_index: 1 })).toEqual(keys("down", "enter"));
   });
 
   test("reads an open free-form question, and a last row already typed over", () => {
-    const freeForm = parseInteractivePrompt("codex", `
-• Queued follow-up inputs
-  Any notes?
-  Type your answer
-  enter submit   ctrl+] skip   alt+↓ main prompt
-`);
+    const freeForm = parseInteractivePrompt("codex", "\n• Queued follow-up inputs\n  Any notes?\n  Type your answer\n  enter submit   ctrl+] skip   alt+↓ main prompt\n");
     expect(freeForm).toMatchObject({ title: "Question", question: "Any notes?", options: [], custom_option_index: 0 });
-    expect(answerKeys(freeForm!, { custom_text: "none" })).toEqual([{ text: "none" }, { keys: ["enter"] }]);
+    expect(answerKeys(freeForm!, { custom_text: "none" })).toEqual(keys(t("none"), "enter"));
 
-    const typed = parseInteractivePrompt("codex", `
-• Queued follow-up inputs
-  Which split?
-    1. train
-    2. test
-  › 3. val spl
-  enter submit   ctrl+] skip   alt+↓ main prompt
-`);
+    const typed = parseInteractivePrompt("codex", "\n• Queued follow-up inputs\n  Which split?\n    1. train\n    2. test\n  › 3. val spl\n  enter submit   ctrl+] skip   alt+↓ main prompt\n");
     expect(labels(typed)).toEqual(["train", "test"]);
-    expect(answerKeys(typed!, { option_index: 0 })).toEqual([{ keys: ["up"] }, { keys: ["up"] }, { keys: ["enter"] }]);
+    expect(answerKeys(typed!, { option_index: 0 })).toEqual(keys("up", "up", "enter"));
   });
 
   test("a collapsed queue shows its first question, taken from the rollout's newest unanswered ones", () => {
-    const collapsed = `
-• WAITING
-• Queued follow-up inputs
-  ? 2 questions · 8s
-    alt+↑ to answer
-› Ask Codex to do anything
-${status}
-`;
+    const collapsed = `\n• WAITING\n• Queued follow-up inputs\n  ? 2 questions · 8s\n    alt+↑ to answer\n› Ask Codex to do anything\n${status}\n`;
     expect(parseInteractivePrompt("codex", collapsed)).toBeNull();
-    // only the card answers it: Codex keeps working, and the chat's messages still go to Codex
-    expect(codexQueuedPrompt(collapsed, [{ key: "call_c:0", title: "Which dataset?", options: ["LM-O"] }, { key: "call_c:1", title: "Any notes?", options: [] }])?.queued).toBe("collapsed");
-    // a message of the user's own waiting to go replaces the questions' block: nothing to open
-    expect(codexQueuedPrompt(collapsed.replace("    alt+↑ to answer", "    alt+↑ to answer\n• Messages to be submitted after next tool call\n  ↳ stop, don't touch prod"), [
-      { key: "call_c:0", title: "Which dataset?", options: ["LM-O"] }, { key: "call_c:1", title: "Any notes?", options: [] },
-    ])).toBeNull();
+    const pair = [{ key: "call_c:0", title: "Which dataset?", options: ["LM-O"] }, { key: "call_c:1", title: "Any notes?", options: [] }];
+    expect(codexQueuedPrompt(collapsed, pair)?.queued).toBe("collapsed");
+    expect(codexQueuedPrompt(collapsed.replace("    alt+↑ to answer", "    alt+↑ to answer\n• Messages to be submitted after next tool call\n  ↳ stop, don't touch prod"), pair)).toBeNull();
     const asked = [
-      // skipped in the TUI: no record says so, but only the newest two are waiting
       { key: "call_a:0", title: "Old question?", options: ["x", "y"] },
       { key: "call_b:0", title: "Which dataset?", options: ["LM-O", "YCB-V"] },
       { key: "call_b:1", title: "Any notes?", options: [] },
@@ -1396,10 +769,7 @@ ${status}
     expect(labels(prompt)).toEqual(["LM-O", "YCB-V"]);
     expect(codexQueuedPrompt(collapsed.replace("? 2 questions", "? 1 question"), asked)).toMatchObject({ title: "Question", question: "Any notes?", options: [], custom_option_index: 0 });
     expect(codexQueuedPrompt(collapsed, asked, { question: "Old question?", options: ["x", "y"] })).toMatchObject({ question: "Old question?", title: "Question 1 of 2" });
-    const twins = [
-      { key: "call_t:0", title: "Which dataset?", options: ["COCO"] },
-      ...asked,
-    ];
+    const twins = [{ key: "call_t:0", title: "Which dataset?", options: ["COCO"] }, ...asked];
     expect(labels(codexQueuedPrompt(collapsed, twins, { question: "Which dataset?", options: ["LM-O", "YCB-V"] }))).toEqual(["LM-O", "YCB-V"]);
     expect(labels(codexQueuedPrompt(collapsed, twins, { question: "Which dataset?", options: ["COCO"] }))).toEqual(["COCO"]);
     expect(codexQueuedPrompt(collapsed, asked.slice(2))).toBeNull();
@@ -1408,64 +778,28 @@ ${status}
 });
 
 describe("Codex's collapsed question queue", () => {
+  const collapsed = (lead = "›", count = "2 questions") =>
+    `\n• Queued follow-up inputs\n  ? ${count} · 8s\n    alt+↑ to answer\n${lead} Ask Codex to do anything\n  GPT-6-Sol xhigh · ~/lab · Context 97% left\n`;
+
   test("is told apart from an open question, which holds the input", () => {
-    const collapsed = `
-• WAITING
-• Queued follow-up inputs
-  ? 2 questions · 8s
-    alt+↑ to answer
-› Ask Codex to do anything
-  GPT-6-Sol xhigh · ~/lab · Context 97% left
-`;
-    expect(codexQuestionsCollapsed(collapsed)).toBe(true);
-    expect(codexQuestionsCollapsed(`
-• Queued follow-up inputs
-  Which split?
-  › 1. train
-    2. test
-    3. Other
-  enter submit   ctrl+] skip   alt+↓ main prompt
-`)).toBe(false);
-    expect(codexQuestionsCollapsed("› Ask Codex to do anything\n")).toBe(false);
-    expect(codexQuestionsCollapsed(`
-• Queued follow-up inputs
-  ? 1 question
-    alt+↑ to answer
-› 1. Continue with the new plan
-  2. Stop here
-`)).toBe(false);
-    // an approval under the queue holds the input: a message would answer it
-    expect(codexQuestionsCollapsed(`
-• Queued follow-up inputs
-  ? 1 question
-    alt+↑ to answer
-
-Would you like to run the following command?
-
-$ rm -rf junk
-
-› 1. Yes, proceed (y)
-  2. No, and tell Codex what to do differently (esc)
-
-Press enter to confirm or esc to cancel
-`)).toBe(false);
+    expect(codexQuestionsCollapsed(`\n• WAITING${collapsed()}`)).toBe(true);
+    for (const screen of [
+      "\n• Queued follow-up inputs\n  Which split?\n  › 1. train\n    2. test\n    3. Other\n  enter submit   ctrl+] skip   alt+↓ main prompt\n",
+      "› Ask Codex to do anything\n",
+      "\n• Queued follow-up inputs\n  ? 1 question\n    alt+↑ to answer\n› 1. Continue with the new plan\n  2. Stop here\n",
+      "\n• Queued follow-up inputs\n  ? 1 question\n    alt+↑ to answer\n\nWould you like to run the following command?\n\n$ rm -rf junk\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel\n",
+    ]) expect(codexQuestionsCollapsed(screen)).toBe(false);
   });
 
   test("the card and the send path read the same count, so they never tell different stories", () => {
     const asked = [{ key: "call_c:0", title: "Which dataset?", options: ["LM-O"] }, { key: "call_c:1", title: "Any notes?", options: [] }];
-    const collapsed = `
-• Queued follow-up inputs
-  ? 2 questions · 8s
-    alt+↑ to answer
-› Ask Codex to do anything
-  GPT-6-Sol xhigh · ~/lab · Context 97% left
-`;
+    const base = collapsed();
     const screens = {
-      collapsed,
-      queuedMessage: collapsed.replace("    alt+↑ to answer", "    alt+↑ to answer\n• Messages to be submitted after next tool call\n  ↳ stop, don't touch prod"),
-      somethingBelow: collapsed.replace("› Ask Codex to do anything", "  Allow network access?\n› Ask Codex to do anything"),
-      noHint: collapsed.replace("    alt+↑ to answer\n", ""),
-      numberedRow: collapsed.replace("› Ask Codex to do anything", "› 1. Allow once\n  2. Deny"),
+      collapsed: base,
+      queuedMessage: base.replace("    alt+↑ to answer", "    alt+↑ to answer\n• Messages to be submitted after next tool call\n  ↳ stop, don't touch prod"),
+      somethingBelow: base.replace("› Ask Codex to do anything", "  Allow network access?\n› Ask Codex to do anything"),
+      noHint: base.replace("    alt+↑ to answer\n", ""),
+      numberedRow: base.replace("› Ask Codex to do anything", "› 1. Allow once\n  2. Deny"),
       none: "› Ask Codex to do anything\n",
     };
     const shown = Object.fromEntries(Object.entries(screens).map(([name, screen]) => [name, [codexQueuedPrompt(screen, asked) !== null, codexQuestionsCollapsed(screen)]]));
@@ -1474,23 +808,17 @@ Press enter to confirm or esc to cancel
 
   test("Ultra's » main prompt still sits under the queue, while a numbered row there does not", () => {
     const asked = [{ key: "call_u:0", title: "Which dataset?", options: ["LM-O", "YCB-V"] }];
-    const collapsed = `
-• Queued follow-up inputs
-  ? 1 question · 8s
-    alt+↑ to answer
-» Ask Codex to do anything
-  GPT-6-Sol ultra · ~/lab · Context 97% left
-`;
-    for (const screen of [collapsed, collapsed.replace("alt+↑", "shift+←"), `${collapsed}  ? for shortcuts\n`]) {
+    const base = collapsed("»", "1 question");
+    for (const screen of [base, base.replace("alt+↑", "shift+←"), `${base}  ? for shortcuts\n`]) {
       expect(codexQuestionsCollapsed(screen)).toBe(true);
       expect(codexQueuedPrompt(screen, asked)).toMatchObject({ queued: "collapsed", title: "Question", question: "Which dataset?" });
     }
-    expect(codexQueuedPrompt(collapsed.replace("1 question", "2 questions"), [...asked, { key: "call_u:1", title: "Any notes?", options: [] }]))
+    expect(codexQueuedPrompt(base.replace("1 question", "2 questions"), [...asked, { key: "call_u:1", title: "Any notes?", options: [] }]))
       .toMatchObject({ title: "Question 1 of 2", question: "Which dataset?" });
     for (const screen of [
-      collapsed.replace("» Ask Codex to do anything", "» 1. Allow\n  2. Deny"),
-      collapsed.replace("» Ask Codex to do anything", "  Allow network access?\n» Ask Codex to do anything"),
-      collapsed.replace("    alt+↑ to answer\n", ""),
+      base.replace("» Ask Codex to do anything", "» 1. Allow\n  2. Deny"),
+      base.replace("» Ask Codex to do anything", "  Allow network access?\n» Ask Codex to do anything"),
+      base.replace("    alt+↑ to answer\n", ""),
       "» Ask Codex to do anything\n",
     ]) {
       expect(codexQuestionsCollapsed(screen)).toBe(false);
@@ -1500,112 +828,33 @@ Press enter to confirm or esc to cancel
 });
 
 describe("interactive prompt answers", () => {
-  const claudeQuestion = () => parseInteractivePrompt("claude", `
-☐ Dataset
-
-Which evaluation dataset should we use?
-
-❯ 1. LM-O
-  2. YCB-V
-  3. T-LESS
-  4. Type something.
-────────────────────────────
-  5. Chat about this
-
-Enter to select · ↑/↓ to navigate · Esc to cancel
-`)!;
+  const claudeQuestion = () => parseInteractivePrompt("claude", "\n☐ Dataset\n\nWhich evaluation dataset should we use?\n\n❯ 1. LM-O\n  2. YCB-V\n  3. T-LESS\n  4. Type something.\n────────────────────────────\n  5. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n")!;
 
   test("selects the first and third options relative to the native cursor", () => {
-    expect(answerKeys(claudeQuestion(), { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
-    expect(answerKeys(claudeQuestion(), { option_index: 2 })).toEqual([
-      { keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] },
-    ]);
+    expect(answerKeys(claudeQuestion(), { option_index: 0 })).toEqual(keys("enter"));
+    expect(answerKeys(claudeQuestion(), { option_index: 2 })).toEqual(keys("down", "down", "enter"));
   });
 
   test("enters custom text through the provider's direct-input row", () => {
-    expect(answerKeys(claudeQuestion(), { custom_text: "Use the internal benchmark" })).toEqual([
-      { keys: ["down"] }, { keys: ["down"] }, { keys: ["down"] },
-      { text: "Use the internal benchmark" },
-      { keys: ["enter"] },
-    ]);
-
-    const codex = parseInteractivePrompt("codex", `
-Which backend?
-
-› 1. CUDA
-  2. CPU
-  3. None of the above  Add details in notes (tab).
-
-tab to add notes | enter to submit answer | esc to interrupt
-`)!;
-    expect(answerKeys(codex, { custom_text: "ROCm" })).toEqual([
-      { keys: ["down"] }, { keys: ["down"] }, { keys: ["tab"] },
-      { text: "ROCm" }, { keys: ["enter"] },
-    ]);
+    expect(answerKeys(claudeQuestion(), { custom_text: "Use the internal benchmark" })).toEqual(keys("down", "down", "down", t("Use the internal benchmark"), "enter"));
+    const codex = parseInteractivePrompt("codex", "\nWhich backend?\n\n› 1. CUDA\n  2. CPU\n  3. None of the above  Add details in notes (tab).\n\ntab to add notes | enter to submit answer | esc to interrupt\n")!;
+    expect(answerKeys(codex, { custom_text: "ROCm" })).toEqual(keys("down", "down", "tab", t("ROCm"), "enter"));
   });
 
   test("rejects invalid answer shapes", () => {
-    expect(() => answerKeys(claudeQuestion(), { option_index: 0, custom_text: "also" })).toThrow("Exactly one answer");
-    expect(() => answerKeys(claudeQuestion(), { option_indices: [0] })).toThrow("requires one or more selections");
-    expect(() => answerKeys(claudeQuestion(), { option_index: 99 })).toThrow("valid option index");
-    expect(() => answerKeys(claudeQuestion(), { custom_text: 42 } as never)).toThrow("must be a string");
-    expect(() => answerKeys(claudeQuestion(), { option_indices: null } as never)).toThrow("must be an array");
+    for (const [choice, msg] of [
+      [{ option_index: 0, custom_text: "also" }, "Exactly one answer"],
+      [{ option_indices: [0] }, "requires one or more selections"],
+      [{ option_index: 99 }, "valid option index"],
+      [{ custom_text: 42 }, "must be a string"],
+      [{ option_indices: null }, "must be an array"],
+    ] as const) expect(() => answerKeys(claudeQuestion(), choice as never)).toThrow(msg);
   });
 });
 
 describe("Claude's plan in a narrow pane", () => {
-  // Claude Code 2.1.316's plan dialog with a made-up plan, wrapped as Claude wraps it: a 58-column pane
-  // (two side by side) breaks the footer inside the plan's path or before it, a 44-column phone pane
-  // spreads it over three lines
-  const split = (footer: string) => `  ────────────────────────────────────────────────────────
-   Ready to code?
-
-   Here is Claude's plan:
-  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-   Plan: add a heading to the README
-
-   1. Add a heading line at the top of README.md.
-  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-
-
-  ────────────────────────────────────────────────────────
-   Claude has written up a plan and is ready to execute.
-   Would you like to proceed?
-
-   ❯ 1. Yes, and use auto mode
-     2. Yes, manually approve edits
-     3. Tell Claude what to change
-        shift+tab to approve with this feedback
-
-${footer}
-`;
-  const phone = `  ──────────────────────────────────────────
-   Ready to code?
-
-   Here is Claude's plan:
-  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-   Plan: add a heading to the README
-
-   1. Add a heading line at the top of
-   README.md.
-  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-
-
-  ──────────────────────────────────────────
-   Claude has written up a plan and is
-   ready to execute. Would you like to
-   proceed?
-
-   ❯ 1. Yes, and use auto mode
-     2. Yes, manually approve edits
-     3. Tell Claude what to change
-        shift+tab to approve with this
-        feedback
-
-   ctrl+g to edit in VS Code ·
-   ~/.claude/plans/plan-add-a-heading-to-th
-   e-readme-mellow-pike.md
-`;
+  const split = (footer: string) => `  ${"─".repeat(56)}\n   Ready to code?\n\n   Here is Claude's plan:\n  ${"╌".repeat(56)}\n   Plan: add a heading to the README\n\n   1. Add a heading line at the top of README.md.\n  ${"╌".repeat(56)}\n\n\n  ${"─".repeat(56)}\n   Claude has written up a plan and is ready to execute.\n   Would you like to proceed?\n\n   ❯ 1. Yes, and use auto mode\n     2. Yes, manually approve edits\n     3. Tell Claude what to change\n        shift+tab to approve with this feedback\n\n${footer}\n`;
+  const phone = `  ${"─".repeat(42)}\n   Ready to code?\n\n   Here is Claude's plan:\n  ${"╌".repeat(42)}\n   Plan: add a heading to the README\n\n   1. Add a heading line at the top of\n   README.md.\n  ${"╌".repeat(42)}\n\n\n  ${"─".repeat(42)}\n   Claude has written up a plan and is\n   ready to execute. Would you like to\n   proceed?\n\n   ❯ 1. Yes, and use auto mode\n     2. Yes, manually approve edits\n     3. Tell Claude what to change\n        shift+tab to approve with this\n        feedback\n\n   ctrl+g to edit in VS Code ·\n   ~/.claude/plans/plan-add-a-heading-to-th\n   e-readme-mellow-pike.md\n`;
   const screens = [
     ["wrapped inside the path", split("   ctrl+g to edit in VS Code · ~/.claude/plans/plan-add-a\n   -heading-to-the-readme-mellow-pike.md")],
     ["wrapped before the path", split("   ctrl+g to edit in VS Code ·\n   ~/.claude/plans/plan-readme-heading-mellow-pike.md")],
@@ -1619,19 +868,16 @@ ${footer}
     ["with a · in its folder", phone.replace("   ~/.claude/plans/plan-add-a-heading-to-th\n   e-readme-mellow-pike.md", "   ~/claude·work/plans/plan-add-a-heading-t\n   o-the-readme-mellow-pike.md")],
   ];
 
-  test.each(screens)("reads the plan with its footer %s", (_footer, screen) => {
+  test.each(screens)("reads the plan with its footer %s and ignores trailing output", (_footer, screen) => {
     const prompt = parseInteractivePrompt("claude", screen);
     expect(prompt).toMatchObject({
       kind: "plan", title: "Ready to code?", custom_option_index: 2,
       options: [{ label: "Yes, and use auto mode" }, { label: "Yes, manually approve edits" }, { label: "Tell Claude what to change" }],
     });
     expect(prompt?.body).toContain("Add a heading line");
-  });
-
-  test.each(screens)("reads no plan once output follows its footer %s", (_footer, screen) => {
-    expect(parseInteractivePrompt("claude", `${screen}\n⏺ User approved Claude's plan\n`)).toBeNull();
-    expect(parseInteractivePrompt("claude", `${screen}\n⏺ Updated README.md\n`)).toBeNull();
-    expect(parseInteractivePrompt("claude", `${screen}\nREADME.md\n`)).toBeNull();
+    for (const after of ["\n⏺ User approved Claude's plan\n", "\n⏺ Updated README.md\n", "\nREADME.md\n"]) {
+      expect(parseInteractivePrompt("claude", `${screen}${after}`)).toBeNull();
+    }
   });
 
   test("reads no plan once output runs on from its wrapped footer's last row", () => {
@@ -1640,72 +886,19 @@ ${footer}
 });
 
 describe("Claude's question in a narrow pane", () => {
-  // live-captured from Claude Code 2.1.283 in a 44-column herdr pane: the hint wraps
-  const narrow = `────────────────────────────────────────────
- ☐ 재현 테스트
+  const narrow = `${"─".repeat(44)}\n ☐ 재현 테스트\n\n│ 재현용 테스트 질문입니다. 지금 이 질문\n│ 화면을 백그라운드에서 캡처하고 있으니,\n│ 15초쯤 기다렸다가 아무거나 골라 주세요.\n│ 기다리는 동안 채팅 모드에 이 질문 카드가\n│ 뜨는지도 봐 주시면 좋습니다.\n\n❯ 1. 채팅에 카드가 안 떠요\n     채팅 모드에 이 질문이 보이지 않음\n  2. 채팅에 카드가 떠요\n     채팅 모드에 이 질문이 카드로 보임\n  3. Type something.\n${"─".repeat(44)}\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to\ncancel\n`;
 
-│ 재현용 테스트 질문입니다. 지금 이 질문
-│ 화면을 백그라운드에서 캡처하고 있으니,
-│ 15초쯤 기다렸다가 아무거나 골라 주세요.
-│ 기다리는 동안 채팅 모드에 이 질문 카드가
-│ 뜨는지도 봐 주시면 좋습니다.
-
-❯ 1. 채팅에 카드가 안 떠요
-     채팅 모드에 이 질문이 보이지 않음
-  2. 채팅에 카드가 떠요
-     채팅 모드에 이 질문이 카드로 보임
-  3. Type something.
-────────────────────────────────────────────
-  4. Chat about this
-
-Enter to select · ↑/↓ to navigate · Esc to
-cancel
-`;
-
-  test("reads the question though its hint wrapped, and knows it is still open", () => {
+  test("reads the question though its hint wrapped, and ignores answered menus above later output", () => {
     const prompt = parseInteractivePrompt("claude", narrow);
-    expect(prompt).toMatchObject({
-      kind: "question",
-      title: "재현 테스트",
-      options: [{ label: "채팅에 카드가 안 떠요" }, { label: "채팅에 카드가 떠요" }],
-      custom_option_index: 2,
-    });
+    expect(prompt).toMatchObject({ kind: "question", title: "재현 테스트", options: [{ label: "채팅에 카드가 안 떠요" }, { label: "채팅에 카드가 떠요" }], custom_option_index: 2 });
     expect(prompt?.question).toStartWith("재현용 테스트 질문입니다.");
-  });
-
-  test("does not take an answered menu above later output for an open one", () => {
     expect(parseInteractivePrompt("claude", narrow + "\n● Done.\n\n> ")).toBeNull();
   });
 });
 
 describe("a question under a numbered message sent earlier", () => {
-  // live-captured from Claude Code in a 120-column herdr pane (shortened): the message sent before,
-  // "1. …", stays on screen after the prompt mark, above the panel and the session's titled rule
-  const claude = `
-❯ 1. 로그인해서 커넥트 눌럿어
-
-⏺ Tailscale 로그인은 완료됐습니다.
-
-  Ran 1 shell command
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ☐ Buzz 공개
-
-│ Buzz를 Tailscale 없이 인터넷에서 쓰도록 공개할까요?
-
-❯ 1. 공개 진행 (추천)
-     Cloudflare Tunnel로 buzz.kilpenguin.com을 엽니다. 인바운드 포트는 열지 않습니다. relay는 닫힌 모드(멤버 키 서명만
-     허용)이고 relay와 /pair만 노출합니다.
-  2. Tailscale 유지
-     지금 구성 그대로 갑니다(이미 동작 중).
-  3. Type something.
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  4. Chat about this
-
-Enter to select · ↑/↓ to navigate · Esc to cancel
-─────────────────────────────────────────────────────────────────────────────────────────────── Buzz 슬랙 대체 AI 조사 ─
-`;
-
-  test("reads Claude's question, not the sent message, as the menu, with a description wrapped over two lines", () => {
+  test("reads Claude's question, not the sent message or description numbers, as the menu", () => {
+    const claude = `\n❯ 1. 로그인해서 커넥트 눌럿어\n\n⏺ Tailscale 로그인은 완료됐습니다.\n\n  Ran 1 shell command\n${"─".repeat(120)}\n ☐ Buzz 공개\n\n│ Buzz를 Tailscale 없이 인터넷에서 쓰도록 공개할까요?\n\n❯ 1. 공개 진행 (추천)\n     Cloudflare Tunnel로 buzz.kilpenguin.com을 엽니다. 인바운드 포트는 열지 않습니다. relay는 닫힌 모드(멤버 키 서명만\n     허용)이고 relay와 /pair만 노출합니다.\n  2. Tailscale 유지\n     지금 구성 그대로 갑니다(이미 동작 중).\n  3. Type something.\n${"─".repeat(120)}\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n${"─".repeat(95)} Buzz 슬랙 대체 AI 조사 ─\n`;
     const prompt = parseInteractivePrompt("claude", claude);
     expect(prompt).toMatchObject({ kind: "question", title: "Buzz 공개", question: "Buzz를 Tailscale 없이 인터넷에서 쓰도록 공개할까요?", custom_option_index: 2 });
     expect(labels(prompt)).toEqual(["공개 진행 (추천)", "Tailscale 유지"]);
@@ -1713,183 +906,64 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       "Cloudflare Tunnel로 buzz.kilpenguin.com을 엽니다. 인바운드 포트는 열지 않습니다. relay는 닫힌 모드(멤버 키 서명만 허용)이고 relay와 /pair만 노출합니다.",
       "지금 구성 그대로 갑니다(이미 동작 중).",
     ]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(answerKeys(prompt!, { option_index: 1 })).toEqual(keys("down", "enter"));
+
+    const numberedDesc = parseInteractivePrompt("claude", "\n ☐ Setup\n\nHow should we set up?\n\n  1. Script\n     Runs these steps:\n     1. Install deps\n❯ 2. Manual\n     Follow the guide.\n  3. Type something.\n────────────────────────────────────────\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n");
+    expect(numberedDesc).toMatchObject({ kind: "question", question: "How should we set up?", custom_option_index: 2 });
+    expect(labels(numberedDesc)).toEqual(["Script", "Manual"]);
+    expect(answerKeys(numberedDesc!, { option_index: 0 })).toEqual(keys("up", "enter"));
   });
 
-  test("does not start the menu at a numbered line in the first option's description", () => {
-    const prompt = parseInteractivePrompt("claude", `
- ☐ Setup
-
-How should we set up?
-
-  1. Script
-     Runs these steps:
-     1. Install deps
-❯ 2. Manual
-     Follow the guide.
-  3. Type something.
-────────────────────────────────────────
-  4. Chat about this
-
-Enter to select · ↑/↓ to navigate · Esc to cancel
-`);
-    expect(prompt).toMatchObject({ kind: "question", question: "How should we set up?", custom_option_index: 2 });
-    expect(labels(prompt)).toEqual(["Script", "Manual"]);
-    expect(answerKeys(prompt!, { option_index: 0 })).toEqual([{ keys: ["up"] }, { keys: ["enter"] }]);
-  });
-
-  test("does not take the menu's column from a numbered line under its last option", () => {
-    const prompt = parseInteractivePrompt("codex", `
-› 1. 먼저 이것부터 해줘
-
-✨ Update available! 0.146.0 -> 0.146.1
-
-› 1. Update now
-  2. Skip
-  3. Skip until next version
-     1. Asks again at the next release.
-
-Press enter to continue
-`);
-    expect(prompt).toMatchObject({ kind: "menu", question: "Choose how to continue" });
-    expect(labels(prompt)).toEqual(["Update now", "Skip", "Skip until next version"]);
-  });
-
-  test("reads Codex's open question without the queue header under a sent message", () => {
-    const prompt = parseInteractivePrompt("codex", `
-› 1. 먼저 이것부터 해줘
-
-• 알겠습니다.
-
-Which accelerator?
-
-› 1. CUDA
-  2. CPU
-  3. Other
-
-enter submit   ctrl + ] skip
-option 1/3   shift + → main prompt
-`);
-    expect(prompt).toMatchObject({ kind: "question", question: "Which accelerator?", custom_option_index: 2 });
-    expect(labels(prompt)).toEqual(["CUDA", "CPU"]);
-  });
-
-  test("reads Codex's question under its own sent message", () => {
-    const prompt = parseInteractivePrompt("codex", `
-› 1. 먼저 이것부터 해줘
-
-• 알겠습니다.
-
-Which backend?
-
-› 1. CUDA
-  2. CPU
-  3. None of the above  Add details in notes (tab).
-
-tab to add notes | enter to submit answer | esc to interrupt
-`);
-    expect(prompt).toMatchObject({ kind: "question", question: "Which backend?", custom_option_index: 2 });
-    expect(labels(prompt)).toEqual(["CUDA", "CPU"]);
+  test.each([
+    ["update menu with numbered tail under last option", "\n› 1. 먼저 이것부터 해줘\n\n✨ Update available! 0.146.0 -> 0.146.1\n\n› 1. Update now\n  2. Skip\n  3. Skip until next version\n     1. Asks again at the next release.\n\nPress enter to continue\n", { kind: "menu", question: "Choose how to continue" }, ["Update now", "Skip", "Skip until next version"]],
+    ["open question without queue header under sent message", "\n› 1. 먼저 이것부터 해줘\n\n• 알겠습니다.\n\nWhich accelerator?\n\n› 1. CUDA\n  2. CPU\n  3. Other\n\nenter submit   ctrl + ] skip\noption 1/3   shift + → main prompt\n", { kind: "question", question: "Which accelerator?", custom_option_index: 2 }, ["CUDA", "CPU"]],
+    ["question under sent message", "\n› 1. 먼저 이것부터 해줘\n\n• 알겠습니다.\n\nWhich backend?\n\n› 1. CUDA\n  2. CPU\n  3. None of the above  Add details in notes (tab).\n\ntab to add notes | enter to submit answer | esc to interrupt\n", { kind: "question", question: "Which backend?", custom_option_index: 2 }, ["CUDA", "CPU"]],
+  ])("reads Codex %s", (_, screen, expected, expectedLabels) => {
+    const prompt = parseInteractivePrompt("codex", screen);
+    expect(prompt).toMatchObject(expected);
+    expect(labels(prompt)).toEqual(expectedLabels);
   });
 });
 
 describe("Claude's question with option previews", () => {
-  // live-captured from Claude Code 2.1.288 in a 120-column herdr pane: the selected option's
-  // preview is boxed to the right of the options, and the form has no "Type something" row
-  const withPreview = `────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-←  ☐ Layout  ☐ Features  ✔ Submit  →
+  const rule120 = "─".repeat(120);
+  const previewFrame = (header: string, question: string, rows: string[], box: string[], hint: string) => [
+    rule120, header, "", question, "",
+    ...box.map((b, i) => `${(rows[i] ?? "").padEnd(34)}${b}`),
+    "", `${" ".repeat(34)}Notes: press n to add notes`, "", rule120, "  Chat about this", "", hint, "",
+  ].join("\n");
+  const withPreview = previewFrame(
+    "←  ☐ Layout  ☐ Features  ✔ Submit  →",
+    "Which layout?",
+    ["❯ 1. Grid", "  2. List"],
+    ["┌──────────────────────────────────────────┐", "│ ┌──┐ ┌──┐                                │", "│ │  │ │  │                                │", "│ └──┘ └──┘                                │", "│ ┌──┐ ┌──┐                                │", "└──────────────────────────────────────────┘"],
+    "Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+  );
 
-Which layout?
-
-❯ 1. Grid                         ┌──────────────────────────────────────────┐
-  2. List                         │ ┌──┐ ┌──┐                                │
-                                  │ │  │ │  │                                │
-                                  │ └──┘ └──┘                                │
-                                  │ ┌──┐ ┌──┐                                │
-                                  └──────────────────────────────────────────┘
-
-                                  Notes: press n to add notes
-
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  Chat about this
-
-Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel
-`;
-
-  test("reads the options without the preview box and offers no typed answer", () => {
+  test("reads options without the preview box, handles wide/emoji labels, and ignores trailing output", () => {
     const prompt = parseInteractivePrompt("claude", withPreview);
-    expect(prompt).toMatchObject({
-      kind: "question", title: "Layout · 1 of 2", question: "Which layout?",
-      options: [{ label: "Grid", description: null }, { label: "List", description: null }],
-      multi_select: false, custom_option_index: null,
-    });
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(prompt).toMatchObject({ kind: "question", title: "Layout · 1 of 2", question: "Which layout?", options: [{ label: "Grid", description: null }, { label: "List", description: null }], multi_select: false, custom_option_index: null });
+    expect(answerKeys(prompt!, { option_index: 1 })).toEqual(keys("down", "enter"));
     expect(() => answerKeys(prompt!, { custom_text: "x" })).toThrow();
-  });
-
-  test("cuts the box off at its own column only: a bar inside an option's text stays", () => {
-    // padded by display width, so the box keeps its terminal column: a wide character takes two
-    const relabel = (screen: string, from: string, to: string) => { expect(screen).toContain(from); return screen.replace(from, to + " ".repeat(Bun.stringWidth(from) - Bun.stringWidth(to))); };
-    const screen = relabel(relabel(withPreview, "❯ 1. Grid                         ", "❯ 1. Grid  │ compact"), "  2. List                         ", "  2. List  │ spacious");
-    const labelsOf = (prompt: InteractivePrompt | null) => prompt?.kind === "question" ? prompt.options.map((option) => `${option.label}${option.description === null ? "" : ` / ${option.description}`}`) : prompt;
-    expect(labelsOf(parseInteractivePrompt("claude", screen))).toEqual(["Grid  │ compact", "List  │ spacious"]);
-    // an option in wide characters: its box edge stands at the same column, at a smaller string index
-    const wide = relabel(relabel(withPreview, "❯ 1. Grid                         ", "❯ 1. 격자 보기"), "  2. List                         ", "  2. 目录列表  │ 宽");
-    expect(labelsOf(parseInteractivePrompt("claude", wide))).toEqual(["격자 보기", "目录列表  │ 宽"]);
-    // a joined emoji is one grapheme two columns wide, not the sum of its code points
-    const emoji = relabel(withPreview, "❯ 1. Grid                         ", "❯ 1. 👩‍💻 Code");
-    expect(labelsOf(parseInteractivePrompt("claude", emoji))).toEqual(["👩‍💻 Code", "List"]);
-  });
-
-  test("does not take an answered form above later output for an open one", () => {
     expect(parseInteractivePrompt("claude", withPreview + "\n● Done.\n\n> ")).toBeNull();
+
+    const relabel = (screen: string, from: string, to: string) => { expect(screen).toContain(from); return screen.replace(from, to + " ".repeat(Bun.stringWidth(from) - Bun.stringWidth(to))); };
+    const labelsOf = (p: InteractivePrompt | null) => p?.kind === "question" ? p.options.map((o) => `${o.label}${o.description === null ? "" : ` / ${o.description}`}`) : p;
+    expect(labelsOf(parseInteractivePrompt("claude", relabel(relabel(withPreview, "❯ 1. Grid                         ", "❯ 1. Grid  │ compact"), "  2. List                         ", "  2. List  │ spacious")))).toEqual(["Grid  │ compact", "List  │ spacious"]);
+    expect(labelsOf(parseInteractivePrompt("claude", relabel(relabel(withPreview, "❯ 1. Grid                         ", "❯ 1. 격자 보기"), "  2. List                         ", "  2. 目录列表  │ 宽")))).toEqual(["격자 보기", "目录列表  │ 宽"]);
+    expect(labelsOf(parseInteractivePrompt("claude", relabel(withPreview, "❯ 1. Grid                         ", "❯ 1. 👩‍💻 Code")))).toEqual(["👩‍💻 Code", "List"]);
   });
-
-  // live-captured from Claude Code 2.1.290 in a 120-column herdr pane, asked with a long description
-  // for every option: the form draws none, so nothing under an option is joined into one
-  const described = (cursorOn: 0 | 1) => cursorOn === 0 ? `────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ☐ Layout
-
-Which layout should the report use?
-
-❯ 1. Single Column                ┌──────────────────────────────────────────┐
-  2. Two Column                   │ ┌──────────────────┐                     │
-  3. Dashboard Grid               │ │     HEADER       │                     │
-                                  │ ├──────────────────┤                     │
-                                  │ │   Content here   │                     │
-                                  │ │   More content   │                     │
-                                  │ └──────────────────┘                     │
-                                  └──────────────────────────────────────────┘
-
-                                  Notes: press n to add notes
-
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  Chat about this
-
-Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel
-` : `────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ☐ Layout
-
-Which layout should the report use?
-
-  1. Single Column                ┌──────────────────────────────────────────┐
-❯ 2. Two Column                   │ ┌─────┬──────────┐                       │
-  3. Dashboard Grid               │ │ KEY │ CONTENT  │                       │
-                                  │ │ INF │ CONTENT  │                       │
-                                  │ │ O   │ CONTENT  │                       │
-                                  │ │     │ CONTENT  │                       │
-                                  │ └─────┴──────────┘                       │
-                                  └──────────────────────────────────────────┘
-
-                                  Notes: press n to add notes
-
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  Chat about this
-
-Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel
-`;
 
   test("draws no option descriptions though the question gave them, and keeps its id as the cursor moves", () => {
+    const described = (cursorOn: 0 | 1) => previewFrame(
+      " ☐ Layout",
+      "Which layout should the report use?",
+      [`${cursorOn === 0 ? "❯" : " "} 1. Single Column`, `${cursorOn === 1 ? "❯" : " "} 2. Two Column`, "  3. Dashboard Grid"],
+      cursorOn === 0
+        ? ["┌──────────────────────────────────────────┐", "│ ┌──────────────────┐                     │", "│ │     HEADER       │                     │", "│ ├──────────────────┤                     │", "│ │   Content here   │                     │", "│ │   More content   │                     │", "│ └──────────────────┘                     │", "└──────────────────────────────────────────┘"]
+        : ["┌──────────────────────────────────────────┐", "│ ┌─────┬──────────┐                       │", "│ │ KEY │ CONTENT  │                       │", "│ │ INF │ CONTENT  │                       │", "│ │ O   │ CONTENT  │                       │", "│ │     │ CONTENT  │                       │", "│ └─────┴──────────┘                       │", "└──────────────────────────────────────────┘"],
+      "Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel",
+    );
     const first = parseInteractivePrompt("claude", described(0));
     const second = parseInteractivePrompt("claude", described(1));
     expect(labels(first)).toEqual(["Single Column", "Two Column", "Dashboard Grid"]);
@@ -1935,27 +1009,13 @@ ${rows}
   });
 
   test("does not take an answered form above later output and the task list for an open one", () => {
-    const later = question + "\n⏺ 만들지 않음으로 진행합니다.\n\n────────\n❯ \n────────\n  ⏵⏵ bypass permissions on\n" + tasks("  3 tasks (0 done, 3 open)\n  ◻ 준비");
-    expect(parseInteractivePrompt("claude", later)).toBeNull();
-  });
-
-  test("keeps output that ends in … after the list: only an in-progress task's activity is the list's", () => {
-    const after = question + tasks("  3 tasks (0 done, 3 open)\n  ◻ 준비") + "⏺ Done…\n";
-    expect(parseInteractivePrompt("claude", after)).toBeNull();
-  });
-
-  test("does not take an answered form for an open one when the agent's own lines follow the task header", () => {
-    const after = question + "\n  3 tasks (0 done, 3 open)\n● Continuing with the first option…\n❯ Explain the remaining work…\n";
-    expect(parseInteractivePrompt("claude", after)).toBeNull();
-  });
-
-  test("does not take an answered form for an open one when output sits between the panel and the task list", () => {
-    const after = question + "\n⏺ 만들지 않음으로 진행합니다.\n" + tasks("  3 tasks (0 done, 3 open)\n  ◻ 준비");
-    expect(parseInteractivePrompt("claude", after)).toBeNull();
-  });
-
-  test("does not take a rule of another program under the panel for Claude's own", () => {
-    expect(parseInteractivePrompt("claude", question + "\n⏺ Done.\n──── user@host:~/project ─\n")).toBeNull();
+    for (const after of [
+      "\n⏺ 만들지 않음으로 진행합니다.\n\n────────\n❯ \n────────\n  ⏵⏵ bypass permissions on\n" + tasks("  3 tasks (0 done, 3 open)\n  ◻ 준비"),
+      tasks("  3 tasks (0 done, 3 open)\n  ◻ 준비") + "⏺ Done…\n",
+      "\n  3 tasks (0 done, 3 open)\n● Continuing with the first option…\n❯ Explain the remaining work…\n",
+      "\n⏺ 만들지 않음으로 진행합니다.\n" + tasks("  3 tasks (0 done, 3 open)\n  ◻ 준비"),
+      "\n⏺ Done.\n──── user@host:~/project ─\n",
+    ]) expect(parseInteractivePrompt("claude", question + after)).toBeNull();
   });
 });
 
@@ -2016,22 +1076,7 @@ ${rule}
   });
 
   test("reads a question the pane wrapped as one line, not as the terminal broke it", () => {
-    const card = parseInteractivePrompt("claude", `
-←  ☒ Names  ☒ Replay  ✔ Submit  →
-
-Review your answers
-
- ● What should the two top-level rows be called?
-   → Fictional repo names (Recommended)
- ● The demo's terminal replay (git log, bun test, the pretend shell) lives in the 'release' shell workspace. What
- happens to it?
-   → Second tab in a repo (Recommended)
-
-Ready to submit your answers?
-
-❯ 1. Submit answers
-  2. Cancel
-`);
+    const card = parseInteractivePrompt("claude", "\n←  ☒ Names  ☒ Replay  ✔ Submit  →\n\nReview your answers\n\n ● What should the two top-level rows be called?\n   → Fictional repo names (Recommended)\n ● The demo's terminal replay (git log, bun test, the pretend shell) lives in the 'release' shell workspace. What\n happens to it?\n   → Second tab in a repo (Recommended)\n\nReady to submit your answers?\n\n❯ 1. Submit answers\n  2. Cancel\n");
     expect(card?.answers).toEqual([
       { question: "What should the two top-level rows be called?", answer: "Fictional repo names (Recommended)" },
       { question: "The demo's terminal replay (git log, bun test, the pretend shell) lives in the 'release' shell workspace. What happens to it?", answer: "Second tab in a repo (Recommended)" },
@@ -2040,25 +1085,9 @@ Ready to submit your answers?
   });
 
   test("keeps Claude's own warning out of the answers, and marks what the top cut off", () => {
-    // Claude Code 2.1.302 draws the warning at the panel's edge, the answers indented
-    const card = parseInteractivePrompt("claude", `
-←  ☐ Names  ☒ Replay  ✔ Submit  →
-
-Review your answers
-
-⚠ You have not answered all questions
-
- ● The demo's terminal replay lives in the 'release' shell workspace. What happens to it?
-   → Second tab in a repo
-
-Ready to submit your answers?
-
-❯ 1. Submit answers
-  2. Cancel
-`);
+    const card = parseInteractivePrompt("claude", "\n←  ☐ Names  ☒ Replay  ✔ Submit  →\n\nReview your answers\n\n⚠ You have not answered all questions\n\n ● The demo's terminal replay lives in the 'release' shell workspace. What happens to it?\n   → Second tab in a repo\n\nReady to submit your answers?\n\n❯ 1. Submit answers\n  2. Cancel\n");
     expect(card?.answers).toEqual([{ question: "The demo's terminal replay lives in the 'release' shell workspace. What happens to it?", answer: "Second tab in a repo" }]);
     expect(card?.body).toBe("⚠ You have not answered all questions");
-
     const cut = parseInteractivePrompt("claude", tall.replace(/^[\s\S]*?(?=   the chat my own words typed in the chat\n)/, "\n"));
     expect(cut?.answers?.[0]).toEqual({ question: null, answer: "…the chat my own words typed in the chat" });
     expect(cut?.answers?.[1]?.answer).toBe("Once a day");
@@ -2069,195 +1098,110 @@ Ready to submit your answers?
     expect(card).toMatchObject({ kind: "menu", title: "Review your answers", question: "Ready to submit your answers?" });
     expect(labels(card)).toEqual(["Submit answers", "Cancel"]);
     expect(card?.answers).toEqual([
-      {
-        question: "The PC splits traffic between the main server and the reserve almost evenly, because both servers sit in the same city and answer equally fast. Which way should we go?",
-        answer: "my own words typed in the chat ".repeat(5).trim(),
-      },
+      { question: "The PC splits traffic between the main server and the reserve almost evenly, because both servers sit in the same city and answer equally fast. Which way should we go?", answer: "my own words typed in the chat ".repeat(5).trim() },
       { question: "After every subscription update the client restarts the tunnel. How often should the subscription be updated?", answer: "Once a day" },
       { question: "The client has no leak protection. What should we do?", answer: `${"my own words typed in the chat ".repeat(3)}my own words typed in my own words typed in the chat my o` },
     ]);
   });
 
-  test("does not take an answered review above later output and the session's rule for an open one", () => {
-    expect(parseInteractivePrompt("claude", `${review}\n⏺ Done.\n\n${rule}\n`)).toBeNull();
-    expect(parseInteractivePrompt("claude", `${review}\n⏺ Done.\n──── user@host:~/project ─\n`)).toBeNull();
-  });
-
-  test("takes no screen without the review's own tabs, answers and rows for one", () => {
-    expect(parseInteractivePrompt("claude", `Notes for the release\n\nReady to submit your answers?\n\n❯ 1. Submit answers\n  2. Cancel\n${rule}\n`)).toBeNull();
-    expect(parseInteractivePrompt("claude", tall.replace("1. Submit answers", "1. Ship it"))).toBeNull();
-    expect(parseInteractivePrompt("claude", `←  ☒ Route  ✔ Submit  →\n ● Which way?\n   → Fork\n${"─".repeat(120)}\nReady to submit your answers?\n\n❯ 1. Submit answers\n  2. Cancel\n`)).toBeNull();
+  test("does not take an answered or invalid review for an open one", () => {
+    for (const screen of [
+      `${review}\n⏺ Done.\n\n${rule}\n`,
+      `${review}\n⏺ Done.\n──── user@host:~/project ─\n`,
+      `Notes for the release\n\nReady to submit your answers?\n\n❯ 1. Submit answers\n  2. Cancel\n${rule}\n`,
+      tall.replace("1. Submit answers", "1. Ship it"),
+      `←  ☒ Route  ✔ Submit  →\n ● Which way?\n   → Fork\n${"─".repeat(120)}\nReady to submit your answers?\n\n❯ 1. Submit answers\n  2. Cancel\n`,
+    ]) expect(parseInteractivePrompt("claude", screen)).toBeNull();
   });
 });
 
 describe("Claude's held message", () => {
-  // Claude Code 2.1.294, live: a pasted message with a zero-width space, after its Enter
   const rule = "─".repeat(80);
-  const held = (box: string, footer = "  [Haiku 4.5] │ project\n  ⏸ manual mode on") => `
- ▐▛███▜▌   Claude Code v2.1.294
-${" ".repeat(40)}Removed 1 invisible character · review and press Enter to send
-${rule}
-${box}
-${rule}
-${footer}
-`;
+  const held = (box: string, footer = "  [Haiku 4.5] │ project\n  ⏸ manual mode on") =>
+    `\n ▐▛███▜▌   Claude Code v2.1.294\n${" ".repeat(40)}Removed 1 invisible character · review and press Enter to send\n${rule}\n${box}\n${rule}\n${footer}\n`;
 
-  test("shows the message Claude holds, with Send and Discard", () => {
+  test("shows the message Claude holds, with Send and Discard, and keeps multiline text whole", () => {
     const prompt = parseInteractivePrompt("claude", held("❯ helloworld test"))!;
-    expect(prompt).not.toBeNull();
-    expect(prompt.title).toBe("Claude Code removed 1 invisible character");
-    expect(prompt.body).toBe("helloworld test");
-    expect(prompt.options.map((option) => option.label)).toEqual(["Send", "Discard"]);
-    expect(answerKeys(prompt, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ keys: ["ctrl+c"] }]);
-  });
+    expect(prompt).toMatchObject({ title: "Claude Code removed 1 invisible character", body: "helloworld test" });
+    expect(labels(prompt)).toEqual(["Send", "Discard"]);
+    expect(answerKeys(prompt, { option_index: 0 })).toEqual(keys("enter"));
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual(keys("ctrl+c"));
 
-  test("keeps a held message of several lines whole, and counts the characters", () => {
-    const screen = held("❯ first line\n  second line").replace("Removed 1 invisible character", "Removed 3 invisible characters");
-    const prompt = parseInteractivePrompt("claude", screen)!;
-    expect(prompt.title).toBe("Claude Code removed 3 invisible characters");
-    expect(prompt.body).toBe("first line\nsecond line");
+    const multi = parseInteractivePrompt("claude", held("❯ first line\n  second line").replace("Removed 1 invisible character", "Removed 3 invisible characters"))!;
+    expect(multi).toMatchObject({ title: "Claude Code removed 3 invisible characters", body: "first line\nsecond line" });
   });
 
   test("knows a held message without the hint, by what the chat just sent", () => {
-    // a turn's status line took the hint's row: only the box says it, and only to the one who sent it
     const screen = held("\u276f timingtest").replace(/.*Removed 1 invisible character.*\n/, "  \u273b Cooked for 1s \u00b7 done 5:23 PM\n");
     expect(parseInteractivePrompt("claude", screen)).toBeNull();
-    const prompt = parseInteractivePrompt("claude", screen, null, true, [], "timing\u200btest")!;
-    expect(prompt.title).toBe("Claude Code removed 1 invisible character");
-    expect(prompt.body).toBe("timingtest");
-    expect(parseInteractivePrompt("claude", screen, null, true, [], "timing\u200btests")).toBeNull();
-    expect(parseInteractivePrompt("claude", screen, null, true, [], "timingtest")).toBeNull();
+    expect(parseInteractivePrompt("claude", screen, null, true, [], "timing\u200btest")).toMatchObject({ title: "Claude Code removed 1 invisible character", body: "timingtest" });
+    for (const sent of ["timing\u200btests", "timingtest"]) expect(parseInteractivePrompt("claude", screen, null, true, [], sent)).toBeNull();
   });
 
   test("counts only invisible characters as removed, a wrapped box aside", () => {
-    expect(removedInvisible("a\u200bb\u2060c\ufeff", "abc")).toBe(3);
-    expect(removedInvisible("long message here", "long mess\nage here")).toBe(0);
-    expect(removedInvisible("abc", "abd")).toBe(0);
-    expect(removedInvisible("ab\u200bc", "ab")).toBe(0);
-    expect(removedInvisible("\ud55c\u3164\uae00", "\ud55c\uae00")).toBe(1);
+    for (const [sent, shown, expected] of [
+      ["a\u200bb\u2060c\ufeff", "abc", 3], ["long message here", "long mess\nage here", 0], ["abc", "abd", 0], ["ab\u200bc", "ab", 0], ["\ud55c\u3164\uae00", "\ud55c\uae00", 1],
+    ] as const) expect(removedInvisible(sent, shown)).toBe(expected);
   });
 
   test("offers no Discard while Claude works: its Ctrl+C would interrupt the turn", () => {
-    // Claude Code 2.1.294, live: Ctrl+C under a running turn answers "Interrupted" and leaves the box as it was
     const prompt = parseInteractivePrompt("claude", held("❯ helloworld test"), null, true, [], null, true)!;
     expect(prompt.body).toBe("helloworld test");
-    expect(prompt.options.map((option) => option.label)).toEqual(["Send"]);
-    expect(answerKeys(prompt, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
+    expect(labels(prompt)).toEqual(["Send"]);
+    expect(answerKeys(prompt, { option_index: 0 })).toEqual(keys("enter"));
     expect(() => answerKeys(prompt, { option_index: 1 })).toThrow();
   });
 
   test("is gone once the input is empty, and never reads the hint off a quoted screen", () => {
-    // sent or discarded: the hint stays over an empty input
-    expect(parseInteractivePrompt("claude", held("❯"))).toBeNull();
-    expect(parseInteractivePrompt("claude", held("❯ hi", `  footer\n${rule}\n❯ another box`))).toBeNull();
-    expect(parseInteractivePrompt("claude", "Removed 1 invisible character · review and press Enter to send\nsome output\n")).toBeNull();
+    for (const screen of [held("❯"), held("❯ hi", `  footer\n${rule}\n❯ another box`), "Removed 1 invisible character · review and press Enter to send\nsome output\n"]) {
+      expect(parseInteractivePrompt("claude", screen)).toBeNull();
+    }
   });
 });
 
 describe("Claude's unnumbered menus", () => {
-  // Claude Code 2.1.285 on a folder it has not seen, as herdr's pane read shows it (live)
-  const trust = (selected: 0 | 1 = 0, after = "") => `
-❯ claude --model claude-haiku-4-5-20251001
+  const trust = (selected: 0 | 1 = 0, after = "") =>
+    `\n❯ claude --model claude-haiku-4-5-20251001\n\n${"─".repeat(80)}\n Accessing workspace:\n\n /home/user/projects/new-app\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ${selected === 0 ? "❯" : " "} No, exit\n ${selected === 1 ? "❯" : " "} Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n${after}`;
 
-────────────────────────────────────────────────────────────────────────────────
- Accessing workspace:
-
- /home/user/projects/new-app
-
- Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
- project, or work from your team). If not, take a moment to review what's in this folder first.
-
- Claude Code'll be able to read, edit, and execute files here.
-
- Security guide
-
- ${selected === 0 ? "❯" : " "} No, exit
- ${selected === 1 ? "❯" : " "} Yes, I trust this folder
-
- Enter to confirm · Esc to cancel
-${after}`;
-
-  test("reads the folder-trust check as a menu with its question and both rows", () => {
+  test("reads the folder-trust check, answers from the native cursor, and clears once Claude draws under it", () => {
     const prompt = parseInteractivePrompt("claude", trust())!;
-    expect(prompt).not.toBeNull();
-    expect(prompt.kind).toBe("menu");
-    expect(prompt.title).toBe("Accessing workspace");
-    expect(prompt.question).toBe("Is this a project you created or one you trust?");
+    expect(prompt).toMatchObject({ kind: "menu", title: "Accessing workspace", question: "Is this a project you created or one you trust?" });
     expect(labels(prompt)).toEqual(["No, exit", "Yes, I trust this folder"]);
     expect(prompt.body).toContain("Claude Code'll be able to read, edit, and execute files here.");
-  });
-
-  test("answers from the native cursor, and keeps its id when only the cursor moves", () => {
-    const prompt = parseInteractivePrompt("claude", trust())!;
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-    expect(answerKeys(prompt, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual(keys("down", "enter"));
+    expect(answerKeys(prompt, { option_index: 0 })).toEqual(keys("enter"));
     const moved = parseInteractivePrompt("claude", trust(1))!;
     expect(moved.id).toBe(prompt.id);
-    expect(answerKeys(moved, { option_index: 0 })).toEqual([{ keys: ["up"] }, { keys: ["enter"] }]);
+    expect(answerKeys(moved, { option_index: 0 })).toEqual(keys("up", "enter"));
     expect(() => answerKeys(prompt, { custom_text: "maybe" })).toThrow();
-  });
-
-  test("is gone once the menu is answered and Claude draws under it", () => {
-    expect(parseInteractivePrompt("claude", trust(1, " ▐▛███▛█   Claude Code v2.1.285\n❯ Try \"fix typecheck errors\"\n"))).toBeNull();
+    expect(parseInteractivePrompt("claude", trust(1, ' ▐▛███▛█   Claude Code v2.1.285\n❯ Try "fix typecheck errors"\n'))).toBeNull();
   });
 
   test("keeps a label a narrow pane wrapped as one row", () => {
-    // 24 columns: the panel's sentences and the second row both reach the edge and wrap
-    const narrow = (selected: 0 | 1) => `
- Accessing workspace:
-
- Quick safety check: Is
- this a project you
- created or one you
- trust?
-
- ${selected === 0 ? "❯" : " "} No, exit
- ${selected === 1 ? "❯" : " "} Yes, I trust this
-   folder
-
- Enter to confirm · Esc
- to cancel
-`;
+    const narrow = (selected: 0 | 1) =>
+      `\n Accessing workspace:\n\n Quick safety check: Is\n this a project you\n created or one you\n trust?\n\n ${selected === 0 ? "❯" : " "} No, exit\n ${selected === 1 ? "❯" : " "} Yes, I trust this\n   folder\n\n Enter to confirm · Esc\n to cancel\n`;
     const prompt = parseInteractivePrompt("claude", narrow(0))!;
     expect(labels(prompt)).toEqual(["No, exit", "Yes, I trust this folder"]);
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual(keys("down", "enter"));
     expect(labels(parseInteractivePrompt("claude", narrow(1)))).toEqual(["No, exit", "Yes, I trust this folder"]);
   });
 
   test("never takes the next row for a wrapped label when a row is the widest line", () => {
-    // nothing else on screen reaches as far as the first row, so it says nothing of the pane's
-    // width: the line under it may be its tail or the next row, and a guess answers the wrong row
-    const two = (selected: 0 | 1) => `
- Trust?
-
- ${selected === 0 ? "❯" : " "} Yes, trust this folder and continue
- ${selected === 1 ? "❯" : " "} No, exit
-
- Enter to confirm · Esc to cancel
-`;
+    const two = (selected: 0 | 1) =>
+      `\n Trust?\n\n ${selected === 0 ? "❯" : " "} Yes, trust this folder and continue\n ${selected === 1 ? "❯" : " "} No, exit\n\n Enter to confirm · Esc to cancel\n`;
     expect(parseInteractivePrompt("claude", two(0))).toBeNull();
     expect(labels(parseInteractivePrompt("claude", two(1)))).toEqual(["Yes, trust this folder and continue", "No, exit"]);
-    // merged, this would show two options and answer the second with one Down, the real `Yes`
-    const three = `
- Trust?
-
- ❯ No, exit and keep this folder untrusted
-   Yes
-   Yes, and allow hooks too
-
- Enter to confirm · Esc to cancel
-`;
+    const three = "\n Trust?\n\n ❯ No, exit and keep this folder untrusted\n   Yes\n   Yes, and allow hooks too\n\n Enter to confirm · Esc to cancel\n";
     expect(parseInteractivePrompt("claude", three)).toBeNull();
-    const panel = ` Trust? The first row is not the widest line here, so this one tells the width.\n${three.slice(" Trust?\n".length + 1)}`;
-    const prompt = parseInteractivePrompt("claude", panel);
+    const prompt = parseInteractivePrompt("claude", ` Trust? The first row is not the widest line here, so this one tells the width.\n${three.slice(" Trust?\n".length + 1)}`);
     expect(labels(prompt)).toEqual(["No, exit and keep this folder untrusted", "Yes", "Yes, and allow hooks too"]);
-    expect(answerKeys(prompt!, { option_index: 2 })).toEqual([{ keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] }]);
+    expect(answerKeys(prompt!, { option_index: 2 })).toEqual(keys("down", "down", "enter"));
   });
 
   test("leaves numbered rows and a menu without one selected row to the other readers", () => {
-    expect(parseInteractivePrompt("claude", "Pick one\n\n❯ 1. First\n  2. Second\n\nEnter to confirm · Esc to cancel\n")).toBeNull();
-    expect(parseInteractivePrompt("claude", "Pick one\n\n  First\n  Second\n\nEnter to confirm · Esc to cancel\n")).toBeNull();
+    for (const screen of ["Pick one\n\n❯ 1. First\n  2. Second\n\nEnter to confirm · Esc to cancel\n", "Pick one\n\n  First\n  Second\n\nEnter to confirm · Esc to cancel\n"]) {
+      expect(parseInteractivePrompt("claude", screen)).toBeNull();
+    }
   });
 });
 
@@ -2417,29 +1361,13 @@ ${"─".repeat(40)}
   const claudeBox = `\n${rule}\n❯ \n${rule}\n  ? for shortcuts\n`;
   const agents = ["", "pi", "omo", "claude"];
 
-  test("is no card for the form's text printed in a shell, its prompt below", () => {
-    for (const text of printed) {
-      for (const agent of agents) expect(parseInteractivePrompt(agent, `${text}user@host:~/project$ `)).toBeNull();
-    }
-  });
-
-  test("is no card for the form's text in a shell with output after it", () => {
-    for (const text of printed) {
-      for (const agent of agents) expect(parseInteractivePrompt(agent, `${text} M server/prompt.ts\n M CHANGELOG.md\n 2 files changed\n`)).toBeNull();
-    }
-  });
-
-  test("is no card for the form's text in Claude's transcript, over Claude's input box", () => {
-    for (const text of printed) {
-      for (const agent of agents) expect(parseInteractivePrompt(agent, `${text}${claudeBox}`)).toBeNull();
-    }
-  });
-
-  test("is no card for the form's text quoted (indented) in Claude's transcript", () => {
-    for (const text of printed) {
-      const quoted = text.split("\n").map((line) => line ? `  ${line}` : line).join("\n");
-      for (const agent of agents) expect(parseInteractivePrompt(agent, `${quoted}${claudeBox}`)).toBeNull();
-    }
+  test.each([
+    ["printed in a shell, its prompt below", (text: string) => `${text}user@host:~/project$ `],
+    ["in a shell with output after it", (text: string) => `${text} M server/prompt.ts\n M CHANGELOG.md\n 2 files changed\n`],
+    ["in Claude's transcript, over Claude's input box", (text: string) => `${text}${claudeBox}`],
+    ["quoted (indented) in Claude's transcript", (text: string) => `${text.split("\n").map((line) => line ? `  ${line}` : line).join("\n")}${claudeBox}`],
+  ])("is no card for the form's text %s", (_, wrap) => {
+    for (const text of printed) for (const agent of agents) expect(parseInteractivePrompt(agent, wrap(text))).toBeNull();
   });
 
   test("needs the session's matching call when the pane is not known to wait on the user", () => {
@@ -2571,32 +1499,39 @@ ${rule60}
   const accepted = (id: string) => record({ role: "toolResult", toolCallId: id, content: [{ type: "text", text: "Question accepted; the answer will arrive as a user message." }], details: { accepted: true, status: "pending" }, isError: false });
   const asyncAsking = `${asking.replace('"waitForAnswer":true', '"waitForAnswer":false')}\n${accepted("call-1")}\n${record({ role: "assistant", content: [{ type: "text", text: "meanwhile" }], stopReason: "stop" })}`;
 
-  for (const count of ["one", "two"]) for (const width of ["wide", "narrow"]) {
-    test(`reads the real 5.1.30 ${count}-question ${width} widget with its pending call`, () => {
+  test.each([["one", "wide"], ["one", "narrow"], ["two", "wide"], ["two", "narrow"]] as const)(
+    "reads the real 5.1.30 %s-question %s widget with its pending call, extension tail, and task rows",
+    (count, width) => {
       const open = openOmoAsks(omoPendingFixture(`${count}.jsonl`));
       const question = open[0]!.questions[0]!;
-      const prompt = parseInteractivePrompt("pi", omoPendingFixture(`${count}-${width}.txt`), null, false, open);
-      expect(prompt).toMatchObject({
+      const base = omoPendingFixture(`${count}-${width}.txt`);
+      expect(parseInteractivePrompt("pi", base, null, false, open)).toMatchObject({
         agent: "omo", kind: "question", question: question.question, options: question.options,
         multi_select: question.multiSelect, custom_option_index: question.multiSelect ? null : question.options.length,
         title: count === "one" ? question.header : "Question 1 of 2",
       });
-    });
-  }
+      const ext = withOmoExtensionTail(base);
+      expect(parseInteractivePrompt("pi", ext, null, false, open)).toMatchObject({ agent: "omo", kind: "question", question: question.question });
+      expect(parseInteractivePrompt("pi", `${ext}$ echo after\n`, null, false, open)).toBeNull();
+      const tasks = base.replace(/(❯\n─+\n)/, `$1${omoTaskRows}`);
+      expect(tasks).toContain(omoTaskRows);
+      expect(parseInteractivePrompt("pi", tasks, null, false, open)).toMatchObject({ agent: "omo", kind: "question" });
+      expect(parseInteractivePrompt("pi", `${tasks}$ echo after\n`, null, false, open)).toBeNull();
+      expect(parseInteractivePrompt("pi", tasks.replace(omoTaskRows, `${omoTaskRows}${" ordinary output\n".repeat(4)}`), null, false, open)).toBeNull();
+    },
+  );
 
   // omo 5.1.48 joins the header and the question with " - " where 5.1.30 drew " — "
-  for (const width of ["wide", "narrow"]) {
-    test(`reads the real 5.1.48 two-question ${width} widget with its pending call`, () => {
-      const open = openOmoAsks(omo48PendingFixture("two.jsonl"));
-      const question = open[0]!.questions[0]!;
-      const screen = omo48PendingFixture(`two-${width}.txt`);
-      expect(screen).toContain(`${question.header} - `);
-      expect(parseInteractivePrompt("pi", screen, null, false, open)).toMatchObject({
-        agent: "omo", kind: "question", title: "Question 1 of 2", question: question.question, options: question.options,
-        multi_select: false, custom_option_index: question.options.length,
-      });
+  test.each(["wide", "narrow"] as const)("reads the real 5.1.48 two-question %s widget with its pending call", (width) => {
+    const open = openOmoAsks(omo48PendingFixture("two.jsonl"));
+    const question = open[0]!.questions[0]!;
+    const screen = omo48PendingFixture(`two-${width}.txt`);
+    expect(screen).toContain(`${question.header} - `);
+    expect(parseInteractivePrompt("pi", screen, null, false, open)).toMatchObject({
+      agent: "omo", kind: "question", title: "Question 1 of 2", question: question.question, options: question.options,
+      multi_select: false, custom_option_index: question.options.length,
     });
-  }
+  });
 
   test("reads a 5.1.48 widget whose header holds the separator, and only for a call it shows", () => {
     const jsonl = omo48PendingFixture("two.jsonl");
@@ -2635,81 +1570,35 @@ ${rule60}
     }
   });
 
-  for (const count of ["one", "two"]) for (const width of ["wide", "narrow"]) {
-    test(`reads the real 5.1.30 ${count}-question ${width} widget with extension status below the box`, () => {
-      const open = openOmoAsks(omoPendingFixture(`${count}.jsonl`));
-      const screen = withOmoExtensionTail(omoPendingFixture(`${count}-${width}.txt`));
-      expect(parseInteractivePrompt("pi", screen, null, false, open)).toMatchObject({
-        agent: "omo", kind: "question", question: open[0]!.questions[0]!.question,
-      });
-      expect(parseInteractivePrompt("pi", `${screen}$ echo after\n`, null, false, open)).toBeNull();
-    });
-  }
-
-  for (const count of ["one", "two"]) for (const width of ["wide", "narrow"]) {
-    test(`reads the real 5.1.30 ${count}-question ${width} widget with task rows below the box`, () => {
-      const open = openOmoAsks(omoPendingFixture(`${count}.jsonl`));
-      const screen = omoPendingFixture(`${count}-${width}.txt`).replace(/(❯\n─+\n)/, `$1${omoTaskRows}`);
-      expect(screen).toContain(omoTaskRows);
-      expect(parseInteractivePrompt("pi", screen, null, false, open)).toMatchObject({ agent: "omo", kind: "question" });
-      expect(parseInteractivePrompt("pi", `${screen}$ echo after\n`, null, false, open)).toBeNull();
-      expect(parseInteractivePrompt("pi", screen.replace(omoTaskRows, `${omoTaskRows}${" ordinary output\n".repeat(4)}`), null, false, open)).toBeNull();
-    });
-  }
-
   test("keeps a form dead under output that only looks like OmO task rows", () => {
     const open = openOmoAsks(omoPendingFixture("one.jsonl"));
     const screen = omoPendingFixture("one-wide.txt");
     const under = (rows: string) => parseInteractivePrompt("pi", screen.replace(/(❯\n─+\n)/, `$1${rows}`), null, false, open);
     const liveRow = omoTaskRows.split("\n")[0]!;
     expect(under(omoTaskRows)).not.toBeNull();
-    expect(under(" ⠦ compiling…\n")).toBeNull();
-    expect(under(" $ echo x|agent:explore background completed\n")).toBeNull();
-    expect(under(`${liveRow}\n${" ordinary output\n".repeat(2)}`)).toBeNull();
-    expect(under(`${liveRow}\n $ echo after\n`)).toBeNull();
+    for (const fake of [" ⠦ compiling…\n", " $ echo x|agent:explore background completed\n", `${liveRow}\n${" ordinary output\n".repeat(2)}`, `${liveRow}\n $ echo after\n`]) {
+      expect(under(fake)).toBeNull();
+    }
   });
 
-  test("reads an OmO waiting form with task rows under its rule", () => {
-    const extended = first.replace(footer, footer.replace(`${rule}\n`, `${rule}\n${omoTaskRows}`));
-    expect(parseInteractivePrompt("pi", extended)).toMatchObject({ agent: "omo", kind: "question", title: "Question 1 of 2" });
-  });
+  test("reads OmO waiting, typing, and review forms with extension status or task rows under their rule", () => {
+    const withTail = (s: string, tail: string) => s.replace(footer, footer.replace(`${rule}\n`, `${rule}\n${tail}`));
+    expect(parseInteractivePrompt("pi", withTail(first, omoTaskRows))).toMatchObject({ agent: "omo", kind: "question", title: "Question 1 of 2" });
+    const extFirst = withTail(first, omoExtensionTail);
+    expect(parseInteractivePrompt("pi", extFirst)).toMatchObject({ agent: "omo", kind: "question", title: "Question 1 of 2" });
+    expect(parseInteractivePrompt("pi", `${extFirst}user@host:~/project$ `)).toBeNull();
+    expect(parseInteractivePrompt("pi", extFirst.replace(omoExtensionTail, `${omoExtensionTail} ordinary output\n`.repeat(4)))).toBeNull();
 
-  test("reads an OmO waiting form with extension status under its rule", () => {
-    const extended = first.replace(footer, footer.replace(`${rule}\n`, `${rule}\n${omoExtensionTail}`));
-    expect(parseInteractivePrompt("pi", extended)).toMatchObject({ agent: "omo", kind: "question", title: "Question 1 of 2" });
-    expect(parseInteractivePrompt("pi", `${extended}user@host:~/project$ `)).toBeNull();
-    expect(parseInteractivePrompt("pi", extended.replace(omoExtensionTail, `${omoExtensionTail} ordinary output\n`.repeat(4)))).toBeNull();
-  });
-
-  test("reads OmO typing and review forms with extension status under their rule", () => {
-    const typing = form(` → 표시 위치    월 한도    Submit
- 음성 사용량과 추정 비용을 어디에 보여줄까요?
- → 1. 설정 > 음성 입력 (추천)
-   Type your own answer...
- Your answer (enter to save, ↑↓ back to options, esc to discard)
-> 안녕
- Submit (0/2 answered) — Enter advances
- enter save and next  ↑↓ back to options  tab next question  esc discard
-`);
-    const review = form(`   표시 위치 ✓    월 한도 ✓  → Submit
- Review your answers
-   표시 위치: 설정 > 음성 입력 (추천)
-   월 한도: 한도 없음
-
- Comment (optional; unanswered questions are reported)
->
- Submit (2/2 answered)
- enter submit  ↑ review answers  shift+tab back  tab next question  esc back
-`);
+    const typing = form(" → 표시 위치    월 한도    Submit\n 음성 사용량과 추정 비용을 어디에 보여줄까요?\n → 1. 설정 > 음성 입력 (추천)\n   Type your own answer...\n Your answer (enter to save, ↑↓ back to options, esc to discard)\n> 안녕\n Submit (0/2 answered) — Enter advances\n enter save and next  ↑↓ back to options  tab next question  esc discard\n");
+    const review = form("   표시 위치 ✓    월 한도 ✓  → Submit\n Review your answers\n   표시 위치: 설정 > 음성 입력 (추천)\n   월 한도: 한도 없음\n\n Comment (optional; unanswered questions are reported)\n>\n Submit (2/2 answered)\n enter submit  ↑ review answers  shift+tab back  tab next question  esc back\n");
     for (const screen of [typing, review]) {
       const expected = parseInteractivePrompt("pi", screen);
       expect(expected).not.toBeNull();
-      const extended = screen.replace(footer, footer.replace(`${rule}\n`, `${rule}\n${omoExtensionTail}`));
-      expect(parseInteractivePrompt("pi", extended)).toEqual(expected);
-      expect(parseInteractivePrompt("pi", `${extended}$ `)).toBeNull();
-      const withTasks = screen.replace(footer, footer.replace(`${rule}\n`, `${rule}\n${omoTaskRows}`));
-      expect(parseInteractivePrompt("pi", withTasks)).toEqual(expected);
-      expect(parseInteractivePrompt("pi", `${withTasks}$ `)).toBeNull();
+      for (const tail of [omoExtensionTail, omoTaskRows]) {
+        const extended = withTail(screen, tail);
+        expect(parseInteractivePrompt("pi", extended)).toEqual(expected);
+        expect(parseInteractivePrompt("pi", `${extended}$ `)).toBeNull();
+      }
     }
   });
 
@@ -2781,124 +1670,102 @@ describe("Claude's suggested next prompt", () => {
     "\u001b[0m\u001b[38;2;255;255;255m● \u001b[0m표본 수집이 끝나면 알림이 오도록 걸어 두었습니다.",
     "",
     "\u001b[0m\u001b[38;2;153;153;153m✻ Worked for 2m 14s · done 오후 4:16\u001b[0m",
-    RULE,
-    input,
-    below,
+    RULE, input, below,
     "  \u001b[0m\u001b[38;5;6m[Opus 5.5 (1M context)]\u001b[0m\u001b[38;2;153;153;153m │ \u001b[0m\u001b[2m\u001b[38;2;153;153;153m⏱️  25h\u001b[0m",
     "  \u001b[0m\u001b[38;2;255;107;128m⏵⏵ bypass permissions on\u001b[0m",
   ].join("\r\n");
+  const draftOf = (ansi: string, live = stripAnsi(ansi)) => claudeInputDraft(live, ansi);
+  const clearableOf = (ansi: string, live = stripAnsi(ansi)) => claudeClearableDraft(live, ansi);
 
-  test("reads the grey text in the empty input box", () => {
-    expect(parseClaudeSuggestion(screen("❯\u00a0\u001b[0m\u001b[2m아직 진행중이야?\u001b[0m"))).toBe("아직 진행중이야?");
-    expect(parseClaudeSuggestion(screen("❯ \u001b[2;38;5;8mrun the tests again\u001b[0m"))).toBe("run the tests again");
+  test("reads the grey suggestion and ignores typed text, empty boxes, truecolor, tips, and non-live boxes", () => {
+    for (const [input, expected] of [
+      ["❯\u00a0\u001b[0m\u001b[2m아직 진행중이야?\u001b[0m", "아직 진행중이야?"],
+      ["❯ \u001b[2;38;5;8mrun the tests again\u001b[0m", "run the tests again"],
+      ["❯ \u001b[7mr\u001b[27m\u001b[2mun the tests\u001b[22m", "run the tests"],
+    ] as const) expect(parseClaudeSuggestion(screen(input))).toBe(expected);
+
+    for (const bad of [
+      screen("❯\u00a0아직 진행중이야?"),
+      screen("❯ \u001b[2m아직\u001b[0m 진행중"),
+      screen("❯\u00a0"),
+      screen('❯ \u001b[2mTry "how does <filepath> work?"\u001b[0m'),
+      screen("❯ \u001b[38;2;153;153;153mnot a suggestion\u001b[0m"),
+      screen("❯ \u001b[2mfirst line\u001b[0m", "  \u001b[2msecond line\u001b[0m"),
+      "❯ \u001b[2mloose text\u001b[0m\nmore",
+      screen("❯ \u001b[2mrun deploy --prod\u001b[0m", RULE + "\r\n\u001b[38;2;255;255;255m● quoted output\u001b[0m\r\n" + RULE + "\r\n! ls\r\n" + RULE),
+      screen("❯ \u001b[7mr\u001b[27m"),
+      screen("❯ \u001b[7mr\u001b[27mun"),
+    ]) expect(parseClaudeSuggestion(bad)).toBeNull();
   });
 
-  test("nothing while text is typed, the box is empty, or it holds Claude's tip", () => {
-    expect(parseClaudeSuggestion(screen("❯\u00a0아직 진행중이야?"))).toBeNull();
-    expect(parseClaudeSuggestion(screen("❯ \u001b[2m아직\u001b[0m 진행중"))).toBeNull();
-    expect(parseClaudeSuggestion(screen("❯\u00a0"))).toBeNull();
-    expect(parseClaudeSuggestion(screen('❯ \u001b[2mTry "how does <filepath> work?"\u001b[0m'))).toBeNull();
-  });
-
-  test("a truecolor foreground is not dim: its 2 is the color mode", () => {
-    expect(parseClaudeSuggestion(screen("❯ \u001b[38;2;153;153;153mnot a suggestion\u001b[0m"))).toBeNull();
-  });
-
-  test("only the input box: not a ❯ line without its rules, nor a box of several lines", () => {
-    expect(parseClaudeSuggestion(screen("❯ \u001b[2mfirst line\u001b[0m", "  \u001b[2msecond line\u001b[0m"))).toBeNull();
-    expect(parseClaudeSuggestion("❯ \u001b[2mloose text\u001b[0m\nmore")).toBeNull();
-  });
-
-  test("only the live input box, the bottom one: not an earlier box above a bash-mode input", () => {
-    const below = RULE + "\r\n\u001b[38;2;255;255;255m● quoted output\u001b[0m\r\n" + RULE + "\r\n! ls\r\n" + RULE;
-    expect(parseClaudeSuggestion(screen("❯ \u001b[2mrun deploy --prod\u001b[0m", below))).toBeNull();
-  });
-
-  test("Claude's own drawn cursor on the first grey character", () => {
-    expect(parseClaudeSuggestion(screen("❯ \u001b[7mr\u001b[27m\u001b[2mun the tests\u001b[22m"))).toBe("run the tests");
-    expect(parseClaudeSuggestion(screen("❯ \u001b[7mr\u001b[27m"))).toBeNull();
-    expect(parseClaudeSuggestion(screen("❯ \u001b[7mr\u001b[27mun"))).toBeNull();
-  });
-
-  test("a draft typed in the input box is the user's: Claude's grey text, its tip, its cursor and an empty box are not", () => {
-    // the live screen as a detection read gives it, without colors, and the viewport's ANSI read of the same screen
-    const draft = (ansi: string, live = ansi.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")) => claudeInputDraft(live, ansi);
-    expect(draft(screen("❯\u00a0아직 진행중이야?"))).toBe(true);
-    expect(draft(screen("❯ \u001b[2m아직\u001b[0m 진행중"))).toBe(true);
-    expect(draft(screen("❯ \u001b[7mr\u001b[27mun"))).toBe(true);
-    expect(draft(screen("❯ \u001b[7mr\u001b[27m"))).toBe(true);
-    expect(draft(screen("❯ first line", "  second line\r\n" + RULE))).toBe(true);
-    expect(draft(screen("❯\u00a0\u001b[0m\u001b[2m아직 진행중이야?\u001b[0m"))).toBe(false);
-    expect(draft(screen("❯ \u001b[7mr\u001b[27m\u001b[2mun the tests\u001b[22m"))).toBe(false);
-    expect(draft(screen('❯ \u001b[2mTry "how does <filepath> work?"\u001b[0m'))).toBe(false);
-    expect(draft(screen("❯ \u001b[2mfirst grey row\u001b[0m", "  \u001b[2msecond grey row\u001b[0m\r\n" + RULE))).toBe(false);
-    expect(draft(screen("❯\u00a0"))).toBe(false);
-    expect(draft(screen("❯ \u001b[7m \u001b[27m"))).toBe(false);
-    // a paste or an image Claude folded into a placeholder is content, dim or not
-    expect(draft(screen("❯ \u001b[2m[Pasted text #1 +12 lines]\u001b[0m"))).toBe(true);
-    expect(draft(screen("❯ \u001b[2m[Image #1]\u001b[0m"))).toBe(true);
-    // a named session labels its rule
-    expect(draft(screen("❯ typed", "──── my-session ─"))).toBe(true);
-    expect(draft("❯ loose text\nmore")).toBe(false);
+  test("distinguishes user drafts from Claude's grey text, tips, cursor, and empty boxes", () => {
+    for (const [ansi, expected] of [
+      [screen("❯\u00a0아직 진행중이야?"), true],
+      [screen("❯ \u001b[2m아직\u001b[0m 진행중"), true],
+      [screen("❯ \u001b[7mr\u001b[27mun"), true],
+      [screen("❯ \u001b[7mr\u001b[27m"), true],
+      [screen("❯ first line", "  second line\r\n" + RULE), true],
+      [screen("❯\u00a0\u001b[0m\u001b[2m아직 진행중이야?\u001b[0m"), false],
+      [screen("❯ \u001b[7mr\u001b[27m\u001b[2mun the tests\u001b[22m"), false],
+      [screen('❯ \u001b[2mTry "how does <filepath> work?"\u001b[0m'), false],
+      [screen("❯ \u001b[2mfirst grey row\u001b[0m", "  \u001b[2msecond grey row\u001b[0m\r\n" + RULE), false],
+      [screen("❯\u00a0"), false],
+      [screen("❯ \u001b[7m \u001b[27m"), false],
+      [screen("❯ \u001b[2m[Pasted text #1 +12 lines]\u001b[0m"), true],
+      [screen("❯ \u001b[2m[Image #1]\u001b[0m"), true],
+      [screen("❯ typed", "──── my-session ─"), true],
+      ["❯ loose text\nmore", false],
+    ] as const) expect(draftOf(ansi)).toBe(expected);
   });
 
   test("Claude's tip drawn without colors (NO_COLOR, #926) is no draft; other plain words are", () => {
-    // Claude Code 2.1.296 under NO_COLOR=1: an empty input box, no SGR color or dim anywhere
     const plainRule = "\u2500".repeat(60);
     const colorless = (row: string) => ["", plainRule, row, plainRule, "  \u23f5\u23f5 auto mode on (shift+tab to cycle) \u00b7 \u2190 for agents"].join("\r\n");
-    const strip = (ansi: string) => ansi.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
     const tip = colorless('\u276f Try "how does <filepath> work?"');
-    expect(claudeInputDraft(strip(tip), tip)).toBe(false);
-    expect(claudeInputEmpty(strip(tip), tip)).toBe(true);
-    expect(claudeClearableDraft(strip(tip), tip)).toBeNull();
-    const cursor = colorless('\u276f \u001b[7mT\u001b[27mry "how does <filepath> work?"');
-    expect(claudeInputDraft(strip(cursor), cursor)).toBe(false);
-    for (const typed of ['\u276f Try this instead', '\u276f Try "x" and more', '\u276f please Try "x"']) {
-      expect(claudeInputDraft(strip(colorless(typed)), colorless(typed))).toBe(true);
-    }
-    expect(claudeInputDraft(strip(screen('\u276f Try "x"')), screen('\u276f Try "x"'))).toBe(true);
-    expect(claudeInputDraft(strip(tip), null)).toBe(true);
+    expect(draftOf(tip)).toBe(false);
+    expect(claudeInputEmpty(stripAnsi(tip), tip)).toBe(true);
+    expect(clearableOf(tip)).toBeNull();
+    expect(draftOf(colorless('\u276f \u001b[7mT\u001b[27mry "how does <filepath> work?"'))).toBe(false);
+    for (const typed of ['\u276f Try this instead', '\u276f Try "x" and more', '\u276f please Try "x"']) expect(draftOf(colorless(typed))).toBe(true);
+    expect(draftOf(screen('\u276f Try "x"'))).toBe(true);
+    expect(claudeInputDraft(stripAnsi(tip), null)).toBe(true);
   });
 
   test("Claude's IDE pill after the ❯ is no draft and hides no suggestion (#1096)", () => {
-    // Claude Code 2.1.302, from its bundle (not a captured screen): with an editor connected the input's
-    // leading pill `[⧉ N lines selected] ` or `[⧉ In <file>] ` is painted in the theme's IDE color, not
-    // dim, before the placeholder (its first character inverse, the rest dim)
-    const strip = (ansi: string) => ansi.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
     const pill = (label: string) => `\u001b[38;2;71;130;200m[⧉ ${label}] \u001b[39m`;
     const grey = (text: string) => `\u001b[7m${text[0]}\u001b[27m\u001b[2m${text.slice(1)}\u001b[22m`;
     const read = (row: string) => {
       const ansi = screen(row);
-      const live = strip(ansi);
+      const live = stripAnsi(ansi);
       return { draft: claudeInputDraft(live, ansi), empty: claudeInputEmpty(live, ansi), clearable: claudeClearableDraft(live, ansi) };
     };
     const empty = { draft: false, empty: true, clearable: null };
-    expect(read(`❯ ${pill("1 line selected")}${grey('Try "refactor this function"')}`)).toEqual(empty);
-    expect(read(`❯ ${pill("In src/foo.ts")}${grey('Try "refactor this function"')}`)).toEqual(empty);
-    expect(read(`❯ ${pill("1 line selected")}\u001b[7m \u001b[27m`)).toEqual(empty);
-    expect(read(`❯ ${pill("12 lines selected")}`)).toEqual(empty);
-    expect(read(`❯ ${grey('Try "refactor this function"')}`)).toEqual(empty);
-    expect(claudeInputDraft(strip(screen(`❯ ${pill("12 lines selected")}`)), null)).toBe(false);
+    for (const row of [
+      `❯ ${pill("1 line selected")}${grey('Try "refactor this function"')}`,
+      `❯ ${pill("In src/foo.ts")}${grey('Try "refactor this function"')}`,
+      `❯ ${pill("1 line selected")}\u001b[7m \u001b[27m`,
+      `❯ ${pill("12 lines selected")}`,
+      `❯ ${grey('Try "refactor this function"')}`,
+    ]) expect(read(row)).toEqual(empty);
+    expect(claudeInputDraft(stripAnsi(screen(`❯ ${pill("12 lines selected")}`)), null)).toBe(false);
     expect(read(`❯ ${pill("1 line selected")}hello there\u001b[7m \u001b[27m`)).toEqual({ draft: true, empty: false, clearable: "hello there " });
     expect(read(`❯ ${pill("In src/foo.ts")}\u001b[7mr\u001b[27mun`)).toEqual({ draft: true, empty: false, clearable: "run" });
     expect(parseClaudeSuggestion(screen(`❯ ${pill("3 lines selected")}${grey("run the tests again")}`))).toBe("run the tests again");
     expect(parseClaudeSuggestion(screen(`❯ ${pill("3 lines selected")}${grey('Try "refactor this function"')}`))).toBeNull();
     expect(parseClaudeSuggestion(screen(`❯ ${pill("3 lines selected")}typed`))).toBeNull();
     const restored = screen(`❯ ${pill("1 line selected")}run the tests`);
-    expect(claudeRestoredDraft(strip(restored), restored, "run the tests")).toBe("run the tests");
-    // drawn without colors (NO_COLOR): the pill and the tip after it are no draft, typed words are
+    expect(claudeRestoredDraft(stripAnsi(restored), restored, "run the tests")).toBe("run the tests");
     const plainRule = "\u2500".repeat(60);
     const colorless = (row: string) => ["", plainRule, row, plainRule, "  \u23f5\u23f5 auto mode on (shift+tab to cycle)"].join("\r\n");
     const tip = colorless('❯ [⧉ 1 line selected] \u001b[7mT\u001b[27mry "refactor this function"');
-    expect(claudeInputDraft(strip(tip), tip)).toBe(false);
-    expect(claudeInputEmpty(strip(tip), tip)).toBe(true);
+    expect(draftOf(tip)).toBe(false);
+    expect(claudeInputEmpty(stripAnsi(tip), tip)).toBe(true);
     const typed = colorless("❯ [⧉ 1 line selected] Try this instead");
-    expect(claudeInputDraft(strip(typed), typed)).toBe(true);
-    expect(claudeClearableDraft(strip(typed), typed)).toBe("Try this instead");
+    expect(draftOf(typed)).toBe(true);
+    expect(clearableOf(typed)).toBe("Try this instead");
   });
 
-  test("OmO's box while it works, under a rule its status labels, is read like Claude's", () => {
-    // OmO (reported by herdr as Claude) as it draws its box mid-turn: two dashes lead the label
+  test("OmO's box while it works, and the box a refusal shows", () => {
     const rule = "\u2500".repeat(60);
     const working = (row: string) => ["● earlier output", "\u2500\u2500 • Running eval (7s • esc to interrupt) " + "\u2500".repeat(40), row, rule,
       "~/workspace/app • main • 27.1% (auto)   claude-opus-5-5:medium"].join("\r\n");
@@ -2907,134 +1774,110 @@ describe("Claude's suggested next prompt", () => {
     expect(claudeInputDraft(working("❯ still typing"), null)).toBe(true);
     expect(claudeInputBoxText(working("❯ still typing"))).toBe("❯ still typing");
     expect(claudeInputDraft(["─ not a rule ─", "❯", rule].join("\r\n"), null)).toBe(true);
+
+    for (const [text, expected] of [
+      [[rule, "\u001b[2m! ls\u001b[0m", rule].join("\r\n"), "! ls"],
+      [[rule, "❯ first line", "  second line", rule].join("\r\n"), "❯ first line\n  second line"],
+      [["  more of a tall draft", rule, "  footer"].join("\r\n"), ""],
+      ["no box here", ""],
+      [[rule, `❯ ${"x".repeat(300)}`, rule].join("\r\n"), `❯ ${"x".repeat(198)}…`],
+    ] as const) expect(claudeInputBoxText(text)).toBe(expected);
   });
 
-  test("the box a refusal shows: its rows as plain text, nothing when it cannot be read whole", () => {
-    const rule = "\u2500".repeat(60);
-    expect(claudeInputBoxText([rule, "\u001b[2m! ls\u001b[0m", rule].join("\r\n"))).toBe("! ls");
-    expect(claudeInputBoxText([rule, "❯ first line", "  second line", rule].join("\r\n"))).toBe("❯ first line\n  second line");
-    expect(claudeInputBoxText(["  more of a tall draft", rule, "  footer"].join("\r\n"))).toBe("");
-    expect(claudeInputBoxText("no box here")).toBe("");
-    expect(claudeInputBoxText([rule, `❯ ${"x".repeat(300)}`, rule].join("\r\n"))).toBe(`❯ ${"x".repeat(198)}…`);
-  });
-
-  test("a viewport's colors count only when it is verified to show the live screen", () => {
-    const live = screen("❯ \u001b[2mrun the tests\u001b[0m").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+  test("viewport and history colors count only when verified to show the live screen", () => {
     const colors = screen("❯ \u001b[2mrun the tests\u001b[0m");
+    const live = stripAnsi(colors);
     const bottom = { offset_from_bottom: 0 };
-    expect(viewportShowsLive(bottom, bottom, colors, live, live)).toBe(true);
-    expect(viewportShowsLive({ offset_from_bottom: 12 }, bottom, colors, live, live)).toBe(false);
-    expect(viewportShowsLive(bottom, { offset_from_bottom: 3 }, colors, live, live)).toBe(false);
-    expect(viewportShowsLive({ offset_from_bottom: 12 }, null, colors, live, live)).toBe(false);
-    expect(viewportShowsLive(null, { offset_from_bottom: 12 }, colors, live, live)).toBe(false);
-    expect(viewportShowsLive(bottom, null, colors, live, live)).toBe(false);
-    // no scroll from herdr at all: the viewport's whole text must be the live screen's
-    expect(viewportShowsLive(null, null, colors, live, live)).toBe(true);
-    expect(viewportShowsLive(null, null, "● older output\r\n" + colors, live, live)).toBe(false);
-    expect(viewportShowsLive(bottom, bottom, colors, live.replace("run the tests", "run the test"), live)).toBe(false);
-  });
+    for (const [a, b, c, l1, expected] of [
+      [bottom, bottom, colors, live, true],
+      [{ offset_from_bottom: 12 }, bottom, colors, live, false],
+      [bottom, { offset_from_bottom: 3 }, colors, live, false],
+      [{ offset_from_bottom: 12 }, null, colors, live, false],
+      [null, { offset_from_bottom: 12 }, colors, live, false],
+      [bottom, null, colors, live, false],
+      [null, null, colors, live, true],
+      [null, null, "● older output\r\n" + colors, live, false],
+      [bottom, bottom, colors, live.replace("run the tests", "run the test"), false],
+    ] as const) expect(viewportShowsLive(a, b, c, l1, live)).toBe(expected);
 
-  test("without scroll from herdr, Claude's box counts from its top rule down when the reads lay out older rows apart (#4321)", () => {
-    const box = screen("❯ \u001b[2mrun the tests\u001b[0m");
-    // the colored read and the text read put the rows above the box a row apart after a redraw, the same height
-    const colors = ["  - a caption row", "❯ an older prompt", box].join("\r\n");
-    const live = ["    a caption row:", "", box.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")].join("\r\n");
-    expect(claudeBoxRows(live)).not.toBeNull();
-    expect(viewportShowsLive(null, null, colors, live, live)).toBe(false);
-    expect(viewportShowsLive(null, null, colors, live, live, claudeBoxRows(live))).toBe(true);
-    // a different height is another view, and a different box is another box
-    expect(viewportShowsLive(null, null, "● older output\r\n" + colors, live, live, claudeBoxRows(live))).toBe(false);
-    expect(viewportShowsLive(null, null, colors.replace("run the tests", "run the test"), live, live, claudeBoxRows(live))).toBe(false);
-    // the box's top rule is compared too: a named session's rule on one read only is another box
-    const rule = "\u2500".repeat(10);
-    const named = colors.replace(rule, "\u2500\u2500 main " + "\u2500".repeat(4));
-    expect(named).not.toBe(colors);
-    expect(viewportShowsLive(null, null, named, live, live, claudeBoxRows(live))).toBe(false);
-  });
+    // without scroll from herdr, Claude's box counts from its top rule down (#4321)
+    const shiftedColors = ["  - a caption row", "❯ an older prompt", colors].join("\r\n");
+    const shiftedLive = ["    a caption row:", "", live].join("\r\n");
+    expect(claudeBoxRows(shiftedLive)).not.toBeNull();
+    expect(viewportShowsLive(null, null, shiftedColors, shiftedLive, shiftedLive)).toBe(false);
+    expect(viewportShowsLive(null, null, shiftedColors, shiftedLive, shiftedLive, claudeBoxRows(shiftedLive))).toBe(true);
+    expect(viewportShowsLive(null, null, "● older output\r\n" + shiftedColors, shiftedLive, shiftedLive, claudeBoxRows(shiftedLive))).toBe(false);
+    expect(viewportShowsLive(null, null, shiftedColors.replace("run the tests", "run the test"), shiftedLive, shiftedLive, claudeBoxRows(shiftedLive))).toBe(false);
+    const named = shiftedColors.replace("\u2500".repeat(10), "\u2500\u2500 main " + "\u2500".repeat(4));
+    expect(named).not.toBe(shiftedColors);
+    expect(viewportShowsLive(null, null, named, shiftedLive, shiftedLive, claudeBoxRows(shiftedLive))).toBe(false);
 
-  test("the history's last rows lend their colors only when they are the unchanged live screen, colors included", () => {
-    const live = screen("❯ \u001b[2mrun the tests\u001b[0m").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
-    const colors = screen("❯ \u001b[2mrun the tests\u001b[0m");
-    expect(historyEndShowsLive(colors, colors, [live, live])).toBe(true);
-    expect(historyEndShowsLive("● older output\r\n" + colors, "● older output\r\n" + colors, [live, live])).toBe(false);
+    // history's last rows lend colors only when unchanged live screen, colors included
     const changed = live.replace("run the tests", "run the test");
-    expect(historyEndShowsLive(colors, colors, [changed, live])).toBe(false);
-    expect(historyEndShowsLive(colors, colors, [live, changed])).toBe(false);
-    expect(historyEndShowsLive(colors, colors, [])).toBe(false);
-    // the suggestion accepted with Tab between the colored reads: the same words, typed now
     const typed = screen("❯ run the tests");
-    expect(historyEndShowsLive(colors, typed, [live, live])).toBe(false);
-    expect(historyEndShowsLive(typed, colors, [live, live])).toBe(false);
-    expect(historyEndShowsLive(live, live, [live, live])).toBe(false);
+    for (const [c1, c2, lives, expected] of [
+      [colors, colors, [live, live], true],
+      ["● older output\r\n" + colors, "● older output\r\n" + colors, [live, live], false],
+      [colors, colors, [changed, live], false],
+      [colors, colors, [live, changed], false],
+      [colors, colors, [], false],
+      [colors, typed, [live, live], false],
+      [typed, colors, [live, live], false],
+      [live, live, [live, live], false],
+    ] as const) expect(historyEndShowsLive(c1, c2, lives)).toBe(expected);
   });
 
-  test("bash mode, a box clipped by the pane, or a viewport that is not the live box hold a pending message", () => {
-    const draft = (ansi: string, live = ansi.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")) => claudeInputDraft(live, ansi);
-    // the Enter after a paste would run it as a command
-    expect(draft(screen("! "))).toBe(true);
-    expect(draft(screen("! echo unfinished"))).toBe(true);
-    expect(draft(["  more of the draft", "  its last line", RULE, "  footer"].join("\r\n"))).toBe(true);
-    const live = screen("❯\u00a0half typed").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
-    expect(claudeInputDraft(live, "\u001b[0m● earlier output\r\n" + "more of it")).toBe(true);
-    expect(claudeInputDraft(live, screen("❯ \u001b[2mhalf typed\u001b[0m".replace("half typed", "an old suggestion")))).toBe(true);
-    const grey = screen("❯ \u001b[2mrun the tests\u001b[0m");
-    expect(claudeInputDraft(grey.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, ""), null)).toBe(true);
-    expect(claudeInputDraft(screen("❯\u00a0").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, ""), null)).toBe(false);
-    const empty = screen("❯\u00a0").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+  test("bash mode, clipped boxes, and unverified viewports hold pending messages; clearable draft requires one verified row", () => {
+    expect(draftOf(screen("! "))).toBe(true);
+    expect(draftOf(screen("! echo unfinished"))).toBe(true);
+    expect(draftOf(["  more of the draft", "  its last line", RULE, "  footer"].join("\r\n"))).toBe(true);
+    const liveHalf = stripAnsi(screen("❯\u00a0half typed"));
+    expect(claudeInputDraft(liveHalf, "\u001b[0m● earlier output\r\nmore of it")).toBe(true);
+    expect(claudeInputDraft(liveHalf, screen("❯ \u001b[2man old suggestion\u001b[0m"))).toBe(true);
+    expect(claudeInputDraft(stripAnsi(screen("❯ \u001b[2mrun the tests\u001b[0m")), null)).toBe(true);
+    const empty = stripAnsi(screen("❯\u00a0"));
+    expect(claudeInputDraft(empty, null)).toBe(false);
     expect(claudeInputDraft(empty, screen("❯ an old draft"))).toBe(false);
-  });
 
-  test("keeps every typed space in the draft offered for clearing", () => {
-    const live = screen("❯  hello ");
-    expect(claudeClearableDraft(live, live)).toBe(" hello ");
-    const nonbreaking = screen("❯\u00a0hello\u00a0");
-    expect(claudeClearableDraft(nonbreaking, nonbreaking)).toBe("hello\u00a0");
-  });
-
-  test("offers no clearing when the live row gained a space after its color read", () => {
+    expect(claudeClearableDraft(screen("❯  hello "), screen("❯  hello "))).toBe(" hello ");
+    expect(claudeClearableDraft(screen("❯\u00a0hello\u00a0"), screen("❯\u00a0hello\u00a0"))).toBe("hello\u00a0");
     expect(claudeClearableDraft(screen("❯ hello "), screen("❯ hello"))).toBeNull();
-  });
-
-  test("the chat offers to clear only a typed draft on the box's one row, read with verified colors", () => {
-    const clearable = (ansi: string, live = ansi.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")) => claudeClearableDraft(live, ansi);
-    expect(clearable(screen("❯ ㅔ"))).toBe("ㅔ");
-    expect(clearable(screen("❯ half typed "))).toBe("half typed ");
-    expect(clearable(screen("❯ \u001b[7mr\u001b[27mun"))).toBe("run");
-    expect(clearable(screen("❯ \u001b[2mrun the tests\u001b[0m"))).toBeNull();
-    expect(clearable(screen("❯ "))).toBeNull();
-    // ctrl+k and ctrl+u edit one screen row: a draft on two, wrapped or not, stays the user's to clear
-    expect(clearable(screen("❯ first line", "  second line\r\n" + RULE))).toBeNull();
-    // bash mode takes a Backspace of its own, and a placeholder stands for more than it shows
-    expect(clearable(screen("! echo unfinished"))).toBeNull();
-    expect(clearable(screen("❯ [Pasted text #1 +12 lines]"))).toBeNull();
-    expect(clearable(["  more of the draft", RULE, "  footer"].join("\r\n"))).toBeNull();
-    expect(claudeClearableDraft(screen("❯ half typed").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, ""), null)).toBeNull();
+    for (const [ansi, expected] of [
+      [screen("❯ ㅔ"), "ㅔ"],
+      [screen("❯\u00a0half typed\u00a0"), "half typed\u00a0"],
+      [screen("❯ \u001b[7mr\u001b[27mun"), "run"],
+      [screen("❯ \u001b[2mrun the tests\u001b[0m"), null],
+      [screen("❯\u00a0"), null],
+      [screen("❯ first line", "  second line\r\n" + RULE), null],
+      [screen("! echo unfinished"), null],
+      [screen("❯ [Pasted text #1 +12 lines]"), null],
+      [["  more of the draft", RULE, "  footer"].join("\r\n"), null],
+    ] as const) expect(clearableOf(ansi)).toBe(expected);
+    expect(claudeClearableDraft(stripAnsi(screen("❯ half typed")), null)).toBeNull();
   });
 
   test("a box holding the chat's own last message is Claude's restored copy, everything else is not", () => {
-    const restored = (ansi: string, sent: string | null, live = ansi.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")) => claudeRestoredDraft(live, ansi, sent);
-    // the copy Claude puts back on a cancel is typed text: the same words, whitespace aside
-    expect(restored(screen("❯ run the tests"), "run the tests")).toBe("run the tests");
-    expect(restored(screen("❯\u00a0run\u00a0the\u00a0tests"), "run the tests")).toBe("run the tests");
-    // a long message wraps onto rows indented two spaces; joined back they are the sent text
-    expect(restored(screen("❯ a longer message that wrapped onto", "  its second row\r\n" + RULE), "a longer message that wrapped onto its second row")).toBe("a longer message that wrapped onto its second row");
-    expect(restored(screen("❯ a longer message that wrapped in its mid", "  dle word\r\n" + RULE), "a longer message that wrapped in its middle word")).toBe("a longer message that wrapped in its middle word");
-    expect(restored(screen("❯ run the tests edited"), "run the tests")).toBeNull();
+    const restored = (ansi: string, sent: string | null) => claudeRestoredDraft(stripAnsi(ansi), ansi, sent);
+    for (const [ansi, sent, expected] of [
+      [screen("❯ run the tests"), "run the tests", "run the tests"],
+      [screen("❯\u00a0run\u00a0the\u00a0tests"), "run the tests", "run the tests"],
+      [screen("❯ a longer message that wrapped onto", "  its second row\r\n" + RULE), "a longer message that wrapped onto its second row", "a longer message that wrapped onto its second row"],
+      [screen("❯ a longer message that wrapped in its mid", "  dle word\r\n" + RULE), "a longer message that wrapped in its middle word", "a longer message that wrapped in its middle word"],
+      [screen("❯ run the tests edited"), "run the tests", null],
+      [screen("❯ runthe tests"), "run the tests", null],
+      [screen("❯ run  the tests"), "run the tests", null],
+      [screen("❯ other words"), "run the tests", null],
+      [screen("❯ \u001b[2mrun the tests\u001b[0m"), "run the tests", null],
+      [screen("❯\u00a0"), "run the tests", null],
+      [screen("! run the tests"), "run the tests", null],
+      [screen("❯ [Pasted text #1 +12 lines]"), "[Pasted text #1 +12 lines]", null],
+      [screen("❯ run the tests"), null, null],
+      [screen("❯ run the tests"), "  ", null],
+    ] as const) expect(restored(ansi, sent)).toBe(expected);
     const started = performance.now();
     expect(restored(screen("\u276f x", "\r\n".repeat(30) + RULE), `x${" ".repeat(30)}y`)).toBeNull();
     expect(performance.now() - started).toBeLessThan(1_000);
-    // so are spaces taken out or put in: two Esc presses would erase that edit
-    expect(restored(screen("❯ runthe tests"), "run the tests")).toBeNull();
-    expect(restored(screen("❯ run  the tests"), "run the tests")).toBeNull();
-    expect(restored(screen("❯ other words"), "run the tests")).toBeNull();
-    expect(restored(screen("❯ \u001b[2mrun the tests\u001b[0m"), "run the tests")).toBeNull();
-    expect(restored(screen("❯\u00a0"), "run the tests")).toBeNull();
-    expect(restored(screen("! run the tests"), "run the tests")).toBeNull();
-    expect(restored(screen("❯ [Pasted text #1 +12 lines]"), "[Pasted text #1 +12 lines]")).toBeNull();
-    const live = screen("❯ run the tests").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
-    expect(claudeRestoredDraft(live, null, "run the tests")).toBeNull();
-    expect(restored(screen("❯ run the tests"), null)).toBeNull();
-    expect(restored(screen("❯ run the tests"), "  ")).toBeNull();
+    expect(claudeRestoredDraft(stripAnsi(screen("❯ run the tests")), null, "run the tests")).toBeNull();
   });
 
   test("remembers what the chat last sent a pane", () => {
@@ -3156,10 +1999,12 @@ Which approach?
   test("does not infer GJC choices without the exact footer, a selected row, or the GJC agent", () => {
     const footer = "[↑↓ to navigate, Enter to select, Esc to cancel]";
     const generic = ["↑", "↓", "Enter", "Esc"];
-    expect(labels(parseFallbackPrompt("gjc", `Pick one:\n\nAlpha\nBeta\n${footer}\n`))).toEqual(generic);
-    expect(labels(parseFallbackPrompt("gjc", `Pick one:\n❯ Alpha\n  Beta\n${footer}\n`))).toEqual(generic);
-    expect(labels(parseFallbackPrompt("gjc", `Pick one:\n❯ Alpha\n  Beta\n↑/↓ to move · Enter to choose · Esc to cancel\n`))).toEqual(generic);
-    expect(labels(parseFallbackPrompt("claude", `Pick one:\n\n❯ Alpha\n  Beta\n${footer}\n`))).toEqual(generic);
+    for (const [agent, screen] of [
+      ["gjc", `Pick one:\n\nAlpha\nBeta\n${footer}\n`],
+      ["gjc", `Pick one:\n❯ Alpha\n  Beta\n${footer}\n`],
+      ["gjc", `Pick one:\n❯ Alpha\n  Beta\n↑/↓ to move · Enter to choose · Esc to cancel\n`],
+      ["claude", `Pick one:\n\n❯ Alpha\n  Beta\n${footer}\n`],
+    ] as const) expect(labels(parseFallbackPrompt(agent, screen))).toEqual(generic);
   });
 
   test("hashes a framed GJC question without the transcript or ticking status above it", () => {
@@ -3226,52 +2071,47 @@ Which approach?
   });
 
   test("reads no menu unless its hint is the screen's last line, with only the last row's wrap above it", () => {
-    // a new prompt under the hint takes what is typed now: a digit there is no menu answer
-    expect(labels(parseFallbackPrompt("gjc", "Pick:\n1. Read only\n2. Full access\nEnter to select\nEnter recovery code ABCD\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Pick:\n1. Read only\n2. Full access\n\nEnter to select\nWaiting for the token\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Pick:\n  1. Read only\n  2. Full access\n  Saved.\nEnter to select\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Done:\n1. Read settings\n2. Load profiles\n   Profiles loaded\n   Enter to continue\nEnter recovery code ABCD\n"))).toEqual(["Enter", "Esc"]);
-    // nor an input field there, or more output than a wrapped label
-    expect(labels(parseFallbackPrompt("gjc", "Done:\n1. Load configuration\n2. Connect to account\n   Authentication required\n   Password:\nEnter password and press Enter\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Done:\n1. Load configuration\n2. Connect to account\n   Connected to example.com\n   Authentication required\n   Waiting\nEnter to continue\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Access?\n1. Cancel\n2. Allow access to the\n   selected account number only\n\nEnter to select\n"))).toEqual(["Cancel", "Allow access to the selected account number only", "Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Where?\n1. Here\n2. Allow the agent to\n   choose a directory\n\nEnter to select\n"))).toEqual(["Here", "Allow the agent to choose a directory", "Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Retry?\n1. Never\n2. Retry with a maximum\n   attempt count: 3\n\nEnter to select\n"))).toEqual(["Never", "Retry with a maximum attempt count: 3", "Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Pick a profile:\n1. Work\n2. Home\n   Enter a number >\n"))).toEqual(["Work", "Home", "Enter", "Esc"]);
+    for (const screen of [
+      "Pick:\n1. Read only\n2. Full access\nEnter to select\nEnter recovery code ABCD\n",
+      "Pick:\n1. Read only\n2. Full access\n\nEnter to select\nWaiting for the token\n",
+      "Pick:\n  1. Read only\n  2. Full access\n  Saved.\nEnter to select\n",
+      "Done:\n1. Read settings\n2. Load profiles\n   Profiles loaded\n   Enter to continue\nEnter recovery code ABCD\n",
+      "Done:\n1. Load configuration\n2. Connect to account\n   Authentication required\n   Password:\nEnter password and press Enter\n",
+      "Done:\n1. Load configuration\n2. Connect to account\n   Connected to example.com\n   Authentication required\n   Waiting\nEnter to continue\n",
+      "My plan:\n\n1. Inspect files\n2. Remove backups\n\nPassword:\n",
+      "Pick:\n1. A\n2. B\nEnter a number\nChoice: 2\n",
+      "Access?\n1. Read only (r)\n2. Full access (f)\nType r or f, then Enter\n",
+      "Pick\n1. One\n❯ \n2. Two\nEnter to select\n",
+    ]) expect(labels(parseFallbackPrompt("gjc", screen))).toEqual(["Enter", "Esc"]);
+    for (const [screen, expected] of [
+      ["Access?\n1. Cancel\n2. Allow access to the\n   selected account number only\n\nEnter to select\n", ["Cancel", "Allow access to the selected account number only", "Enter", "Esc"]],
+      ["Where?\n1. Here\n2. Allow the agent to\n   choose a directory\n\nEnter to select\n", ["Here", "Allow the agent to choose a directory", "Enter", "Esc"]],
+      ["Retry?\n1. Never\n2. Retry with a maximum\n   attempt count: 3\n\nEnter to select\n", ["Never", "Retry with a maximum attempt count: 3", "Enter", "Esc"]],
+      ["Pick a profile:\n1. Work\n2. Home\n   Enter a number >\n", ["Work", "Home", "Enter", "Esc"]],
+    ] as const) expect(labels(parseFallbackPrompt("gjc", screen))).toEqual([...expected]);
   });
 
   test("keeps a wrapped label on its own row, since each row starts with its number", () => {
     const prompt = parseFallbackPrompt("gjc", "Trust this folder?\n\n❯ 1. No, exit and keep this folder\n     untrusted\n  2. Yes, trust folder\n  3. Yes, trust and allow hooks\n\n Enter to confirm\n");
     expect(labels(prompt)).toEqual(["No, exit and keep this folder untrusted", "Yes, trust folder", "Yes, trust and allow hooks", "Enter", "Esc"]);
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ text: "2" }]);
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual([t("2")]);
   });
 
   test("guesses no options for an unnumbered menu, offering the keys its hint names", () => {
     const prompt = parseFallbackPrompt("claude", "Continue?\n\n  Yes\n❯ No\n  Later\n\n ↑/↓ to move · Enter to choose\n");
-    expect(prompt.title).toBe("Waiting for input");
-    expect(prompt.question).toBe("Continue?");
+    expect(prompt).toMatchObject({ title: "Waiting for input", question: "Continue?" });
     expect(labels(prompt)).toEqual(["↑", "↓", "Enter", "Esc"]);
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ keys: ["down"] }]);
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual(keys("down"));
   });
 
-  test("reads no menu once a new prompt or input box follows it", () => {
-    const done = parseFallbackPrompt("claude", "Pick one\n\n  1. Deny\n❯ 2. Allow\n\n● Done.\n❯ \n");
-    expect(labels(done)).toEqual(["Enter", "Esc"]);
-    const quoted = parseFallbackPrompt("claude", "> quoted example\n❯ Deny\n  Allow all\n");
-    expect(labels(quoted)).toEqual(["Enter", "Esc"]);
-  });
-
-  test("reads a numbered list as no menu without a hint to choose, or before an input field", () => {
-    expect(labels(parseFallbackPrompt("gjc", "My plan:\n\n1. Inspect files\n2. Remove backups\n\nPassword:\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Pick:\n1. A\n2. B\nEnter a number\nChoice: 2\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Access?\n1. Read only (r)\n2. Full access (f)\nType r or f, then Enter\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("gjc", "Pick\n1. One\n❯ \n2. Two\nEnter to select\n"))).toEqual(["Enter", "Esc"]);
-  });
-
-  test("offers no letters or arrows for an input box, a quote or a word", () => {
-    expect(labels(parseFallbackPrompt("claude", 'The installer prints "Overwrite? (y/n)".\n❯ \n'))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("claude", "Done.\n❯ Explain why the installer asks (y/n)\n"))).toEqual(["Enter", "Esc"]);
-    expect(labels(parseFallbackPrompt("claude", "Use arrow functions in the patch.\nArrowhead metadata loaded\n"))).toEqual(["Enter", "Esc"]);
+  test("reads no menu or letters for an input box, quote, or trailing output", () => {
+    for (const screen of [
+      "Pick one\n\n  1. Deny\n❯ 2. Allow\n\n● Done.\n❯ \n",
+      "> quoted example\n❯ Deny\n  Allow all\n",
+      'The installer prints "Overwrite? (y/n)".\n❯ \n',
+      "Done.\n❯ Explain why the installer asks (y/n)\n",
+      "Use arrow functions in the patch.\nArrowhead metadata loaded\n",
+    ]) expect(labels(parseFallbackPrompt("claude", screen))).toEqual(["Enter", "Esc"]);
   });
 
   test("without a menu, shows the screen's last lines and offers Enter and Esc", () => {
@@ -3389,23 +2229,23 @@ Which approach?
   });
 
   test("reads a line that is not known to be Claude's working line to the letter", () => {
-    const differ = (one: string, other: string, agent = "claude") =>
-      expect(parseFallbackPrompt(agent, underWorkingLine(one)).id).not.toBe(parseFallbackPrompt(agent, underWorkingLine(other)).id);
-    differ("$ sleep 30s", "$ sleep 60s");
-    differ("Waiting… (30s timeout)", "Waiting… (60s timeout)");
-    differ("Tests passed (12s · 3 files)", "Tests passed (13s · 3 files)");
-    differ("Tempering… (5s · ↓ 1.0k tokens)", "Tempering… (9s · ↓ 1.0k tokens)");
-    differ("✢ Tempering (5s · ↓ 1.0k tokens)", "✢ Tempering (9s · ↓ 1.0k tokens)");
-    differ("* Restart service… (5s)", "* Restart service… (300s)");
-    differ("✢ Restarting… (5s · downtime)", "✢ Restarting… (300s · downtime)");
-    differ("✢ Tempering… (5s · esc to interrupt)", "✢ Tempering… (9s · esc to interrupt)");
-    differ("• Restart service (5s · downtime)", "• Restart service (300s · downtime)");
-    differ("✢ Purchasing… (5s · 10 tokens)", "✢ Purchasing… (5s · 100000 tokens)");
-    differ("• Purchase credits (5s · 10 tokens)", "• Purchase credits (5s · 100000 tokens)");
-    differ("Budget: 10.0k tokens", "Budget: 90.0k tokens");
-    differ("• Working (12s • esc to interrupt)", "• Working (47s • esc to interrupt)");
-    differ("⠋ Thinking... (3s)", "⠹ Thinking... (9s)");
-    differ("✢ Tempering… (5s · ↓ 1.0k tokens)", "✻ Tempering… (9s · ↓ 1.3k tokens)", "gjc");
+    for (const [one, other, agent = "claude"] of [
+      ["$ sleep 30s", "$ sleep 60s"],
+      ["Waiting… (30s timeout)", "Waiting… (60s timeout)"],
+      ["Tests passed (12s · 3 files)", "Tests passed (13s · 3 files)"],
+      ["Tempering… (5s · ↓ 1.0k tokens)", "Tempering… (9s · ↓ 1.0k tokens)"],
+      ["✢ Tempering (5s · ↓ 1.0k tokens)", "✢ Tempering (9s · ↓ 1.0k tokens)"],
+      ["* Restart service… (5s)", "* Restart service… (300s)"],
+      ["✢ Restarting… (5s · downtime)", "✢ Restarting… (300s · downtime)"],
+      ["✢ Tempering… (5s · esc to interrupt)", "✢ Tempering… (9s · esc to interrupt)"],
+      ["• Restart service (5s · downtime)", "• Restart service (300s · downtime)"],
+      ["✢ Purchasing… (5s · 10 tokens)", "✢ Purchasing… (5s · 100000 tokens)"],
+      ["• Purchase credits (5s · 10 tokens)", "• Purchase credits (5s · 100000 tokens)"],
+      ["Budget: 10.0k tokens", "Budget: 90.0k tokens"],
+      ["• Working (12s • esc to interrupt)", "• Working (47s • esc to interrupt)"],
+      ["⠋ Thinking... (3s)", "⠹ Thinking... (9s)"],
+      ["✢ Tempering… (5s · ↓ 1.0k tokens)", "✻ Tempering… (9s · ↓ 1.3k tokens)", "gjc"],
+    ] as const) expect(parseFallbackPrompt(agent, underWorkingLine(one)).id).not.toBe(parseFallbackPrompt(agent, underWorkingLine(other)).id);
   });
 
   test("tells the working line from a line that holds its blanked form as text", () => {
@@ -3432,120 +2272,60 @@ Which approach?
 
 describe("Claude's suggestion on a prompt poll", () => {
   async function stalledAnsiHerdr(status: string, run: (reads: string[]) => Promise<void>): Promise<void> {
-    const root = mkdtempSync(join(tmpdir(), "herdr-prompt-suggestion-"));
-    const path = join(root, "herdr.sock");
     const reads: string[] = [];
-    const sockets = new Set<Socket>();
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => undefined);
-      let input = "";
-      socket.on("data", (chunk) => {
-        input += chunk.toString();
-        if (!input.includes("\n")) return;
-        const request = JSON.parse(input.split("\n")[0]!) as { id: string; method: string; params: { format?: string } };
-        const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-        if (request.method === "session.snapshot") {
-          return answer({ snapshot: { panes: [{ pane_id: "p_1", agent: "claude", agent_status: status }], layouts: [] } });
-        }
-        if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
-        reads.push(request.params.format ?? "");
-        if (request.params.format === "text") answer({ read: { text: "Done.\n\n────────\n❯ \n────────\n" } });
-      });
-    });
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-    const previous = process.env["HERDR_SOCKET"];
-    process.env["HERDR_SOCKET"] = path;
-    try { await run(reads); } finally {
-      if (previous === undefined) delete process.env["HERDR_SOCKET"];
-      else process.env["HERDR_SOCKET"] = previous;
-      for (const socket of sockets) socket.destroy();
-      server.close();
-      rmSync(root, { recursive: true, force: true });
-    }
+    await withFakeUnixRpc((request) => {
+      if (request.method === "session.snapshot") return { result: { snapshot: { panes: [{ pane_id: "p_1", agent: "claude", agent_status: status }], layouts: [] } } };
+      if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
+      const format = (request.params as { format?: string } | undefined)?.format ?? "";
+      reads.push(format);
+      if (format === "text") return { result: { read: { text: "Done.\n\n────────\n❯ \n────────\n" } } };
+      return undefined;
+    }, (rpc) => withEnv({ HERDR_SOCKET: rpc.socketPath }, () => run(reads)), { prefix: "herdr-prompt-suggestion-" });
   }
 
-  async function poll(): Promise<{ body: unknown; ms: number }> {
-    const url = new URL("http://127.0.0.1/api/pane/prompt?pane_id=p_1");
-    const started = Date.now();
-    const response = await handlePromptRequest(new Request(url), url);
-    return { body: await response!.json(), ms: Date.now() - started };
-  }
-
-  test("answers without it once its read is late, rather than waiting on herdr", async () => {
-    await stalledAnsiHerdr("idle", async (reads) => {
-      const { body, ms } = await poll();
+  test.each([
+    ["answers without it once its read is late, rather than waiting on herdr", "idle", ["text", "ansi"], 2_500],
+    ["is not read while Claude works", "working", ["text"], 1_000],
+  ] as const)("%s", async (_, status, expectedReads, limitMs) => {
+    await stalledAnsiHerdr(status, async (reads) => {
+      const url = new URL("http://127.0.0.1/api/pane/prompt?pane_id=p_1");
+      const started = Date.now();
+      const body = await (await handlePromptRequest(new Request(url), url))!.json();
       expect(body).toEqual({ prompt: null, suggestion: null, restored: null });
-      expect(reads).toEqual(["text", "ansi"]);
-      expect(ms).toBeLessThan(2_500);
-    });
-  }, 4_000);
-
-  test("is not read while Claude works", async () => {
-    await stalledAnsiHerdr("working", async (reads) => {
-      const { body, ms } = await poll();
-      expect(body).toEqual({ prompt: null, suggestion: null, restored: null });
-      expect(reads).toEqual(["text"]);
-      expect(ms).toBeLessThan(1_000);
+      expect(reads).toEqual([...expectedReads]);
+      expect(Date.now() - started).toBeLessThan(limitMs);
     });
   }, 4_000);
 });
 
 describe("gjc's and omp's suggestion on a prompt poll", () => {
   const dim = (text: string) => `\u001b[0m\u001b[38;2;111;71;67m${text}\u001b[0m`;
-  // gjc 0.20.0's box (red-claw's dim) and omp 18.18.3's band composer (its dark theme's dim), each holding its grey suggestion
   const SCREENS: Record<string, string> = {
     gjc: ["Done.", "", `╭${"─".repeat(40)}╮`, `│ > ${dim("open the PR")}${" ".repeat(25)} │`, `╰${"─".repeat(40)}╯`, ""].join("\r\n"),
     omp: ["Done.", "", " π > GPT-6.1 Sol > ▶─2%────", `╰─ \u001b[0m\u001b[38;2;95;102;115mopen the PR\u001b[0m`, ""].join("\r\n"),
   };
 
   async function suggestingHerdr(agent: string, status: string, offset: number | null, run: (reads: string[]) => Promise<void>, after: number | null | "fail" | "stall" = offset, screen = SCREENS[agent]!): Promise<void> {
-    const root = mkdtempSync(join(tmpdir(), "herdr-prompt-suggestion-"));
-    const path = join(root, "herdr.sock");
     const reads: string[] = [];
-    const sockets = new Set<Socket>();
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => undefined);
-      let input = "";
-      socket.on("data", (chunk) => {
-        input += chunk.toString();
-        if (!input.includes("\n")) return;
-        const request = JSON.parse(input.split("\n")[0]!) as { id: string; method: string; params: { format?: string } };
-        const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-        const scrollAt = (rows: number | null) => rows === null ? null : { offset_from_bottom: rows, max_offset_from_bottom: 100, viewport_rows: 40 };
-        if (request.method === "session.snapshot") {
-          return answer({ snapshot: { panes: [{ pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(offset) }], layouts: [] } });
-        }
-        if (request.method === "pane.get") {
-          reads.push("scroll");
-          if (after === "stall") return;
-          if (after === "fail") return socket.end(`${JSON.stringify({ id: request.id, error: { code: "herdr_unavailable", message: "no answer" } })}\n`);
-          return answer({ pane: { pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(after) } });
-        }
-        if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
-        reads.push(request.params.format ?? "");
-        const text = request.params.format === "ansi" ? screen : screen.replace(ANSI_RE, "");
-        answer({ read: { text } });
-      });
-    });
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-    const previous = process.env["HERDR_SOCKET"];
-    process.env["HERDR_SOCKET"] = path;
-    try { await run(reads); } finally {
-      if (previous === undefined) delete process.env["HERDR_SOCKET"];
-      else process.env["HERDR_SOCKET"] = previous;
-      for (const socket of sockets) socket.destroy();
-      server.close();
-      rmSync(root, { recursive: true, force: true });
-    }
+    const scrollAt = (rows: number | null) => rows === null ? null : { offset_from_bottom: rows, max_offset_from_bottom: 100, viewport_rows: 40 };
+    await withFakeUnixRpc((request) => {
+      if (request.method === "session.snapshot") return { result: { snapshot: { panes: [{ pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(offset) }], layouts: [] } } };
+      if (request.method === "pane.get") {
+        reads.push("scroll");
+        if (after === "stall") return undefined;
+        if (after === "fail") return { error: { code: "herdr_unavailable", message: "no answer" } };
+        return { result: { pane: { pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(after) } } };
+      }
+      if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
+      const format = (request.params as { format?: string } | undefined)?.format ?? "";
+      reads.push(format);
+      return { result: { read: { text: format === "ansi" ? screen : stripAnsi(screen) } } };
+    }, (rpc) => withEnv({ HERDR_SOCKET: rpc.socketPath }, () => run(reads)), { prefix: "herdr-prompt-suggestion-" });
   }
 
   async function poll(): Promise<unknown> {
     const url = new URL("http://127.0.0.1/api/pane/prompt?pane_id=p_1");
-    return (await (await handlePromptRequest(new Request(url), url))!.json());
+    return (await handlePromptRequest(new Request(url), url))!.json();
   }
 
   test("asks where the viewport is only for a suggestion it would offer: an empty box costs the poll nothing more", async () => {
@@ -3562,7 +2342,6 @@ describe("gjc's and omp's suggestion on a prompt poll", () => {
       const started = Date.now();
       expect(await poll()).toEqual({ prompt: null, suggestion: null, restored: null });
       expect(reads.slice(-2)).toEqual(["ansi", "scroll"]);
-      // the look has the suggestion read's own short deadline (SUGGESTION_READ_MS), not herdr's ten seconds
       expect(Date.now() - started).toBeLessThan(2_500);
     }, "stall");
   }, 6_000);
@@ -3578,25 +2357,19 @@ describe("gjc's and omp's suggestion on a prompt poll", () => {
   });
 
   for (const agent of ["gjc", "omp"]) {
-    test(`${agent}: the grey words in its empty box, and never a restored send`, async () => {
+    test(`${agent}: reads suggestion when live, skips when scrolled, failing, or working`, async () => {
       for (const offset of [0, null]) {
         await suggestingHerdr(agent, "done", offset, async (reads) => {
           expect(await poll()).toEqual({ prompt: null, suggestion: "open the PR", restored: null });
           expect(reads.slice(-2)).toEqual(["ansi", "scroll"]);
         });
       }
-    });
-
-    test(`${agent}: none when the viewport was scrolled into the history while its screen was read, or herdr does not say where it is`, async () => {
       for (const after of [3, "fail"] as const) {
         await suggestingHerdr(agent, "done", 0, async (reads) => {
           expect(await poll()).toEqual({ prompt: null, suggestion: null, restored: null });
           expect(reads.slice(-2)).toEqual(["ansi", "scroll"]);
         }, after);
       }
-    });
-
-    test(`${agent}: not read while it works, or while the viewport is scrolled into the history`, async () => {
       for (const [status, offset] of [["working", 0], ["idle", 3]] as const) {
         await suggestingHerdr(agent, status, offset, async (reads) => {
           expect(await poll()).toEqual({ prompt: null, suggestion: null, restored: null });
@@ -3608,61 +2381,26 @@ describe("gjc's and omp's suggestion on a prompt poll", () => {
 });
 
 describe("Claude's plan card on a prompt poll", () => {
-  const SCREEN = `
-Ready to code?
-
-Here is Claude's plan:
-4. The last step that fits the pane.
-
-Claude has written up a plan and is ready to execute. Would you like to proceed?
-
-❯ 1. Yes, auto-accept edits
-  2. Yes, manually approve edits
-  3. Tell Claude what to change
-     shift+tab to approve with this feedback
-`;
+  const SCREEN = "\nReady to code?\n\nHere is Claude's plan:\n4. The last step that fits the pane.\n\nClaude has written up a plan and is ready to execute. Would you like to proceed?\n\n❯ 1. Yes, auto-accept edits\n  2. Yes, manually approve edits\n  3. Tell Claude what to change\n     shift+tab to approve with this feedback\n";
 
   async function planHerdr(run: (transcript: string, planFile: string) => Promise<void>): Promise<void> {
-    const root = mkdtempSync(join(tmpdir(), "herdr-prompt-plan-"));
-    const path = join(root, "herdr.sock");
-    mkdirSync(join(root, "claude", "projects", "-work"), { recursive: true });
-    mkdirSync(join(root, "claude", "plans"), { recursive: true });
-    const transcript = join(root, "claude", "projects", "-work", "0b8e6f0e-8d3f-4c1a-9a53-6c2b7a1d9e42.jsonl");
-    const planFile = join(root, "claude", "plans", "mellow-purring-pike.md");
-    writeFileSync(transcript, `${JSON.stringify({ type: "user", slug: "mellow-purring-pike" })}\n`);
-    writeFileSync(planFile, "# Plan\n\n1. The first step, gone from the pane.\n4. The last step that fits the pane.\n");
-    const sockets = new Set<Socket>();
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => undefined);
-      let input = "";
-      socket.on("data", (chunk) => {
-        input += chunk.toString();
-        if (!input.includes("\n")) return;
-        const request = JSON.parse(input.split("\n")[0]!) as { id: string; method: string };
-        const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-        if (request.method === "session.snapshot") {
-          return answer({ snapshot: { panes: [{ pane_id: "p_1", agent: "claude", agent_status: "blocked" }], layouts: [] } });
-        }
-        if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
-        answer({ read: { text: SCREEN } });
+    await withTempDir("herdr-prompt-plan-", async (root) => {
+      const transcript = join(root, "claude", "projects", "-work", "0b8e6f0e-8d3f-4c1a-9a53-6c2b7a1d9e42.jsonl");
+      const planFile = join(root, "claude", "plans", "mellow-purring-pike.md");
+      writeFiles(root, {
+        "claude/projects/-work/0b8e6f0e-8d3f-4c1a-9a53-6c2b7a1d9e42.jsonl": `${JSON.stringify({ type: "user", slug: "mellow-purring-pike" })}\n`,
+        "claude/plans/mellow-purring-pike.md": "# Plan\n\n1. The first step, gone from the pane.\n4. The last step that fits the pane.\n",
       });
+      await withFakeUnixRpc((request) => {
+        if (request.method === "session.snapshot") return { result: { snapshot: { panes: [{ pane_id: "p_1", agent: "claude", agent_status: "blocked" }], layouts: [] } } };
+        if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
+        return { result: { read: { text: SCREEN } } };
+      }, (rpc) => withEnv({ HERDR_SOCKET: rpc.socketPath }, () => run(transcript, planFile)), { prefix: "herdr-prompt-plan-rpc-" });
     });
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-    const previous = process.env["HERDR_SOCKET"];
-    process.env["HERDR_SOCKET"] = path;
-    try { await run(transcript, planFile); } finally {
-      if (previous === undefined) delete process.env["HERDR_SOCKET"];
-      else process.env["HERDR_SOCKET"] = previous;
-      for (const socket of sockets) socket.destroy();
-      server.close();
-      rmSync(root, { recursive: true, force: true });
-    }
   }
 
-  async function poll(claudeTranscript?: (paneId: string) => string | null, readOnly?: boolean): Promise<InteractivePrompt | null> {
-    const url = new URL("http://127.0.0.1/api/pane/prompt?pane_id=p_1");
+  async function poll(claudeTranscript?: (paneId: string) => string | null, readOnly?: boolean, query = ""): Promise<InteractivePrompt | null> {
+    const url = new URL(`http://127.0.0.1/api/pane/prompt?pane_id=p_1${query}`);
     const response = await handlePromptRequest(new Request(url), url, { claudeTranscript, readOnly });
     return ((await response!.json()) as { prompt: InteractivePrompt | null }).prompt;
   }
@@ -3680,26 +2418,17 @@ Claude has written up a plan and is ready to execute. Would you like to proceed?
     });
   }, 4_000);
 
-  test("gives a watch-only requester the screen's card, without the plan file's text or path", async () => {
+  test.each([
+    ["a watch-only requester", true, ""],
+    ["a connection server's plan=0 ask", undefined, "&plan=0"],
+  ] as const)("gives %s the screen's card, without the plan file's text or path", async (_, readOnly, query) => {
     await planHerdr(async (transcript) => {
       const screen = await poll();
-      const watched = await poll(() => transcript, true);
+      const watched = await poll(() => transcript, readOnly, query);
       expect(watched).toMatchObject({ kind: "plan", id: screen!.id });
       expect(watched?.plan_file).toBeUndefined();
       expect(watched?.body).not.toContain("The first step");
       expect(watched?.body).toContain("The last step that fits the pane.");
-    });
-  }, 4_000);
-
-  test("gives a connection server's plan=0 ask the screen's card, as for a watching device", async () => {
-    await planHerdr(async (transcript) => {
-      const screen = await poll();
-      const url = new URL("http://127.0.0.1/api/pane/prompt?pane_id=p_1&plan=0");
-      const response = await handlePromptRequest(new Request(url), url, { claudeTranscript: () => transcript });
-      const asked = ((await response!.json()) as { prompt: InteractivePrompt | null }).prompt;
-      expect(asked).toMatchObject({ kind: "plan", id: screen!.id });
-      expect(asked?.plan_file).toBeUndefined();
-      expect(asked?.body).not.toContain("The first step");
     });
   }, 4_000);
 
@@ -3712,10 +2441,7 @@ Claude has written up a plan and is ready to execute. Would you like to proceed?
       expect(after?.id).not.toBe(before!.id);
       expect(after?.body).toContain("A rewritten first step.");
       const url = new URL("http://127.0.0.1/api/pane/prompt/answer");
-      const response = await handlePromptRequest(new Request(url, {
-        method: "POST",
-        body: JSON.stringify({ pane_id: "p_1", prompt_id: before!.id, option_index: 0 }),
-      }), url, { claudeTranscript });
+      const response = await handlePromptRequest(new Request(url, { method: "POST", body: JSON.stringify({ pane_id: "p_1", prompt_id: before!.id, option_index: 0 }) }), url, { claudeTranscript });
       expect(response!.status).toBe(409);
       expect(((await response!.json()) as { error: { code: string } }).error.code).toBe("prompt_changed");
     });
@@ -3933,152 +2659,44 @@ Could not refresh llama.cpp; showing cached models.
 ${MODEL_HINT}
 ────────────────────────────────────────${FOOTER}`;
 
-  test("reads the catalogue, naming the model answering now", () => {
+  test("reads the catalogue, navigates from the cursor, and voids half-drawn rows", () => {
     const prompt = parseInteractivePrompt("pi", wide)!;
-    expect(prompt.kind).toBe("question");
-    expect(prompt.question).toBe("Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])");
-    expect(prompt.options.map((option) => option.label)).toEqual([
-      "vllm/Qwen/Qwen3.8-27B [lwsa-platform] · default",
-      "vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]",
-    ]);
-    // pi's own notes sit among the rows — the refresh failure at column zero, `Model Name:`
-    // indented — and none of them is a model pi can be switched to
+    expect(prompt).toMatchObject({ kind: "question", question: "Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])" });
+    expect(labels(prompt)).toEqual(["vllm/Qwen/Qwen3.8-27B [lwsa-platform] · default", "vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]"]);
     expect(prompt.options.length).toBe(2);
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual(keys("down", "enter"));
+
+    const moved = parseInteractivePrompt("pi", wide.replace("→ ✓ vllm/Qwen/Qwen3.8-27B [lwsa-platform] · default\n    vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]", "  ✓ vllm/Qwen/Qwen3.8-27B [lwsa-platform] · default\n→ vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]"))!;
+    expect(moved.question).toBe("Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])");
+    expect(answerKeys(moved, { option_index: 0 })).toEqual(keys("up", "enter"));
+
+    for (const invalid of [
+      wide.replace("Could not refresh llama.cpp; showing cached models.", "    another-model [provider-"),
+      `────────────────────────\n\n>\n\n→ ✓ vllm/Qwen/Qwen3.8-27B [lwsa-\n    vllm-flash/Qwen3.8-Flash-Next\n${MODEL_HINT}\n────────────────────────${FOOTER}`,
+      wide.replace("    vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]\n", ""),
+      wide.replace("→ ✓ vllm/Qwen", "  ✓ vllm/Qwen"),
+      `${wide}\nSome later output\nand more`,
+    ]) expect(parseInteractivePrompt("pi", invalid)).toBeNull();
   });
 
-  test("navigates from where pi drew the cursor, which is the model in use", () => {
-    const moved = wide.replace("→ ✓ vllm/Qwen/Qwen3.8-27B [lwsa-platform] · default\n    vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]",
-      "  ✓ vllm/Qwen/Qwen3.8-27B [lwsa-platform] · default\n→ vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]");
-    const prompt = parseInteractivePrompt("pi", moved)!;
-    expect(prompt.question).toBe("Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])");
-    expect(answerKeys(prompt, { option_index: 0 })).toEqual([{ keys: ["up"] }, { keys: ["enter"] }]);
-  });
+  // Captured from pi 0.87.1 running /model in a 46-column pane
+  const narrow = "──────────────────────────────\n\nOnly showing models from configured providers.\nUse /login to add providers.\n>\n\n→ ✓ vllm-flash/Qwen3.8-Flash-Next\n[lwsa-platform] · default\n    vllm/Qwen/Qwen3.8-27B [lwsa-platform]\n\n  Model Name: qwen-3-8-flash\n\n  Refreshing model catalogs…\n\n  Enter to select · Ctrl+S to set as default ·\nEscape/Ctrl+C to cancel\n──────────────────────────────\n/tmp/pn\n0.0%/215k (auto)  vllm-flash/Qwen3.8-Flash-Nex\n";
+  const login = "──────────────────────────────\n\n Login\n\n Choose how to sign in.\n\n → Sign in with an account\n   Sign in with an API key\n\n ↑↓ navigate  enter select  escape/ctrl+c\n cancel\n──────────────────────────────\n/tmp/pr\n0.0%/215k (auto)  vllm-flash/Qwen3.8-Flash-Nex\n";
 
-  test("voids a catalogue whose rows run out mid-name rather than offering the ones before it", () => {
-    // a screen redrawn while pi is still writing it ends a row in the middle of its provider
-    // bracket. Stopping there is right, but the rows before it were already collected, and
-    // offering them is a catalogue pi never drew: the reader would count down into a list whose
-    // rest does not exist, and the count the card shows would not be the list pi has.
-    const cut = `────────────────────────────────────────
-
-Only showing models from configured providers. Use /login to add providers.
->
-
-→ ✓ vllm/Qwen/Qwen3.8-27B [lwsa-platform] · default
-    vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]
-    another-model [provider-
-${MODEL_HINT}
-────────────────────────────────────────${FOOTER}`;
-    expect(parseInteractivePrompt("pi", cut)).toBeNull();
-  });
-
-  // Captured from pi 0.87.1 running /model in a 46-column pane, the width a phone leaves it:
-  // the hint splits across two lines, and so does a model's own name, which drops the provider's
-  // bracket — the one mark that tells a row from pi's notes — onto a line of its own at column
-  // zero, where it looks exactly like a note. Every check here is read off that capture.
-  const narrow = `──────────────────────────────
-
-Only showing models from configured providers.
-Use /login to add providers.
->
-
-→ ✓ vllm-flash/Qwen3.8-Flash-Next
-[lwsa-platform] · default
-    vllm/Qwen/Qwen3.8-27B [lwsa-platform]
-
-  Model Name: qwen-3-8-flash
-
-  Refreshing model catalogs…
-
-  Enter to select · Ctrl+S to set as default ·
-Escape/Ctrl+C to cancel
-──────────────────────────────
-/tmp/pn
-0.0%/215k (auto)  vllm-flash/Qwen3.8-Flash-Nex
-`;
-
-  test("reads the catalogue off a phone's pane, joining the rows pi wrapped", () => {
+  test("reads wrapped phone-width catalogue and login dialog, stops at notes, and goes stale when buried", () => {
     const prompt = parseInteractivePrompt("pi", narrow)!;
     expect(prompt).not.toBeNull();
-    expect(prompt.options.map((option) => option.label)).toEqual([
-      "vllm-flash/Qwen3.8-Flash-Next [lwsa-platform] · default",
-      "vllm/Qwen/Qwen3.8-27B [lwsa-platform]",
-    ]);
+    expect(labels(prompt)).toEqual(["vllm-flash/Qwen3.8-Flash-Next [lwsa-platform] · default", "vllm/Qwen/Qwen3.8-27B [lwsa-platform]"]);
     expect(prompt.question).toBe("Select model (currently vllm-flash/Qwen3.8-Flash-Next [lwsa-platform])");
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-  });
-
-  test("stops the catalogue at pi's notes, which the narrow pane indents like a row", () => {
-    // `Model Name:` and `Refreshing model catalogs…` sit two spaces in, the same indentation a
-    // wrapped row's tail carries, and neither is a model pi can be switched to
-    const prompt = parseInteractivePrompt("pi", narrow)!;
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual(keys("down", "enter"));
     expect(prompt.options.some((option) => /Model Name|Refreshing/i.test(option.label))).toBe(false);
-  });
-
-  test("goes stale on a phone's pane once the wrapped hint is buried", () => {
-    expect(parseInteractivePrompt("pi", narrow)).not.toBeNull();
     expect(parseInteractivePrompt("pi", `${narrow}Some later output\nand more\n`)).toBeNull();
-  });
 
-  test("says nothing rather than offer a model that is only half a name", () => {
-    // a bracket cut mid-word is not a provider: joining it back would invent `lwsa- platform`
-    const cut = `────────────────────────
-
->
-
-→ ✓ vllm/Qwen/Qwen3.8-27B [lwsa-
-    vllm-flash/Qwen3.8-Flash-Next
-${MODEL_HINT}
-────────────────────────${FOOTER}`;
-    expect(parseInteractivePrompt("pi", cut)).toBeNull();
-    const one = wide.replace("    vllm-flash/Qwen3.8-Flash-Next [lwsa-platform]\n", "");
-    expect(parseInteractivePrompt("pi", one)).toBeNull();
-    expect(parseInteractivePrompt("pi", wide.replace("→ ✓ vllm/Qwen", "  ✓ vllm/Qwen"))).toBeNull();
-  });
-
-  // Captured from pi 0.87.1 running /login in a 46-column pane. `↑↓ navigate` carries no `·`, so
-  // pi keeps its footer under this dialog as it does everywhere else, and the hint's own wrap puts
-  // it four lines from the bottom — further than a three-line window reaches. A phone leaves pi
-  // exactly this wide, so every dialog it can be asked had no card at that width.
-  const login = `──────────────────────────────
-
- Login
-
- Choose how to sign in.
-
- → Sign in with an account
-   Sign in with an API key
-
- ↑↓ navigate  enter select  escape/ctrl+c
- cancel
-──────────────────────────────
-/tmp/pr
-0.0%/215k (auto)  vllm-flash/Qwen3.8-Flash-Nex
-`;
-
-  test("reads a dialog whose wrapped hint sits over pi's footer", () => {
-    const prompt = parseInteractivePrompt("pi", login)!;
-    expect(prompt).not.toBeNull();
-    expect(prompt.options.map((option) => option.label)).toEqual([
-      "Sign in with an account",
-      "Sign in with an API key",
-    ]);
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-  });
-
-  test("goes stale on a phone's pane once a wrapped dialog hint is buried", () => {
-    expect(parseInteractivePrompt("pi", login)).not.toBeNull();
-    // pi keeps the answered dialog on screen; what comes after buries the hint, and a card still
-    // open then would press keys into whatever the pane shows by then
+    const loginPrompt = parseInteractivePrompt("pi", login)!;
+    expect(loginPrompt).not.toBeNull();
+    expect(labels(loginPrompt)).toEqual(["Sign in with an account", "Sign in with an API key"]);
+    expect(answerKeys(loginPrompt, { option_index: 1 })).toEqual(keys("down", "enter"));
     expect(parseInteractivePrompt("pi", `${login}Some later output\nand more\n`)).toBeNull();
-  });
-
-  test("goes stale once the list is answered and buried", () => {
-    expect(parseInteractivePrompt("pi", wide)).not.toBeNull();
-    // pi keeps the answered list on screen; the next request's output buries the hint under it,
-    // and the card must not stay open offering a switch into whatever the pane shows by then
-    expect(parseInteractivePrompt("pi", `${wide}\nSome later output\nand more`)).toBeNull();
   });
 
   // As pi 1.4.0 drew /model in a 68-column pane with a usage extension's `ctx.ui.setStatus`: pi
@@ -4310,43 +2928,40 @@ ${"─".repeat(120)}
 
   test("picks with s, the key for this session only, and never with Enter", () => {
     const prompt = parseInteractivePrompt("claude", claudeModelList(1))!;
-    expect(answerKeys(prompt, { option_index: 1 })).toEqual([{ text: "s" }]);
-    expect(answerKeys(prompt, { option_index: 4 })).toEqual([{ keys: ["down"] }, { keys: ["down"] }, { keys: ["down"] }, { text: "s" }]);
-    expect(answerKeys(prompt, { option_index: 0 })).toEqual([{ keys: ["up"] }, { text: "s" }]);
-    expect(answerKeys(parseInteractivePrompt("claude", claudeModelList(10, 1))!, { option_index: 7 })).toEqual([{ keys: ["up"] }, { keys: ["up"] }, { text: "s" }]);
+    expect(answerKeys(prompt, { option_index: 1 })).toEqual([t("s")]);
+    expect(answerKeys(prompt, { option_index: 4 })).toEqual(keys("down", "down", "down", t("s")));
+    expect(answerKeys(prompt, { option_index: 0 })).toEqual(keys("up", t("s")));
+    expect(answerKeys(parseInteractivePrompt("claude", claudeModelList(10, 1))!, { option_index: 7 })).toEqual(keys("up", "up", t("s")));
     expect(() => answerKeys(prompt, { custom_text: "opus" })).toThrow();
     expect(() => answerKeys(prompt, { option_index: 10 })).toThrow();
   });
 
   test("offers no card for a list that is not waiting, or that names no key for this session", () => {
-    expect(parseInteractivePrompt("claude", CLAUDE_MODEL_CLOSED)).toBeNull();
-    expect(parseInteractivePrompt("claude", `${claudeModelList(1)}Some later output\nand more\n`)).toBeNull();
-    expect(registry.waits("claude", `${claudeModelList(1)}Some later output\nand more\n`)).toBe(false);
-    expect(registry.waits("claude", claudeModelList(1))).toBe(true);
     const wrapped = claudeModelList(1).replace(CLAUDE_MODEL_HINT, "  Enter to set as\n  default · s to use\n  this session\n  only · Esc to\n  cancel");
-    expect(registry.waits("claude", wrapped)).toBe(true);
-    // Claude's own footer under the open list, the session's rule and its task list, is no later output: also under a wrapped hint
-    expect(registry.waits("claude", `${claudeModelList(1)}──────────── Session name ─\n`)).toBe(true);
-    expect(registry.waits("claude", `${wrapped}──────────── Session name ─\n`)).toBe(true);
-    expect(registry.waits("claude", `${wrapped}──────────── Session name ─\n  3 tasks (0 done, 1 in progress, 2 open)\n  ◼ 구현\n    Running tests…\n  ◻ 검증\n  ◻ 정리\n`)).toBe(true);
-    expect(registry.waits("claude", `${wrapped}⏺ Kept the model.\n──────────── Session name ─\n`)).toBe(false);
-    // a list that takes Enter alone would save the pick as the default: not this card's to press
-    expect(parseInteractivePrompt("claude", claudeModelList(1, 0, 10, "  Enter to set as default · Esc to cancel"))).toBeNull();
-    expect(parseInteractivePrompt("claude", claudeModelList(1, 0, 10, "  Enter to confirm · Esc to cancel"))).toBeNull();
+    for (const s of [CLAUDE_MODEL_CLOSED, `${claudeModelList(1)}Some later output\nand more\n`, claudeModelList(1, 0, 10, "  Enter to set as default · Esc to cancel"), claudeModelList(1, 0, 10, "  Enter to confirm · Esc to cancel")]) {
+      expect(parseInteractivePrompt("claude", s)).toBeNull();
+    }
+    for (const s of [claudeModelList(1), wrapped, `${claudeModelList(1)}──────────── Session name ─\n`, `${wrapped}──────────── Session name ─\n`, `${wrapped}──────────── Session name ─\n  3 tasks (0 done, 1 in progress, 2 open)\n  ◼ 구현\n    Running tests…\n  ◻ 검증\n  ◻ 정리\n`]) {
+      expect(registry.waits("claude", s)).toBe(true);
+    }
+    for (const s of [`${claudeModelList(1)}Some later output\nand more\n`, `${wrapped}⏺ Kept the model.\n──────────── Session name ─\n`]) {
+      expect(registry.waits("claude", s)).toBe(false);
+    }
   });
 
   test("offers no card for rows it cannot read as the list drew them", () => {
     const list = claudeModelList(1);
-    expect(parseInteractivePrompt("claude", list.replace("  ❯ 2. ", "    2. "))).toBeNull();
-    expect(parseInteractivePrompt("claude", list.replace("    4. ", "  ❯ 4. "))).toBeNull();
-    // a name the pane cut in two stands under its row at the name's own column.
     const split = PHONE.replace("    1.  Default (recommended)  Fable 5.1", "    1.  Default\n        (recommended)          Fable 5.1");
     expect(parseInteractivePrompt("claude", split)).not.toBeNull();
     expect(labels(parseInteractivePrompt("claude", split))).toEqual(["Opus 5.5", "Fable 5.1", "Sonnet 5.5", "Haiku 4.5"]);
     expect(parseInteractivePrompt("claude", split)!.question).toBe("Select model for this session (currently Opus 5.5). 8 more models are listed in the terminal.");
-    expect(parseInteractivePrompt("claude", PHONE.replace("  ↓ 5.  Haiku 4.5              Fastest for\n                               quick answers", "  ↓ 5.  Haiku\n        4.5                    Fastest"))).toBeNull();
-    expect(parseInteractivePrompt("claude", claudeModelList(1, 1, 1))).toBeNull();
-    expect(parseInteractivePrompt("claude", list.replace("\n\n  ◐ Medium", "\n\n  one\n  two\n  three\n  ◐ Medium"))).toBeNull();
+    for (const bad of [
+      list.replace("  ❯ 2. ", "    2. "),
+      list.replace("    4. ", "  ❯ 4. "),
+      PHONE.replace("  ↓ 5.  Haiku 4.5              Fastest for\n                               quick answers", "  ↓ 5.  Haiku\n        4.5                    Fastest"),
+      claudeModelList(1, 1, 1),
+      list.replace("\n\n  ◐ Medium", "\n\n  one\n  two\n  three\n  ◐ Medium"),
+    ]) expect(parseInteractivePrompt("claude", bad)).toBeNull();
   });
 
   test("reads a wrapped line by its column, whatever it begins with", () => {
@@ -4744,16 +3359,15 @@ describe("Codex's model lists", () => {
   });
 
   test("offers no card for another list of Codex's, or for one that is not waiting", () => {
-    // the footer is every Codex list's: only the model lists' titles make it this card
-    expect(parseInteractivePrompt("codex", codexList("Select Approval Mode", CODEX_LEVELS, 1, () => CODEX_OPENS))).toBeNull();
-    // the list of quick presets, which mixes rows that pick with rows that open a list and was
-    // never looked at live: left to the terminal
-    expect(parseInteractivePrompt("codex", codexList("Select Model", CODEX_MODELS, 1, () => CODEX_PICKS))).toBeNull();
-    expect(parseInteractivePrompt("codex", codexList("Select Reasoning Level for GPT-6-Astra", CODEX_LEVELS, 1, () => "  enter confirm · esc back"))).toBeNull();
-    expect(parseInteractivePrompt("codex", `${codexLevels(1)}• Model changed to gpt-6-astra medium for this session only\n› Ask Codex to do anything\n`)).toBeNull();
-    expect(parseInteractivePrompt("codex", codexLevels(1).replace("› 2. ", "  2. "))).toBeNull();
-    expect(parseInteractivePrompt("codex", codexList("Select Model and Effort", CODEX_MODELS.slice(0, 1), 0, () => CODEX_OPENS))).toBeNull();
-    expect(parseInteractivePrompt("codex", codexLevels(1).replace(`\n\n${CODEX_PICKS}`, `\n  Loading…\n${CODEX_PICKS}`))).toBeNull();
+    for (const bad of [
+      codexList("Select Approval Mode", CODEX_LEVELS, 1, () => CODEX_OPENS),
+      codexList("Select Model", CODEX_MODELS, 1, () => CODEX_PICKS),
+      codexList("Select Reasoning Level for GPT-6-Astra", CODEX_LEVELS, 1, () => "  enter confirm · esc back"),
+      `${codexLevels(1)}• Model changed to gpt-6-astra medium for this session only\n› Ask Codex to do anything\n`,
+      codexLevels(1).replace("› 2. ", "  2. "),
+      codexList("Select Model and Effort", CODEX_MODELS.slice(0, 1), 0, () => CODEX_OPENS),
+      codexLevels(1).replace(`\n\n${CODEX_PICKS}`, `\n  Loading…\n${CODEX_PICKS}`),
+    ]) expect(parseInteractivePrompt("codex", bad)).toBeNull();
   });
 });
 
@@ -4787,74 +3401,65 @@ describe("an answer and the menu it was made for", () => {
   }
 
   async function withPane(agent: string, status: string, screen: string, run: (pane: Pane) => Promise<void>): Promise<void> {
-    const root = mkdtempSync(join(tmpdir(), "herdr-prompt-answer-"));
-    const path = join(root, "herdr.sock");
-    const pane: Pane = { agent, status, screen, sent: [], root };
-    const sockets = new Set<Socket>();
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => undefined);
-      let input = "";
-      socket.on("data", (chunk) => {
-        input += chunk.toString();
-        if (!input.includes("\n")) return;
-        const request = JSON.parse(input.split("\n")[0]!) as { id: string; method: string; params: { keys?: string[]; text?: string; format?: string; source?: string } };
-        const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-        const snapshotDelay = request.method === "session.snapshot" ? pane.nextSnapshotDelay : undefined;
-        if (snapshotDelay !== undefined) pane.nextSnapshotDelay = undefined;
-        if (request.method === "session.snapshot") return void setTimeout(() => answer({ snapshot: { panes: Array.from({ length: 1 + (pane.more ?? 0) }, (_, index) => ({ pane_id: `p_${index + 1}`, agent: pane.agent, agent_status: pane.status, cwd: pane.cwd, ...(pane.omo ? { agent_session: { agent: "omo", kind: "path", value: pane.omo.path } } : {}) })), layouts: [] } }), snapshotDelay ?? 0);
+    await withTempDir("herdr-prompt-answer-", async (root) => {
+      const pane: Pane = { agent, status, screen, sent: [], root };
+      await withFakeUnixRpc((request, socket) => {
+        const params = (request.params ?? {}) as { keys?: string[]; text?: string; format?: string; source?: string };
+        const delayed = (result: () => unknown, delay = 0) => {
+          setTimeout(() => { socket.write(`${JSON.stringify({ id: request.id, result: result() })}\n`); socket.end(); }, delay);
+          return undefined;
+        };
+        const screenText = () => params.source === "visible" && pane.visibleScreen !== undefined
+          ? pane.visibleScreen
+          : params.format === "ansi" ? pane.viewport ?? pane.screen : pane.screen;
+        if (request.method === "session.snapshot") {
+          const delay = pane.nextSnapshotDelay ?? 0;
+          pane.nextSnapshotDelay = undefined;
+          return delayed(() => ({ snapshot: { panes: Array.from({ length: 1 + (pane.more ?? 0) }, (_, index) => ({ pane_id: `p_${index + 1}`, agent: pane.agent, agent_status: pane.status, cwd: pane.cwd, ...(pane.omo ? { agent_session: { agent: "omo", kind: "path", value: pane.omo.path } } : {}) })), layouts: [] } }), delay);
+        }
         if (request.method === "pane.read") {
           pane.onRead?.();
-          if (pane.nextReadFails) {
-            pane.nextReadFails = false;
-            return void socket.destroy();
-          }
-          const gate = pane.holdRead;
-          if (gate) {
+          if (pane.nextReadFails) { pane.nextReadFails = false; socket.end(); return undefined; }
+          if (pane.holdRead) {
+            const gate = pane.holdRead;
             pane.holdRead = undefined;
-            const text = request.params.source === "visible" && pane.visibleScreen !== undefined ? pane.visibleScreen : request.params.format === "ansi" ? pane.viewport ?? pane.screen : pane.screen;
+            const text = screenText();
             pane.onReadHeld?.();
-            return void gate.then(() => answer({ read: { text } }));
+            void gate.then(() => { socket.write(`${JSON.stringify({ id: request.id, result: { read: { text } } })}\n`); socket.end(); });
+            return undefined;
           }
-          const once = pane.nextRead;
-          pane.nextRead = undefined;
-          if (once) return void setTimeout(() => answer({ read: { text: once.text } }), once.delay);
-          return void setTimeout(() => answer({ read: { text: request.params.source === "visible" && pane.visibleScreen !== undefined ? pane.visibleScreen : request.params.format === "ansi" ? pane.viewport ?? pane.screen : pane.screen } }), pane.readDelay ?? 0);
+          if (pane.nextRead) {
+            const once = pane.nextRead;
+            pane.nextRead = undefined;
+            return delayed(() => ({ read: { text: once.text } }), once.delay);
+          }
+          return delayed(() => ({ read: { text: screenText() } }), pane.readDelay ?? 0);
         }
-        if (request.method === "pane.process_info") return answer({ process_info: { foreground_processes: pane.omo?.live ? [{ pid: pane.omo.pid, argv: ["omo"] }]
+        if (request.method === "pane.process_info") return { result: { process_info: { foreground_processes: pane.omo?.live ? [{ pid: pane.omo.pid, argv: ["omo"] }]
           : pane.agent === "omp" ? [pane.ompStopped ? { pid: 4100, argv: ["/bin/bash"] } : { pid: 4242, argv: ["omp"] }]
           : pane.agent === "pi" ? [pane.piGone ? { pid: 4100, argv: ["/bin/bash"] } : { pid: 4343, argv: ["node", "/usr/local/bin/pi"] }]
           : pane.agent === "hermes" ? [pane.hermesStopped ? { pid: 4100, argv: ["/bin/zsh"] } : { pid: 4444, argv: pane.hermesArgv ?? ["/usr/local/bin/hermes"] }]
-          // a Codex pane runs Codex: its rollout is read only while one does
-          : pane.agent === "codex" ? [{ pid: 2147483647, argv: ["/usr/bin/codex"] }] : [] } });
-        if (request.method === "pane.get") return answer({ pane: { pane_id: "p_1" } });
-        if (request.method === "agent.get" && pane.agentUnanswered) return;
-        if (request.method === "agent.get") return answer({ agent: pane.rollout ? { agent_session: { kind: "path", value: pane.rollout } } : {} });
+          : pane.agent === "codex" ? [{ pid: 2147483647, argv: ["/usr/bin/codex"] }] : [] } } };
+        if (request.method === "pane.get") return { result: { pane: { pane_id: "p_1" } } };
+        if (request.method === "agent.get" && pane.agentUnanswered) return undefined;
+        if (request.method === "agent.get") return { result: { agent: pane.rollout ? { agent_session: { kind: "path", value: pane.rollout } } : {} } };
         if (request.method !== "pane.send_keys" && request.method !== "pane.send_text") throw new Error(`unexpected fixture RPC: ${request.method}`);
         let lost = false;
-        for (const sent of request.params.keys ?? [`text:${request.params.text}`]) {
+        for (const sent of params.keys ?? [`text:${params.text}`]) {
           pane.sent.push(sent);
           pane.onSent?.(sent);
           lost ||= sent === pane.replyLostOn;
         }
-        if (lost) return void socket.destroy();
-        const held = pane.holdSend;
-        pane.holdSend = undefined;
-        if (held) return void held.then(() => answer({}));
-        answer({});
-      });
+        if (lost) { socket.end(); return undefined; }
+        if (pane.holdSend) {
+          const held = pane.holdSend;
+          pane.holdSend = undefined;
+          void held.then(() => { socket.write(`${JSON.stringify({ id: request.id, result: {} })}\n`); socket.end(); });
+          return undefined;
+        }
+        return { result: {} };
+      }, (rpc) => withEnv({ HERDR_SOCKET: rpc.socketPath }, () => run(pane)), { prefix: "herdr-prompt-answer-rpc-" });
     });
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-    const previous = process.env["HERDR_SOCKET"];
-    process.env["HERDR_SOCKET"] = path;
-    try { await run(pane); } finally {
-      if (previous === undefined) delete process.env["HERDR_SOCKET"];
-      else process.env["HERDR_SOCKET"] = previous;
-      for (const socket of sockets) socket.destroy();
-      server.close();
-      rmSync(root, { recursive: true, force: true });
-    }
   }
 
   async function card(codexHome?: string, paneId = "p_1"): Promise<InteractivePrompt | null> {
@@ -4965,7 +3570,7 @@ describe("an answer and the menu it was made for", () => {
         };
         const shownCard = await card();
         expect(shownCard?.options.map((row) => row.label)).toEqual(["Approve", "Approve bash for this session", "Deny"]);
-        expect(await answer(shownCard!.id, { option_index: option })).toEqual({ status: 200, code: undefined });
+        expect(await answer(shownCard!.id, { option_index: option })).toEqual(OK);
         expect(outcome(pane.sent), `${deny} option ${option}: ${pane.sent.join(",")}`).toBe(expected);
       });
     }
@@ -4992,7 +3597,7 @@ describe("an answer and the menu it was made for", () => {
       expect(first).not.toBeNull();
       if (first === null) throw new Error("cmd permission fixture did not produce a card");
       pane.screen = screen("printf secrets >/tmp/leaked");
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(first.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
     });
   });
@@ -5011,7 +3616,7 @@ describe("an answer and the menu it was made for", () => {
       expect(first).not.toBeNull();
       if (first === null) throw new Error("cmd heredoc fixture did not produce a card");
       pane.screen = screen("");
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(first.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
     });
   });
@@ -5044,18 +3649,12 @@ ${omoRule}
     .replace(/^ ↑↓ move .* esc cancel$/m, " enter save and next  ↑↓ back to options  tab next question  esc discard");
   const omoCall = (id: string, options: { label: string }[] | undefined = [{ label: "First" }, { label: "Second" }]) => JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id, name: "ask_user_question", arguments: { waitForAnswer: false, questions: [{ header: "QA", question: "Which one?", ...(options ? { options } : {}) }] } }] } }) + "\n";
 
-  // These route fixtures use /proc to read an inert child's isolated agent directory.
   async function withOmo(run: (pane: Pane) => Promise<void>, options?: { label: string }[]): Promise<void> {
     await withPane("claude", "working", omoWidget(), async (pane) => {
       const agentDir = join(pane.root, "agent");
-      const dir = join(agentDir, "sessions");
-      mkdirSync(dir, { recursive: true });
+      const path = join(agentDir, "sessions", "2026-10-06T00-00-00_qa-session-488.jsonl");
       pane.cwd = pane.root;
-      const path = join(dir, "2026-10-06T00-00-00_qa-session-488.jsonl");
-      writeFileSync(path, JSON.stringify({ type: "session", id: "qa-session-488", cwd: pane.cwd, timestamp: new Date().toISOString() }) + "\n" + omoCall("q1", options));
-      // An inert child supplies a real process environment; all RPCs and session files are fixtures.
-      // it says so once it runs: until its exec, /proc shows the parent's environment, without OMO_CODING_AGENT_DIR,
-      // and the route would take the pane for pi
+      writeFiles(pane.root, { "agent/sessions/2026-10-06T00-00-00_qa-session-488.jsonl": JSON.stringify({ type: "session", id: "qa-session-488", cwd: pane.cwd, timestamp: new Date().toISOString() }) + "\n" + omoCall("q1", options) });
       const child = Bun.spawn([process.execPath, "-e", "process.stdout.write('ready\\n'); process.stdin.resume()"], { cwd: pane.cwd, stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { ...process.env, OMO_CODING_AGENT_DIR: agentDir } });
       await child.stdout.getReader().read();
       pane.omo = { pid: child.pid, path, live: true };
@@ -5065,40 +3664,25 @@ ${omoRule}
     });
   }
 
-  for (const count of ["one", "two"]) for (const width of ["wide", "narrow"]) {
-    test.skipIf(process.platform !== "linux")(`discovers the real 5.1.30 ${count}-question ${width} widget through the prompt route`, async () => {
-      await withOmo(async (pane) => {
-        appendFileSync(pane.omo!.path, JSON.stringify({ type: "custom", customType: "ask-user:settlement", data: { requestId: "q1" } }) + "\n" + omoPendingFixture(`${count}.jsonl`));
-        pane.screen = omoPendingFixture(`${count}-${width}.txt`);
-        pane.agent = "pi";
-        pane.status = "blocked";
-        const question = openOmoAsks(omoPendingFixture(`${count}.jsonl`))[0]!.questions[0]!;
-        const prompt = await card();
-        expect(prompt).toMatchObject({
-          agent: "omo", kind: "question", question: question.question, options: question.options,
-          multi_select: question.multiSelect, custom_option_index: question.multiSelect ? null : question.options.length,
-        });
+  test.skipIf(process.platform !== "linux").each([
+    ["one", "wide", (s: string) => s, {}],
+    ["one", "narrow", (s: string) => s, {}],
+    ["two", "wide", (s: string) => s, {}],
+    ["two", "narrow", (s: string) => s, {}],
+    ["one", "wide (extension tail)", withOmoExtensionTail, { multi_select: true }],
+    ["one", "wide (task rows)", (s: string) => s.replace(/(❯\n─+\n)/, `$1${omoTaskRows}`), {}],
+  ] as const)("discovers the real 5.1.30 %s-question %s widget through the prompt route", async (count, widthLabel, transform, extra) => {
+    const width = widthLabel.split(" ")[0]!;
+    await withOmo(async (pane) => {
+      appendFileSync(pane.omo!.path, JSON.stringify({ type: "custom", customType: "ask-user:settlement", data: { requestId: "q1" } }) + "\n" + omoPendingFixture(`${count}.jsonl`));
+      pane.screen = transform(omoPendingFixture(`${count}-${width}.txt`));
+      pane.agent = "pi";
+      pane.status = "blocked";
+      const question = openOmoAsks(omoPendingFixture(`${count}.jsonl`))[0]!.questions[0]!;
+      expect(await card()).toMatchObject({
+        agent: "omo", kind: "question", question: question.question, options: question.options,
+        multi_select: question.multiSelect, custom_option_index: question.multiSelect ? null : question.options.length, ...extra,
       });
-    });
-  }
-
-  test.skipIf(process.platform !== "linux")("discovers a pending question with extension status below the input box", async () => {
-    await withOmo(async (pane) => {
-      appendFileSync(pane.omo!.path, JSON.stringify({ type: "custom", customType: "ask-user:settlement", data: { requestId: "q1" } }) + "\n" + omoPendingFixture("one.jsonl"));
-      pane.screen = withOmoExtensionTail(omoPendingFixture("one-wide.txt"));
-      pane.agent = "pi";
-      pane.status = "blocked";
-      expect(await card()).toMatchObject({ agent: "omo", kind: "question", multi_select: true });
-    });
-  });
-
-  test.skipIf(process.platform !== "linux")("discovers a pending question with task rows below the input box", async () => {
-    await withOmo(async (pane) => {
-      appendFileSync(pane.omo!.path, JSON.stringify({ type: "custom", customType: "ask-user:settlement", data: { requestId: "q1" } }) + "\n" + omoPendingFixture("one.jsonl"));
-      pane.screen = omoPendingFixture("one-wide.txt").replace(/(❯\n─+\n)/, `$1${omoTaskRows}`);
-      pane.agent = "pi";
-      pane.status = "blocked";
-      expect(await card()).toMatchObject({ agent: "omo", kind: "question" });
     });
   });
 
@@ -5118,15 +3702,15 @@ ${heldRule}
       const shown = (await card())!;
       expect(shown.body).toBe("helloworld test");
       pane.screen = heldScreen("❯ helloworld test and more");
-      expect(await answer(shown.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(shown.id, { option_index: 0 })).toEqual(CHANGED);
       // sent from the terminal meanwhile: the hint lingers over an empty input
       pane.screen = heldScreen("❯");
-      expect(await answer(shown.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(await answer(shown.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(shown.id, { option_index: 0 })).toEqual(CHANGED);
+      expect(await answer(shown.id, { option_index: 1 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
       pane.screen = heldScreen("❯ helloworld test");
       const again = (await card())!;
-      expect(await answer(again.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(again.id, { option_index: 0 })).toEqual(OK);
       expect(pane.sent).toEqual(["enter"]);
     });
   });
@@ -5137,7 +3721,7 @@ ${heldRule}
       expect(labels(shown)).toEqual(["Send", "Discard"]);
       // a turn began under the card: Ctrl+C would interrupt it and leave the message where it is
       pane.status = "working";
-      expect(await answer(shown.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(shown.id, { option_index: 1 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
       const working = (await card())!;
       expect(labels(working)).toEqual(["Send"]);
@@ -5153,7 +3737,7 @@ ${heldRule}
       noteSubmitted("p_1", "same\u200bmessage");
       const shown = (await card())!;
       expect(shown.body).toBe("samemessage");
-      expect(await answer(shown.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(shown.id, { option_index: 0 })).toEqual(OK);
       expect(pane.sent).toEqual(["enter"]);
       expect(await card()).toBeNull();
     });
@@ -5169,8 +3753,8 @@ ${heldRule}
         pane.screen = heldScreen(empty);
         expect(await card()).toBeNull();
         // Enter there would send Claude's suggestion, Ctrl+C would ask to leave Claude
-        expect(await answer(shown.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
-        expect(await answer(shown.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+        expect(await answer(shown.id, { option_index: 0 })).toEqual(CHANGED);
+        expect(await answer(shown.id, { option_index: 1 })).toEqual(CHANGED);
       }
       expect(pane.sent).toEqual([]);
       pane.screen = heldScreen("❯ run the tests");
@@ -5194,7 +3778,7 @@ ${heldRule}
       };
       const prompt = (await card())!;
       expect(prompt).not.toBeNull();
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(pane.sent).toEqual(["alt+up", "down", "enter"]);
     });
   });
@@ -5228,7 +3812,7 @@ ${heldRule}
         if (sent.startsWith("text:")) pane.screen = omoTypingScreen(omoFormScreen(at), sent.slice(5));
       };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { custom_text: "2 please" })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { custom_text: "2 please" })).toEqual(OK);
       expect(pane.sent).toEqual(["alt+up", "backspace", "down", "down", "enter", "text:2 please", "enter"]);
     });
   });
@@ -5237,7 +3821,7 @@ ${heldRule}
     await withOmo(async (pane) => {
       const first = (await card())!;
       appendFileSync(pane.omo!.path, JSON.stringify({ type: "custom", customType: "ask-user:settlement", data: { requestId: "q1" } }) + "\n" + omoCall("q2"));
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(first.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
       expect((await card())!.id).not.toBe(first.id);
     });
@@ -5248,7 +3832,7 @@ ${heldRule}
       const first = (await card())!;
       pane.omo!.live = false;
       // Even an exact copy of the widget, without an obvious shell marker, is no longer owned.
-      expect(await answer(first.id, { custom_text: "echo wrong target" })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(first.id, { custom_text: "echo wrong target" })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
       expect(await card()).toBeNull();
     });
@@ -5258,7 +3842,7 @@ ${heldRule}
     await withOmo(async (pane) => {
       const first = (await card())!;
       pane.onSent = () => { pane.screen = omoFormScreen(0, "Delete the workspace?"); };
-      expect(await answer(first.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(first.id, { option_index: 1 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["alt+up"]);
     });
   });
@@ -5314,7 +3898,7 @@ ${omoRule}
       const prompt = (await card())!;
       expect(prompt).toMatchObject({ agent: "omo", question: "Deploy now?" });
       pane.onSent = (sent) => { if (sent === "alt+up") pane.screen = clippedSharedForm; };
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["alt+up"]);
     });
   });
@@ -5391,7 +3975,7 @@ ${omoRule}
       const text = "text:\u001b[200~/scope 읽기 전용\u001b[201~";
       const beforeKey = async () => { if (closes && pane.sent.at(-1) === text) pane.screen = "Ready\n\n❯ unsent draft"; };
       expect(await answer(prompt.id, { custom_text: "/scope 읽기 전용" }, { beforeKey })).toEqual(closes
-        ? { status: 409, code: "prompt_changed" } : { status: 200, code: undefined });
+        ? CHANGED : OK);
       expect(pane.sent).toEqual(["down", "enter", text, ...(closes ? [] : ["enter"])]);
     });
   });
@@ -5425,7 +4009,7 @@ ${omoRule}
       };
       const beforeKey = async () => { if (state === "editor closes during the look" && pane.sent.at(-1) === text) pane.screen = "❯ unsent draft"; };
       expect(await answer(prompt.id, { custom_text: draft }, { beforeKey })).toEqual(submits
-        ? { status: 200, code: undefined } : { status: 409, code: "prompt_changed" });
+        ? OK : CHANGED);
       expect(pane.sent).toEqual(["down", "down", "enter", text, ...(submits ? ["enter"] : [])]);
     });
   });
@@ -5434,7 +4018,7 @@ ${omoRule}
     for (const next of ["Ready\n\n❯ ", gjcCustomScreen(1, "", "A different question?")]) {
       await withPane("gjc", "blocked", gjcCustomScreen(), async (pane) => {
         pane.onSent = (sent) => { pane.screen = sent === "down" ? gjcCustomScreen(1) : next; };
-        expect(await answer((await card())!.id, { custom_text: "Never send this to the composer" })).toEqual({ status: 409, code: "prompt_changed" });
+        expect(await answer((await card())!.id, { custom_text: "Never send this to the composer" })).toEqual(CHANGED);
         expect(pane.sent).toEqual(["down", "enter"]);
       });
     }
@@ -5449,7 +4033,7 @@ ${omoRule}
           else if (sent === "enter") pane.screen = gjcCustomScreen(1, "");
           else if (sent.startsWith("text:")) pane.screen = next;
         };
-        expect(await answer((await card())!.id, { custom_text: "Original draft" })).toEqual({ status: 409, code: "prompt_changed" });
+        expect(await answer((await card())!.id, { custom_text: "Original draft" })).toEqual(CHANGED);
         expect(pane.sent).toEqual(["down", "enter", "text:\u001b[200~Original draft\u001b[201~"]);
       });
     }
@@ -5468,7 +4052,7 @@ ${omoRule}
         else if (sent === "enter") pane.screen = gjcCustomScreen(1, "");
         else if (sent.startsWith("text:")) pane.screen = gjcCustomScreen(1, draft);
       };
-      expect(await answer((await card())!.id, { custom_text: text })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { custom_text: text })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "enter", `text:\u001b[200~${text}\u001b[201~`, "enter"]);
     });
   });
@@ -5486,7 +4070,7 @@ ${omoRule}
         };
         const prompt = (await card())!;
         expect(prompt.body).toHaveLength(12_000);
-        expect(await answer(prompt.id, { custom_text: "My answer" })).toEqual({ status: 409, code: "prompt_changed" });
+        expect(await answer(prompt.id, { custom_text: "My answer" })).toEqual(CHANGED);
         expect(pane.sent).toEqual(changedAfterPaste
           ? ["down", "enter", "text:\u001b[200~My answer\u001b[201~"]
           : ["down", "enter"]);
@@ -5503,7 +4087,7 @@ ${omoRule}
           pane.visibleScreen = gjcCustomScreen(1, "");
         } else if (sent.startsWith("text:")) pane.visibleScreen = gjcCustomScreen(1, "Do not send");
       };
-      expect(await answer((await card())!.id, { custom_text: "Do not send" })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer((await card())!.id, { custom_text: "Do not send" })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down", "enter"]);
     });
   });
@@ -5518,7 +4102,7 @@ ${omoRule}
           pane.screen = editorReads === 1 ? "Ready\n\n❯ " : gjcCustomScreen(1, "");
         };
       };
-      expect(await answer((await card())!.id, { custom_text: "Do not replay" })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer((await card())!.id, { custom_text: "Do not replay" })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down", "enter"]);
       expect(editorReads).toBe(1);
     });
@@ -5532,74 +4116,28 @@ ${omoRule}
     expect(() => answerKeys(prompt, { custom_text: "Use\nthe terminal" })).toThrow();
   });
 
-  test("shows a GJC startup selector even before the pane is reported blocked", async () => {
-    await withPane("gjc", "idle", gjcSelector().replace("[↑↓ to navigate, Enter to select, Esc to cancel]", "up/down navigate  enter select  esc cancel"), async () => {
-      const prompt = (await card())!;
-      expect(labels(prompt)).toEqual(["OpenAI-compatible", "Anthropic-compatible", "Esc"]);
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
-    });
-  });
-
-  test("answers GJC's unnumbered selector after confirming its moved cursor", async () => {
-    await withPane("gjc", "blocked", gjcSelector(), async (pane) => {
-      let at = 0;
-      pane.onSent = (sent) => {
-        if (sent === "down") at = Math.min(1, at + 1);
-        if (sent === "up") at = Math.max(0, at - 1);
-        pane.screen = gjcSelector(at);
-      };
-      const prompt = (await card())!;
-      expect(prompt.fallback).toBe(true);
-      expect(labels(prompt)).toEqual(["OpenAI-compatible", "Anthropic-compatible", "Esc"]);
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["down", "enter"]);
-    });
-  });
-
-  test("does not confirm a changed GJC selector after moving its cursor", async () => {
-    await withPane("gjc", "blocked", gjcSelector(), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = (sent) => { if (sent === "down") pane.screen = gjcSelector(1, ["Resume", "Delete"]); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-  });
-
-  test("answers a framed GJC question across unrelated output and status redraws", async () => {
-    const screen = (at: number, tick: number) => `Output ${tick}\n◷ 12h${tick}m\n──────────────\n\n${gjcSelector(at)}\n──────────────\n`;
-    await withPane("gjc", "blocked", screen(0, 23), async (pane) => {
-      const prompt = (await card())!;
-      pane.screen = screen(0, 24);
-      pane.onSent = (sent) => { if (sent === "down") pane.screen = screen(1, 25); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["down", "enter"]);
-    });
-  });
-
-  test("refuses a framed GJC answer when its approval details change during navigation", async () => {
-    const screen = (target: string, at = 0) => `──────────────\n\n Delete ${target}.\n\n ────────── \n\n Proceed?\n\n${at === 0 ? "❯" : " "} Yes\n${at === 1 ? "❯" : " "} No\n\nup/down navigate  enter select  esc cancel\n\n──────────────\n`;
-    await withPane("gjc", "blocked", screen("staging"), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = (sent) => { if (sent === "down") pane.screen = screen("production", 1); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-  });
-
-  test("checks a GJC selector after each move and stops once it is gone", async () => {
-    const rows = ["First", "Second", "Third", "Fourth"];
-    await withPane("gjc", "blocked", gjcSelector(0, rows), async (pane) => {
-      let at = 0;
-      pane.onSent = (sent) => { if (sent === "down") pane.screen = gjcSelector(++at, rows); };
-      expect(await answer((await card())!.id, { option_index: 3 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["down", "down", "down", "enter"]);
-    });
-    await withPane("gjc", "blocked", gjcSelector(0, rows), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = (sent) => { if (sent === "down") pane.screen = "Ready\n\n❯ \n"; };
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
+  test("shows GJC startup and unnumbered selectors, confirming moves and refusing changes", async () => {
+    const framed = (at: number, tick: number) => `Output ${tick}\n◷ 12h${tick}m\n──────────────\n\n${gjcSelector(at)}\n──────────────\n`;
+    const framedApproval = (target: string, at = 0) => `──────────────\n\n Delete ${target}.\n\n ────────── \n\n Proceed?\n\n${at === 0 ? "❯" : " "} Yes\n${at === 1 ? "❯" : " "} No\n\nup/down navigate  enter select  esc cancel\n\n──────────────\n`;
+    const four = ["First", "Second", "Third", "Fourth"];
+    for (const [status, initial, pick, expected, sent, setup, expectLabels] of [
+      ["idle", gjcSelector().replace("[↑↓ to navigate, Enter to select, Esc to cancel]", "up/down navigate  enter select  esc cancel"), 0, OK, ["enter"], () => undefined, ["OpenAI-compatible", "Anthropic-compatible", "Esc"]],
+      ["blocked", gjcSelector(), 1, OK, ["down", "enter"], (p: Pane) => { let at = 0; p.onSent = (s) => { if (s === "down") at = Math.min(1, at + 1); if (s === "up") at = Math.max(0, at - 1); p.screen = gjcSelector(at); }; }, ["OpenAI-compatible", "Anthropic-compatible", "Esc"]],
+      ["blocked", gjcSelector(), 1, CHANGED, ["down"], (p: Pane) => { p.onSent = (s) => { if (s === "down") p.screen = gjcSelector(1, ["Resume", "Delete"]); }; }, undefined],
+      ["blocked", framed(0, 23), 1, OK, ["down", "enter"], (p: Pane) => { p.screen = framed(0, 24); p.onSent = (s) => { if (s === "down") p.screen = framed(1, 25); }; }, undefined],
+      ["blocked", framedApproval("staging"), 1, CHANGED, ["down"], (p: Pane) => { p.onSent = (s) => { if (s === "down") p.screen = framedApproval("production", 1); }; }, undefined],
+      ["blocked", gjcSelector(0, four), 3, OK, ["down", "down", "down", "enter"], (p: Pane) => { let at = 0; p.onSent = (s) => { if (s === "down") p.screen = gjcSelector(++at, four); }; }, undefined],
+      ["blocked", gjcSelector(0, four), 3, CHANGED, ["down"], (p: Pane) => { p.onSent = (s) => { if (s === "down") p.screen = "Ready\n\n❯ \n"; }; }, undefined],
+    ] as const) {
+      await withPane("gjc", status, initial, async (pane) => {
+        const prompt = (await card())!;
+        if (expectLabels) expect(labels(prompt)).toEqual([...expectLabels]);
+        if (status === "blocked" && expectLabels) expect(prompt.fallback).toBe(true);
+        setup(pane);
+        expect(await answer(prompt.id, { option_index: pick })).toEqual(expected);
+        expect(pane.sent).toEqual([...sent]);
+      });
+    }
   });
 
   test("moves to the row and confirms it while the menu stays the card's", async () => {
@@ -5607,7 +4145,7 @@ ${omoRule}
       moving(pane, RESUME);
       const prompt = (await card())!;
       expect(labels(prompt)).toEqual(RESUME);
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "down", "enter"]);
     });
   });
@@ -5621,7 +4159,7 @@ ${omoRule}
         return (delivered) => { told.push(`${delivered ? "delivered" : "not delivered"} after ${pane.sent.length} keys`); };
       });
       try {
-        expect(await answer((await card())!.id, { option_index: 2 })).toEqual({ status: 200, code: undefined });
+        expect(await answer((await card())!.id, { option_index: 2 })).toEqual(OK);
         expect(told).toEqual(["p_1 begins after 0 keys", "delivered after 3 keys"]);
       } finally { stop(); }
     });
@@ -5632,7 +4170,7 @@ ${omoRule}
       const told: string[] = [];
       const stop = onPromptAnswering((paneId) => (delivered) => { told.push(`${paneId} ${String(delivered)}`); });
       try {
-        expect(await answer((await card())!.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+        expect(await answer((await card())!.id, { option_index: 1 })).toEqual(OK);
         expect(told).toEqual(["p_1 false"]);
       } finally { stop(); }
     });
@@ -5651,7 +4189,7 @@ ${omoRule}
       moving(pane, ["Grid", "List"], previewQuestion);
       const prompt = (await card())!;
       expect(labels(prompt)).toEqual(["Grid", "List"]);
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "enter"]);
     });
   });
@@ -5665,32 +4203,26 @@ ${omoRule}
         pane.screen = "";
         setTimeout(() => { pane.screen = menu(RESUME, 1); }, 80);
       };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "enter"]);
     });
   });
 
-  test("presses no Enter into a menu that took the place of the card's under its moves", async () => {
-    await withPane("codex", "blocked", menu(RESUME), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = () => { pane.screen = menu(DELETE, 1, "Branch cleanup"); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-  });
-
-  test("presses no Enter on a row an arrow key typed in the terminal moved the cursor to", async () => {
-    await withPane("codex", "blocked", menu(RESUME), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = () => { pane.screen = menu(RESUME, 2); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-  });
-
-  test("the cursor's row is no part of what a menu says: the same card wherever it stands", () => {
-    const id = (screen: string) => parseInteractivePrompt("codex", screen)!.id;
-    expect(id(menu(RESUME, 2))).toBe(id(menu(RESUME, 0)));
+  test("presses no Enter into a replaced menu, a cursor moved in the terminal, or after asking ended", async () => {
+    for (const [agent, status, screen, mutate] of [
+      ["codex", "blocked", menu(RESUME), (p: Pane) => { p.screen = menu(DELETE, 1, "Branch cleanup"); }],
+      ["codex", "blocked", menu(RESUME), (p: Pane) => { p.screen = menu(RESUME, 2); }],
+      ["codex", "blocked", menu(RESUME), (p: Pane) => { promptWaitEnded("p_1"); p.screen = menu(RESUME, 1); }],
+      ["pi", "idle", dialog("Allow dangerous command?", ALLOW, 0), (p: Pane) => { promptWaitEnded("p_1"); p.screen = dialog("Allow dangerous command?", ALLOW, 1); }],
+    ] as const) {
+      await withPane(agent, status, screen, async (pane) => {
+        const prompt = (await card())!;
+        pane.onSent = () => mutate(pane);
+        expect(await answer(prompt.id, { option_index: 1 })).toEqual(CHANGED);
+        expect(pane.sent).toEqual(["down"]);
+      });
+    }
+    expect(parseInteractivePrompt("codex", menu(RESUME, 2))!.id).toBe(parseInteractivePrompt("codex", menu(RESUME, 0))!.id);
   });
 
   const QUESTION = (rows: string[], at: number) => `
@@ -5712,10 +4244,12 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     ["the question closed", () => "❯ an unsent composer draft", 409],
   ] as const;
 
+  const expectEditor = (result: { status: number; code?: string }, sent: string[], status: 200 | 409, prefix: string[], suffix = ["enter"]) =>
+    expect([result, sent]).toEqual(status === 200 ? [OK, [...prefix, ...suffix]] : [CHANGED, prefix]);
+
   describe.each(["q1", "review"] as const)("OmO %s editor", (part) => {
-    const recorded = (name: string) => readFileSync(new URL(`./fixtures/question-steps-omo-5.1.51-${name}.txt`, import.meta.url), "utf8");
-    const initial = recorded(part);
-    const editing = part === "q1" ? recorded("q1-typing").replace("> x\n", ">\n") : initial;
+    const initial = fixture(`question-steps-omo-5.1.51-${part}.txt`);
+    const editing = part === "q1" ? fixture("question-steps-omo-5.1.51-q1-typing.txt").replace("> x\n", ">\n") : initial;
     test.each(editorCases)("verifies typed Enter when %s", async (_, change, status) => {
       await withPane("omo", "blocked", initial, async (pane) => {
         const prompt = (await card())!;
@@ -5725,10 +4259,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
           if (sent === "text:card words") pane.screen = change(editing.replace(/^>$/m, "> card words"));
           if (sent === "enter" && pane.sent.length > open.length) pane.screen = "❯";
         };
-        const result = await answer(prompt.id, { custom_text: "card words" });
-        expect([result, pane.sent]).toEqual(status === 200
-          ? [{ status: 200, code: undefined }, [...open, "text:card words", "enter"]]
-          : [{ status: 409, code: "prompt_changed" }, [...open, "text:card words"]]);
+        expectEditor(await answer(prompt.id, { custom_text: "card words" }), pane.sent, status, [...open, "text:card words"]);
       });
     });
   });
@@ -5743,66 +4274,35 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
   ] as const;
 
   test.each(openCodeEditorCases)("OpenCode v1 verifies typed Enter when %s", async (_, change, status, text) => {
-    const initial = readFileSync(new URL("./fixtures/opencode-question-1.2.27-single-wide.txt", import.meta.url), "utf8");
-    // OpenCode's question.tsx draws the textarea under the last option, indented like a description.
-    const editor = (text: string) => initial.replace("┃  3. Type your own answer\n", `┃  3. Type your own answer\n  ┃     ${text}\n`);
+    const initial = fixture("opencode-question-1.2.27-single-wide.txt");
+    const editor = (val: string) => initial.replace("┃  3. Type your own answer\n", `┃  3. Type your own answer\n  ┃     ${val}\n`);
     await withPane("opencode", "blocked", initial, async (pane) => {
       const prompt = (await card())!;
       pane.onSent = (sent) => {
         if (sent === "text:3") pane.screen = editor("Type your own answer");
         if (sent === `text:${text}`) pane.screen = change(editor(sent.slice(5)));
       };
-      const result = await answer(prompt.id, { custom_text: text });
-      const sent = ["text:3", `text:${text}`];
-      expect([result, pane.sent]).toEqual(status === 200
-        ? [{ status: 200, code: undefined }, [...sent, "enter"]]
-        : [{ status: 409, code: "prompt_changed" }, sent]);
+      expectEditor(await answer(prompt.id, { custom_text: text }), pane.sent, status, ["text:3", `text:${text}`]);
     });
   });
 
-  test.each(editorCases)("Claude verifies typed Enter when %s", async (_, change, status) => {
-    await withPane("claude", "blocked", QUESTION(DATASETS, 2), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = (sent) => {
-        if (sent === "text:card words") pane.screen = change(QUESTION([...DATASETS.slice(0, 2), "card words"], 2));
-        if (sent === "enter") pane.screen = "❯";
-      };
-      const result = await answer(prompt.id, { custom_text: "card words" });
-      expect([result, pane.sent]).toEqual(status === 200
-        ? [{ status: 200, code: undefined }, ["text:card words", "enter"]]
-        : [{ status: 409, code: "prompt_changed" }, ["text:card words"]]);
-    });
-  });
-
-  test.each(editorCases)("bare Claude question verifies typed Enter when %s", async (_, change, status) => {
-    const initial = readFileSync(new URL("./fixtures/claude-question-words-2.1.311-120.txt", import.meta.url), "utf8")
-      .replace(/^ ☐ Fix\n/m, "").replace("❯ 1. Patch", "  1. Patch").replace("  3. Type something.", "❯ 3. Type something.");
-    await withPane("claude", "blocked", initial, async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = (sent) => {
-        if (sent === "text:card words") pane.screen = change(initial.replace("Type something.", "card words"));
-        if (sent === "enter") pane.screen = "❯";
-      };
-      const result = await answer(prompt.id, { custom_text: "card words" });
-      expect([result, pane.sent]).toEqual(status === 200
-        ? [{ status: 200, code: undefined }, ["text:card words", "enter"]]
-        : [{ status: 409, code: "prompt_changed" }, ["text:card words"]]);
-    });
-  });
-
-  test.each(editorCases)("Claude multi-select verifies typed Down and Enter when %s", async (_, change, status) => {
-    await withPane("claude", "blocked", claudeFruitQuestion("Other"), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = (sent) => {
-        if (sent === "text:card words") pane.screen = change(claudeFruitQuestion("Other", "card words"));
-        if (sent === "down" && pane.screen.includes("card words")) pane.screen = change(claudeFruitQuestion("Submit", "card words"));
-        if (sent === "enter") pane.screen = "❯";
-      };
-      const result = await answer(prompt.id, { custom_text: "card words" });
-      expect([result, pane.sent]).toEqual(status === 200
-        ? [{ status: 200, code: undefined }, ["text:card words", "down", "enter"]]
-        : [{ status: 409, code: "prompt_changed" }, ["text:card words"]]);
-    });
+  const bareClaude = fixture("claude-question-words-2.1.311-120.txt").replace(/^ ☐ Fix\n/m, "").replace("❯ 1. Patch", "  1. Patch").replace("  3. Type something.", "❯ 3. Type something.");
+  test.each([
+    ["Claude", QUESTION(DATASETS, 2), (s: string) => s, () => QUESTION([...DATASETS.slice(0, 2), "card words"], 2), ["enter"]],
+    ["bare Claude question", bareClaude, (s: string) => s, () => bareClaude.replace("Type something.", "card words"), ["enter"]],
+    ["Claude multi-select", claudeFruitQuestion("Other"), (s: string) => s, () => claudeFruitQuestion("Other", "card words"), ["down", "enter"]],
+  ] as const)("%s verifies typed Enter", async (kind, initial, _noop, typedScreen, suffix) => {
+    for (const [, change, status] of editorCases) {
+      await withPane("claude", "blocked", initial, async (pane) => {
+        const prompt = (await card())!;
+        pane.onSent = (sent) => {
+          if (sent === "text:card words") pane.screen = change(typedScreen());
+          if (kind === "Claude multi-select" && sent === "down" && pane.screen.includes("card words")) pane.screen = change(claudeFruitQuestion("Submit", "card words"));
+          if (sent === "enter") pane.screen = "❯";
+        };
+        expectEditor(await answer(prompt.id, { custom_text: "card words" }), pane.sent, status, ["text:card words"], [...suffix]);
+      });
+    }
   });
 
   test("Claude multi-select sends no Enter when the question closes during the look after Down", async () => {
@@ -5813,7 +4313,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         if (sent === "down") pane.screen = claudeFruitQuestion("Submit", "Kiwi");
       };
       const beforeKey = async () => { if (pane.sent.at(-1) === "down") pane.screen = "❯ an unsent composer draft"; };
-      expect(await answer(prompt.id, { custom_text: "Kiwi" }, { beforeKey })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { custom_text: "Kiwi" }, { beforeKey })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["text:Kiwi", "down"]);
     });
   });
@@ -5827,13 +4327,13 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         if (sent === "enter") pane.screen = "❯";
       };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { custom_text: "the internal set" })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { custom_text: "the internal set" })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "down", "text:the internal set", "enter"]);
     });
     await withPane("claude", "blocked", QUESTION(DATASETS, 0), async (pane) => {
       const prompt = (await card())!;
       pane.onSent = () => { pane.screen = QUESTION(["main", "release", "Type something."], 2); };
-      expect(await answer(prompt.id, { custom_text: "the internal set" })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { custom_text: "the internal set" })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down"]);
     });
   });
@@ -5852,7 +4352,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         expect(prompt).not.toBeNull();
         pane.piGone = true;
         expect(await card()).toBeNull();
-        expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 409, code: "prompt_changed" });
+        expect(await answer(prompt.id, { option_index: 2 })).toEqual(CHANGED);
         expect(pane.sent).toEqual([]);
       });
     }
@@ -5860,7 +4360,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       moving(pane, ALLOW, (at) => dialog("Allow dangerous command?", ALLOW, at));
       const prompt = (await card())!;
       pane.onSent = () => { pane.piGone = true; };
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 2 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down"]);
     });
   });
@@ -5870,13 +4370,13 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     await withPane("pi", "idle", dialog("Allow dangerous command?", ALLOW, 0), async (pane) => {
       moving(pane, ALLOW, (at) => dialog("Allow dangerous command?", ALLOW, at));
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "down", "enter"]);
     });
     await withPane("pi", "idle", dialog("Allow dangerous command?", ALLOW, 0), async (pane) => {
       const prompt = (await card())!;
       pane.onSent = () => { pane.screen = dialog("Delete the session?", ["Keep it", "Delete it"], 1); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down"]);
     });
   });
@@ -5885,13 +4385,13 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     await withPane("codex", "blocked", menu(RESUME), async (pane) => {
       const prompt = (await card())!;
       pane.onSent = () => { promptWaitEnded("p_1"); pane.screen = menu(RESUME, 1); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down"]);
     });
     await withPane("pi", "idle", dialog("Allow dangerous command?", ALLOW, 0), async (pane) => {
       const prompt = (await card())!;
       pane.onSent = () => { promptWaitEnded("p_1"); pane.screen = dialog("Allow dangerous command?", ALLOW, 1); };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down"]);
     });
   });
@@ -5906,7 +4406,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         pane.screen = dialog("Allow dangerous command?", ALLOW, at);
         polled ??= card();
       };
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "down", "enter"]);
       expect(await polled).toBeNull();
     });
@@ -5959,8 +4459,8 @@ ${rows.map((row, index) => `│${index === at ? "❯" : " "} ○ ${row}`).join("
       const result = await answer(prompt.id, { custom_text: "card words" });
       const sent = ["down", "down", "enter", "text:card words"];
       expect([result, pane.sent]).toEqual(status === 200
-        ? [{ status: 200, code: undefined }, [...sent, "enter"]]
-        : [{ status: 409, code: "prompt_changed" }, sent]);
+        ? [OK, [...sent, "enter"]]
+        : [CHANGED, sent]);
     });
   });
 
@@ -6014,7 +4514,7 @@ ${["Linux", "macOS", "Other (type your own)"].map((label, index) => `│${cursor
         pane.screen = question === 2 ? "Fictional OMP answers submitted" : render(question, cursor, [...checked]);
       };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_indices: [1] })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_indices: [1] })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "space", "enter"]);
       expect(question).toBe(1);
       expect(checked).toEqual(new Set([1]));
@@ -6040,7 +4540,7 @@ ${["Linux", "macOS", "Other (type your own)"].map((label, index) => `│${cursor
         if (sent === "enter") pane.screen = "Fictional OMP answer submitted";
       };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_indices: [0] })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_indices: [0] })).toEqual(OK);
       expect(pane.sent).toEqual(["space", "enter"]);
       expect(checked).toBe(true);
       expect(pane.screen).toBe("Fictional OMP answer submitted");
@@ -6100,27 +4600,27 @@ ${questions[question]!.options.map((label, index) => `│  ${cursor === index ? 
 
       const first = (await card())!;
       expect(first.question).toBe(questions[0]!.title);
-      expect(await answer(first.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(first.id, { option_index: 1 })).toEqual(OK);
       expect(activeQuestion).toBe(1);
       expect(pane.sent).toEqual(["down", "enter"]);
 
       const second = (await card())!;
       expect(second.question).toBe(questions[1]!.title);
-      expect(await answer(second.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(second.id, { option_index: 0 })).toEqual(OK);
       expect(pane.screen).toContain("Review answers");
 
       const review = (await card())!;
       expect(labels(review)).toEqual(["Submit", "Cancel"]);
       pane.screen = drawReview("Changed target");
-      expect(await answer(review.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(review.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down", "enter", "enter"]);
 
       const refreshedReview = (await card())!;
-      expect(await answer(refreshedReview.id, { custom_text: "ordinary text" })).toEqual({ status: 400, code: "invalid_answer" });
+      expect(await answer(refreshedReview.id, { custom_text: "ordinary text" })).toEqual(INVALID);
       expect(pane.sent).toEqual(["down", "enter", "enter"]);
 
       activeQuestion = 2;
-      expect(await answer(refreshedReview.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(refreshedReview.id, { option_index: 0 })).toEqual(OK);
       expect(submitted).toBe(true);
       expect(pane.sent).toEqual(["down", "enter", "enter", "enter"]);
       expect(pane.screen).toBe("Fictional OMP answers submitted");
@@ -6133,7 +4633,7 @@ ${questions[question]!.options.map((label, index) => `│  ${cursor === index ? 
     await withPane("pi", "idle", input("Branch name?"), async (pane) => {
       pane.onSent = (sent) => { if (sent.startsWith("text:")) pane.screen = input("Branch name?", sent.slice(5)); };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { custom_text: "fix/answers" })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { custom_text: "fix/answers" })).toEqual(OK);
       expect(pane.sent).toEqual(["ctrl+k", "ctrl+u", "text:fix/answers", "enter"]);
     });
   });
@@ -6158,7 +4658,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => { if (sent === "down") at += 1; if (sent === "enter") ticked.push(at); pane.screen = CHECKS(KINDS, at, ticked); };
       const prompt = (await card())!;
       expect(prompt.multi_select).toBe(true);
-      expect(await answer(prompt.id, { option_indices: [0, 1] })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_indices: [0, 1] })).toEqual(OK);
       expect(pane.sent).toEqual(["enter", "down", "enter", "right"]);
     });
   });
@@ -6177,7 +4677,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         const prompt = (await card())!;
         pane.onSent = () => { pane.screen = "Working…\n"; };
         const result = await answer(prompt.id, choice);
-        expect(result).toEqual(verifiesEditor ? { status: 409, code: "prompt_changed" } : { status: 200, code: undefined });
+        expect(result).toEqual(verifiesEditor ? CHANGED : OK);
         expect(pane.sent).toEqual(verifiesEditor ? keys.slice(0, -1) : keys);
       });
     }
@@ -6188,14 +4688,14 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     await withPane("omp", "blocked", OMP(TARGETS, 2), async (pane) => {
       const prompt = (await card())!;
       pane.onSent = () => { pane.ompStopped = true; };
-      expect(await answer(prompt.id, { custom_text: "an x86 box" })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { custom_text: "an x86 box" })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["enter"]);
     });
     await withPane("omp", "blocked", OMP(TARGETS, 2), async (pane) => {
       const prompt = (await card())!;
       pane.ompStopped = true;
       expect(await card()).toBeNull();
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
     });
   });
@@ -6206,7 +4706,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => { if (sent === "enter") setTimeout(() => { pane.screen = "› Ask Codex to do anything\n"; }, 150); };
       const prompt = (await card())!;
       expect(prompt.queued).toBe("open");
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 0 })).toEqual(OK);
       expect(pane.sent).toEqual(["enter"]);
     });
   });
@@ -6224,7 +4724,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       const prompt = (await card())!;
       promptWaitEnded("p_1");
       expect((await card())!.id).toBe(prompt.id);
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(at).toBe(1);
       expect(pane.sent).toEqual(["down", "enter"]);
     });
@@ -6380,7 +4880,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
           };
           const prompt = (await card())!;
           expect(prompt).not.toBeNull();
-          expect(await answer(prompt.id, choice)).toEqual({ status: 200, code: undefined });
+          expect(await answer(prompt.id, choice)).toEqual(OK);
           expect(pane.sent).toEqual(sent);
         });
       });
@@ -6393,7 +4893,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => {
         if (sent === "down") pane.screen = claudeBackgroundApproval(1);
       };
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "enter"]);
       expect(pane.sent.some((sent) => sent.startsWith("text:") || /^\d+$/.test(sent))).toBe(false);
     });
@@ -6402,7 +4902,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
   test("picks Claude's model with s only where the list still shows that model under the cursor", async () => {
     await withPane("claude", "idle", claudeModelList(1), async (pane) => {
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(pane.sent).toEqual(["text:s"]);
     });
     await withPane("claude", "idle", claudeModelList(1), async (pane) => {
@@ -6410,7 +4910,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       let at = 1;
       pane.onSent = (sent) => { if (sent === "down") at += 1; pane.screen = claudeModelList(at, 0, 5); };
       expect(parseInteractivePrompt("claude", claudeModelList(3, 0, 5))!.id).not.toBe(parseInteractivePrompt("claude", claudeModelList(3))!.id);
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 3 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "down", "text:s"]);
     });
   });
@@ -6451,125 +4951,71 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
           const result = await answer(prompt.id, { option_index: 2 }, { signal: abort.signal });
           const moves = during === "asking ended" || (during === "first move" && fixture.rereadMoves) ? 1 : 2;
           expect(pane.sent, `${fixture.id} must keep the parent's reversible keys without a commit`).toEqual(Array.from({ length: moves }, () => fixture.move));
-          expect(result).toEqual({ status: 409, code: "prompt_changed" });
+          expect(result).toEqual(CHANGED);
         });
       });
     }
   });
 
   describe("Letta's /model search, typed a key at a time", () => {
-    // letta-code 0.34.31's picker on its Recents tab, with what the search line shows
-    const recents = readFileSync(new URL("./fixtures/letta/model-recents-0.34.31.txt", import.meta.url), "utf8");
+    const recents = fixture("letta/model-recents-0.34.31.txt");
+    const effort = fixture("letta/effort-0.34.31.txt");
+    const recommended = fixture("letta/model-recommended-0.34.31.txt");
     const lettaModels = (search: string) => search === "" ? recents : recents.replace("(type to filter)", search);
 
-    test("types the search into the picker while it shows each key", async () => {
-      await withPane("letta", "idle", lettaModels(""), async (pane) => {
-        const prompt = (await card())!;
-        let search = "";
-        pane.onSent = (sent) => { if (sent.startsWith("text:")) search += sent.slice(5); pane.screen = lettaModels(search); };
-        expect(await answer(prompt.id, { custom_text: "son" })).toEqual({ status: 200, code: undefined });
-        expect(pane.sent).toEqual(["text:s", "text:o", "text:n"]);
-      });
-    });
-
-    test("types on into a picker whose search matches nothing", async () => {
-      // letta-code's empty list: no rows and no footer, only its line saying so
+    test.each([
+      ["types the search into the picker while it shows each key", "son", false, ["text:s", "text:o", "text:n"]],
+      ["types on into a picker whose search matches nothing", "xyz", true, ["text:x", "text:y", "text:z"]],
+    ] as const)("%s", async (_, query, emptyOnX, expectedSent) => {
       const noMatch = (search: string) => `${lettaModels(search).slice(0, lettaModels(search).indexOf("Claude Opus 5.5 · Anthropic")).replace(/\n[^\n]*$/, "")}\n  No models match your search.\n`;
       await withPane("letta", "idle", lettaModels(""), async (pane) => {
         const prompt = (await card())!;
         let search = "";
-        pane.onSent = (sent) => { search += sent.slice(5); pane.screen = search.includes("x") ? noMatch(search) : lettaModels(search); };
-        expect(await answer(prompt.id, { custom_text: "xyz" })).toEqual({ status: 200, code: undefined });
-        expect(pane.sent).toEqual(["text:x", "text:y", "text:z"]);
+        pane.onSent = (sent) => { if (sent.startsWith("text:")) search += sent.slice(5); pane.screen = emptyOnX && search.includes("x") ? noMatch(search) : lettaModels(search); };
+        expect(await answer(prompt.id, { custom_text: query })).toEqual(OK);
+        expect(pane.sent).toEqual([...expectedSent]);
       });
     });
 
-    test("serves no second model card for a pick while Letta redraws after it", async () => {
-      const effort = readFileSync(new URL("./fixtures/letta/effort-0.34.31.txt", import.meta.url), "utf8");
+    test.each([
+      ["while Letta redraws after it", (pane: Pane) => { let reads = -1; pane.onSent = (s) => { if (s === "enter") reads = 0; }; pane.onRead = () => { if (reads >= 0 && ++reads === 5) pane.screen = effort; }; }, false, false],
+      ["until the screen changes", () => undefined, true, true],
+      ["when Letta redraws it with other counts before the next step", (pane: Pane) => { let reads = 0; const refreshed = lettaModels("").replace("Recommended [12]", "Recommended [13]"); pane.onRead = () => { if (++reads === 2) pane.screen = refreshed; }; }, true, false],
+    ] as const)("serves no second model card for a pick %s", async (_, setup, expectNullBeforeEffort, checkReopen) => {
       await withPane("letta", "idle", lettaModels(""), async (pane) => {
         const prompt = (await card())!;
-        let reads = -1;
-        pane.onSent = (sent) => { if (sent === "enter") reads = 0; };
-        pane.onRead = () => { if (reads >= 0 && ++reads === 5) pane.screen = effort; };
-        expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
-        // the card read right after the answer: a model list again would take a second tap's Enter
-        expect((await card())?.question ?? "").not.toStartWith("Select model");
-        pane.screen = effort;
-        expect((await card())?.question).toStartWith("Select reasoning level");
-      });
-    });
-
-    test("serves no fresh card for a picked model list until the screen changes", async () => {
-      const effort = readFileSync(new URL("./fixtures/letta/effort-0.34.31.txt", import.meta.url), "utf8");
-      await withPane("letta", "idle", lettaModels(""), async (pane) => {
-        const prompt = (await card())!;
-        expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+        setup(pane);
+        expect(await answer(prompt.id, { option_index: 0 })).toEqual(OK);
         const again = await card();
-        expect(again, "a card for the unchanged list would take a second Enter").toBeNull();
-        expect(pane.sent).toEqual(["enter"]);
+        if (expectNullBeforeEffort) { expect(again).toBeNull(); expect(pane.sent).toEqual(["enter"]); }
+        else expect(again?.question ?? "").not.toStartWith("Select model");
         pane.screen = effort;
         expect((await card())?.question).toStartWith("Select reasoning level");
-        pane.screen = lettaModels("");
-        expect((await card())?.question).toStartWith("Select model");
+        if (checkReopen) { pane.screen = lettaModels(""); expect((await card())?.question).toStartWith("Select model"); }
       });
     });
 
-    test("holds the picked list when Letta redraws it with other counts before the next step", async () => {
-      const effort = readFileSync(new URL("./fixtures/letta/effort-0.34.31.txt", import.meta.url), "utf8");
-      const refreshed = lettaModels("").replace("Recommended [12]", "Recommended [13]");
+    test.each<readonly [string, (pane: Pane) => (() => Promise<void>) | undefined]>([
+      ["once the picker shows another tab", (pane) => { pane.onSent = (s) => { if (s === "text:a") pane.screen = recommended.replace("(type to filter)", "a"); }; return undefined; }],
+      ["once the picker closes under the search", (pane) => { pane.onSent = (s) => { if (s === "text:a") pane.screen = "\n> \n"; }; return undefined; }],
+      ["when the picker closes during the look before it", (pane) => { let search = ""; pane.onSent = (s) => { search += s.slice(5); pane.screen = lettaModels(search); }; return async () => { if (pane.sent.length === 1) pane.screen = "\n> \n"; }; }],
+    ])("stops a search %s", async (_, setup) => {
       await withPane("letta", "idle", lettaModels(""), async (pane) => {
         const prompt = (await card())!;
-        let reads = 0;
-        pane.onRead = () => { if (++reads === 2) pane.screen = refreshed; };
-        expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
-        expect(pane.sent).toEqual(["enter"]);
-        expect(await card(), "the list the Enter went to, redrawn, is no new asking").toBeNull();
-        pane.screen = effort;
-        expect((await card())?.question).toStartWith("Select reasoning level");
-      });
-    });
-
-    test("stops a search once the picker shows another tab", async () => {
-      const recommended = readFileSync(new URL("./fixtures/letta/model-recommended-0.34.31.txt", import.meta.url), "utf8");
-      await withPane("letta", "idle", lettaModels(""), async (pane) => {
-        const prompt = (await card())!;
-        pane.onSent = (sent) => { if (sent === "text:a") pane.screen = recommended.replace("(type to filter)", "a"); };
-        const result = await answer(prompt.id, { custom_text: "abc" });
-        expect(pane.sent, "another tab must not take the rest of the search").toEqual(["text:a"]);
-        expect(result).toEqual({ status: 409, code: "prompt_changed" });
+        const beforeKey = setup(pane);
+        const result = await answer(prompt.id, { custom_text: "abc" }, beforeKey ? { beforeKey } : {});
+        expect(pane.sent).toEqual(["text:a"]);
+        expect(result).toEqual(CHANGED);
       });
     });
 
     test("refuses a search with a control character before any key", async () => {
       await withPane("letta", "idle", lettaModels(""), async (pane) => {
         const prompt = (await card())!;
-        // Enter would pick the top row, Esc close the picker and leave the rest to Letta's input
         for (const text of ["son\rnet", "so\u001bhi", "a\tb", "a\u007fb", "a\u0085b"]) {
-          expect(await answer(prompt.id, { custom_text: text })).toEqual({ status: 400, code: "invalid_answer" });
+          expect(await answer(prompt.id, { custom_text: text })).toEqual(INVALID);
         }
         expect(pane.sent).toEqual([]);
-      });
-    });
-
-    test("sends no further key into Letta's input once the picker closes under the search", async () => {
-      await withPane("letta", "idle", lettaModels(""), async (pane) => {
-        const prompt = (await card())!;
-        pane.onSent = (sent) => { if (sent === "text:a") pane.screen = "\n> \n"; };
-        const result = await answer(prompt.id, { custom_text: "abc" });
-        expect(pane.sent, "a closed picker must not receive the remaining keys").toEqual(["text:a"]);
-        expect(result).toEqual({ status: 409, code: "prompt_changed" });
-      });
-    });
-
-    test("sends no further key into Letta's input when the picker closes during the look before it", async () => {
-      await withPane("letta", "idle", lettaModels(""), async (pane) => {
-        const prompt = (await card())!;
-        let search = "";
-        pane.onSent = (sent) => { search += sent.slice(5); pane.screen = lettaModels(search); };
-        const beforeKey = async (): Promise<void> => { if (pane.sent.length === 1) pane.screen = "\n> \n"; };
-        const result = await answer(prompt.id, { custom_text: "abc" }, { beforeKey });
-        expect(pane.sent, "a closed picker must not receive the remaining keys").toEqual(["text:a"]);
-        expect(result).toEqual({ status: 409, code: "prompt_changed" });
       });
     });
   });
@@ -6581,7 +5027,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => { if (sent === "down") pane.screen = "\n> \n"; };
       const result = await answer(prompt.id, { option_index: 2 });
       expect(pane.sent, "a closed picker must not receive the remaining arrows").toEqual(["down"]);
-      expect(result).toEqual({ status: 409, code: "prompt_changed" });
+      expect(result).toEqual(CHANGED);
     });
   });
 
@@ -6602,8 +5048,8 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         const result = await answer(prompt.id, { custom_text: "card words" });
         const sent = ["down", "down", "down", "enter", "ctrl+k", "ctrl+u", "text:card words"];
         expect([result, pane.sent]).toEqual(status === 200
-          ? [{ status: 200, code: undefined }, [...sent, "enter"]]
-          : [{ status: 409, code: "prompt_changed" }, sent]);
+          ? [OK, [...sent, "enter"]]
+          : [CHANGED, sent]);
       });
     });
 
@@ -6617,7 +5063,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
           const result = await answer(prompt.id, { option_index: 1 });
           expect(reads, "the cursor moved under the answer").toBeGreaterThanOrEqual(moveOn);
           expect(pane.sent, "Enter would answer Green, not the Blue tapped on the card").toEqual(["down"]);
-          expect(result).toEqual({ status: 409, code: "prompt_changed" });
+          expect(result).toEqual(CHANGED);
         });
       });
     }
@@ -6634,7 +5080,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         };
         const result = await answer(prompt.id, { option_indices: [0, 2] });
         expect(pane.sent, "a second Space on Green would untick it and Enter would lock Red alone").toEqual(["space", "down", "down"]);
-        expect(result).toEqual({ status: 409, code: "prompt_changed" });
+        expect(result).toEqual(CHANGED);
       });
     });
 
@@ -6644,7 +5090,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         pane.onSent = (sent) => { if (sent === "space") pane.screen = hermes("Pick more colours", 0, [], true); };
         const result = await answer(prompt.id, { option_indices: [0, 2] });
         expect(pane.sent, "the other question must not take the remaining moves, ticks or Enter").toEqual(["space"]);
-        expect(result).toEqual({ status: 409, code: "prompt_changed" });
+        expect(result).toEqual(CHANGED);
       });
     });
   });
@@ -6655,82 +5101,26 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => { if (sent === "down") pane.screen = claudeModelList(3); };
       const result = await answer(prompt.id, { option_index: 2 });
       expect(pane.sent, "a changed highlight must not receive the session commit s").toEqual(["down"]);
-      expect(result).toEqual({ status: 409, code: "prompt_changed" });
+      expect(result).toEqual(CHANGED);
     });
   });
 
-  test("sets Claude's effort with ←/→ and s only where the slider still stands over that level", async () => {
-    await withPane("claude", "idle", claudeEffort(2), async (pane) => {
-      let at = 2;
-      pane.onSent = (sent) => {
-        if (sent === "right") at = Math.min(4, at + 1);
-        if (sent === "left") at = Math.max(0, at - 1);
-        pane.screen = claudeEffort(at);
-      };
+  test.each([
+    ["sets effort with ←/→ and s", claudeEffort(2), 0, OK, ["left", "left", "text:s"], undefined, (pane: Pane) => { let at = 2; pane.onSent = (s) => { if (s === "right") at = Math.min(4, at + 1); if (s === "left") at = Math.max(0, at - 1); pane.screen = claudeEffort(at); }; }],
+    ["stops when slider overshoots", claudeEffort(2), 3, CHANGED, ["right"], undefined, (pane: Pane) => { pane.onSent = (s) => { if (s === "right") pane.screen = claudeEffort(4); }; }],
+    ["turns Ultracode on with Tab then s (#2232)", claudeEffort(2), 5, OK, ["tab", "text:s"], "Turn Ultracode on", (pane: Pane) => { pane.onSent = (s) => { if (s === "tab") pane.screen = claudeEffort(2, CLAUDE_EFFORT_HINT, "on"); if (s === "text:s") pane.screen = CLAUDE_ULTRACODE_SET; }; }],
+    ["turns Ultracode off with Tab then s", claudeEffort(4, CLAUDE_EFFORT_HINT, "on"), 5, OK, ["tab", "text:s"], "Turn Ultracode off", (pane: Pane) => { pane.onSent = (s) => { if (s === "tab") pane.screen = claudeEffort(4); }; }],
+    ["sends no s when switch did not flip under Tab", claudeEffort(2), 5, CHANGED, ["tab"], undefined, () => undefined],
+    ["sends no s when ▲ moved with Tab", claudeEffort(2), 5, CHANGED, ["tab"], undefined, (pane: Pane) => { pane.onSent = (s) => { if (s === "tab") pane.screen = claudeEffort(3, CLAUDE_EFFORT_HINT, "on"); }; }],
+    ["sets effort while Ultracode stays on", claudeEffort(2, CLAUDE_EFFORT_HINT, "on"), 1, OK, ["left", "text:s"], undefined, (pane: Pane) => { let at = 2; pane.onSent = (s) => { if (s === "left") at = Math.max(0, at - 1); pane.screen = claudeEffort(at, CLAUDE_EFFORT_HINT, "on"); }; }],
+    ["sends no s if Ultracode flipped off under move", claudeEffort(2, CLAUDE_EFFORT_HINT, "on"), 1, CHANGED, ["left"], undefined, (pane: Pane) => { pane.onSent = (s) => { if (s === "left") pane.screen = claudeEffort(1); }; }],
+  ] as const)("Claude effort slider: %s", async (_, initial, option_index, expectedResult, expectedSent, lastLabel, setup) => {
+    await withPane("claude", "idle", initial, async (pane) => {
+      setup(pane);
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["left", "left", "text:s"]);
-    });
-    await withPane("claude", "idle", claudeEffort(2), async (pane) => {
-      pane.onSent = (sent) => { if (sent === "right") pane.screen = claudeEffort(4); };
-      const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["right"]);
-    });
-  }, 20_000);
-
-  test("turns Claude's Ultracode on from the effort card with Tab, then s once the slider shows it flipped (#2232)", async () => {
-    await withPane("claude", "idle", claudeEffort(2), async (pane) => {
-      pane.onSent = (sent) => {
-        if (sent === "tab") pane.screen = claudeEffort(2, CLAUDE_EFFORT_HINT, "on");
-        if (sent === "text:s") pane.screen = CLAUDE_ULTRACODE_SET;
-      };
-      const prompt = (await card())!;
-      expect(labels(prompt)?.at(-1)).toBe("Turn Ultracode on");
-      expect(await answer(prompt.id, { option_index: 5 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["tab", "text:s"]);
-    });
-    await withPane("claude", "idle", claudeEffort(4, CLAUDE_EFFORT_HINT, "on"), async (pane) => {
-      pane.onSent = (sent) => { if (sent === "tab") pane.screen = claudeEffort(4); };
-      const prompt = (await card())!;
-      expect(labels(prompt)?.at(-1)).toBe("Turn Ultracode off");
-      expect(await answer(prompt.id, { option_index: 5 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["tab", "text:s"]);
-    });
-  });
-
-  test("types no s once the switch did not flip under the Tab, or ▲ moved with it", async () => {
-    // a Tab the slider never took (the switch drawn as before): `s` would apply only the level
-    await withPane("claude", "idle", claudeEffort(2), async (pane) => {
-      const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 5 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["tab"]);
-    });
-    await withPane("claude", "idle", claudeEffort(2), async (pane) => {
-      pane.onSent = (sent) => { if (sent === "tab") pane.screen = claudeEffort(3, CLAUDE_EFFORT_HINT, "on"); };
-      const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 5 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["tab"]);
-    });
-  }, 20_000);
-
-  test("sets Claude's effort while Ultracode is on, and only while the switch still shows it so", async () => {
-    await withPane("claude", "idle", claudeEffort(2, CLAUDE_EFFORT_HINT, "on"), async (pane) => {
-      let at = 2;
-      pane.onSent = (sent) => {
-        if (sent === "left") at = Math.max(0, at - 1);
-        pane.screen = claudeEffort(at, CLAUDE_EFFORT_HINT, "on");
-      };
-      const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["left", "text:s"]);
-    });
-    // a Tab pressed in the terminal under the move: `s` would turn Ultracode off with the level
-    await withPane("claude", "idle", claudeEffort(2, CLAUDE_EFFORT_HINT, "on"), async (pane) => {
-      pane.onSent = (sent) => { if (sent === "left") pane.screen = claudeEffort(1); };
-      const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["left"]);
+      if (lastLabel) expect(labels(prompt)?.at(-1)).toBe(lastLabel);
+      expect(await answer(prompt.id, { option_index })).toEqual(expectedResult);
+      expect(pane.sent).toEqual([...expectedSent]);
     });
   }, 20_000);
 
@@ -6741,12 +5131,12 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onRead = () => { reads += 1; if (reads === 3) pane.screen = goal("other.txt"); };
       const prompt = (await card())!;
       expect(prompt.title).toBe("Goal active");
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
     });
     await withPane("claude", "idle", goal("hello.txt"), async (pane) => {
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 0 })).toEqual(OK);
       expect(pane.sent).toEqual(["esc"]);
     });
   });
@@ -6793,7 +5183,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
           if (reads === 3) pane.screen = screen("Which problems do you see?");
         };
       };
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 0 })).toEqual(OK);
       expect(reads).toBe(4);
       expect((await card())!.question).toBe("Which problems do you see?");
       expect(pane.sent).toEqual(["enter"]);
@@ -6803,38 +5193,25 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
   test("types no s, and no further arrow, once Claude's model list is not the one that was tapped", async () => {
     await withPane("claude", "idle", claudeModelList(1), async (pane) => {
       let reads = 0;
-      pane.onRead = () => { reads += 1; if (reads === 3) pane.screen = CLAUDE_MODEL_CLOSED; };
+      pane.onRead = () => { if (++reads === 3) pane.screen = CLAUDE_MODEL_CLOSED; };
       const prompt = (await card())!;
       expect(reads).toBe(1);
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(CHANGED);
       expect(reads).toBeGreaterThanOrEqual(3);
       expect(pane.sent).toEqual([]);
     });
-    // closed in the terminal under the first move: no second arrow into Claude's own prompt,
-    // where it would walk the prompt's history, and no letter
-    await withPane("claude", "idle", claudeModelList(1), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = () => { pane.screen = CLAUDE_MODEL_CLOSED; };
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-    await withPane("claude", "idle", claudeModelList(1), async (pane) => {
-      const prompt = (await card())!;
-      let at = 1;
-      pane.onSent = (sent) => { if (sent === "down") at += at === 1 ? 2 : 1; pane.screen = claudeModelList(at); };
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-    await withPane("claude", "idle", claudeModelList(1), async (pane) => {
-      const prompt = (await card())!;
-      let at = 1;
-      pane.onSent = (sent) => {
-        if (sent === "down") at += 1;
-        pane.screen = at === 3 ? claudeModelList(at).replace("Most efficient for simpler tasks", "Sonnet 5 · Efficient for routine tasks") : claudeModelList(at);
-      };
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down", "down"]);
-    });
+    for (const [sent, onSent] of [
+      [["down"], (p: Pane) => { p.onSent = () => { p.screen = CLAUDE_MODEL_CLOSED; }; }],
+      [["down"], (p: Pane) => { let at = 1; p.onSent = (s) => { if (s === "down") at += at === 1 ? 2 : 1; p.screen = claudeModelList(at); }; }],
+      [["down", "down"], (p: Pane) => { let at = 1; p.onSent = (s) => { if (s === "down") at += 1; p.screen = at === 3 ? claudeModelList(at).replace("Most efficient for simpler tasks", "Sonnet 5 · Efficient for routine tasks") : claudeModelList(at); }; }],
+    ] as const) {
+      await withPane("claude", "idle", claudeModelList(1), async (pane) => {
+        const prompt = (await card())!;
+        onSent(pane);
+        expect(await answer(prompt.id, { option_index: 3 })).toEqual(CHANGED);
+        expect(pane.sent).toEqual([...sent]);
+      });
+    }
   }, 20_000);
 
   test("takes the key Codex's footer names for the row the cursor is on, and never Enter where it offers s", async () => {
@@ -6845,12 +5222,12 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       let at = 1;
       pane.onSent = (sent) => { if (sent === "down") at += 1; pane.screen = codexModels(at, single); };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 3 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "down", "text:s"]);
     });
     await withPane("codex", "done", codexLevels(1), async (pane) => {
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(pane.sent).toEqual(["text:s"]);
     });
     // Ultra's footer says apply for Enter: s all the same
@@ -6859,7 +5236,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => { if (sent === "down") pane.screen = advanced(1); };
       const prompt = (await card())!;
       expect(labels(prompt)).toEqual(["Max", "Ultra"]);
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "text:s"]);
     });
   });
@@ -6868,13 +5245,13 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     await withPane("codex", "done", codexModels(1), async (pane) => {
       pane.onSent = (sent) => { if (sent === "enter") setTimeout(() => { pane.screen = codexLevels(1); }, 200); };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect((await card())!.question).toBe("Select reasoning level for GPT-6-Astra for this session (currently Medium). More levels are listed in the terminal.");
     });
     await withPane("claude", "idle", claudeModelList(1), async (pane) => {
       pane.onSent = (sent) => { if (sent === "text:s") setTimeout(() => { pane.screen = CLAUDE_MODEL_CLOSED; }, 200); };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(OK);
       expect(await card()).toBeNull();
     });
     await withPane("claude", "idle", claudeModelList(1), async (pane) => {
@@ -6885,7 +5262,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         if (sent === "text:s") setTimeout(() => { pane.screen = CLAUDE_MODEL_CLOSED; }, 200);
       };
       const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "text:s"]);
       expect(await card()).toBeNull();
     });
@@ -6908,7 +5285,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         if (sent === "down") pane.screen = device(++at);
         if (sent === "enter") setTimeout(() => { at = 0; pane.screen = symptoms(at, ticked); }, 200);
       };
-      expect(await answer((await card())!.id, { option_index: 1 })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { option_index: 1 })).toEqual(OK);
       expect((await card())!.question).toBe("Which problems do you see?");
 
       pane.onSent = (sent) => {
@@ -6918,12 +5295,12 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         if (sent === "right") setTimeout(() => { pane.screen = `${tabs(true, true)}Review your answers\n`; }, 100);
         if (sent === "right") setTimeout(() => { pane.screen = review; }, 300);
       };
-      expect(await answer((await card())!.id, { option_indices: [0, 2] })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { option_indices: [0, 2] })).toEqual(OK);
       expect(ticked).toEqual([0, 2]);
       expect((await card())!.title).toBe("Review your answers");
 
       pane.onSent = (sent) => { if (sent === "enter") setTimeout(() => { pane.status = "working"; pane.screen = `⏺ User answered Claude's questions\n\n${rule}\n❯ \n${rule}\n`; }, 200); };
-      expect(await answer((await card())!.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { option_index: 0 })).toEqual(OK);
       expect(await card()).toBeNull();
     });
   });
@@ -6945,7 +5322,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         if (sent === "enter" || sent === "shift+tab") setTimeout(() => { pane.screen = `✻ Working… (esc to interrupt)\n${"─".repeat(80)}\n❯ \n${"─".repeat(80)}\n`; }, 200);
       };
       const before = (await card())!;
-      expect(await answer(before.id, choice)).toEqual({ status: 200, code: undefined });
+      expect(await answer(before.id, choice)).toEqual(OK);
       const after = await card();
       expect(after === null ? null : { title: after.title, options: after.options.map((option) => option.label), sameId: after.id === before.id }).toBeNull();
     });
@@ -6957,7 +5334,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       const before = (await card())!;
       pane.readDelay = 100;
       const started = performance.now();
-      expect(await answer(before.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(before.id, { option_index: 0 })).toEqual(OK);
       // 20 reads of 100 ms and more took over 3 s; the wait's own deadline is 1 s, plus the read in flight
       expect(performance.now() - started).toBeLessThan(2_000);
     });
@@ -6978,7 +5355,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         setTimeout(() => draw(pane, heading), 100);
         setTimeout(() => draw(pane, review), 300);
       };
-      expect(await answer(second.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(second.id, { option_index: 0 })).toEqual(OK);
       expect((await card())!.title).toBe("Review your answers");
     });
   });
@@ -7010,14 +5387,14 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       }
       expect(pane.sent).toEqual([]);
       press(pane);
-      expect(await answer(review.id, { step_back: true })).toEqual({ status: 200, code: undefined });
+      expect(await answer(review.id, { step_back: true })).toEqual(OK);
       expect(pane.sent).toEqual(["left"]);
       expect(await card()).toMatchObject({ question: "Which problems do you see?", can_step_back: true });
     });
     await withPane("claude", "blocked", "", async (pane) => {
       show(pane, "review");
       press(pane);
-      expect(await answer((await card())!.id, { step_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { step_index: 0 })).toEqual(OK);
       expect(pane.sent).toEqual(["left", "left"]);
       const device = (await card())!;
       expect(device).toMatchObject({ title: "Device · 1 of 2", question: "Which device do you use?" });
@@ -7031,7 +5408,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         pane.screen = states.symptoms!.replace(ANSI_RE, "");
         setTimeout(() => show(pane, "symptoms"), 150);
       };
-      expect(await answer((await card())!.id, { step_back: true })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { step_back: true })).toEqual(OK);
       expect(pane.sent).toEqual(["left"]);
     });
     // → lights the next tab a moment before the question under it is redrawn: that frame is no
@@ -7052,7 +5429,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         draw(lit(at === 1 ? states.device! : states.symptoms!, at));
         setTimeout(() => show(pane, next), 150);
       };
-      expect(await answer((await card())!.id, { step_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { step_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["right", "right"]);
       expect(under).toEqual(["device", "symptoms"]);
       expect((await card())!.title).toBe("Review your answers");
@@ -7079,7 +5456,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       } finally {
         held.resolve();
       }
-      expect(await navigating).toEqual({ status: 200, code: undefined });
+      expect(await navigating).toEqual(OK);
       expect(pane.sent).toEqual(["left", "left"]);
       expect(await card()).toMatchObject({ question: "Which device do you use?" });
     });
@@ -7094,9 +5471,9 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         show(pane, next);
         if (next === "symptoms") pane.holdSend = card().then((shown) => { polled = shown; });
       };
-      expect(await answer((await card())!.id, { step_back: true })).toEqual({ status: 200, code: undefined });
+      expect(await answer((await card())!.id, { step_back: true })).toEqual(OK);
       expect(polled!).toMatchObject({ question: "Which problems do you see?" });
-      expect(await answer(polled!.id, { step_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(polled!.id, { step_index: 0 })).toEqual(OK);
       expect(pane.sent).toEqual(["left", "left"]);
       expect((await card())!.question).toBe("Which device do you use?");
     });
@@ -7104,11 +5481,11 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       show(pane, "review");
       const before = (await card())!;
       pane.onSent = (sent) => { if (sent === "left") show(pane, "symptoms"); if (sent === "right") show(pane, "review"); };
-      expect(await answer(before.id, { step_back: true })).toEqual({ status: 200, code: undefined });
-      expect(await answer((await card())!.id, { step_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(before.id, { step_back: true })).toEqual(OK);
+      expect(await answer((await card())!.id, { step_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["left", "right"]);
       expect((await card())!.title).toBe("Review your answers");
-      expect(await answer(before.id, { step_back: true })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(before.id, { step_back: true })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["left", "right"]);
     });
     await withPane("claude", "blocked", "", async (pane) => {
@@ -7122,19 +5499,19 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         pane.holdSend = new Promise<void>((resolve) => { pane.onReadHeld = () => { pane.onReadHeld = undefined; show(pane, "symptoms"); resolve(); }; });
         late = card();
       };
-      expect(await answer(review.id, { step_back: true })).toEqual({ status: 200, code: undefined });
+      expect(await answer(review.id, { step_back: true })).toEqual(OK);
       const reached = (await card())!;
       expect(reached.question).toBe("Which problems do you see?");
       release();
       await late;
       expect((await card())!.id).toBe(reached.id);
       pane.onSent = (sent) => { if (sent === "left") show(pane, "device"); };
-      expect(await answer(reached.id, { step_back: true })).toEqual({ status: 200, code: undefined });
+      expect(await answer(reached.id, { step_back: true })).toEqual(OK);
     });
     await withPane("claude", "blocked", "", async (pane) => {
       show(pane, "review");
       press(pane, true);
-      expect(await answer((await card())!.id, { step_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer((await card())!.id, { step_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["left"]);
     });
     await withPane("claude", "blocked", states.review!.replace(ANSI_RE, ""), async (pane) => {
@@ -7146,97 +5523,60 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
   });
 
   test("presses nothing in Codex's list once it is not the list, or the row, that was tapped", async () => {
-    await withPane("codex", "done", codexLevels(1), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = () => { pane.screen = codexLevels(2, "GPT-6-Sol"); };
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-    await withPane("codex", "done", codexLevels(1), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = () => { pane.screen = `${CODEX_HEAD}› Ask Codex to do anything\n\n  GPT-6-Astra medium · main\n`; };
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-    await withPane("codex", "done", codexLevels(1), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = () => { pane.screen = codexLevels(2).replace(CODEX_PICKS, "  enter default · esc back"); };
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
-    // a level's row whose footer turns out to say Enter opens a list: no Enter goes into a list
-    // of levels, where the rows beside it save a default on that key
     const opening = (at: number) => codexList("Select Reasoning Level for GPT-6-Astra", CODEX_LEVELS, at, (row) => row === 2 || row === 4 ? CODEX_OPENS : CODEX_PICKS);
-    await withPane("codex", "done", opening(1), async (pane) => {
-      const prompt = (await card())!;
-      pane.onSent = (sent) => { if (sent === "down") pane.screen = opening(2); };
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down"]);
-    });
+    for (const [initial, option_index, nextScreen] of [
+      [codexLevels(1), 2, codexLevels(2, "GPT-6-Sol")],
+      [codexLevels(1), 3, `${CODEX_HEAD}› Ask Codex to do anything\n\n  GPT-6-Astra medium · main\n`],
+      [codexLevels(1), 2, codexLevels(2).replace(CODEX_PICKS, "  enter default · esc back")],
+      [opening(1), 2, opening(2)],
+    ] as const) {
+      await withPane("codex", "done", initial, async (pane) => {
+        const prompt = (await card())!;
+        pane.onSent = () => { pane.screen = nextScreen; };
+        expect(await answer(prompt.id, { option_index })).toEqual(CHANGED);
+        expect(pane.sent).toEqual(["down"]);
+      });
+    }
   }, 20_000);
 
   test("keeps fallback cards when a model title is only transcript text or belongs to another agent", async () => {
     const unknown = "Advanced Reasoning\nThis section explains the tradeoff.\n\nChoose a deployment target:\n  1. Staging\n  2. Production\n\nEnter a number, or Esc to cancel\n";
-    for (const agent of ["claude", "omp", "codex"]) {
-      await withPane(agent, "blocked", unknown, async () => {
-        expect((await card())?.fallback).toBe(true);
-      });
-    }
-    // a pi pane gets no generic card at all: its keys would be guessed into pi, which may show
-    // pi-ask's form (it takes no typed keys); the terminal answers what no reader knows
-    await withPane("pi", "blocked", unknown, async () => {
-      expect(await card()).toBeNull();
-    });
-    await withPane("codex", "blocked", `${codexModels(1)}\nContinue deployment?\n${CODEX_OPENS}\n`, async () => {
-      expect((await card())?.fallback).toBe(true);
-    });
-    await withPane("codex", "blocked", codexModels(1).replace(CODEX_OPENS, `Continue deployment\n${CODEX_OPENS}`), async () => {
-      expect((await card())?.fallback).toBe(true);
-    });
-    await withPane("pi", "blocked", codexLevels(1), async () => {
-      expect(await card()).toBeNull();
-    });
     const other = `Advanced Reasoning\n\nSelect Deployment Target\n\n› 1. Staging\n  2. Production\n\n${CODEX_OPENS}\n`;
-    for (const screen of [other, other.replace("Select Deployment Target", "Choose a deployment target:"), other.replace("\n\nSelect Deployment Target", "\nSelect Deployment Target")]) {
-      await withPane("codex", "blocked", screen, async () => {
-        expect((await card())?.fallback).toBe(true);
+    for (const [agent, screen, expectFallback] of [
+      ...["claude", "omp", "codex"].map((a) => [a, unknown, true] as const),
+      ["pi", unknown, false],
+      ["pi", codexLevels(1), false],
+      ["codex", `${codexModels(1)}\nContinue deployment?\n${CODEX_OPENS}\n`, true],
+      ["codex", codexModels(1).replace(CODEX_OPENS, `Continue deployment\n${CODEX_OPENS}`), true],
+      ["codex", other, true],
+      ["codex", other.replace("Select Deployment Target", "Choose a deployment target:"), true],
+      ["codex", other.replace("\n\nSelect Deployment Target", "\nSelect Deployment Target"), true],
+    ] as const) {
+      await withPane(agent, "blocked", screen, async () => {
+        if (expectFallback) expect((await card())?.fallback).toBe(true);
+        else expect(await card()).toBeNull();
       });
     }
   });
 
   test("offers no fallback card over a Codex list whose Enter would save a default", async () => {
     const unread = codexLevels(1).replace(`\n\n${CODEX_PICKS}`, `\n  Loading…\n${CODEX_PICKS}`);
-    expect(parseInteractivePrompt("codex", unread)).toBeNull();
-    expect(parseFallbackPrompt("codex", unread).options.map((option) => option.label)).toContain("Enter");
-    await withPane("codex", "blocked", unread, async () => {
-      expect(await card()).toBeNull();
-    });
+    expect(parseFallbackPrompt("codex", unread).options.map((o) => o.label)).toContain("Enter");
     const cut = codexLevels(1).replace(CODEX_PICKS, "  enter\n  defa\n  ult ·\n  s\n  sessi\n  on ·\n  esc\n  back");
-    expect(parseInteractivePrompt("codex", cut)).toBeNull();
-    await withPane("codex", "blocked", cut, async () => {
-      expect(await card()).toBeNull();
-    });
-    await withPane("codex", "blocked", `Loading\n${CODEX_PICKS}`, async () => {
-      expect(await card()).toBeNull();
-    });
-    await withPane("codex", "blocked", cut.replace("Select Reasoning Level for GPT-6-Astra", "Older transcript"), async () => {
-      expect(await card()).toBeNull();
-    });
-    for (const footer of ["  enter confirm · esc back", "  tab default · s session · esc back"]) {
-      const unknown = codexLevels(1).replace(CODEX_PICKS, footer);
-      expect(parseInteractivePrompt("codex", unknown)).toBeNull();
-      await withPane("codex", "blocked", unknown, async () => {
-        expect(await card()).toBeNull();
-      });
+    for (const screen of [
+      unread, cut, `Loading\n${CODEX_PICKS}`, cut.replace("Select Reasoning Level for GPT-6-Astra", "Older transcript"),
+      codexLevels(1).replace(CODEX_PICKS, "  enter confirm · esc back"),
+      codexLevels(1).replace(CODEX_PICKS, "  tab default · s session · esc back"),
+      codexList("Select Model", CODEX_MODELS, 1, () => CODEX_OPENS),
+    ]) {
+      expect(parseInteractivePrompt("codex", screen)).toBeNull();
+      await withPane("codex", "blocked", screen, async () => { expect(await card()).toBeNull(); });
     }
-    await withPane("codex", "blocked", codexList("Select Model", CODEX_MODELS, 1, () => CODEX_OPENS), async () => {
-      expect(await card()).toBeNull();
-    });
     await withPane("codex", "blocked", codexLevels(1), async (pane) => {
       pane.onSent = (sent) => { if (sent === "down") pane.screen = codexLevels(2); };
       const prompt = (await card())!;
       expect(prompt.fallback).toBeUndefined();
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "text:s"]);
     });
   });
@@ -7244,20 +5584,16 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
   test("offers no fallback card over Claude's model list, whose Enter would save a default", async () => {
     const unread = claudeModelList(1).replace("  ↓ 10. Opus 4.7               Best for everyday, complex tasks", "  ↓ 10. Opus\n        4.7                    Best for everyday, complex tasks");
     expect(parseInteractivePrompt("claude", unread)).toBeNull();
-    expect(parseFallbackPrompt("claude", unread).options.map((option) => option.label)).toContain("Enter");
-    await withPane("claude", "blocked", unread, async () => {
-      expect(await card()).toBeNull();
-    });
-    const narrow = unread.replace(CLAUDE_MODEL_HINT, "  Enter to set as\n  default · s to use\n  this session\n  only · Esc to\n  cancel");
-    await withPane("claude", "blocked", narrow, async () => {
-      expect(await card()).toBeNull();
-    });
+    expect(parseFallbackPrompt("claude", unread).options.map((o) => o.label)).toContain("Enter");
+    for (const screen of [unread, unread.replace(CLAUDE_MODEL_HINT, "  Enter to set as\n  default · s to use\n  this session\n  only · Esc to\n  cancel")]) {
+      await withPane("claude", "blocked", screen, async () => { expect(await card()).toBeNull(); });
+    }
     await withPane("claude", "blocked", claudeModelList(1), async (pane) => {
       let at = 1;
       pane.onSent = (sent) => { if (sent === "down") at += 1; pane.screen = claudeModelList(at); };
       const prompt = (await card())!;
       expect(prompt.fallback).toBeUndefined();
-      expect(await answer(prompt.id, { option_index: 2 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_index: 2 })).toEqual(OK);
       expect(pane.sent).toEqual(["down", "text:s"]);
     });
   });
@@ -7287,7 +5623,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       const moved = pane.onSent!;
       pane.onSent = (sent) => { moved(sent); pane.readDelay = 1_800; };
       const started = Date.now();
-      expect(await answer(prompt.id, { option_index: 1 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(prompt.id, { option_index: 1 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["down"]);
       expect(Date.now() - started).toBeLessThan(1_790);
     });
@@ -7311,7 +5647,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => { if (sent.startsWith("text:")) pane.screen = input("Branch name?", sent.slice(5)); };
       const prompt = (await card())!;
       pane.readDelay = 400;
-      expect(await answer(prompt.id, { custom_text: "fix/answers" })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { custom_text: "fix/answers" })).toEqual(OK);
       expect(pane.sent).toEqual(["ctrl+k", "ctrl+u", "text:fix/answers", "enter"]);
     });
   }, 10_000);
@@ -7338,7 +5674,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       pane.onSent = (sent) => { if (sent === "down") at += 1; if (sent === "enter") ticked.push(at); pane.screen = described(at, ticked, true); };
       const prompt = (await card())!;
       expect(prompt.options[0]!.description).toBe("Run the linters over the whole repository");
-      expect(await answer(prompt.id, { option_indices: [0, 1] })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { option_indices: [0, 1] })).toEqual(OK);
       expect(pane.sent).toEqual(["enter", "down", "enter", "right"]);
     });
   });
@@ -7351,16 +5687,15 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     const item = (payload: unknown) => `${JSON.stringify({ type: "response_item", payload })}\n`;
     const ask = (call: string, count = 1) => item({ type: "function_call", name: "request_user_input_async", call_id: call, arguments: JSON.stringify({ questions: Array.from({ length: count }, () => ({ title: "Which split?", options: ["train", "test"] })) }) });
     await withPane("codex", "working", collapsed, async (pane) => {
+      writeFiles(pane.root, { "codex/sessions/rollout.jsonl": `${JSON.stringify({ type: "session_meta", payload: { id: "t", source: "cli" } })}\n${item({ type: "message", role: "assistant", content: [{ type: "output_text", text: said }] })}${ask("call_1", 2)}` });
       const home = join(pane.root, "codex");
-      mkdirSync(join(home, "sessions"), { recursive: true });
       pane.rollout = join(home, "sessions", "rollout.jsonl");
       pane.cwd = pane.root;
-      writeFileSync(pane.rollout, `${JSON.stringify({ type: "session_meta", payload: { id: "t", source: "cli" } })}\n${item({ type: "message", role: "assistant", content: [{ type: "output_text", text: said }] })}${ask("call_1", 2)}`);
       const queued = (await card(home))!;
       expect(queued.queued).toBe("collapsed");
       let reads = 0;
       pane.onRead = () => { reads += 1; if (reads === 2) pane.screen = open(0); };
-      expect(await answer(queued.id, { option_index: 1 }, { codexHome: home })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(queued.id, { option_index: 1 }, { codexHome: home })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
       pane.screen = collapsed;
       pane.onRead = undefined;
@@ -7382,7 +5717,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         }
         if (sent === "enter") pane.screen = "› Ask Codex to do anything\n";
       };
-      expect(await answer(queued.id, { option_index: 1 }, { codexHome: home })).toEqual({ status: 200, code: undefined });
+      expect(await answer(queued.id, { option_index: 1 }, { codexHome: home })).toEqual(OK);
       expect(pane.sent).toEqual(["alt+up", "down", "enter"]);
 
       pane.sent.length = 0;
@@ -7404,7 +5739,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       expect(pane.sent).toEqual(["enter"]);
       pane.replyLostOn = undefined;
       expect((await card())!.id).not.toBe(first.id);
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(first.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["enter"]);
     });
   });
@@ -7451,7 +5786,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         if (sent.startsWith("text:")) pane.screen = input("Branch name?", sent.slice(5));
         if (sent === "enter") pane.screen = input("Delete which branch?");
       };
-      expect(await answer(prompt.id, { custom_text: "fix/answers" })).toEqual({ status: 200, code: undefined });
+      expect(await answer(prompt.id, { custom_text: "fix/answers" })).toEqual(OK);
       const next = (await card())!;
       expect(next.question).toBe("Delete which branch?");
       expect(await late!).toBeNull();
@@ -7470,100 +5805,60 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     });
   }, 20_000);
 
-  test("a prompt keeps its id from read to read while it waits", async () => {
-    await withPane("codex", "blocked", menu(RESUME), async () => {
+  test("keeps prompt id while waiting and invalidates it after dismissal, answer, or unseen work", async () => {
+    await withPane("codex", "blocked", menu(RESUME), async (pane) => {
       const first = (await card())!;
       expect((await card())!.id).toBe(first.id);
       expect(first.id).not.toBe(parseInteractivePrompt("codex", menu(RESUME))!.id);
-    });
-  });
 
-  test("refuses an answer to a prompt that went away and was asked again", async () => {
-    await withPane("codex", "blocked", menu(RESUME), async (pane) => {
-      const first = (await card())!;
-      pane.screen = "Working…\n";
-      pane.status = "working";
+      pane.screen = "Working…\n"; pane.status = "working";
       expect(await card()).toBeNull();
-      pane.screen = menu(RESUME);
-      pane.status = "blocked";
+      pane.screen = menu(RESUME); pane.status = "blocked";
       const second = (await card())!;
       expect(labels(second)).toEqual(labels(first));
       expect(second.id).not.toBe(first.id);
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(first.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
-      expect(await answer(second.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+      expect(await answer(second.id, { option_index: 0 })).toEqual(OK);
       expect(pane.sent).toEqual(["enter"]);
-    });
-  });
-
-  test("refuses a second answer to the id of a prompt already answered, the same one asked again", async () => {
-    await withPane("codex", "blocked", menu(RESUME), async (pane) => {
-      const first = (await card())!;
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      // second answer to an already-answered id is refused
+      expect(await answer(second.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual(["enter"]);
-      expect((await card())!.id).not.toBe(first.id);
-    });
-  });
-
-  test("refuses an answer to a prompt asked again after the agent went back to work unseen", async () => {
-    await withPane("codex", "blocked", menu(RESUME), async (pane) => {
-      const first = (await card())!;
+      const third = (await card())!;
+      expect(third.id).not.toBe(second.id);
+      // unseen transition back to work invalidates the id
+      pane.sent.length = 0;
       promptWaitEnded("p_1");
-      expect(await answer(first.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+      expect(await answer(third.id, { option_index: 0 })).toEqual(CHANGED);
       expect(pane.sent).toEqual([]);
-      expect((await card())!.id).not.toBe(first.id);
+      expect((await card())!.id).not.toBe(third.id);
     });
   });
 
   // #857: Hermes's dangerous-command approval (dialogs/hermes-approval.test.ts), answered with its own arrows and Enter
   test("answers Hermes's approval by moving to the row picked, seen there before the Enter", async () => {
-    const hermes = (name: string) => readFileSync(new URL(`./fixtures/hermes-approval/${name}.txt`, import.meta.url), "utf8");
-    const labels = ["Allow once", "Allow for this session", "Add to permanent allowlist", "Deny"];
+    const hermes = (name: string) => fixture(`hermes-approval/${name}.txt`);
+    const rows = ["Allow once", "Allow for this session", "Add to permanent allowlist", "Deny"];
     const at = (row: number) => hermes("once-120").split("\n").map((line) => {
-      const index = labels.findIndex((label) => line.includes(`. ${label} `));
+      const index = rows.findIndex((label) => line.includes(`. ${label} `));
       return index < 0 ? line : `│ ${index === row ? "❯" : " "}${line.slice(3)}`;
     }).join("\n");
-    await withPane("hermes", "blocked", at(0), async (pane) => {
-      let cursor = 0;
-      pane.onSent = (sent) => { if (sent === "down") pane.screen = at(++cursor); };
-      const prompt = (await card())!;
-      expect(prompt.kind).toBe("approval");
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 200, code: undefined });
-      expect(pane.sent).toEqual(["down", "down", "down", "enter"]);
-    });
-    // the cursor moved away under the arrows (a key pressed in the terminal meanwhile): the read before Enter sees
-    // it off the row picked, and no Enter is pressed
-    await withPane("hermes", "blocked", at(0), async (pane) => {
-      let cursor = 0;
-      pane.onSent = (sent) => { if (sent === "down") { cursor += 1; pane.screen = at(cursor === 3 ? 1 : cursor); } };
-      const prompt = (await card())!;
-      expect(await answer(prompt.id, { option_index: 3 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual(["down", "down", "down"]);
-    });
-    // another command asked meanwhile: nothing is pressed
-    await withPane("hermes", "blocked", at(0), async (pane) => {
-      const prompt = (await card())!;
-      pane.screen = at(0).replace("│ rm -rf ./scratch  ", "│ rm -rf ./other    ");
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual([]);
-    });
-    // a panel that cut its command is left to the terminal, with no generic card of raw keys either
-    await withPane("hermes", "blocked", hermes("cut-38"), async (pane) => {
-      expect(await card()).toBeNull();
-      expect(pane.sent).toEqual([]);
-    });
-    // the panel's text in a shell that Hermes was suspended behind (Ctrl+Z), herdr still naming the pane hermes: no card
-    await withPane("hermes", "idle", at(0), async (pane) => {
-      pane.hermesStopped = true;
-      expect(await card()).toBeNull();
-    });
-    await withPane("hermes", "blocked", at(0), async (pane) => {
-      const prompt = (await card())!;
-      pane.hermesStopped = true;
-      expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
-      expect(pane.sent).toEqual([]);
-    });
+    for (const [pick, expected, sent, setup] of [
+      [3, OK, ["down", "down", "down", "enter"], (p: Pane) => { let c = 0; p.onSent = (s) => { if (s === "down") p.screen = at(++c); }; }],
+      [3, CHANGED, ["down", "down", "down"], (p: Pane) => { let c = 0; p.onSent = (s) => { if (s === "down") { c += 1; p.screen = at(c === 3 ? 1 : c); } }; }],
+      [0, CHANGED, [], (p: Pane) => { p.screen = at(0).replace("│ rm -rf ./scratch  ", "│ rm -rf ./other    "); }],
+      [0, CHANGED, [], (p: Pane) => { p.hermesStopped = true; }],
+    ] as const) {
+      await withPane("hermes", "blocked", at(0), async (pane) => {
+        const prompt = (await card())!;
+        expect(prompt.kind).toBe("approval");
+        setup(pane);
+        expect(await answer(prompt.id, { option_index: pick })).toEqual(expected);
+        expect(pane.sent).toEqual([...sent]);
+      });
+    }
+    await withPane("hermes", "blocked", hermes("cut-38"), async (pane) => { expect(await card()).toBeNull(); expect(pane.sent).toEqual([]); });
+    await withPane("hermes", "idle", at(0), async (pane) => { pane.hermesStopped = true; expect(await card()).toBeNull(); });
   });
 
   test.skipIf(process.platform === "win32")("serves the installer-launched Hermes approval through the prompt route (#4572)", async () => {
@@ -7596,10 +5891,10 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
       await withPane("codex", "blocked", menu(RESUME), async (pane) => {
         const prompt = (await card())!;
         logged.length = 0;
-        expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+        expect(await answer(prompt.id, { option_index: 0 })).toEqual(OK);
         expect(logged.some((line) => line.includes("[prompt/answer]") && line.includes("pane=\"p_1\"") && line.includes("prompt_matched=true") && line.includes("outcome=ok"))).toBe(true);
         logged.length = 0;
-        expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 409, code: "prompt_changed" });
+        expect(await answer(prompt.id, { option_index: 0 })).toEqual(CHANGED);
         expect(logged.some((line) => line.includes("[prompt/answer]") && line.includes("pane=\"p_1\"") && line.includes("prompt_matched=false") && line.includes("outcome=prompt_changed"))).toBe(true);
         // the pane id is the client's until the snapshot has checked it: no newline or escape of it reaches the log
         logged.length = 0;
@@ -7622,279 +5917,96 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
 describe("Claude Code 2.1.29x approvals and questions", () => {
   const RULE = "─".repeat(80);
   const DASH = "╌".repeat(80);
+  const bashPanel = (body: string[], opts: string[] = [" ❯ 1. Yes", "   2. No"], footer = [" Esc to cancel · Tab to amend"], before: string[] = [RULE, " Bash command"]) =>
+    [...before, ...body, "", " Do you want to proceed?", ...opts, "", ...footer, ""].join("\n");
+  const claudeDraftQuestion = (title: string, question: string, rows: string[], hint: string, before: string[] = [RULE]) =>
+    [...before, ` ☐ ${title}`, "", question, "", ...rows, RULE, `  ${rows.filter((r) => /^\s*(?:❯\s*)?\d+\./.test(r)).length + 1}. Chat about this`, "", hint, ""].join("\n");
+
   test("accepts its exact background-agent footer, but not unknown trailing text", () => {
     const footer = CLAUDE_BACKGROUND_APPROVAL_FOOTER;
-    for (const accepted of [
-      footer,
-      "Esc to cancel · Tab to amend",
-      "Esc to cancel · Tab to amend · ctrl+e to explain",
-      "Esc to cancel · ctrl+e to explain",
-      "Esc to cancel",
-    ]) {
+    for (const accepted of [footer, "Esc to cancel · Tab to amend", "Esc to cancel · Tab to amend · ctrl+e to explain", "Esc to cancel · ctrl+e to explain", "Esc to cancel"]) {
       const prompt = parseInteractivePrompt("claude", claudeBackgroundApproval(1, accepted));
-      expect(prompt).toMatchObject({
-        kind: "approval",
-        title: "Bash command · from the general-purpose agent",
-        question: "Do you want to proceed?",
-      });
+      expect(prompt).toMatchObject({ kind: "approval", title: "Bash command · from the general-purpose agent", question: "Do you want to proceed?" });
       expect(labels(prompt)).toEqual(["Yes", "Yes, and don't ask again for: systemctl --user start demo.service", "No"]);
     }
-    for (const unknown of [
-      "Esc to cancel Password:",
-      "Esc to cancel · Password:",
-      "Esc to cancel · unknown trailing text",
-      `${footer} · Password:`,
-    ]) {
+    for (const unknown of ["Esc to cancel Password:", "Esc to cancel · Password:", "Esc to cancel · unknown trailing text", `${footer} · Password:`]) {
       expect(parseInteractivePrompt("claude", claudeBackgroundApproval(1, unknown))).toBeNull();
     }
   });
 
   test("an approval whose hint is Esc to cancel alone is a card", () => {
-    const screen = [
-      "● Bash(systemctl --user restart demo.service)",
-      "  ⎿  Waiting…",
-      "",
-      RULE,
-      " Bash command",
-      " Restart the demo service",
-      DASH,
-      " │ systemctl --user restart demo.service",
-      DASH,
-      " │ Permission rule Bash(systemctl --user restart:*) requires confirmation for this command.",
-      " /permissions to update rules",
-      "",
-      " Do you want to proceed?",
-      "   1. Yes",
-      " ❯ 2. Yes, and don't ask again for: systemctl *",
-      "   3. No",
-      "",
-      " Esc to cancel",
-      "",
-    ].join("\n");
+    const screen = bashPanel(
+      [" Restart the demo service", DASH, " │ systemctl --user restart demo.service", DASH, " │ Permission rule Bash(systemctl --user restart:*) requires confirmation for this command.", " /permissions to update rules"],
+      ["   1. Yes", " ❯ 2. Yes, and don't ask again for: systemctl *", "   3. No"],
+      [" Esc to cancel"],
+      ["● Bash(systemctl --user restart demo.service)", "  ⎿  Waiting…", "", RULE, " Bash command"],
+    );
     const prompt = parseInteractivePrompt("claude", screen)!;
     expect(prompt).toMatchObject({ kind: "approval", title: "Bash command", question: "Do you want to proceed?" });
-    expect(prompt.options.map((option) => option.label)).toEqual(["Yes", "Yes, and don't ask again for: systemctl *", "No"]);
+    expect(labels(prompt)).toEqual(["Yes", "Yes, and don't ask again for: systemctl *", "No"]);
     expect(answerKeys(prompt, { option_index: 0 }).flatMap((step) => step.keys ?? [])).toEqual(["up", "enter"]);
   });
 
   test("a long command pushes the panel's title off the screen: still an approval", () => {
-    const screen = [
-      ...Array.from({ length: 24 }, (_, index) => ` │ echo line ${index}`),
-      DASH,
-      " A variable in this command can't be checked before it runs",
-      " │ Permission rule Bash(systemctl --user daemon-reload:*) requires confirmation for this command.",
-      " /permissions to update rules",
-      "",
-      " Do you want to proceed?",
-      " ❯ 1. Yes",
-      "   2. No",
-      "",
-      " Esc to cancel · Tab to amend",
-      "",
-    ].join("\n");
+    const screen = bashPanel(
+      [...Array.from({ length: 24 }, (_, index) => ` │ echo line ${index}`), DASH, " A variable in this command can't be checked before it runs", " │ Permission rule Bash(systemctl --user daemon-reload:*) requires confirmation for this command.", " /permissions to update rules"],
+      undefined,
+      undefined,
+      [],
+    );
     const prompt = parseInteractivePrompt("claude", screen)!;
     expect(prompt).toMatchObject({ kind: "approval", title: "Command approval", question: "Do you want to proceed?" });
-    expect(prompt.options.map((option) => option.label)).toEqual(["Yes", "No"]);
+    expect(labels(prompt)).toEqual(["Yes", "No"]);
   });
 
-  test("a question whose typed-answer row already holds a draft keeps it as the typed answer", () => {
-    const screen = [
-      "❯ which session should get the notes?",
-      RULE,
-      " ☐ Session",
-      "",
-      "Two sessions are open. Which one?",
-      "",
-      "  1. builder-a",
-      "     started 15 hours ago",
-      "  2. builder-b",
-      "     started 13 hours ago",
-      "❯ 3. neither, tell me their names",
-      RULE,
-      "  4. Chat about this",
-      "",
-      "Enter to select · ↑/↓ to navigate · ctrl+g to edit in VS Code · Esc to cancel",
-      "",
-    ].join("\n");
-    const prompt = parseInteractivePrompt("claude", screen)!;
-    expect(prompt).toMatchObject({ kind: "question", title: "Session", question: "Two sessions are open. Which one?", custom_option_index: 2 });
-    expect(prompt.options.map((option) => option.label)).toEqual(["builder-a", "builder-b"]);
-    expect(answerKeys(prompt, { option_index: 1 }).flatMap((step) => step.keys ?? [])).toEqual(["up", "enter"]);
+  test("a question whose typed-answer row already holds a draft keeps and replaces it cleanly", () => {
+    const sessionRows = ["  1. builder-a", "     started 15 hours ago", "  2. builder-b", "     started 13 hours ago", "❯ 3. neither, tell me their names"];
+    const session = parseInteractivePrompt("claude", claudeDraftQuestion("Session", "Two sessions are open. Which one?", sessionRows, "Enter to select · ↑/↓ to navigate · ctrl+g to edit in VS Code · Esc to cancel", ["❯ which session should get the notes?", RULE]))!;
+    expect(session).toMatchObject({ kind: "question", title: "Session", question: "Two sessions are open. Which one?", custom_option_index: 2 });
+    expect(labels(session)).toEqual(["builder-a", "builder-b"]);
+    expect(answerKeys(session, { option_index: 1 }).flatMap((step) => step.keys ?? [])).toEqual(["up", "enter"]);
+
+    const vimSession = parseInteractivePrompt("claude", claudeDraftQuestion("Session", "Two sessions are open. Which one?", sessionRows, "Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel"))!;
+    expect(answerKeys(vimSession, { custom_text: "builder-c" }).flatMap((step) => step.keys ?? [`text:${step.text}`])).toEqual(["ctrl+k", "ctrl+u", "text:builder-c", "enter"]);
+
+    const picked = parseInteractivePrompt("claude", claudeDraftQuestion("Pick", "Which fruit?", ["  1. apple", "     Apple", "❯ 2. pear", "     Pear", "  3. my draft"], "Enter to select · ↑/↓ to navigate · Esc to cancel"))!;
+    expect(picked).toMatchObject({ kind: "question", title: "Pick", custom_option_index: 2 });
+    expect(labels(picked)).toEqual(["apple", "pear"]);
+    expect(answerKeys(picked, { option_index: 0 }).flatMap((step) => step.keys ?? [])).toEqual(["up", "enter"]);
+    expect(answerKeys(picked, { custom_text: "plum" }).flatMap((step) => step.keys ?? [`text:${step.text}`])).toEqual(["down", "ctrl+k", "ctrl+u", "text:plum", "enter"]);
   });
 
-  test("an answered approval above another program's bare Esc to cancel hint is no card", () => {
-    const screen = [
-      RULE,
-      " Bash command",
-      " sudo -v",
-      "",
-      " Do you want to proceed?",
-      " ❯ 1. Yes",
-      "   2. No",
-      "",
-      " Esc to cancel · Tab to amend",
-      "Password:",
-      "Esc to cancel",
-      "",
-    ].join("\n");
-    expect(parseInteractivePrompt("claude", screen)).toBeNull();
-  });
-
-  test("an answered approval whose hint a narrow pane wrapped, above another bare hint, is no card", () => {
-    const screen = [
-      RULE,
-      " Bash command",
-      " sudo -v",
-      "",
-      " Do you want to proceed?",
-      " ❯ 1. Yes",
-      "   2. No",
-      "",
-      " Esc to",
-      " cancel · Tab to amend",
-      "Password:",
-      "Esc to cancel",
-      "",
-    ].join("\n");
-    expect(parseInteractivePrompt("claude", screen)).toBeNull();
+  test("rejects answered approvals above another bare hint, printed approvals, and unboxed quotes", () => {
+    for (const bad of [
+      bashPanel([" sudo -v"], undefined, [" Esc to cancel · Tab to amend", "Password:", "Esc to cancel"]),
+      bashPanel([" sudo -v"], undefined, [" Esc to", " cancel · Tab to amend", "Password:", "Esc to cancel"]),
+      bashPanel([" │ earlier boxed output", DASH, "● Here is what the dialog says:"], ["  ❯ 1. Yes", "    2. No"], ["  Esc to cancel"], []),
+      ["Printed example", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel", ""].join("\n"),
+    ]) expect(parseInteractivePrompt("claude", bad)).toBeNull();
   });
 
   test("an option that names Esc to cancel in its own text keeps the approval a card", () => {
-    const screen = [
-      RULE,
-      " Bash command",
-      " echo Esc to cancel",
-      "",
-      " Do you want to proceed?",
-      " ❯ 1. Yes",
-      "   2. Yes, and don’t ask again for: echo Esc to cancel:*",
-      "   3. No",
-      "",
-      " Esc to cancel · Tab to amend",
-      "",
-    ].join("\n");
+    const screen = bashPanel([" echo Esc to cancel"], [" ❯ 1. Yes", "   2. Yes, and don’t ask again for: echo Esc to cancel:*", "   3. No"]);
     expect(parseInteractivePrompt("claude", screen)?.options.length).toBe(3);
   });
 
-  test("a command line that reads Tip: is part of a scrolled approval's asking", () => {
-    const scrolledApproval = (tip: string) => [
-      " │ cat <<EOF",
-      ` │ Tip: ${tip}`,
-      " │ EOF",
-      DASH,
-      " Do you want to proceed?",
-      " ❯ 1. Yes",
-      "   2. No",
-      "",
-      " Esc to cancel · Tab to amend",
-      "",
-    ].join("\n");
-    const hello = parseInteractivePrompt("claude", scrolledApproval("hello"))!;
-    const changed = parseInteractivePrompt("claude", scrolledApproval("$(rm -rf important)"))!;
-    expect(changed.body).toContain("rm -rf important");
-    expect(changed.id).not.toBe(hello.id);
-  });
+  test("scrolled approvals include Tip: lines and far-above command lines in their identity", () => {
+    const tipApproval = (tip: string) => bashPanel([" │ cat <<EOF", ` │ Tip: ${tip}`, " │ EOF", DASH], undefined, undefined, []);
+    const hello = parseInteractivePrompt("claude", tipApproval("hello"))!;
+    const changedTip = parseInteractivePrompt("claude", tipApproval("$(rm -rf important)"))!;
+    expect(changedTip.body).toContain("rm -rf important");
+    expect(changedTip.id).not.toBe(hello.id);
 
-  test("a boxed line and a dashed rule further up the screen do not make printed rows an approval", () => {
-    const screen = [
-      " │ earlier boxed output",
-      DASH,
-      "● Here is what the dialog says:",
-      "",
-      "  Do you want to proceed?",
-      "  ❯ 1. Yes",
-      "    2. No",
-      "",
-      "  Esc to cancel",
-      "",
-    ].join("\n");
-    expect(parseInteractivePrompt("claude", screen)).toBeNull();
-  });
-
-  test("a printed approval with no panel left above it is no card", () => {
-    const screen = ["Printed example", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel", ""].join("\n");
-    expect(parseInteractivePrompt("claude", screen)).toBeNull();
-  });
-
-  test("a scrolled approval is another asking when a command line far above the question changes", () => {
-    const scrolledApproval = (first: string) => [
-      ` │ ${first}`,
-      ...Array.from({ length: 12 }, () => " │ echo same"),
-      DASH,
-      " Do you want to proceed?",
-      " ❯ 1. Yes",
-      "   2. No",
-      "",
-      " Esc to cancel · Tab to amend",
-      "",
-    ].join("\n");
-    const harmless = parseInteractivePrompt("claude", scrolledApproval("echo harmless"))!;
-    const changed = parseInteractivePrompt("claude", scrolledApproval("rm -rf important"))!;
-    expect(changed.body).toContain("rm -rf important");
-    expect(changed.id).not.toBe(harmless.id);
+    const scrolled = (first: string) => bashPanel([` │ ${first}`, ...Array.from({ length: 12 }, () => " │ echo same"), DASH], undefined, undefined, []);
+    const harmless = parseInteractivePrompt("claude", scrolled("echo harmless"))!;
+    const changedCmd = parseInteractivePrompt("claude", scrolled("rm -rf important"))!;
+    expect(changedCmd.body).toContain("rm -rf important");
+    expect(changedCmd.id).not.toBe(harmless.id);
   });
 
   test("a menu ending in Chat about this with no question chip or rule over it has no typed-answer row", () => {
-    const screen = [
-      "Choose an item",
-      "  1. Keep",
-      "❯ 2. Delete",
-      "  3. Chat about this",
-      "Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel",
-      "",
-    ].join("\n");
+    const screen = ["Choose an item", "  1. Keep", "❯ 2. Delete", "  3. Chat about this", "Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel", ""].join("\n");
     expect(parseInteractivePrompt("claude", screen)?.custom_option_index ?? null).toBeNull();
-  });
-
-  // live on 2.1.295: the draft stays in its row when the cursor moves up, and the hint loses ctrl+g
-  test("a drafted question stays a card with the cursor on another row", () => {
-    const screen = [
-      RULE,
-      " ☐ Pick",
-      "",
-      "Which fruit?",
-      "",
-      "  1. apple",
-      "     Apple",
-      "❯ 2. pear",
-      "     Pear",
-      "  3. my draft",
-      RULE,
-      "  4. Chat about this",
-      "",
-      "Enter to select · ↑/↓ to navigate · Esc to cancel",
-      "",
-    ].join("\n");
-    const prompt = parseInteractivePrompt("claude", screen)!;
-    expect(prompt).toMatchObject({ kind: "question", title: "Pick", custom_option_index: 2 });
-    expect(prompt.options.map((option) => option.label)).toEqual(["apple", "pear"]);
-    expect(answerKeys(prompt, { option_index: 0 }).flatMap((step) => step.keys ?? [])).toEqual(["up", "enter"]);
-    expect(answerKeys(prompt, { custom_text: "plum" }).flatMap((step) => step.keys ?? [`text:${step.text}`]))
-      .toEqual(["down", "ctrl+k", "ctrl+u", "text:plum", "enter"]);
-  });
-
-  // live on 2.1.295: the typed text went in after the draft, "neither, tell me their namesbuilder-c"
-  test("a typed answer replaces the draft in the row instead of joining it", () => {
-    const screen = [
-      RULE,
-      " ☐ Session",
-      "",
-      "Two sessions are open. Which one?",
-      "",
-      "  1. builder-a",
-      "     started 15 hours ago",
-      "  2. builder-b",
-      "     started 13 hours ago",
-      "❯ 3. neither, tell me their names",
-      RULE,
-      "  4. Chat about this",
-      "",
-      "Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel",
-      "",
-    ].join("\n");
-    const prompt = parseInteractivePrompt("claude", screen)!;
-    expect(answerKeys(prompt, { custom_text: "builder-c" }).flatMap((step) => step.keys ?? [`text:${step.text}`]))
-      .toEqual(["ctrl+k", "ctrl+u", "text:builder-c", "enter"]);
   });
 });
 
@@ -7902,416 +6014,220 @@ describe("Claude Code 2.1.29x approvals and questions", () => {
 // unnumbered Submit row between the typed answer and "Chat about this" takes the cursor too
 function claudeFruitQuestion(at: "Manzana" | "Other" | "Submit", draft = ""): string {
   return [
-    "←  ☐ Frutas  ✔ Submit  →",
-    "¿Qué frutas?",
-    `${at === "Manzana" ? "❯" : " "} 1. [ ] Manzana`,
-    "         Manzana",
-    "  2. [ ] Pera",
-    "         Pera",
+    "←  ☐ Frutas  ✔ Submit  →", "¿Qué frutas?",
+    `${at === "Manzana" ? "❯" : " "} 1. [ ] Manzana`, "         Manzana", "  2. [ ] Pera", "         Pera",
     `${at === "Other" ? "❯" : " "} 3. ${draft ? `[✔] ${draft}` : "[ ] Type something"}`,
-    `${at === "Submit" ? "❯" : " "}    Submit`,
-    "─".repeat(119),
-    "  4. Chat about this",
+    `${at === "Submit" ? "❯" : " "}    Submit`, "─".repeat(119), "  4. Chat about this",
     "Enter to select · ↑/↓ to navigate · Esc to cancel",
   ].join("\n");
 }
 
 describe("Claude's multiple choice answered with its own text", () => {
-  // Claude Code 2.1.301: typing into "Type something" ticks that row, and Enter on Submit, under
-  // it, takes the answer to the next question or the review (→ there moves the text's cursor)
-
-  test("offers the typed answer, and types it in its row before Enter on Submit", () => {
+  test("offers the typed answer, clears an existing draft, and submits via Submit", () => {
     const prompt = parseInteractivePrompt("claude", claudeFruitQuestion("Manzana"))!;
     expect(prompt).toMatchObject({ multi_select: true, custom_option_index: 2 });
     expect(labels(prompt)).toEqual(["Manzana", "Pera"]);
-    expect(answerKeys(prompt, { custom_text: "Kiwi" })).toEqual([{ keys: ["down"] }, { keys: ["down"] }, { text: "Kiwi" }, { keys: ["down"] }, { keys: ["enter"] }]);
-    expect(answerKeys(parseInteractivePrompt("claude", claudeFruitQuestion("Submit"))!, { custom_text: "Kiwi" })).toEqual([{ keys: ["up"] }, { text: "Kiwi" }, { keys: ["down"] }, { keys: ["enter"] }]);
-    expect(answerKeys(prompt, { option_indices: [1] })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }, { keys: ["right"] }]);
-  });
+    expect(answerKeys(prompt, { custom_text: "Kiwi" })).toEqual(keys("down", "down", t("Kiwi"), "down", "enter"));
+    expect(answerKeys(parseInteractivePrompt("claude", claudeFruitQuestion("Submit"))!, { custom_text: "Kiwi" })).toEqual(keys("up", t("Kiwi"), "down", "enter"));
+    expect(answerKeys(prompt, { option_indices: [1] })).toEqual(keys("down", "enter", "right"));
 
-  test("empties a draft already typed into the row first", () => {
-    const prompt = parseInteractivePrompt("claude", claudeFruitQuestion("Manzana", "Kiwi"))!;
-    expect(prompt).toMatchObject({ multi_select: true, custom_option_index: 2 });
-    expect(answerKeys(prompt, { custom_text: "Uva" })).toEqual([{ keys: ["down"] }, { keys: ["down"] }, { keys: ["ctrl+k"] }, { keys: ["ctrl+u"] }, { text: "Uva" }, { keys: ["down"] }, { keys: ["enter"] }]);
+    const drafted = parseInteractivePrompt("claude", claudeFruitQuestion("Manzana", "Kiwi"))!;
+    expect(drafted).toMatchObject({ multi_select: true, custom_option_index: 2 });
+    expect(answerKeys(drafted, { custom_text: "Uva" })).toEqual(keys("down", "down", "ctrl+k", "ctrl+u", t("Uva"), "down", "enter"));
   });
 });
 
 describe("Claude's multiple choice ticked in the terminal", () => {
   const screen = (ticked: boolean, at: "A" | "B" | "Submit" | "Chat") => [
-    `←  ${ticked ? "☒" : "☐"} Pick  ✔ Submit  →`,
-    "Which ones?",
-    `${at === "A" ? "❯" : " "} 1. [${ticked ? "✔" : " "}] Option A`,
-    "         First description",
-    `${at === "B" ? "❯" : " "} 2. [${ticked ? "✔" : " "}] Option B`,
-    "         Second description",
-    "  3. [ ] Type something",
-    `${at === "Submit" ? "❯" : " "}    Submit`,
-    "─".repeat(40),
-    `${at === "Chat" ? "❯" : " "} 4. Chat about this`,
-    "Enter to select · ↑/↓ to navigate · Esc to cancel",
+    `←  ${ticked ? "☒" : "☐"} Pick  ✔ Submit  →`, "Which ones?",
+    `${at === "A" ? "❯" : " "} 1. [${ticked ? "✔" : " "}] Option A`, "         First description",
+    `${at === "B" ? "❯" : " "} 2. [${ticked ? "✔" : " "}] Option B`, "         Second description",
+    "  3. [ ] Type something", `${at === "Submit" ? "❯" : " "}    Submit`, "─".repeat(40),
+    `${at === "Chat" ? "❯" : " "} 4. Chat about this`, "Enter to select · ↑/↓ to navigate · Esc to cancel",
   ].join("\n");
 
-  test("reads [✔] rows as ticked, without the box in their labels", () => {
-    const prompt = parseInteractivePrompt("claude", screen(true, "B"))!;
-    expect(prompt).toMatchObject({ kind: "question", title: "Multiple choice", question: "Which ones?", multi_select: true, custom_option_index: 2 });
-    expect(prompt.options.map((option) => option.label)).toEqual(["Option A", "Option B"]);
-    expect(answerKeys(prompt, { option_indices: [0] })).toEqual([{ keys: ["enter"] }, { keys: ["right"] }]);
-    expect(answerKeys(prompt, { option_indices: [0, 1] })).toEqual([{ keys: ["right"] }]);
-  });
+  test("reads [✔] rows and navigates from B, Submit, or Chat about this", () => {
+    const onB = parseInteractivePrompt("claude", screen(true, "B"))!;
+    expect(onB).toMatchObject({ kind: "question", title: "Multiple choice", question: "Which ones?", multi_select: true, custom_option_index: 2 });
+    expect(labels(onB)).toEqual(["Option A", "Option B"]);
+    expect(answerKeys(onB, { option_indices: [0] })).toEqual(keys("enter", "right"));
+    expect(answerKeys(onB, { option_indices: [0, 1] })).toEqual(keys("right"));
 
-  test("keeps the card with the cursor on Submit, counting the moves from that row", () => {
-    const prompt = parseInteractivePrompt("claude", screen(true, "Submit"))!;
-    expect(prompt).toMatchObject({ question: "Which ones?", multi_select: true });
-    expect(prompt.options.map((option) => option.label)).toEqual(["Option A", "Option B"]);
-    expect(answerKeys(prompt, { option_indices: [0] })).toEqual([{ keys: ["up"] }, { keys: ["up"] }, { keys: ["enter"] }, { keys: ["right"] }]);
-  });
+    const onSubmit = parseInteractivePrompt("claude", screen(true, "Submit"))!;
+    expect(onSubmit).toMatchObject({ question: "Which ones?", multi_select: true });
+    expect(labels(onSubmit)).toEqual(["Option A", "Option B"]);
+    expect(answerKeys(onSubmit, { option_indices: [0] })).toEqual(keys("up", "up", "enter", "right"));
 
-  test("counts the Submit row between the typed answer and Chat about this", () => {
-    const prompt = parseInteractivePrompt("claude", screen(false, "Chat"))!;
-    expect(answerKeys(prompt, { option_indices: [0] })).toEqual([{ keys: ["up"] }, { keys: ["up"] }, { keys: ["up"] }, { keys: ["up"] }, { keys: ["enter"] }, { keys: ["right"] }]);
+    const onChat = parseInteractivePrompt("claude", screen(false, "Chat"))!;
+    expect(answerKeys(onChat, { option_indices: [0] })).toEqual(keys("up", "up", "up", "up", "enter", "right"));
   });
 });
 
 describe("Claude Code's model list under a hint wrapped anywhere", () => {
   const list = (hint: string) => claudeModelList(1).replace(CLAUDE_MODEL_HINT, hint);
 
-  test("holds the screen and reads the list with the hint split inside a word", () => {
+  test("holds the screen and reads the list under wrapped hints, ignoring quoted hints", () => {
     const split = list("  Enter to set as default · s to use this ses\n  sion only · Esc to cancel");
     expect(registry.waits("claude", split)).toBe(true);
     expect(registry.waits("claude", `${split}──────────── Session name ─\n`)).toBe(true);
-    expect(parseInteractivePrompt("claude", split)?.options.map((option) => option.label)).toEqual(CLAUDE_MODELS.slice(0, 10).map(([name]) => name));
+    expect(labels(parseInteractivePrompt("claude", split))).toEqual(CLAUDE_MODELS.slice(0, 10).map(([name]) => name));
     expect(registry.waits("claude", `${split}Some later output\nand more\n`)).toBe(false);
-  });
 
-  test("holds the screen and reads the list with the hint over seven lines", () => {
     const tall = list("  Enter to\n  set as\n  default ·\n  s to use\n  this\n  session\n  only · Esc to cancel");
     expect(registry.waits("claude", tall)).toBe(true);
     expect(parseInteractivePrompt("claude", tall)?.options).toHaveLength(10);
-  });
 
-  test("does not take the hint quoted in Claude's output for an open list", () => {
-    const quoted = `${CLAUDE_MODEL_CLOSED}⏺ Example: Enter to set as default · s to use this session only · Esc to\n  cancel\n──────────── Summary ─\n`;
-    expect(registry.waits("claude", quoted)).toBe(false);
-    expect(registry.waits("claude", `⏺ Enter to set as default · s to use this session only · Esc to cancel\n`)).toBe(false);
+    for (const quoted of [
+      `${CLAUDE_MODEL_CLOSED}⏺ Example: Enter to set as default · s to use this session only · Esc to\n  cancel\n──────────── Summary ─\n`,
+      "⏺ Enter to set as default · s to use this session only · Esc to cancel\n",
+    ]) expect(registry.waits("claude", quoted)).toBe(false);
   });
 });
 
 describe("hermesInputDraft", () => {
-  // input rows of real Hermes 0.21.5 screens (herdr pane read --source visible --format ansi)
   const CLASSIC_HINT = "\u001b[0m\u001b[38;5;230m❯ \u001b[0m\u001b[3m\u001b[38;5;136mType / to browse commands, or Ctrl+P for the palette\u001b[0m";
   const CLASSIC_TYPED = "\u001b[0m\u001b[38;5;230m❯ \u001b[0mReply with only the word";
   const TUI_HINT = " \u001b[0m\u001b[1m\u001b[38;2;255;248;220m❯ \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;184;134;11mT\u001b[0m\u001b[38;2;184;134;11mry \"how does the config loader work?\"\u001b[0m";
   const TUI_TYPED = " \u001b[0m\u001b[1m\u001b[38;2;255;248;220m❯ \u001b[0m\u001b[38;2;255;248;220mReply with only the word\u001b[0m              ";
   const screen = (input: string) => `● ❯ an earlier message, echoed\n────────\n${input}\n────────`;
-  const plain = (ansi: string) => ansi.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
-  const draft = (input: string, colors: string | null = screen(input)) => hermesInputDraft(plain(screen(input)), colors);
 
-  test("knows text typed into the classic CLI or the TUI for a draft", () => {
-    expect(draft(CLASSIC_TYPED)).toBe(true);
-    expect(draft(TUI_TYPED)).toBe(true);
-    expect(draft("\u001b[0m\u001b[38;5;230m❯ \u001b[0mreview ❯ ")).toBe(true);
-  });
-
-  test("takes neither interface's own hint for a draft: the classic italic placeholder, the TUI's cursor chip", () => {
-    expect(draft(CLASSIC_HINT)).toBe(false);
-    expect(draft(TUI_HINT)).toBe(false);
-  });
-
-  test("reads an input with nothing after the prompt as empty, without colors", () => {
-    expect(draft(" \u001b[1m❯ \u001b[0m", null)).toBe(false);
-  });
-
-  test("knows a draft that holds a `❯` without colors too, and reads an empty prompt row with colors as empty", () => {
-    expect(draft("\u001b[0m\u001b[38;5;230m❯ \u001b[0mreview ❯ ", null)).toBe(true);
-    expect(draft("\u001b[0m\u001b[38;5;230m❯ \u001b[0m")).toBe(false);
-  });
-
-  test("counts any text as a draft without colors verified to show that screen", () => {
-    expect(draft(CLASSIC_HINT, null)).toBe(true);
-    expect(draft(TUI_HINT, screen(CLASSIC_TYPED))).toBe(true);
-  });
-
-  test("does not know a screen without an input row to be empty", () => {
+  test("distinguishes typed drafts from classic/TUI placeholders and unverified screens", () => {
+    for (const [input, colors, expected] of [
+      [CLASSIC_TYPED, undefined, true],
+      [TUI_TYPED, undefined, true],
+      ["\u001b[0m\u001b[38;5;230m❯ \u001b[0mreview ❯ ", undefined, true],
+      [CLASSIC_HINT, undefined, false],
+      [TUI_HINT, undefined, false],
+      [" \u001b[1m❯ \u001b[0m", null, false],
+      ["\u001b[0m\u001b[38;5;230m❯ \u001b[0mreview ❯ ", null, true],
+      ["\u001b[0m\u001b[38;5;230m❯ \u001b[0m", undefined, false],
+      [CLASSIC_HINT, null, true],
+      [TUI_HINT, screen(CLASSIC_TYPED), true],
+    ] as const) expect(hermesInputDraft(stripAnsi(screen(input)), colors === undefined ? screen(input) : colors)).toBe(expected);
     expect(hermesInputDraft("Approve this command?\n  [1] Approve once\n", null)).toBe(true);
   });
 });
 
-// Captured from OmO 5.1.30 (engine senpi 2026.10.11) running /model in an isolated herdr session:
-// fullscreen at 120 columns, after `gpt` was typed and the cursor moved down, and at 46 columns.
+// Captured from OmO 5.1.30 (engine senpi 2026.10.11) running /model in an isolated herdr session.
 describe("OmO's model list", () => {
-  const wide = `Only showing models from configured providers. Use /login to add providers.
-
-enter select ctrl+s select as default ctrl+f favorite
-
->
-
-→   claude-opus-4-8 [anthropic] ✓
-    claude-fable-5 [anthropic]
-    claude-fable-5-1 [anthropic]
-    claude-haiku-4-5 [anthropic]
-    claude-haiku-4-5-20251001 [anthropic]
-    claude-haiku-5-5 [anthropic]
-    claude-opus-4-5 [anthropic]
-    claude-opus-4-5-20251101 [anthropic]
-    claude-opus-4-6 [anthropic]
-    claude-opus-4-7 [anthropic]
-    claude-opus-5 [anthropic]
-    claude-opus-5-5 [anthropic]
-    claude-sonnet-4-5 [anthropic]
-    claude-sonnet-4-5-20250929 [anthropic]
-    claude-sonnet-4-6 [anthropic]
-    claude-sonnet-5 [anthropic]
-    claude-sonnet-5-5 [anthropic]
-    gpt-5.3-codex-spark [chatgpt-subscription]
-    gpt-5.5 [chatgpt-subscription]
-    gpt-5.6-luna [chatgpt-subscription]
-  … 14 more below
-
-  Model Name: Claude Opus 4.8
-
-  Model catalogs refreshed.
-
-───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-/private/tmp/model-probe-cwd • $0.000 (sub) • 0/1M (0.0%) (auto)            (anthropic) claude-opus-4-8 • effort medium
-(😺 OmO Native by Q Kim)
-`;
-  const moved = `Only showing models from configured providers. Use /login to add providers.
-
-enter select ctrl+s select as default ctrl+f favorite
-
-> gpt
-
-    gpt-5.5 [chatgpt-subscription]
-→   gpt-6-sol [chatgpt-subscription]
-    gpt-6-luna [chatgpt-subscription]
-    gpt-5.6-sol [chatgpt-subscription]
-    gpt-6-astra [chatgpt-subscription]
-    gpt-6.1-sol [chatgpt-subscription]
-    gpt-5.6-luna [chatgpt-subscription]
-    gpt-5.6-terra [chatgpt-subscription]
-    gpt-6-sol-fast [chatgpt-subscription]
-    gpt-6-luna-fast [chatgpt-subscription]
-    gpt-5.6-sol-fast [chatgpt-subscription]
-    gpt-6-astra-fast [chatgpt-subscription]
-    gpt-6.1-sol-fast [chatgpt-subscription]
-    gpt-5.6-luna-fast [chatgpt-subscription]
-    gpt-5.6-terra-fast [chatgpt-subscription]
-    gpt-5.3-codex-spark [chatgpt-subscription]
-    gpt-6.1-sol-ultrafast [chatgpt-subscription]
-
-  Model Name: GPT-6 Sol
-
-  Model catalogs refreshed.
-
-───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-/private/tmp/model-probe-cwd • $0.000 (sub) • 0/1M (0.0%) (auto)            (anthropic) claude-opus-4-8 • effort medium
-(😺 OmO Native by Q Kim)
-`;
-  const narrow = `Only showing models from configured providers.
-Use /login to add providers.
-
-enter select ctrl+s select as default ctrl+f
-favorite
-
-> gpt
-
-→   gpt-5.5 [chatgpt-subscription]
-    gpt-6-sol [chatgpt-subscription]
-    gpt-6-luna [chatgpt-subscription]
-    gpt-5.6-sol [chatgpt-subscription]
-    gpt-6-astra [chatgpt-subscription]
-    gpt-6.1-sol [chatgpt-subscription]
-    gpt-5.6-luna [chatgpt-subscription]
-    gpt-5.6-terra [chatgpt-subscription]
-    gpt-6-sol-fast [chatgpt-subscription]
-    gpt-6-luna-fast [chatgpt-subscription]
-    gpt-5.6-sol-fast [chatgpt-subscription]
-    gpt-6-astra-fast [chatgpt-subscription]
-    gpt-6.1-sol-fast [chatgpt-subscription]
-    gpt-5.6-luna-fast [chatgpt-subscription]
-    gpt-5.6-terra-fast [chatgpt-subscription]
-    gpt-5.3-codex-spark [chatgpt-subscription]
-    gpt-6.1-sol-ultrafast
-[chatgpt-subscription]
-
-  Model Name: GPT-5.5
-
-  Model catalogs refreshed.
-
-──────────────────────────────────────────────
-… • 0/1M (0.0%) (auto)  claude-opus-4-8:medium
-(😺 OmO Native by Q Kim)
-`;
+  const WIDE_ROWS = [
+    "claude-opus-4-8 [anthropic] ✓", "claude-fable-5 [anthropic]", "claude-fable-5-1 [anthropic]",
+    "claude-haiku-4-5 [anthropic]", "claude-haiku-4-5-20251001 [anthropic]", "claude-haiku-5-5 [anthropic]",
+    "claude-opus-4-5 [anthropic]", "claude-opus-4-5-20251101 [anthropic]", "claude-opus-4-6 [anthropic]",
+    "claude-opus-4-7 [anthropic]", "claude-opus-5 [anthropic]", "claude-opus-5-5 [anthropic]",
+    "claude-sonnet-4-5 [anthropic]", "claude-sonnet-4-5-20250929 [anthropic]", "claude-sonnet-4-6 [anthropic]",
+    "claude-sonnet-5 [anthropic]", "claude-sonnet-5-5 [anthropic]",
+    "gpt-5.3-codex-spark [chatgpt-subscription]", "gpt-5.5 [chatgpt-subscription]", "gpt-5.6-luna [chatgpt-subscription]",
+  ];
+  const GPT_ROWS = [
+    "gpt-5.5", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-5.6-luna", "gpt-5.6-terra",
+    "gpt-6-sol-fast", "gpt-6-luna-fast", "gpt-5.6-sol-fast", "gpt-6-astra-fast", "gpt-6.1-sol-fast", "gpt-5.6-luna-fast",
+    "gpt-5.6-terra-fast", "gpt-5.3-codex-spark", "gpt-6.1-sol-ultrafast",
+  ].map((name) => `${name} [chatgpt-subscription]`);
+  const renderOmoModels = (rows: string[], at: number, opts?: { query?: string; more?: string; modelName?: string; narrow?: boolean }) => {
+    const header = opts?.narrow
+      ? "Only showing models from configured providers.\nUse /login to add providers.\n\nenter select ctrl+s select as default ctrl+f\nfavorite"
+      : "Only showing models from configured providers. Use /login to add providers.\n\nenter select ctrl+s select as default ctrl+f favorite";
+    const body = rows.map((row, idx) => `${idx === at ? "→" : " "}   ${row}`).join("\n");
+    const foot = opts?.narrow
+      ? `${"─".repeat(46)}\n… • 0/1M (0.0%) (auto)  claude-opus-4-8:medium\n(😺 OmO Native by Q Kim)\n`
+      : `${"─".repeat(119)}\n/private/tmp/model-probe-cwd • $0.000 (sub) • 0/1M (0.0%) (auto)            (anthropic) claude-opus-4-8 • effort medium\n(😺 OmO Native by Q Kim)\n`;
+    return `${header}\n\n>${opts?.query ? ` ${opts.query}` : ""}\n\n${body}${opts?.more ? `\n${opts.more}` : ""}\n\n  Model Name: ${opts?.modelName ?? "Claude Opus 4.8"}\n\n  Model catalogs refreshed.\n\n${foot}`;
+  };
+  const wide = renderOmoModels(WIDE_ROWS, 0, { more: "  … 14 more below" });
+  const moved = renderOmoModels(GPT_ROWS, 1, { query: "gpt", modelName: "GPT-6 Sol" });
+  const narrow = renderOmoModels(GPT_ROWS.map((r) => r.replace("gpt-6.1-sol-ultrafast [chatgpt-subscription]", "gpt-6.1-sol-ultrafast\n[chatgpt-subscription]")), 0, { query: "gpt", modelName: "GPT-5.5", narrow: true });
 
   test("reads the catalogue under OmO's filter line, naming the model in use", () => {
     const prompt = parseInteractivePrompt("omo", wide)!;
-    expect(prompt.kind).toBe("question");
-    expect(prompt.question).toBe("Select model (currently claude-opus-4-8 [anthropic])");
-    // the tick OmO sets after the name is not part of it, and the count of rows below is no row
+    expect(prompt).toMatchObject({ kind: "question", question: "Select model (currently claude-opus-4-8 [anthropic])" });
     expect(prompt.options[0]!.label).toBe("claude-opus-4-8 [anthropic]");
     expect(prompt.options.length).toBe(20);
     expect(prompt.options.some((option) => /more below|Model Name|catalogs/.test(option.label))).toBe(false);
-    expect(answerKeys(prompt, { option_index: 2 })).toEqual([{ keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] }]);
+    expect(answerKeys(prompt, { option_index: 2 })).toEqual(keys("down", "down", "enter"));
   });
 
-  test("reads what a filter left, from where the cursor stands", () => {
-    const prompt = parseInteractivePrompt("omo", moved)!;
-    expect(prompt.options[0]!.label).toBe("gpt-5.5 [chatgpt-subscription]");
-    expect(prompt.options[1]!.label).toBe("gpt-6-sol [chatgpt-subscription]");
-    expect(prompt.question).toBe("Select model");
-    expect(answerKeys(prompt, { option_index: 0 })).toEqual([{ keys: ["up"] }, { keys: ["enter"] }]);
-  });
+  test("reads filtered, narrow-wrapped, single-row, and alternate-agent OmO model lists", () => {
+    const filteredPrompt = parseInteractivePrompt("omo", moved)!;
+    expect(labels(filteredPrompt)?.slice(0, 2)).toEqual(["gpt-5.5 [chatgpt-subscription]", "gpt-6-sol [chatgpt-subscription]"]);
+    expect(filteredPrompt.question).toBe("Select model");
+    expect(answerKeys(filteredPrompt, { option_index: 0 })).toEqual(keys("up", "enter"));
 
-  test("reads a phone's pane, its hint and a model's provider wrapped onto lines of their own", () => {
-    const prompt = parseInteractivePrompt("omo", narrow)!;
-    expect(prompt).not.toBeNull();
-    expect(prompt.options.at(-1)!.label).toBe("gpt-6.1-sol-ultrafast [chatgpt-subscription]");
-    expect(prompt.options.every((option) => /\[[^\]]+\]$/.test(option.label))).toBe(true);
-  });
+    const narrowPrompt = parseInteractivePrompt("omo", narrow)!;
+    expect(narrowPrompt).not.toBeNull();
+    expect(narrowPrompt.options.at(-1)!.label).toBe("gpt-6.1-sol-ultrafast [chatgpt-subscription]");
+    expect(narrowPrompt.options.every((option) => /\[[^\]]+\]$/.test(option.label))).toBe(true);
 
-  test("is read whatever herdr calls the pane", () => {
-    // herdr names an OmO pane `pi` or `claude` at times, or nothing
     for (const agent of ["pi", "claude", ""]) {
       const prompt = parseInteractivePrompt(agent, wide);
       expect(prompt?.question).toBe("Select model (currently claude-opus-4-8 [anthropic])");
       expect(prompt?.options.length).toBe(20);
     }
-  });
 
-  test("still offers a filter that left a single model", () => {
-    const lines = moved.split("\n");
-    const first = lines.findIndex((line) => line.includes("gpt-5.5 [chatgpt-subscription]"));
-    const last = lines.findIndex((line) => line.includes("Model Name:"));
-    const one = [...lines.slice(0, first), "→   gpt-5.5 [chatgpt-subscription]", ...lines.slice(last)].join("\n");
-    const prompt = parseInteractivePrompt("omo", one)!;
-    expect(prompt.options.map((option) => option.label)).toEqual(["gpt-5.5 [chatgpt-subscription]"]);
+    const one = renderOmoModels(["gpt-5.5 [chatgpt-subscription]"], 0, { query: "gpt", modelName: "GPT-6 Sol" });
+    expect(labels(parseInteractivePrompt("omo", one)!)).toEqual(["gpt-5.5 [chatgpt-subscription]"]);
   });
 
   test("is gone once the list is: dismissed, or quoted with other text under it", () => {
     expect(parseInteractivePrompt("omo", wide.replace(/enter select +ctrl\+s select as default +ctrl\+f favorite\n/, ""))).toBeNull();
-    const rule = wide.lastIndexOf("─");
     expect(parseInteractivePrompt("omo", `${wide.slice(0, wide.indexOf("Model Name"))}some other output\n${wide.slice(wide.indexOf("Model Name"))}`)).toBeNull();
-    expect(rule).toBeGreaterThan(0);
+    expect(wide.lastIndexOf("─")).toBeGreaterThan(0);
   });
 });
 
-// Captured from omp 18.11.1 running /switch in an isolated herdr session at 120 columns by 40: the
-// picker as it opens, after ↓ was pressed eight times, and after `sol` was typed and ↓ pressed
-// once; and as it opened from the chat's `/model` in a browser that left the pane 94 columns by
-// 18. Provider names and the pane's folder are renamed in the files.
+// Captured from omp 18.11.1 running /switch in an isolated herdr session.
 describe("omp's model picker", () => {
-  const capture = (name: string) => readFileSync(new URL(`./fixtures/omp-switch-18.11.1-${name}.txt`, import.meta.url), "utf8");
-  const wide = capture("wide");
-  const scrolled = capture("scrolled");
-  const filtered = capture("filtered");
-  const short = capture("short");
-  const labels = (prompt: InteractivePrompt | null) => prompt?.options.map((option) => option.label);
+  const [wide, scrolled, filtered, short] = ["wide", "scrolled", "filtered", "short"].map((name) => fixture(`omp-switch-18.11.1-${name}.txt`)) as [string, string, string, string];
 
-  test("reads the picker /switch opens, naming the model in use and the models under its window", () => {
-    const prompt = parseInteractivePrompt("omp", wide)!;
-    expect(prompt.kind).toBe("question");
-    expect(prompt.question).toBe("Select model for this session (currently litellm/claude-opus-5-5). More models are listed in the terminal.");
-    expect(labels(prompt)).toEqual([
-      "litellm/claude-opus-5-5", "litellm/gpt-5.6-sol", "litellm/deepseek-v4-flash", "litellm/gpt-6.1-sol",
-      "litellm-anthropic/gemini-3.8-flash-high", "litellm/gpt-6-astra", "litellm/claude-opus-4-6-thinking",
-    ]);
+  test.each([
+    ["wide", wide, "Select model for this session (currently litellm/claude-opus-5-5). More models are listed in the terminal.", ["litellm/claude-opus-5-5", "litellm/gpt-5.6-sol", "litellm/deepseek-v4-flash", "litellm/gpt-6.1-sol", "litellm-anthropic/gemini-3.8-flash-high", "litellm/gpt-6-astra", "litellm/claude-opus-4-6-thinking"], 2, ["down", "down", "enter"]],
+    ["scrolled", scrolled, "Select model for this session. More models are listed in the terminal.", ["litellm/gpt-6.1-sol", "litellm-anthropic/gemini-3.8-flash-high", "litellm/gpt-6-astra", "litellm/claude-opus-4-6-thinking", "litellm/gpt-oss-120b", "litellm/gpt-oss-120b-medium"], 3, ["up", "up", "enter"]],
+    ["filtered", filtered, "Select model for this session", ["litellm/gpt-6.1-sol", "litellm/gpt-6-sol", "litellm/gpt-5.6-sol"], 0, ["up", "enter"]],
+    ["short", short, "Select model for this session (currently litellm/claude-opus-5-5). More models are listed in the terminal.", ["litellm/claude-opus-5-5", "litellm/gpt-5.6-sol", "litellm/deepseek-v4-flash", "litellm/gpt-6.1-sol", "litellm-anthropic/gemini-3.8-flash-high"], null, null],
+  ] as const)("reads %s omp model picker", (name, screen, question, expectedLabels, pick, expectedKeys) => {
+    if (name === "short") expect(screen).toContain("⌥P task …");
+    const prompt = parseInteractivePrompt("omp", screen)!;
+    expect(prompt).toMatchObject({ kind: "question", question, custom_option_index: null });
+    expect(labels(prompt)).toEqual([...expectedLabels]);
     expect(prompt.options.every((option) => option.description === null)).toBe(true);
-    expect(prompt.custom_option_index).toBeNull();
-    expect(answerKeys(prompt, { option_index: 2 })).toEqual([{ keys: ["down"] }, { keys: ["down"] }, { keys: ["enter"] }]);
-  });
-
-  test("reads a window scrolled past the rule between recent models and the rest, from where the cursor stands", () => {
-    const prompt = parseInteractivePrompt("omp", scrolled)!;
-    expect(prompt.question).toBe("Select model for this session. More models are listed in the terminal.");
-    expect(labels(prompt)).toEqual([
-      "litellm/gpt-6.1-sol", "litellm-anthropic/gemini-3.8-flash-high", "litellm/gpt-6-astra",
-      "litellm/claude-opus-4-6-thinking", "litellm/gpt-oss-120b", "litellm/gpt-oss-120b-medium",
-    ]);
-    // ↑/↓ step over the rule: one key per model
-    expect(answerKeys(prompt, { option_index: 3 })).toEqual([{ keys: ["up"] }, { keys: ["up"] }, { keys: ["enter"] }]);
-  });
-
-  test("reads what a search left, which fits the window", () => {
-    const prompt = parseInteractivePrompt("omp", filtered)!;
-    expect(prompt.question).toBe("Select model for this session");
-    expect(labels(prompt)).toEqual(["litellm/gpt-6.1-sol", "litellm/gpt-6-sol", "litellm/gpt-5.6-sol"]);
-    expect(answerKeys(prompt, { option_index: 0 })).toEqual([{ keys: ["up"] }, { keys: ["enter"] }]);
-  });
-
-  test("reads a short pane's five rows under a footer cut at its edge", () => {
-    expect(short).toContain("⌥P task …");
-    const prompt = parseInteractivePrompt("omp", short)!;
-    expect(prompt.question).toBe("Select model for this session (currently litellm/claude-opus-5-5). More models are listed in the terminal.");
-    expect(labels(prompt)).toEqual([
-      "litellm/claude-opus-5-5", "litellm/gpt-5.6-sol", "litellm/deepseek-v4-flash", "litellm/gpt-6.1-sol", "litellm-anthropic/gemini-3.8-flash-high",
-    ]);
+    if (pick !== null && expectedKeys !== null) expect(answerKeys(prompt, { option_index: pick })).toEqual(keys(...expectedKeys));
   });
 
   test("says on a model the conversation overflows that omp compacts it first", () => {
     const over = scrolled.replace("litellm/gpt-oss-120b   ", "litellm/gpt-oss-120b ⦸ context>131k");
     expect(over).not.toBe(scrolled);
-    const prompt = parseInteractivePrompt("omp", over)!;
-    expect(prompt.options[4]).toEqual({ label: "litellm/gpt-oss-120b", description: "The conversation is over its 131k context: omp compacts it first" });
+    expect(parseInteractivePrompt("omp", over)!.options[4]).toEqual({ label: "litellm/gpt-oss-120b", description: "The conversation is over its 131k context: omp compacts it first" });
   });
 
   test("is gone once the picker is, and reads neither its quick roles nor its task models", () => {
-    // Esc: the picker leaves the screen, which ends in omp's input box again
-    expect(parseInteractivePrompt("omp", wide.slice(0, wide.indexOf("╭─ Switch Model")))).toBeNull();
-    // anything under it is not omp's picker, which is drawn over the bottom of the screen
-    expect(parseInteractivePrompt("omp", `${wide}some later output\n`)).toBeNull();
-    // a leading `@` lists quick roles, and Alt+P the model for task subagents: not the session's model
-    expect(parseInteractivePrompt("omp", wide.replace("Session-only switch — role models stay unchanged", "Quick role switch — applies its model and thinking for this session"))).toBeNull();
-    expect(parseInteractivePrompt("omp", wide.replace("╭─ Switch Model ─", "╭─ Switch Task Model ─"))).toBeNull();
-    expect(parseInteractivePrompt("omp", wide.replace("use for this session", "use for Task subagents"))).toBeNull();
-    expect(parseInteractivePrompt("pi", wide)).toBeNull();
+    for (const [agent, screen] of [
+      ["omp", wide.slice(0, wide.indexOf("╭─ Switch Model"))],
+      ["omp", `${wide}some later output\n`],
+      ["omp", wide.replace("Session-only switch — role models stay unchanged", "Quick role switch — applies its model and thinking for this session")],
+      ["omp", wide.replace("╭─ Switch Model ─", "╭─ Switch Task Model ─")],
+      ["omp", wide.replace("use for this session", "use for Task subagents")],
+      ["pi", wide],
+    ] as const) expect(parseInteractivePrompt(agent, screen)).toBeNull();
   });
 });
 
 describe("piRunsCommand", () => {
-  test("takes a builtin as Pi matches it, and an unknown or later /name as a message", () => {
+  test("matches builtins, arguments, and shell escapes as Pi does", () => {
     const pane = { pane_id: "pi-runs-builtin", agent: "pi", cwd: "/work" } as HerdrPane;
-    expect(piRunsCommand(pane, "/model")).toBe(true);
-    expect(piRunsCommand(pane, "  /thinking high")).toBe(true);
-    expect(piRunsCommand(pane, "/Model")).toBe(false);
-    expect(piRunsCommand(pane, "/not-a-pi-command")).toBe(false);
-    expect(piRunsCommand(pane, "/home/me/file.png what is this")).toBe(false);
-    expect(piRunsCommand(pane, "switch with /model")).toBe(false);
-    // builtins Pi's menu hides still run when typed exactly
-    expect(piRunsCommand(pane, "/debug")).toBe(true);
-    expect(piRunsCommand(pane, "/arminsayshi")).toBe(true);
-    expect(piRunsCommand(pane, "/dementedelves")).toBe(true);
-    expect(piRunsCommand(pane, "/debug this")).toBe(false);
-  });
-
-  test("takes a builtin's argument only where Pi takes one, as Pi's submit handler reads it", () => {
-    const pane = { pane_id: "pi-runs-arguments", agent: "pi", cwd: "/work" } as HerdrPane;
-    expect(piRunsCommand(pane, "/compact focus on the parser")).toBe(true);
-    expect(piRunsCommand(pane, "/model sonnet ")).toBe(true);
-    // Pi's editor pastes a tab as four spaces
-    expect(piRunsCommand(pane, "/model\tsonnet")).toBe(true);
-    expect(piRunsCommand(pane, "/new please")).toBe(false);
-    expect(piRunsCommand(pane, "/settings foo")).toBe(false);
-    expect(piRunsCommand(pane, "/model\nwhich one is best?")).toBe(false);
-  });
-
-  test("takes a shell command, but not a lone ! or !!", () => {
-    const pane = { pane_id: "pi-runs-shell", agent: "pi", cwd: "/work" } as HerdrPane;
-    expect(piRunsCommand(pane, "!git status")).toBe(true);
-    expect(piRunsCommand(pane, " !! ls")).toBe(true);
-    expect(piRunsCommand(pane, "!")).toBe(false);
-    expect(piRunsCommand(pane, "!!")).toBe(false);
-    expect(piRunsCommand(pane, "wow!")).toBe(false);
+    for (const [input, expected] of [
+      ["/model", true], ["  /thinking high", true], ["/Model", false], ["/not-a-pi-command", false],
+      ["/home/me/file.png what is this", false], ["switch with /model", false],
+      ["/debug", true], ["/arminsayshi", true], ["/dementedelves", true], ["/debug this", false],
+      ["/compact focus on the parser", true], ["/model sonnet ", true], ["/model\tsonnet", true],
+      ["/new please", false], ["/settings foo", false], ["/model\nwhich one is best?", false],
+      ["!git status", true], [" !! ls", true], ["!", false], ["!!", false], ["wow!", false],
+    ] as const) expect(piRunsCommand(pane, input)).toBe(expected);
   });
 
   test("keeps a receipt for the pane's prompt templates, which no catalog proves Pi loaded, and its skills", () => {
     const pane = { pane_id: "pi-runs-catalog", agent: "pi", cwd: "/work" } as HerdrPane;
-    rememberPaneCommands(pane, "pi", [
-      { name: "skill:commit", description: "Commit", source: "skill" },
-      { name: "review", description: "Review", source: "user" },
-    ]);
-    expect(piRunsCommand(pane, "/skill:commit and push")).toBe(false);
-    expect(piRunsCommand(pane, "/review")).toBe(false);
-    expect(piRunsCommand(pane, "/review\nthe parser")).toBe(false);
+    rememberPaneCommands(pane, "pi", [{ name: "skill:commit", description: "Commit", source: "skill" }, { name: "review", description: "Review", source: "user" }]);
+    for (const input of ["/skill:commit and push", "/review", "/review\nthe parser"]) expect(piRunsCommand(pane, input)).toBe(false);
     expect(piListsTemplate(pane, "/review\nthe parser")).toBe(true);
     expect(piListsTemplate(pane, "/skill:commit and push")).toBe(false);
     expect(piListsTemplate(pane, "/commit")).toBe(false);

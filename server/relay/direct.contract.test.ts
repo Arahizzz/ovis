@@ -49,6 +49,34 @@ function savedStore(device: Awaited<ReturnType<typeof relayDevice>>, offer: Rela
   };
 }
 
+function trackedFixture() {
+  const fixture = relayFixture();
+  cleanup.push(() => fixture.close());
+  return fixture;
+}
+
+async function openDirect(offer: RelayOffer, device: Awaited<ReturnType<typeof relayDevice>>, url: string, extra: Partial<Parameters<typeof openRelayChannel>[1]> = {}) {
+  const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url), ...extra }));
+  cleanup.push(() => channel.close());
+  return channel;
+}
+
+async function openTwoSilent(url: string) {
+  const first = new WebSocket(url);
+  const second = new WebSocket(url);
+  cleanup.push(() => first.close(), () => second.close());
+  await opened(first);
+  await opened(second);
+  return { first, second };
+}
+
+function relayWs(relay: { port: number }) {
+  return (url: string) => {
+    const target = new URL(url);
+    return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
+  };
+}
+
 function opened(socket: WebSocket): Promise<void> {
   const result = deferred<void>();
   socket.onopen = () => result.resolve();
@@ -61,8 +89,7 @@ describe("direct carrier", () => {
   it("lets a paired device sign in over the same Noise channel, without the relay", async () => {
     const { fixture, direct, offer, url } = await directFixture();
     const device = await relayDevice(fixture);
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) }));
-    cleanup.push(() => channel.close());
+    const channel = await openDirect(offer, device, url());
     expect(channel.device.device_id).toBe(device.id);
     expect(channel.role).toBe("drive");
     expect(direct.sessions).toBe(1);
@@ -87,39 +114,32 @@ describe("direct carrier", () => {
 
   it("names the oldest client it supports in its WELCOME, as the relay link does", async () => {
     const { fixture, offer, url } = await directFixture();
-    const device = await relayDevice(fixture);
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) }));
-    cleanup.push(() => channel.close());
+    const channel = await openDirect(offer, await relayDevice(fixture), url());
     expect(channel.server.minSupportedClient).toBe(MIN_SUPPORTED_CLIENT_VERSION);
     const raised = await directFixture(undefined, "9.8.7");
-    const raisedDevice = await relayDevice(raised.fixture);
-    const again = await bounded(openRelayChannel(raised.offer, { store: savedStore(raisedDevice, raised.offer), socket: () => new WebSocket(raised.url()) }));
-    cleanup.push(() => again.close());
+    const again = await openDirect(raised.offer, await relayDevice(raised.fixture), raised.url());
     expect(again.server.minSupportedClient).toBe("9.8.7");
   });
 
   it("is not the PC when the key it proves is another one", async () => {
     const { fixture, offer, url } = await directFixture();
     const device = await relayDevice(fixture);
-    const elsewhere = relayFixture();
-    cleanup.push(() => elsewhere.close());
-    const other = loadRelayIdentity(elsewhere.stateDir);
+    const other = loadRelayIdentity(trackedFixture().stateDir);
     const pinned: RelayOffer = { ...offer, server_public_key: other.public_key };
     // When it reaches this address, the handshake against the pinned key fails before anything is sent
-    await expect(bounded(openRelayChannel(pinned, { store: savedStore(device, pinned), socket: () => new WebSocket(url()) }))).rejects.toThrow();
+    await expect(openDirect(pinned, device, url())).rejects.toThrow();
   });
 
   it("ends a direct session when its device is removed", async () => {
     const { fixture, offer, url } = await directFixture();
     const device = await relayDevice(fixture);
     const closed = deferred<Error>();
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()), onClose: (error) => closed.resolve(error) }));
-    cleanup.push(() => channel.close());
+    await openDirect(offer, device, url(), { onClose: (error) => closed.resolve(error) });
     // When the PC removes the device
     fixture.app.context.services.devices.revoke(device.id);
     // Then the direct session ends, and the device is not let in again
     await bounded(closed.promise);
-    const again = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) })).catch((caught: unknown) => caught);
+    const again = await openDirect(offer, device, url()).catch((caught: unknown) => caught);
     expect(again).toBeInstanceOf(MuxProtocolError);
     expect((again as MuxProtocolError).code).toBe("auth_failed");
   });
@@ -143,16 +163,11 @@ describe("direct carrier", () => {
     const clock = new TestClock();
     const { fixture, offer, url } = await directFixture(clock);
     const device = await relayDevice(fixture);
-    const first = new WebSocket(url());
-    const second = new WebSocket(url());
-    cleanup.push(() => first.close(), () => second.close());
-    await opened(first);
-    await opened(second);
+    const { first } = await openTwoSilent(url());
     const firstClosed = new Promise<number>((resolve) => { first.onclose = (event) => resolve(event.code); });
     clock.advance(1_000);
     // When the phone opens its channel from the same address
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) }));
-    cleanup.push(() => channel.close());
+    const channel = await openDirect(offer, device, url());
     // Then it is admitted, and the oldest silent client gave way
     expect(channel.device.device_id).toBe(device.id);
     expect(await bounded(firstClosed)).toBe(1013);
@@ -161,11 +176,7 @@ describe("direct carrier", () => {
   it("does not let a newer attempt take the place of one still within its grace", async () => {
     const clock = new TestClock();
     const { url } = await directFixture(clock);
-    const first = new WebSocket(url());
-    const second = new WebSocket(url());
-    cleanup.push(() => first.close(), () => second.close());
-    await opened(first);
-    await opened(second);
+    const { first } = await openTwoSilent(url());
     let firstClosed = false;
     first.onclose = () => { firstClosed = true; };
     // When a third comes at once, it is the one refused
@@ -178,11 +189,7 @@ describe("direct carrier", () => {
   it("lets no plain request take a place", async () => {
     const clock = new TestClock();
     const { url } = await directFixture(clock);
-    const first = new WebSocket(url());
-    const second = new WebSocket(url());
-    cleanup.push(() => first.close(), () => second.close());
-    await opened(first);
-    await opened(second);
+    const { first } = await openTwoSilent(url());
     let firstClosed = false;
     first.onclose = () => { firstClosed = true; };
     clock.advance(1_000);
@@ -196,11 +203,7 @@ describe("direct carrier", () => {
   it("lets no failed upgrade take a place", async () => {
     const clock = new TestClock();
     const { url } = await directFixture(clock);
-    const first = new WebSocket(url());
-    const second = new WebSocket(url());
-    cleanup.push(() => first.close(), () => second.close());
-    await opened(first);
-    await opened(second);
+    const { first } = await openTwoSilent(url());
     let firstClosed = false;
     first.onclose = () => { firstClosed = true; };
     clock.advance(1_000);
@@ -247,27 +250,24 @@ describe("direct carrier", () => {
       await expect(opened(page)).rejects.toThrow();
     }
     const device = await relayDevice(fixture);
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()) }));
-    cleanup.push(() => channel.close());
+    const channel = await openDirect(offer, device, url());
     expect(channel.device.device_id).toBe(device.id);
   });
 
   it("answers only private network peers", async () => {
-    const fixture = relayFixture();
+    const fixture = trackedFixture();
     const strict = new DirectCarrier({ identity: loadRelayIdentity(fixture.stateDir), services: fixture.app.context.services,
       port: fixture.app.port, addresses: () => ["127.0.0.1"], preferredPort: 0 });
     await strict.start();
-    cleanup.push(() => fixture.close(), () => strict.stop());
+    cleanup.push(() => strict.stop());
     // Then a loopback client is refused
     await expect(opened(new WebSocket(`ws://127.0.0.1:${strict.port}/v1/ws?v=1`))).rejects.toThrow();
   });
 
   it("ends every direct session when it stops", async () => {
     const { fixture, direct, offer, url } = await directFixture();
-    const device = await relayDevice(fixture);
     const closed = deferred<Error>();
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(url()), onClose: (error) => closed.resolve(error) }));
-    cleanup.push(() => channel.close());
+    await openDirect(offer, await relayDevice(fixture), url(), { onClose: (error) => closed.resolve(error) });
     await direct.stop();
     await bounded(closed.promise);
     expect(direct.port).toBeNull();
@@ -276,9 +276,7 @@ describe("direct carrier", () => {
 
 describe("a sign-in-only session", () => {
   it("refuses a comparison of digits as a sign-in failure, whatever the phone offered", async () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
-    const connection = await relayConnection(fixture, { signInOnly: true });
+    const connection = await relayConnection(trackedFixture(), { signInOnly: true });
     await connection.hello(["pair-sas", "pair-intent-pc"]);
     const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
     const publicKey = Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url");
@@ -289,8 +287,7 @@ describe("a sign-in-only session", () => {
 
 describe("direct carriers in AUTH_OK", () => {
   it("are named only to a phone that offered them", async () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
+    const fixture = trackedFixture();
     const device = await relayDevice(fixture);
     const carriers = ["ws://192.168.0.10:7319"];
     // When one phone offers DIRECT_CARRIER and another does not
@@ -302,8 +299,7 @@ describe("direct carriers in AUTH_OK", () => {
   });
 
   it("name the Tailscale one only to a phone that also offered DIRECT_TAILNET", async () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
+    const fixture = trackedFixture();
     const device = await relayDevice(fixture);
     const carriers = (tailnet: boolean): string[] => ["ws://192.168.0.10:7319", ...tailnet ? ["ws://100.64.0.7:7319"] : []];
     // When one phone offers both features and another DIRECT_CARRIER alone
@@ -315,8 +311,7 @@ describe("direct carriers in AUTH_OK", () => {
   });
 
   it("are left out when there are none", async () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
+    const fixture = trackedFixture();
     const device = await relayDevice(fixture);
     const connection = await relayConnection(fixture, { directCarriers: () => [] });
     expect(await connection.auth(device, [DIRECT_CARRIER])).not.toHaveProperty("direct");
@@ -331,47 +326,43 @@ describe("direct connections setting", () => {
   };
 
   it("is off on a new install, and kept on once turned on", async () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
-    const service = new RelayService({ stateDir: fixture.stateDir, direct: { addresses: () => [] } });
+    const { stateDir } = trackedFixture();
+    const service = new RelayService({ stateDir, direct: { addresses: () => [] } });
     expect(service.status().direct).toEqual({ on: false, carriers: [] });
     // reading the default records no choice
-    expect(existsSync(choice(fixture.stateDir))).toBe(false);
+    expect(existsSync(choice(stateDir))).toBe(false);
     // When it is turned on
     await service.setDirect(true);
     // Then it says so, and a new start reads it back
-    expect(JSON.parse(readFileSync(choice(fixture.stateDir), "utf8"))).toEqual({ on: true });
-    expect(new RelayService({ stateDir: fixture.stateDir, direct: {} }).status().direct?.on).toBe(true);
+    expect(JSON.parse(readFileSync(choice(stateDir), "utf8"))).toEqual({ on: true });
+    expect(new RelayService({ stateDir, direct: {} }).status().direct?.on).toBe(true);
     await service.setDirect(false);
-    expect(JSON.parse(readFileSync(choice(fixture.stateDir), "utf8"))).toEqual({ on: false });
-    expect(new RelayService({ stateDir: fixture.stateDir, direct: {} }).status().direct?.on).toBe(false);
+    expect(JSON.parse(readFileSync(choice(stateDir), "utf8"))).toEqual({ on: false });
+    expect(new RelayService({ stateDir, direct: {} }).status().direct?.on).toBe(false);
   });
 
   it("keeps a choice saved before the default changed: turned on stays on, turned off stays off", () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
-    loadRelayIdentity(fixture.stateDir);
-    choose(fixture.stateDir, '{"on":true}');
-    expect(new RelayService({ stateDir: fixture.stateDir, direct: {} }).status().direct?.on).toBe(true);
-    choose(fixture.stateDir, '{"on":false}');
-    expect(new RelayService({ stateDir: fixture.stateDir, direct: {} }).status().direct?.on).toBe(false);
+    const { stateDir } = trackedFixture();
+    loadRelayIdentity(stateDir);
+    choose(stateDir, '{"on":true}');
+    expect(new RelayService({ stateDir, direct: {} }).status().direct?.on).toBe(true);
+    choose(stateDir, '{"on":false}');
+    expect(new RelayService({ stateDir, direct: {} }).status().direct?.on).toBe(false);
   });
 
   it("is off on an install that only ever had the old default, which saved no choice", () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
+    const { stateDir } = trackedFixture();
     // an install that ran the relay before (its identity and relay state on disk) and never touched the switch
-    loadRelayIdentity(fixture.stateDir);
-    writeFileSync(join(fixture.stateDir, "relay", "state.json"), '{"enabled":true}');
-    expect(new RelayService({ stateDir: fixture.stateDir, direct: {} }).status().direct?.on).toBe(false);
-    expect(existsSync(choice(fixture.stateDir))).toBe(false);
+    loadRelayIdentity(stateDir);
+    writeFileSync(join(stateDir, "relay", "state.json"), '{"enabled":true}');
+    expect(new RelayService({ stateDir, direct: {} }).status().direct?.on).toBe(false);
+    expect(existsSync(choice(stateDir))).toBe(false);
   });
 
   it("is absent where the server offers no direct connections", () => {
-    const fixture = relayFixture();
-    cleanup.push(() => fixture.close());
-    expect(new RelayService({ stateDir: fixture.stateDir }).status()).not.toHaveProperty("direct");
-    expect(existsSync(join(fixture.stateDir, "relay", "direct.json"))).toBe(false);
+    const { stateDir } = trackedFixture();
+    expect(new RelayService({ stateDir }).status()).not.toHaveProperty("direct");
+    expect(existsSync(join(stateDir, "relay", "direct.json"))).toBe(false);
   });
 });
 
@@ -591,8 +582,7 @@ describe("direct connections with the relay", () => {
     const service = new RelayService({
       stateDir: holder.stateDir, relay: "wss://relay.test",
       connect: (url) => {
-        const target = new URL(url);
-        const socket = new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
+        const socket = relayWs(relay)(url);
         socket.addEventListener("message", (event) => { if (typeof event.data === "string" && JSON.parse(event.data).type === "sync") synced.resolve(); });
         return socket;
       },
@@ -625,10 +615,7 @@ describe("direct connections with the relay", () => {
     expect(await listening()).toBe(false);
     const health = await (await fetch(`http://127.0.0.1:${fixture.app.port}/api/health`)).json() as { direct_exposure?: unknown };
     expect(health.direct_exposure).toBeUndefined();
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), offerDirect: true, offerTailnet: true, socket: (url) => {
-      const target = new URL(url);
-      return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
-    } }));
+    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), offerDirect: true, offerTailnet: true, socket: relayWs(relay) }));
     cleanup.push(() => channel.close());
     expect(channel.directCarriers).toEqual([]);
     // When the owner turns them on, the same PC listens there
@@ -663,10 +650,7 @@ describe("direct connections with the relay", () => {
 
   it("answer a probe through the relay with no session, and tell a silent PC from an unreachable relay", async () => {
     const { service, offer, relay } = await liveFixture();
-    const through = (url: string) => {
-      const target = new URL(url);
-      return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
-    };
+    const through = relayWs(relay);
     // When a phone probes it through the relay, it answers within one handshake, and holds no session for it
     const answered = await bounded(probePc(offer, { relay: offer.relay }, through, 5_000));
     expect(answered.kind).toBe("answered");
@@ -682,12 +666,9 @@ describe("direct connections with the relay", () => {
     const base = `http://127.0.0.1:${fixture.app.port}`;
     const listed = async (query = "") => new Map(((await (await fetch(`${base}/api/devices${query}`)).json()) as { devices: PairedDevice[] }).devices.map((d) => [d.id, d.connection]));
     expect((await listed()).get(near.id)).toBeUndefined();
-    const direct = await bounded(openRelayChannel(offer, { store: savedStore(near, offer), socket: () => new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`) }));
-    const relayed = await bounded(openRelayChannel(offer, { store: savedStore(away, offer), socket: (url) => {
-      const target = new URL(url);
-      return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
-    } }));
-    cleanup.push(() => direct.close(), () => relayed.close());
+    await openDirect(offer, near, `ws://127.0.0.1:${port()}/v1/ws?v=1`);
+    const relayed = await bounded(openRelayChannel(offer, { store: savedStore(away, offer), socket: relayWs(relay) }));
+    cleanup.push(() => relayed.close());
     const now = await listed();
     expect(now.get(near.id)).toMatchObject({ route: "lan", rtt_ms: null });
     expect(now.get(away.id)).toMatchObject({ route: "relay", relay: "wss://relay.test", rtt_ms: null });
@@ -699,10 +680,8 @@ describe("direct connections with the relay", () => {
   it("listen while the relay is on, end their sessions when turned off, and come back when turned on", async () => {
     const { fixture, service, offer, port } = await liveFixture();
     expect(service.status().direct?.carriers).toHaveLength(1);
-    const device = await relayDevice(fixture);
     const closed = deferred<Error>();
-    const channel = await bounded(openRelayChannel(offer, { store: savedStore(device, offer), socket: () => new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`), onClose: (error) => closed.resolve(error) }));
-    cleanup.push(() => channel.close());
+    await openDirect(offer, await relayDevice(fixture), `ws://127.0.0.1:${port()}/v1/ws?v=1`, { onClose: (error) => closed.resolve(error) });
     expect(service.status().sessions).toBe(1);
     // When direct connections are turned off, the session ends and nothing is named
     await service.setDirect(false);
@@ -715,13 +694,10 @@ describe("direct connections with the relay", () => {
   it("name the PC's Tailscale address in AUTH_OK only to an app that can open it", async () => {
     const { fixture, offer, port } = await liveFixture((listened) => [`ws://10.0.0.7:${listened}`, `ws://100.64.0.7:${listened}`]);
     const device = await relayDevice(fixture);
-    const open = (offerTailnet: boolean) => bounded(openRelayChannel(offer, { store: savedStore(device, offer),
-      socket: () => new WebSocket(`ws://127.0.0.1:${port()}/v1/ws?v=1`), offerDirect: true, offerTailnet }));
+    const open = (offerTailnet: boolean) => openDirect(offer, device, `ws://127.0.0.1:${port()}/v1/ws?v=1`, { offerDirect: true, offerTailnet });
     // When an app that opens Tailscale addresses signs in, and then one that does not
     const tailnet = await open(true);
-    cleanup.push(() => tailnet.close());
     const lan = await open(false);
-    cleanup.push(() => lan.close());
     // Then only the first is told the Tailscale carrier
     expect(tailnet.directCarriers).toEqual([`ws://10.0.0.7:${port()}`, `ws://100.64.0.7:${port()}`]);
     expect(lan.directCarriers).toEqual([`ws://10.0.0.7:${port()}`]);
@@ -805,11 +781,7 @@ describe("the gate in front of the direct carrier", () => {
 
   it("ends the connection after any answer but a switch to WebSocket", async () => {
     const { direct, url } = await directFixture();
-    const first = new WebSocket(url());
-    const second = new WebSocket(url());
-    cleanup.push(() => first.close(), () => second.close());
-    await opened(first);
-    await opened(second);
+    await openTwoSilent(url());
     // When a third upgrade from it is refused (503, which would keep the connection alive)
     const { answer, closed } = await exchange(direct.port!, upgrade());
     // Then that answer is the last thing on the connection

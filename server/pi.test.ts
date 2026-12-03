@@ -1,278 +1,209 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, appendFileSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { defaultPiSessionDir, piExtensionCommands, piForegroundBridge, piPaneAgentDirs, piTranscriptInStore, piTranscriptPath, piUnwrittenHeaderId, unwrittenSession } from "./pi.ts";
 import { piAgentDir } from "./pi-models.ts";
 import { transcriptPage, piTranscriptImage } from "./conversation.ts";
+import { tempTracker, withEnv, withTempDir } from "./server-test-helpers.ts";
 import { turnStarts } from "./transcript-turns.ts";
 import type { ConversationTurn } from "../shared/protocol.ts";
 
-const root = mkdtempSync(join(tmpdir(), "herdr-pi-store-"));
+const tracker = tempTracker("herdr-pi-store-");
+const root = tracker.make();
 const store = join(root, "sessions");
 const slug = join(store, `--${root.replace(/[\\/:]/g, "-")}--`);
 mkdirSync(slug, { recursive: true });
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => tracker.cleanup());
+
 const canSymlink = (() => {
   const probe = join(root, "symlink-capability");
   try { symlinkSync(store, probe, "dir"); rmSync(probe); return true; }
   catch (error) { if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") return false; throw error; }
 })();
 
+const TS = "2026-09-30T00:00:02.000Z";
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+const pic = (bytes: Buffer | string, mimeType = "image/png") => ({ type: "image", mimeType, data: typeof bytes === "string" ? bytes : bytes.toString("base64") });
+const msg = (id: string, parentId: string | null, message: Record<string, unknown>, timestamp = TS) => ({ type: "message", id, parentId, timestamp, message });
+const userMsg = (id: string, parentId: string | null, content: unknown, timestamp = TS) => msg(id, parentId, { role: "user", content }, timestamp);
+const asstMsg = (id: string, parentId: string, content: unknown[], extra: Record<string, unknown> = {}, timestamp = "2026-09-30T00:00:03.000Z") =>
+  msg(id, parentId, { role: "assistant", model: "qwen-test", provider: "test", stopReason: "stop", ...extra, content }, timestamp);
+const toolRes = (toolCallId: string, content: unknown[], id = `r-${toolCallId}`, parentId = "a1", timestamp = "2026-09-30T00:00:04.000Z") =>
+  msg(id, parentId, { role: "toolResult", toolCallId, toolName: "read", content }, timestamp);
+const piAgent = (value: string, agent = "pi", source = "herdr:pi") => ({ agent: "pi", agent_session: { agent, source, kind: "path", value } }) as never;
+
 const session = (name: string, body: unknown[] = []) => {
   const path = join(slug, `${name}.jsonl`);
-  writeFileSync(path, [
-    { type: "session", version: 3, id: name, timestamp: new Date().toISOString(), cwd: root },
-    ...body,
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  writeFileSync(path, [{ type: "session", version: 3, id: name, timestamp: new Date().toISOString(), cwd: root }, ...body].map((e) => JSON.stringify(e)).join("\n") + "\n");
   return path;
 };
 
+function makeProfile(name: string, filename?: string, subdir = "") {
+  const profile = join(root, name), sessions = subdir ? join(profile, "sessions", subdir) : join(profile, "sessions");
+  mkdirSync(sessions, { recursive: true });
+  const target = filename ? join(sessions, filename) : "";
+  if (target) writeFileSync(target, '{"type":"session"}\n');
+  return { profile, sessions, target };
+}
+
+async function withExtSocket<T>(profile: string, pid: number, fetch: (req: Request) => Response, fn: (socket: string) => Promise<T>): Promise<T> {
+  const sockets = join(profile, "herdr-web-ui-ask");
+  mkdirSync(sockets, { recursive: true, mode: 0o700 });
+  const socket = join(sockets, `${pid}.sock`);
+  const server = Bun.serve({ unix: socket, fetch });
+  try { return await fn(socket); } finally { await server.stop(true); }
+}
+
 describe("pi's session store holds the transcript a pane reads", () => {
-  it("accepts a session file inside the store", () => {
+  it("accepts in-store jsonl and refuses outside paths, directories, non-jsonl, and symlink escapes", () => {
     const path = session("inside");
     expect(piTranscriptInStore(path, store)).toBe(path);
-  });
-
-  it("refuses paths that leave the store", () => {
     const outside = join(root, "elsewhere.jsonl");
     writeFileSync(outside, "{}\n");
-    expect(piTranscriptInStore(outside, store)).toBeNull();
-    expect(piTranscriptInStore(join(store, "..", "elsewhere.jsonl"), store)).toBeNull();
-    expect(piTranscriptInStore(store, store)).toBeNull();
-    expect(piTranscriptInStore(join(root, "missing.jsonl"), store)).toBeNull();
-  });
-
-  it.skipIf(!canSymlink)("refuses a link out of the store", () => {
-    const outside = join(root, "target.jsonl");
-    writeFileSync(outside, "{}\n");
-    const link = join(slug, "link.jsonl");
-    symlinkSync(outside, link);
-    expect(piTranscriptInStore(link, store)).toBeNull();
-  });
-  it("refuses a directory and a file that is not jsonl", () => {
     mkdirSync(join(slug, "dir.jsonl"), { recursive: true });
-    expect(piTranscriptInStore(join(slug, "dir.jsonl"), store)).toBeNull();
     const other = join(slug, "notes.txt");
     writeFileSync(other, "{}\n");
-    expect(piTranscriptInStore(other, store)).toBeNull();
+    for (const bad of [outside, join(store, "..", "elsewhere.jsonl"), store, join(root, "missing.jsonl"), join(slug, "dir.jsonl"), other]) {
+      expect(piTranscriptInStore(bad, store)).toBeNull();
+    }
+    if (canSymlink) {
+      const target = join(root, "target.jsonl"), link = join(slug, "link.jsonl");
+      writeFileSync(target, "{}\n");
+      symlinkSync(target, link);
+      expect(piTranscriptInStore(link, store)).toBeNull();
+    }
   });
 
-  it("names a session pi has not written yet only when its path is in the store", () => {
+  it("validates unwritten sessions, header IDs, symlinked directories, and env overrides", () => {
     expect(unwrittenSession(join(slug, "2026-10-06_fresh.jsonl"), store)).toEqual({ id: "2026-10-06_fresh", path: join(realpathSync(slug), "2026-10-06_fresh.jsonl") });
     expect(unwrittenSession(join(store, "new-cwd", "fresh.jsonl"), store)).toEqual({ id: "fresh", path: join(realpathSync(store), "new-cwd", "fresh.jsonl") });
-    expect(unwrittenSession(session("written"), store)).toBeNull();
-    expect(unwrittenSession(join(root, "missing.jsonl"), store)).toBeNull();
-    expect(unwrittenSession(join(store, "..", "missing.jsonl"), store)).toBeNull();
-    expect(unwrittenSession(join(slug, "fresh.txt"), store)).toBeNull();
-    expect(unwrittenSession("fresh.jsonl", store)).toBeNull();
-    expect(unwrittenSession(join(root, "no-store", "fresh.jsonl"), join(root, "no-store"))).toBeNull();
-  });
-  it("derives an unwritten Pi header id only from Pi's exact production filename", () => {
+    writeFileSync(join(slug, "plain"), "");
+    for (const [candidate, s] of [
+      [session("written"), store], [join(root, "missing.jsonl"), store], [join(store, "..", "missing.jsonl"), store],
+      [join(slug, "fresh.txt"), store], ["fresh.jsonl", store], [join(root, "no-store", "fresh.jsonl"), join(root, "no-store")],
+      [join(slug, "plain", "fresh.jsonl"), store],
+    ] as const) expect(unwrittenSession(candidate, s)).toBeNull();
+
     const id = "12345678-1234-4123-8123-123456789abc";
     const unwritten = unwrittenSession(join(slug, `2026-10-12T22-06-12-992Z_${id}.jsonl`), store);
     expect(unwritten).not.toBeNull();
     expect(piUnwrittenHeaderId(unwritten!.path)).toBe(id);
     expect(piUnwrittenHeaderId(join(slug, `${id}.jsonl`))).toBeNull();
-  });
-  it.skipIf(!canSymlink)("refuses a dangling session link", () => {
-    const dangling = join(slug, "dangling.jsonl");
-    symlinkSync(join(root, "nowhere.jsonl"), dangling);
-    expect(unwrittenSession(dangling, store)).toBeNull();
-  });
 
-  it.skipIf(!canSymlink)("resolves the directories around an unwritten session before trusting its place", () => {
-    // a link in the store to a directory outside it does not make its children the store's
-    mkdirSync(join(root, "outside-dir"), { recursive: true });
-    symlinkSync(join(root, "outside-dir"), join(store, "escape"));
-    expect(unwrittenSession(join(store, "escape", "fresh.jsonl"), store)).toBeNull();
-    symlinkSync(join(root, "nowhere-dir"), join(store, "broken"));
-    expect(unwrittenSession(join(store, "broken", "fresh.jsonl"), store)).toBeNull();
-    // the store reached through a link is still the store
-    const alias = join(root, "store-alias");
-    symlinkSync(store, alias);
-    expect(unwrittenSession(join(slug, "fresh.jsonl"), alias)).toEqual({ id: "fresh", path: join(realpathSync(slug), "fresh.jsonl") });
-    expect(unwrittenSession(join(alias, "fresh.jsonl"), store)).toEqual({ id: "fresh", path: join(realpathSync(store), "fresh.jsonl") });
-  });
-
-  it("a file where a directory should be holds no unwritten session", () => {
-    writeFileSync(join(slug, "plain"), "");
-    expect(unwrittenSession(join(slug, "plain", "fresh.jsonl"), store)).toBeNull();
-  });
-
-  it("follows PI_CODING_AGENT_SESSION_DIR the way Codex follows CODEX_HOME", () => {
-    const previous = process.env["PI_CODING_AGENT_SESSION_DIR"];
-    process.env["PI_CODING_AGENT_SESSION_DIR"] = store;
-    try { expect(defaultPiSessionDir()).toBe(store); } finally {
-      if (previous === undefined) delete process.env["PI_CODING_AGENT_SESSION_DIR"];
-      else process.env["PI_CODING_AGENT_SESSION_DIR"] = previous;
+    if (canSymlink) {
+      const dangling = join(slug, "dangling.jsonl");
+      symlinkSync(join(root, "nowhere.jsonl"), dangling);
+      expect(unwrittenSession(dangling, store)).toBeNull();
+      mkdirSync(join(root, "outside-dir"), { recursive: true });
+      symlinkSync(join(root, "outside-dir"), join(store, "escape"));
+      expect(unwrittenSession(join(store, "escape", "fresh.jsonl"), store)).toBeNull();
+      symlinkSync(join(root, "nowhere-dir"), join(store, "broken"));
+      expect(unwrittenSession(join(store, "broken", "fresh.jsonl"), store)).toBeNull();
+      const alias = join(root, "store-alias");
+      symlinkSync(store, alias);
+      expect(unwrittenSession(join(slug, "fresh.jsonl"), alias)).toEqual({ id: "fresh", path: join(realpathSync(slug), "fresh.jsonl") });
+      expect(unwrittenSession(join(alias, "fresh.jsonl"), store)).toEqual({ id: "fresh", path: join(realpathSync(store), "fresh.jsonl") });
     }
-  });
 
-  it("looks under the agent directory PI_CODING_AGENT_DIR names, where pi keeps its sessions", () => {
-    const before = { dir: process.env["PI_CODING_AGENT_DIR"], sessions: process.env["PI_CODING_AGENT_SESSION_DIR"] };
-    process.env["PI_CODING_AGENT_DIR"] = root;
-    delete process.env["PI_CODING_AGENT_SESSION_DIR"];
-    try { expect(defaultPiSessionDir()).toBe(store); } finally {
-      if (before.dir === undefined) delete process.env["PI_CODING_AGENT_DIR"]; else process.env["PI_CODING_AGENT_DIR"] = before.dir;
-      if (before.sessions !== undefined) process.env["PI_CODING_AGENT_SESSION_DIR"] = before.sessions;
-    }
+    withEnv({ PI_CODING_AGENT_SESSION_DIR: store }, () => expect(defaultPiSessionDir()).toBe(store));
+    withEnv({ PI_CODING_AGENT_DIR: root, PI_CODING_AGENT_SESSION_DIR: undefined }, () => expect(defaultPiSessionDir()).toBe(store));
   });
 });
 
-// pi's own record shapes: a system prompt that stays hidden, a prompt, an assistant
-// turn whose thinking, prose and calls sit side by side, and results answering by id.
 const conversation = [
   { type: "model_change", id: "m1", parentId: null, timestamp: "2026-09-30T00:00:00.000Z", provider: "test", modelId: "qwen-test" },
   { type: "thinking_level_change", id: "t1", parentId: "m1", timestamp: "2026-09-30T00:00:00.000Z", thinkingLevel: "medium" },
-  { type: "message", id: "s1", parentId: "t1", timestamp: "2026-09-30T00:00:01.000Z", message: { role: "system", content: "instructions the chat must not show" } },
-  { type: "message", id: "u1", parentId: "s1", timestamp: "2026-09-30T00:00:02.000Z", message: { role: "user", content: [{ type: "text", text: "fix the crash" }] } },
-  { type: "message", id: "a1", parentId: "u1", timestamp: "2026-09-30T00:00:03.000Z", message: {
-    role: "assistant", model: "qwen-test", provider: "test", stopReason: "toolUse",
-    usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 0, totalTokens: 420 },
-    content: [
-      { type: "thinking", thinking: "the null check is missing" },
-      { type: "text", text: "I'll add the guard." },
-      { type: "toolCall", id: "c1", name: "read", arguments: { path: "src/app.ts" } },
-    ],
-  } },
-  { type: "message", id: "r1", parentId: "a1", timestamp: "2026-09-30T00:00:04.000Z", message: {
-    role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "export const app = null;" }],
-  } },
-  { type: "message", id: "a2", parentId: "r1", timestamp: "2026-09-30T00:00:05.000Z", message: {
-    role: "assistant", model: "qwen-test", provider: "test", stopReason: "stop",
-    usage: { input: 150, output: 30, cacheRead: 300, cacheWrite: 0, totalTokens: 480 },
-    content: [{ type: "text", text: "Guarded. The crash came from a null export." }],
-  } },
+  msg("s1", "t1", { role: "system", content: "instructions the chat must not show" }, "2026-09-30T00:00:01.000Z"),
+  userMsg("u1", "s1", [{ type: "text", text: "fix the crash" }]),
+  asstMsg("a1", "u1", [
+    { type: "thinking", thinking: "the null check is missing" },
+    { type: "text", text: "I'll add the guard." },
+    { type: "toolCall", id: "c1", name: "read", arguments: { path: "src/app.ts" } },
+  ], { stopReason: "toolUse", usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 0, totalTokens: 420 } }),
+  toolRes("c1", [{ type: "text", text: "export const app = null;" }], "r1"),
+  asstMsg("a2", "r1", [{ type: "text", text: "Guarded. The crash came from a null export." }], { usage: { input: 150, output: 30, cacheRead: 300, cacheWrite: 0, totalTokens: 480 } }, "2026-09-30T00:00:05.000Z"),
 ];
 
 describe("pi transcripts render as chat", () => {
-  it("reads prompts, thinking, tool results and recorded settings", () => {
+  it("reads prompts, thinking, tool results, settings, agent-dir windows, errors, and /new switches", () => {
     const page = transcriptPage("pi-transcript", session("readable", conversation));
     expect(page.source).toBe("pi-transcript");
-    // the window pi itself states for the answer, and its totalTokens: the figure pi's own
-    // footer divides by a window, so the two views of one session cannot disagree
     expect(page.metadata).toEqual({ model: "qwen-test", reasoning_effort: "medium", context: { used: 480, window: null }, provider: "test" });
-    expect(page.turns.map((turn) => turn.role)).toEqual(["user", "assistant"]);
-
+    expect(page.turns.map((t) => t.role)).toEqual(["user", "assistant"]);
     const [prompt, answer] = page.turns as [ConversationTurn, ConversationTurn];
     expect(prompt.parts).toEqual([{ kind: "text", text: "fix the crash" }]);
-    expect(answer.parts.map((part) => part.kind)).toEqual(["thinking", "text", "tool", "text"]);
-    const tool = answer.parts.find((part) => part.kind === "tool");
+    expect(answer.parts.map((p) => p.kind)).toEqual(["thinking", "text", "tool", "text"]);
+    const tool = answer.parts.find((p) => p.kind === "tool");
     if (tool?.kind !== "tool") throw new Error("expected a tool part");
     expect([tool.name, tool.summary, tool.output]).toEqual(["read", "src/app.ts", "export const app = null;"]);
-    // the system prompt is hidden context, never an assistant message
     expect(JSON.stringify(page.turns)).not.toContain("instructions the chat must not show");
-  });
 
-  it("reads the window from the agent dir it is given, and answers anew when that dir changes", () => {
-    const dirs = ["agent-a", "agent-b"].map((name, index) => {
+    const dirs = ["agent-a", "agent-b"].map((name, i) => {
       const dir = join(root, name);
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { lwsa: { models: [{ id: "qwen-test", contextWindow: (index + 1) * 100_000 }] } } }));
+      writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { lwsa: { models: [{ id: "qwen-test", contextWindow: (i + 1) * 100_000 }] } } }));
       return dir;
     });
-    const path = session("two-dirs", [
-      { type: "message", id: "u1", parentId: null, timestamp: "2026-09-30T00:00:01.000Z", message: { role: "user", content: "first" } },
-      { type: "message", id: "a1", parentId: "u1", timestamp: "2026-09-30T00:00:02.000Z", message: { role: "assistant", model: "qwen-test", provider: "lwsa", usage: { totalTokens: 50_000 }, content: [{ type: "text", text: "answer" }] } },
-      { type: "message", id: "u2", parentId: "a1", timestamp: "2026-09-30T00:00:03.000Z", message: { role: "user", content: "second" } },
+    const twoPath = session("two-dirs", [
+      userMsg("u1", null, "first", "2026-09-30T00:00:01.000Z"),
+      asstMsg("a1", "u1", [{ type: "text", text: "answer" }], { provider: "lwsa", usage: { totalTokens: 50_000 } }, "2026-09-30T00:00:02.000Z"),
+      userMsg("u2", "a1", "second", "2026-09-30T00:00:03.000Z"),
     ]);
-    const first = transcriptPage("pi-transcript", path, {}, undefined, dirs[0]);
-    const second = transcriptPage("pi-transcript", path, {}, undefined, dirs[1]);
+    const first = transcriptPage("pi-transcript", twoPath, {}, undefined, dirs[0]);
+    const second = transcriptPage("pi-transcript", twoPath, {}, undefined, dirs[1]);
     expect(first.metadata.context).toEqual({ used: 50_000, window: 100_000 });
     expect(second.metadata.context).toEqual({ used: 50_000, window: 200_000 });
     expect(second.version).not.toBe(first.version);
-    expect(transcriptPage("pi-transcript", path, {}, undefined, dirs[0]).metadata.context).toEqual({ used: 50_000, window: 100_000 });
-  });
+    expect(transcriptPage("pi-transcript", twoPath, {}, undefined, dirs[0]).metadata.context).toEqual({ used: 50_000, window: 100_000 });
 
-  it("shows a failed request instead of a prompt with no answer", () => {
-    const page = transcriptPage("pi-transcript", session("failed", [
-      { type: "message", id: "u1", parentId: null, timestamp: "2026-09-30T00:00:02.000Z", message: { role: "user", content: "hello" } },
-      { type: "message", id: "a1", parentId: "u1", timestamp: "2026-09-30T00:00:03.000Z", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "401 unauthorized" } },
-    ]));
-    expect(page.turns[1]!.parts).toEqual([{ kind: "text", text: "Error: 401 unauthorized", failed: true }]);
-  });
+    const failed = transcriptPage("pi-transcript", session("failed", [userMsg("u1", null, "hello"), msg("a1", "u1", { role: "assistant", content: [], stopReason: "error", errorMessage: "401 unauthorized" }, "2026-09-30T00:00:03.000Z")]));
+    expect(failed.turns[1]!.parts).toEqual([{ kind: "text", text: "Error: 401 unauthorized", failed: true }]);
 
-  it("starts a fresh history when /new or /resume moves the pane to another file", () => {
-    // pi writes no marker for these: a new session is a new file, and herdr re-reports it.
     const before = transcriptPage("pi-transcript", session("first", conversation));
-    const after = transcriptPage("pi-transcript", session("second", [
-      { type: "message", id: "u1", parentId: null, timestamp: "2026-09-30T00:10:00.000Z", message: { role: "user", content: "new topic" } },
-    ]));
+    const after = transcriptPage("pi-transcript", session("second", [userMsg("u1", null, "new topic", "2026-09-30T00:10:00.000Z")]));
     expect(after.history_id).not.toBe(before.history_id);
     expect(after.turns).toHaveLength(1);
-    // a cursor into the abandoned file cannot page the new one
     expect(() => transcriptPage("pi-transcript", join(slug, "second.jsonl"), { before: before.cursor! })).toThrow();
   });
 
-  // pi folds old context into a summary of its own accord and on /compact. The entry is a
-  // tree entry rather than a message, so without a branch of its own it showed as nothing:
-  // the chat ran from a prompt straight to an answer with the middle quietly gone.
-  it("marks where /compact folded the conversation, with its summary", () => {
-    const path = session("compacted", [
-      { type: "message", id: "u1", parentId: null, timestamp: "2026-09-30T00:00:01.000Z", message: { role: "user", content: "the first question" } },
-      { type: "compaction", id: "c1", parentId: "u1", timestamp: "2026-09-30T00:00:02.000Z", summary: "## Session Goal\n- fold the older turns", firstKeptEntryId: "u1", tokensBefore: 178366 },
-      { type: "message", id: "u2", parentId: "c1", timestamp: "2026-09-30T00:00:03.000Z", message: { role: "user", content: "and now the next one" } },
+  it("renders /compact summaries, hides off-branch compactions, and omits empty summaries", () => {
+    const compacted = transcriptPage("pi-transcript", session("compacted", [
+      userMsg("u1", null, "the first question", "2026-09-30T00:00:01.000Z"),
+      { type: "compaction", id: "c1", parentId: "u1", timestamp: TS, summary: "## Session Goal\n- fold the older turns", firstKeptEntryId: "u1", tokensBefore: 178366 },
+      userMsg("u2", "c1", "and now the next one", "2026-09-30T00:00:03.000Z"),
+    ]));
+    expect(compacted.turns.map((t) => t.parts.map((p) => p.kind))).toEqual([["text"], ["compact"], ["text"]]);
+    expect(compacted.turns[1]!.parts[0]).toEqual({ kind: "compact", text: "## Session Goal\n- fold the older turns", tokens_before: 178366 });
+    expect(compacted.turns[1]!.role).toBe("user");
+
+    const navPath = session("compacted-then-navigated", [
+      userMsg("u1", null, "the first question", "2026-09-30T00:00:01.000Z"),
+      { type: "compaction", id: "c1", parentId: "u1", timestamp: TS, summary: "the fold on the branch left behind" },
+      userMsg("u2", "c1", "a turn on that branch", "2026-09-30T00:00:03.000Z"),
     ]);
-    const page = transcriptPage("pi-transcript", path);
-    expect(page.turns.map((turn) => turn.parts.map((part) => part.kind)))
-      .toEqual([["text"], ["compact"], ["text"]]);
-    const card = page.turns[1]!.parts[0]!;
-    expect(card).toEqual({ kind: "compact", text: "## Session Goal\n- fold the older turns", tokens_before: 178366 });
-    expect(page.turns[1]!.role).toBe("user");
-  });
+    expect(transcriptPage("pi-transcript", navPath).turns.filter((t) => t.parts.some((p) => p.kind === "compact"))).toHaveLength(1);
+    appendFileSync(navPath, JSON.stringify(asstMsg("a2", "u1", [{ type: "text", text: "the answer in play" }], {}, "2026-09-30T00:10:00.000Z")) + "\n");
+    expect(transcriptPage("pi-transcript", navPath).turns.map((t) => t.parts.map((p) => p.kind))).toEqual([["text"], ["text"]]);
 
-  it("keeps a compaction a /tree navigated away from out of the chat", () => {
-    const body = [
-      { type: "message", id: "u1", parentId: null, timestamp: "2026-09-30T00:00:01.000Z", message: { role: "user", content: "the first question" } },
-      { type: "compaction", id: "c1", parentId: "u1", timestamp: "2026-09-30T00:00:02.000Z", summary: "the fold on the branch left behind" },
-      { type: "message", id: "u2", parentId: "c1", timestamp: "2026-09-30T00:00:03.000Z", message: { role: "user", content: "a turn on that branch" } },
-    ];
-    const path = session("compacted-then-navigated", body);
-    expect(transcriptPage("pi-transcript", path).turns.filter((turn) => turn.parts.some((part) => part.kind === "compact"))).toHaveLength(1);
-    appendFileSync(path, JSON.stringify({
-      type: "message", id: "a2", parentId: "u1", timestamp: "2026-09-30T00:10:00.000Z",
-      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "the answer in play" }] },
-    }) + "\n");
-    const page = transcriptPage("pi-transcript", path);
-    expect(page.turns.map((turn) => turn.parts.map((part) => part.kind))).toEqual([["text"], ["text"]]);
-  });
-
-  it("shows nothing for a compaction whose summary was never written", () => {
-    const path = session("compaction-empty", [
-      { type: "message", id: "u1", parentId: null, timestamp: "2026-09-30T00:00:01.000Z", message: { role: "user", content: "hello" } },
-      { type: "compaction", id: "c1", parentId: "u1", timestamp: "2026-09-30T00:00:02.000Z", summary: "", firstKeptEntryId: "u1" },
+    const emptyPath = session("compaction-empty", [
+      userMsg("u1", null, "hello", "2026-09-30T00:00:01.000Z"),
+      { type: "compaction", id: "c1", parentId: "u1", timestamp: TS, summary: "", firstKeptEntryId: "u1" },
     ]);
-    expect(transcriptPage("pi-transcript", path).turns).toHaveLength(1);
+    expect(transcriptPage("pi-transcript", emptyPath).turns).toHaveLength(1);
   });
 });
 
-// pi reads a picture into the tool result as base64 beside the text it returns, so a
-// screenshot a `read` opened was in the file and invisible. The page carries only the
-// address; the bytes are fetched with the row. `mimeType` and `data` are pi's own spellings.
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const withImage = (toolCallId: string, extra: unknown[] = []) => ({
-  type: "message", id: `r-${toolCallId}`, parentId: "a1", timestamp: "2026-09-30T00:00:04.000Z",
-  message: { role: "toolResult", toolCallId, toolName: "read", content: [
-    { type: "text", text: "read 1 image" },
-    { type: "image", mimeType: "image/png", data: PNG.toString("base64") },
-    ...extra,
-  ] },
-});
-const callingRead = (id: string) => ({
-  type: "message", id: "a1", parentId: "u1", timestamp: "2026-09-30T00:00:03.000Z", message: {
-    role: "assistant", model: "qwen-test", provider: "test", stopReason: "toolUse", usage: { input: 10, output: 1 },
-    content: [{ type: "toolCall", id, name: "read", arguments: { path: "shot.png" } }],
-  }
-});
-const asked = { type: "message", id: "u1", parentId: null, timestamp: "2026-09-30T00:00:02.000Z", message: { role: "user", content: "what is in this screenshot?" } };
+const asked = userMsg("u1", null, "what is in this screenshot?");
+const callingRead = (id: string, extra: unknown[] = []) => asstMsg("a1", "u1", [{ type: "toolCall", id, name: "read", arguments: { path: "shot.png" } }, ...extra], { stopReason: "toolUse", usage: { input: 10, output: 1 } });
+const withImage = (toolCallId: string, extra: unknown[] = []) => toolRes(toolCallId, [{ type: "text", text: "read 1 image" }, pic(PNG), ...extra]);
 
 describe("a pi tool result's images reach the chat", () => {
   const imageOf = (part: unknown) => (part as Extract<ConversationTurn["parts"][number], { kind: "tool" }>).images;
 
-  it("addresses the image a call returned, and decodes it on request", () => {
+  it("addresses, numbers, decodes, and filters tool-result images (including nested and off-branch/cleared)", () => {
     const path = session("image-result", [asked, callingRead("c1"), withImage("c1")]);
     const tool = transcriptPage("pi-transcript", path).turns[1]!.parts[0]!;
     expect(imageOf(tool)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
@@ -280,567 +211,309 @@ describe("a pi tool result's images reach the chat", () => {
     const image = piTranscriptImage(path, "pi:c1:0");
     expect(image?.mediaType).toBe("image/png");
     expect(Buffer.from(image!.bytes).equals(PNG)).toBe(true);
-  });
 
-  it("numbers several images of one result, and skips types a chat cannot show", () => {
-    const path = session("image-many", [asked, callingRead("c1"), withImage("c1", [
-      { type: "image", mimeType: "image/svg+xml", data: "PHN2Zz4=" },
-      { type: "image", mimeType: "image/jpeg", data: "/9j/4AAQSkZJRg==" },
-    ])]);
-    expect(imageOf(transcriptPage("pi-transcript", path).turns[1]!.parts[0]!)).toEqual([
-      { media_type: "image/png", ref: "pi:c1:0" },
-      // the svg took no number: a ref counts the images shown, so it can never point aside
-      { media_type: "image/jpeg", ref: "pi:c1:1" },
-    ]);
-    expect(piTranscriptImage(path, "pi:c1:2")).toBeNull();
-    expect(piTranscriptImage(path, "pi:c1:9")).toBeNull();
-    expect(piTranscriptImage(path, "c1:0")).toBeNull();
-    expect(piTranscriptImage(path, "pi:c9:0")).toBeNull();
+    const many = session("image-many", [asked, callingRead("c1"), withImage("c1", [pic("PHN2Zz4=", "image/svg+xml"), pic("/9j/4AAQSkZJRg==", "image/jpeg")])]);
+    expect(imageOf(transcriptPage("pi-transcript", many).turns[1]!.parts[0]!)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }, { media_type: "image/jpeg", ref: "pi:c1:1" }]);
+    for (const ref of ["pi:c1:2", "pi:c1:9", "c1:0", "pi:c9:0"]) expect(piTranscriptImage(many, ref)).toBeNull();
     expect(piTranscriptImage(join(root, "nowhere.jsonl"), "pi:c1:0")).toBeNull();
-  });
-
-  it("finds an image on a result the assistant record carried itself", () => {
-    // a provider may answer beside its call; the entry then holds several results, and an
-    // entry id could not say which one an image belonged to
-    const path = session("image-nested", [{ ...asked, parentId: null }, {
-      type: "message", id: "a1", parentId: "u1", timestamp: "2026-09-30T00:00:03.000Z", message: {
-        role: "assistant", model: "qwen-test", provider: "test", stopReason: "toolUse", usage: { input: 10, output: 1 },
-        content: [
-          { type: "toolCall", id: "c1", name: "read", arguments: {} },
-          { type: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "image", mimeType: "image/png", data: PNG.toString("base64") }] },
-        ],
-      } },
-    ]);
-    const tool = transcriptPage("pi-transcript", path).turns[1]!.parts[0]!;
-    expect(imageOf(tool)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
-    expect(Buffer.from(piTranscriptImage(path, "pi:c1:0")!.bytes).equals(PNG)).toBe(true);
-  });
-
-  it("keeps an image a /tree navigated away from out of the chat and out of reach", () => {
-    const path = session("image-off-branch", [asked, callingRead("c1"), withImage("c1")]);
-    expect(imageOf(transcriptPage("pi-transcript", path).turns[1]!.parts[0]!)).toHaveLength(1);
-    appendFileSync(path, JSON.stringify({
-      type: "message", id: "a9", parentId: "u1", timestamp: "2026-09-30T00:20:00.000Z",
-      message: { role: "assistant", model: "qwen-test", provider: "test", stopReason: "stop", usage: { input: 5, output: 1 }, content: [{ type: "text", text: "another answer entirely" }] },
-    }) + "\n");
-    const page = transcriptPage("pi-transcript", path);
-    expect(page.turns.flatMap((turn) => turn.parts).some((part) => part.kind === "tool" && imageOf(part) !== undefined)).toBe(false);
-    expect(piTranscriptImage(path, "pi:c1:0")).toBeNull();
-  });
-
-  it("offers no image to a pane whose store is not pi's", () => {
-    // a claude ref is a uuid and index; a pi ref names a tool call. Neither reads the other's file.
     expect(piTranscriptImage(session("claude-shaped", [asked]), "pi:c1:0")).toBeNull();
+
+    const nested = session("image-nested", [asked, callingRead("c1", [{ type: "toolResult", toolCallId: "c1", toolName: "read", content: [pic(PNG)] }])]);
+    expect(imageOf(transcriptPage("pi-transcript", nested).turns[1]!.parts[0]!)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
+    expect(Buffer.from(piTranscriptImage(nested, "pi:c1:0")!.bytes).equals(PNG)).toBe(true);
+
+    const offBranch = session("image-off-branch", [asked, callingRead("c1"), withImage("c1")]);
+    expect(imageOf(transcriptPage("pi-transcript", offBranch).turns[1]!.parts[0]!)).toHaveLength(1);
+    appendFileSync(offBranch, JSON.stringify(asstMsg("a9", "u1", [{ type: "text", text: "another answer entirely" }], { usage: { input: 5, output: 1 } }, "2026-09-30T00:20:00.000Z")) + "\n");
+    expect(transcriptPage("pi-transcript", offBranch).turns.flatMap((t) => t.parts).some((p) => p.kind === "tool" && imageOf(p) !== undefined)).toBe(false);
+    expect(piTranscriptImage(offBranch, "pi:c1:0")).toBeNull();
+
+    const notRaster = session("image-not-raster", [asked, callingRead("c1"), toolRes("c1", [pic("PHN2Zz4=")])]);
+    expect(imageOf(transcriptPage("pi-transcript", notRaster).turns[1]!.parts[0]!)).toBeUndefined();
+    expect(piTranscriptImage(notRaster, "pi:c1:0")).toBeNull();
+
+    const cleared = session("image-cleared", [asked, callingRead("c1"), withImage("c1"), { type: "custom", customType: "context_clear", id: "x1", parentId: "r-c1", timestamp: "2026-09-30T00:00:05.000Z" }]);
+    expect(transcriptPage("pi-transcript", cleared).turns).toEqual([]);
+    expect(piTranscriptImage(cleared, "pi:c1:0")).toBeNull();
   });
 
-  it("names only pictures whose bytes are a raster the chat shows", () => {
-    // declared a PNG, but the bytes are an svg: the page names nothing the endpoint would refuse
-    const path = session("image-not-raster", [asked, callingRead("c1"), { ...withImage("c1"), message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "image", mimeType: "image/png", data: "PHN2Zz4=" }] } }]);
-    expect(imageOf(transcriptPage("pi-transcript", path).turns[1]!.parts[0]!)).toBeUndefined();
-    expect(piTranscriptImage(path, "pi:c1:0")).toBeNull();
-  });
+  it("serves a tool's picture only from the first result answering its call, never an orphan", () => {
+    const again = toolRes("c1", [{ type: "text", text: "context_clear" }, pic(GIF, "image/gif")], "r2", "r-c1", "2026-09-30T00:00:05.000Z");
+    const twice = session("image-answered-twice", [asked, callingRead("c1"), withImage("c1"), again]);
+    expect(imageOf(transcriptPage("pi-transcript", twice).turns[1]!.parts[0]!)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
+    expect(piTranscriptImage(twice, "pi:c1:0")?.mediaType).toBe("image/png");
 
-  it("serves a tool's picture only from the result the page draws: the first one answering its call", () => {
-    const GIF = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-    const again = { type: "message", id: "r2", parentId: "r-c1", timestamp: "2026-09-30T00:00:05.000Z", message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "context_clear" }, { type: "image", mimeType: "image/gif", data: GIF }] } };
-    const path = session("image-answered-twice", [asked, callingRead("c1"), withImage("c1"), again]);
-    expect(imageOf(transcriptPage("pi-transcript", path).turns[1]!.parts[0]!)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
-    expect(piTranscriptImage(path, "pi:c1:0")?.mediaType).toBe("image/png");
-    // a first result with no picture the chat shows names none, and the later one does not stand in
-    const none = { ...withImage("c1"), message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "image", mimeType: "image/png", data: "PHN2Zz4=" }] } };
-    const pathNone = session("image-answered-twice-none", [asked, callingRead("c1"), none, again]);
-    expect(imageOf(transcriptPage("pi-transcript", pathNone).turns[1]!.parts[0]!)).toBeUndefined();
-    expect(piTranscriptImage(pathNone, "pi:c1:0")).toBeNull();
-    const pathNested = session("image-nested-twice", [{ ...asked, parentId: null }, {
-      type: "message", id: "a1", parentId: "u1", timestamp: "2026-09-30T00:00:03.000Z", message: {
-        role: "assistant", model: "qwen-test", provider: "test", stopReason: "toolUse", usage: { input: 10, output: 1 },
-        content: [
-          { type: "toolCall", id: "c1", name: "read", arguments: {} },
-          { type: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "image", mimeType: "image/png", data: PNG.toString("base64") }] },
-          { type: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "image", mimeType: "image/gif", data: GIF }] },
-        ],
-      } },
-    ]);
-    expect(imageOf(transcriptPage("pi-transcript", pathNested).turns[1]!.parts[0]!)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
-    expect(piTranscriptImage(pathNested, "pi:c1:0")?.mediaType).toBe("image/png");
-    expect(piTranscriptImage(pathNested, "pi:c1:1")).toBeNull();
-    const callAgain = { ...callingRead("c1"), id: "a2", parentId: "r1" };
-    const textOnly = { type: "message", id: "r1", parentId: "a1", timestamp: "2026-09-30T00:00:04.000Z", message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "nothing to read" }] } };
-    const pathAgain = session("image-called-again", [asked, callingRead("c1"), textOnly, callAgain, { ...withImage("c1"), id: "r2", parentId: "a2" }]);
-    expect(transcriptPage("pi-transcript", pathAgain).turns.flatMap((turn) => turn.parts).flatMap((part) => part.kind === "tool" ? imageOf(part) ?? [] : [])).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
-    expect(piTranscriptImage(pathAgain, "pi:c1:0")?.mediaType).toBe("image/png");
-    // a result answering no call the page draws: its picture is named nowhere
-    const pathOrphan = session("image-orphan", [asked, callingRead("c1"), { ...withImage("c2"), id: "r-c2", parentId: "a1" }]);
-    expect(transcriptPage("pi-transcript", pathOrphan).turns.flatMap((turn) => turn.parts).some((part) => part.kind === "tool" && imageOf(part) !== undefined)).toBe(false);
-    expect(piTranscriptImage(pathOrphan, "pi:c2:0")).toBeNull();
-  });
+    const twiceNone = session("image-answered-twice-none", [asked, callingRead("c1"), toolRes("c1", [pic("PHN2Zz4=")]), again]);
+    expect(imageOf(transcriptPage("pi-transcript", twiceNone).turns[1]!.parts[0]!)).toBeUndefined();
+    expect(piTranscriptImage(twiceNone, "pi:c1:0")).toBeNull();
 
-  it("puts a tool's picture from before a clear out of reach, as the page does", () => {
-    const path = session("image-cleared", [asked, callingRead("c1"), withImage("c1"),
-      { type: "custom", customType: "context_clear", id: "x1", parentId: "r-c1", timestamp: "2026-09-30T00:00:05.000Z" }]);
-    expect(transcriptPage("pi-transcript", path).turns).toEqual([]);
-    expect(piTranscriptImage(path, "pi:c1:0")).toBeNull();
+    const nestedTwice = session("image-nested-twice", [asked, callingRead("c1", [
+      { type: "toolResult", toolCallId: "c1", toolName: "read", content: [pic(PNG)] },
+      { type: "toolResult", toolCallId: "c1", toolName: "read", content: [pic(GIF, "image/gif")] },
+    ])]);
+    expect(imageOf(transcriptPage("pi-transcript", nestedTwice).turns[1]!.parts[0]!)).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
+    expect(piTranscriptImage(nestedTwice, "pi:c1:0")?.mediaType).toBe("image/png");
+    expect(piTranscriptImage(nestedTwice, "pi:c1:1")).toBeNull();
+
+    const calledAgain = session("image-called-again", [asked, callingRead("c1"), toolRes("c1", [{ type: "text", text: "nothing to read" }], "r1"), { ...callingRead("c1"), id: "a2", parentId: "r1" }, { ...withImage("c1"), id: "r2", parentId: "a2" }]);
+    expect(transcriptPage("pi-transcript", calledAgain).turns.flatMap((t) => t.parts).flatMap((p) => p.kind === "tool" ? imageOf(p) ?? [] : [])).toEqual([{ media_type: "image/png", ref: "pi:c1:0" }]);
+    expect(piTranscriptImage(calledAgain, "pi:c1:0")?.mediaType).toBe("image/png");
+
+    const orphan = session("image-orphan", [asked, callingRead("c1"), { ...withImage("c2"), id: "r-c2", parentId: "a1" }]);
+    expect(transcriptPage("pi-transcript", orphan).turns.flatMap((t) => t.parts).some((p) => p.kind === "tool" && imageOf(p) !== undefined)).toBe(false);
+    expect(piTranscriptImage(orphan, "pi:c2:0")).toBeNull();
   });
 });
 
-// A picture pi was sent: pi keeps it in the prompt beside the words, or alone. Only the address
-// reaches the page; the bytes are fetched when the prompt is shown.
 describe("the pictures sent to pi reach the chat", () => {
-  const GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
-  const picture = (bytes: Buffer, mimeType = "image/png") => ({ type: "image", mimeType, data: bytes.toString("base64") });
-  const prompt = (id: string, parentId: string | null, content: unknown[]) => ({ type: "message", id, parentId, timestamp: "2026-09-30T00:00:02.000Z", message: { role: "user", content } });
-  const answer = (id: string, parentId: string, text: string) => ({ type: "message", id, parentId, timestamp: "2026-09-30T00:00:03.000Z", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } });
-  const parts = (path: string) => transcriptPage("pi-transcript", path).turns.map((turn) => turn.parts.map((part) => part.kind === "text" ? part.text : part.kind === "image" ? `${part.media_type} ${part.ref}` : part.kind));
+  const answer = (id: string, parentId: string, text: string) => asstMsg(id, parentId, [{ type: "text", text }]);
+  const parts = (path: string) => transcriptPage("pi-transcript", path).turns.map((t) => t.parts.map((p) => p.kind === "text" ? p.text : p.kind === "image" ? `${p.media_type} ${p.ref}` : p.kind));
 
-  it("shows a prompt that is only a picture, and one with words, each picture by its prompt and place", () => {
+  it("shows prompt pictures, opens turns at picture-only prompts, hides off-branch/cleared, and handles JSON escapes", () => {
     const path = session("prompt-pictures", [
-      prompt("u1", null, [picture(PNG)]), answer("a1", "u1", "a pixel"),
-      // an svg, and bytes that are no picture under a picture's type, take no place
-      prompt("u2", "a1", [{ type: "text", text: "and these?" }, picture(Buffer.from("<svg/>"), "image/svg+xml"), picture(Buffer.from("not a picture")), picture(GIF, "image/gif")]), answer("a2", "u2", "a gif"),
+      userMsg("u1", null, [pic(PNG)]), answer("a1", "u1", "a pixel"),
+      userMsg("u2", "a1", [{ type: "text", text: "and these?" }, pic(Buffer.from("<svg/>"), "image/svg+xml"), pic(Buffer.from("not a picture")), pic(GIF, "image/gif")]),
+      answer("a2", "u2", "a gif"),
     ]);
     expect(parts(path)).toEqual([["image/png pi-prompt:u1:0"], ["a pixel"], ["image/gif pi-prompt:u2:0", "and these?"], ["a gif"]]);
     expect(JSON.stringify(transcriptPage("pi-transcript", path).turns)).not.toContain(PNG.toString("base64"));
     expect(Buffer.from(piTranscriptImage(path, "pi-prompt:u1:0")!.bytes).equals(PNG)).toBe(true);
     expect(piTranscriptImage(path, "pi-prompt:u2:0")?.mediaType).toBe("image/gif");
     for (const ref of ["pi-prompt:u2:1", "pi-prompt:a1:0", "pi-prompt:u1", "pi-prompt:../u1:0"]) expect(piTranscriptImage(path, ref)).toBeNull();
-  });
 
-  it("opens a page's turn at a prompt that is only a picture, as at one with words", () => {
-    const rows = [prompt("u1", null, [{ type: "text", text: "first" }]), answer("a1", "u1", "one"), prompt("u2", "a1", [picture(PNG)]), answer("a2", "u2", "two")].map((row) => JSON.stringify(row));
+    const rows = [userMsg("u1", null, [{ type: "text", text: "first" }]), answer("a1", "u1", "one"), userMsg("u2", "a1", [pic(PNG)]), answer("a2", "u2", "two")].map((r) => JSON.stringify(r));
     const bytes = Buffer.from(rows.join("\n"));
     const second = rows[0]!.length + rows[1]!.length + 2;
     expect(turnStarts(bytes, "pi-transcript")).toEqual([0, second]);
-    // omp draws its prompt pictures as pi does, so it opens a turn there too
     expect(turnStarts(bytes, "omp-transcript")).toEqual([0, second]);
-  });
 
-  it("keeps a picture a /tree or a clear left behind out of the chat and out of reach", () => {
-    const path = session("prompt-picture-left", [prompt("u1", null, [picture(PNG)]), answer("a1", "u1", "a pixel")]);
-    expect(parts(path)).toEqual([["image/png pi-prompt:u1:0"], ["a pixel"]]);
-    appendFileSync(path, JSON.stringify(prompt("u9", null, [{ type: "text", text: "start over" }])) + "\n");
-    expect(parts(path)).toEqual([["start over"]]);
-    expect(piTranscriptImage(path, "pi-prompt:u1:0")).toBeNull();
-    const cleared = session("prompt-picture-cleared", [prompt("u1", null, [picture(PNG)]), answer("a1", "u1", "a pixel"),
-      { type: "custom", customType: "context_clear", id: "x1", parentId: "a1", timestamp: "2026-09-30T00:00:04.000Z" }]);
+    const left = session("prompt-picture-left", [userMsg("u1", null, [pic(PNG)]), answer("a1", "u1", "a pixel")]);
+    expect(parts(left)).toEqual([["image/png pi-prompt:u1:0"], ["a pixel"]]);
+    appendFileSync(left, JSON.stringify(userMsg("u9", null, [{ type: "text", text: "start over" }])) + "\n");
+    expect(parts(left)).toEqual([["start over"]]);
+    expect(piTranscriptImage(left, "pi-prompt:u1:0")).toBeNull();
+
+    const clearRec = { type: "custom", customType: "context_clear", id: "x1", parentId: "a1", timestamp: "2026-09-30T00:00:04.000Z" };
+    const cleared = session("prompt-picture-cleared", [userMsg("u1", null, [pic(PNG)]), answer("a1", "u1", "a pixel"), clearRec]);
     expect(parts(cleared)).toEqual([]);
     expect(piTranscriptImage(cleared, "pi-prompt:u1:0")).toBeNull();
-  });
 
-  it("reads a clear and an entry id however JSON writes them, as the parser does", () => {
-    const respell = (path: string, from: string, to: string) => {
-      const text = readFileSync(path, "utf8");
-      expect(text).toContain(from);
-      writeFileSync(path, text.replace(from, to));
-      return path;
-    };
-    // a clear whose type is written with an escape is still a clear
-    const cleared = respell(session("prompt-picture-escaped-clear", [prompt("u1", null, [picture(PNG)]), answer("a1", "u1", "a pixel"),
-      { type: "custom", customType: "context_clear", id: "x1", parentId: "a1", timestamp: "2026-09-30T00:00:04.000Z" }]), '"customType":"context_clear"', '"customType":"context\\u005fclear"');
-    expect(parts(cleared)).toEqual([]);
-    expect(piTranscriptImage(cleared, "pi-prompt:u1:0")).toBeNull();
-    // a prompt whose id is written with an escape is still the prompt the page names
-    const escaped = respell(session("prompt-picture-escaped-id", [prompt("u1", null, [picture(PNG)]), answer("a1", "u1", "a pixel")]), '"id":"u1"', '"id":"\\u00751"');
-    expect(parts(escaped)).toEqual([["image/png pi-prompt:u1:0"], ["a pixel"]]);
-    expect(Buffer.from(piTranscriptImage(escaped, "pi-prompt:u1:0")!.bytes).equals(PNG)).toBe(true);
+    const respell = (p: string, from: string, to: string) => { const t = readFileSync(p, "utf8"); expect(t).toContain(from); writeFileSync(p, t.replace(from, to)); return p; };
+    const escapedClear = respell(session("prompt-picture-escaped-clear", [userMsg("u1", null, [pic(PNG)]), answer("a1", "u1", "a pixel"), clearRec]), '"customType":"context_clear"', '"customType":"context\\u005fclear"');
+    expect(parts(escapedClear)).toEqual([]);
+    expect(piTranscriptImage(escapedClear, "pi-prompt:u1:0")).toBeNull();
+    const escapedId = respell(session("prompt-picture-escaped-id", [userMsg("u1", null, [pic(PNG)]), answer("a1", "u1", "a pixel")]), '"id":"u1"', '"id":"\\u00751"');
+    expect(parts(escapedId)).toEqual([["image/png pi-prompt:u1:0"], ["a pixel"]]);
+    expect(Buffer.from(piTranscriptImage(escapedId, "pi-prompt:u1:0")!.bytes).equals(PNG)).toBe(true);
   });
 });
 
-// The bridge must resolve a Pi profile from the process running in this pane; its own
-// environment belongs to the bridge and may name a different profile.
-it("reads a resumed transcript from this pane's Pi profile store", async () => {
-  const profile = join(root, "compound-profile");
-  const profileSessions = join(profile, "sessions");
-  mkdirSync(profileSessions, { recursive: true });
-  const customTranscript = join(profileSessions, "resumed-profile.jsonl");
-  writeFileSync(customTranscript, "{\"type\":\"session\"}\n");
-  const old = process.env["PI_CODING_AGENT_DIR"];
-  process.env["PI_CODING_AGENT_DIR"] = join(root, "bridge-default");
-  try {
-    const result = await piTranscriptPath("pi-profile-pane", undefined, {
-      agent: { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: customTranscript } } as never,
-      processes: [{ pid: 777, argv: ["/usr/bin/pi"] }],
-      environOf: () => [`PI_CODING_AGENT_DIR=${profile}`],
-      home: root,
-    });
-    // the model catalogs are the pane's too, not those of the bridge's own PI_CODING_AGENT_DIR
-    expect(result).toEqual({ path: customTranscript, agentDir: profile, identity: expect.any(String) });
-  } finally {
-    if (old === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = old;
-    rmSync(profile, { recursive: true, force: true });
-    rmSync(join(root, "bridge-default"), { recursive: true, force: true });
-  }
-});
-
-it("resolves profile and session-directory overrides from each pane's Pi process", async () => {
-  for (const name of ["profile-a", "profile-b"]) {
-    const profile = join(root, name);
-    const profileStore = join(profile, "sessions");
-    mkdirSync(profileStore, { recursive: true });
-    const target = join(profileStore, `${name}.jsonl`);
-    writeFileSync(target, "{\"type\":\"session\"}\n");
-    const agent = { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: target } } as never;
-    expect(await piTranscriptPath("pane", join(root, "bridge-default"), {
-      agent,
-      processes: [{ pid: name === "profile-a" ? 790 : 791, argv: [name === "profile-a" ? "pi.exe" : "bun", ...(name === "profile-a" ? [] : ["/opt/pi.cjs"])] }],
-      environOf: () => [`PI_CODING_AGENT_DIR=${profile}`],
-      home: root,
+it("resolves pane profile, session-dir overrides, npm bundle/renamed argv, and fresh unwritten profiles", async () => {
+  const { profile, target } = makeProfile("compound-profile", "resumed-profile.jsonl");
+  await withEnv({ PI_CODING_AGENT_DIR: join(root, "bridge-default") }, async () => {
+    expect(await piTranscriptPath("pi-profile-pane", undefined, {
+      agent: piAgent(target), processes: [{ pid: 777, argv: ["/usr/bin/pi"] }], environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root,
     })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
+  });
+
+  for (const [name, pid, argv] of [["profile-a", 790, ["pi.exe"]], ["profile-b", 791, ["bun", "/opt/pi.cjs"]]] as [string, number, string[]][]) {
+    const p = makeProfile(name, `${name}.jsonl`);
+    expect(await piTranscriptPath("pane", join(root, "bridge-default"), {
+      agent: piAgent(p.target), processes: [{ pid, argv }], environOf: () => [`PI_CODING_AGENT_DIR=${p.profile}`], home: root,
+    })).toEqual({ path: p.target, agentDir: p.profile, identity: expect.any(String) });
   }
   const sessionDir = join(root, "direct-session-dir");
   mkdirSync(sessionDir, { recursive: true });
-  const target = join(sessionDir, "explicit.jsonl");
-  writeFileSync(target, "{\"type\":\"session\"}\n");
+  const explicit = join(sessionDir, "explicit.jsonl");
+  writeFileSync(explicit, '{"type":"session"}\n');
   expect(await piTranscriptPath("pane", join(root, "bridge-default"), {
-    agent: { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: target } } as never,
-    processes: [{ pid: 792, argv: ["/usr/bin/pi"] }],
-    environOf: () => [`PI_CODING_AGENT_SESSION_DIR=${sessionDir}`],
-    home: root,
-  })).toEqual({ path: target, agentDir: join(root, ".pi", "agent"), identity: expect.any(String) });
-});
+    agent: piAgent(explicit), processes: [{ pid: 792, argv: ["/usr/bin/pi"] }], environOf: () => [`PI_CODING_AGENT_SESSION_DIR=${sessionDir}`], home: root,
+  })).toEqual({ path: explicit, agentDir: join(root, ".pi", "agent"), identity: expect.any(String) });
 
-it("recognizes Pi's official npm bundle entry and renamed runtime argv", async () => {
-  const profile = join(root, "npm-profile");
-  const profileStore = join(profile, "sessions");
-  mkdirSync(profileStore, { recursive: true });
-  const target = join(profileStore, "npm.jsonl");
-  writeFileSync(target, "{\"type\":\"session\"}\n");
-  const agent = { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: target } } as never;
+  const npm = makeProfile("npm-profile", "npm.jsonl");
   const officialEntry = "/home/test/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
-  expect(await piTranscriptPath("pane", undefined, {
-    agent, processes: [{ pid: 810, argv: ["/usr/bin/node", officialEntry] }],
-    environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root,
-  })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
-  expect(await piTranscriptPath("pane", undefined, {
-    agent, processes: [{ pid: 811, argv: ["pi", "--offline"] }],
-    environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root,
-  })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
-  expect(await piTranscriptPath("pane", undefined, {
-    agent, processes: [{ pid: 812, argv: ["/usr/bin/pi"] }],
-    environOf: () => [`USERPROFILE=${root}`, "PI_CODING_AGENT_DIR=~/npm-profile"], home: join(root, "bridge-home"),
-  })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
+  for (const [pid, argv, env, home] of [
+    [810, ["/usr/bin/node", officialEntry], [`PI_CODING_AGENT_DIR=${npm.profile}`], root],
+    [811, ["pi", "--offline"], [`PI_CODING_AGENT_DIR=${npm.profile}`], root],
+    [812, ["/usr/bin/pi"], [`USERPROFILE=${root}`, "PI_CODING_AGENT_DIR=~/npm-profile"], join(root, "bridge-home")],
+  ] as [number, string[], string[], string][]) {
+    expect(await piTranscriptPath("pane", undefined, {
+      agent: piAgent(npm.target), processes: [{ pid, argv }], environOf: () => env, home,
+    })).toEqual({ path: npm.target, agentDir: npm.profile, identity: expect.any(String) });
+  }
+
+  const fresh = makeProfile("fresh-profile");
+  const reported = join(fresh.sessions, "--fresh-project--", "fresh.jsonl");
+  expect(await piTranscriptPath("fresh-pi-pane", join(root, "bridge-default", "sessions"), {
+    agent: piAgent(reported), processes: [{ pid: 799, argv: ["/usr/bin/pi"] }], environOf: () => [`PI_CODING_AGENT_DIR=${fresh.profile}`], home: root,
+  })).toEqual({ unwritten: { id: "fresh", path: join(realpathSync(fresh.sessions), "--fresh-project--", "fresh.jsonl") } });
+
+  const stale = makeProfile("stale-default", "stale.jsonl");
+  expect(await piTranscriptPath("pane", stale.sessions, {
+    agent: piAgent(stale.target), processes: [{ pid: 800, argv: ["/usr/bin/pi"] }], environOf: () => [`PI_CODING_AGENT_DIR=${join(root, "different-profile")}`], home: root,
+  })).toBeNull();
 });
 
 it.skipIf(process.platform !== "linux")("recovers Pi argv and process HOME from a live PID when Herdr omits argv", async () => {
-  const processHome = join(root, "pane-home");
-  const profile = join(processHome, "custom-agent");
-  const profileStore = join(profile, "sessions");
-  mkdirSync(profileStore, { recursive: true });
-  const target = join(profileStore, "pid-profile.jsonl");
-  writeFileSync(target, "{\"type\":\"session\"}\n");
+  const processHome = join(root, "pane-home"), profile = join(processHome, "custom-agent"), sessions = join(profile, "sessions");
+  mkdirSync(sessions, { recursive: true });
+  const target = join(sessions, "pid-profile.jsonl");
+  writeFileSync(target, '{"type":"session"}\n');
   const bridgeHome = join(root, "bridge-home");
   const child = Bun.spawn(["/bin/bash", "-c", "exec -a pi /bin/sleep 30"], {
-    cwd: root,
-    env: { HOME: processHome, PATH: "/usr/bin:/bin", PI_CODING_AGENT_DIR: "~/custom-agent" },
-    stdout: "ignore",
-    stderr: "ignore",
+    cwd: root, env: { HOME: processHome, PATH: "/usr/bin:/bin", PI_CODING_AGENT_DIR: "~/custom-agent" }, stdout: "ignore", stderr: "ignore",
   });
   try {
     for (const deadline = Date.now() + 2_000;;) {
-      try {
-        if (readFileSync(`/proc/${child.pid}/cmdline`, "utf8").startsWith(`pi\0`)) break;
-      } catch { }
+      try { if (readFileSync(`/proc/${child.pid}/cmdline`, "utf8").startsWith("pi\0")) break; } catch { }
       if (Date.now() > deadline) throw new Error("isolated Pi-shaped process did not exec");
       await Bun.sleep(10);
     }
-    const result = await piTranscriptPath("pane", join(bridgeHome, ".pi", "agent", "sessions"), {
-      agent: { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: target } } as never,
-      processes: [{ pid: child.pid, name: "pi", cwd: root }],
-      home: bridgeHome,
-    });
-    expect(result).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
-  } finally {
-    child.kill();
-    await child.exited;
-  }
-});
-
-it("keeps a custom Pi profile scoped to its current process and canonical store", async () => {
-  const profile = join(root, "profile-identity");
-  const profileStore = join(profile, "sessions");
-  mkdirSync(profileStore, { recursive: true });
-  const target = join(profileStore, "active.jsonl");
-  writeFileSync(target, "{\"type\":\"session\"}\n");
-  const agent = { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: target } } as never;
-  const processes = [{ pid: 781, argv: ["pi"] }];
-  const environOf = () => [`PI_CODING_AGENT_DIR=${profile}`];
-  try {
-    const defaultSession = session("default-profile");
-    const defaultAgent = { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: defaultSession } } as never;
-    // an environment that cannot be read names no profile: the bridge's store here is not its agent dir's own
-    expect(await piTranscriptPath("pane", store, { agent: defaultAgent, processes, environOf: () => null, home: root })).toEqual({ path: defaultSession, agentDir: null, identity: expect.any(String) });
-    expect(await piTranscriptPath("pane", undefined, { agent, processes, environOf, home: root })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
-    const ompAgent = { agent: "pi", agent_session: { agent: "omp", source: "herdr:omp", kind: "path", value: target } } as never;
-    expect(await piTranscriptPath("pane", undefined, { agent: ompAgent, processes, environOf, home: root })).toBeNull();
-    expect(await piTranscriptPath("pane", undefined, { agent, processes: [{ pid: 782, argv: ["shell"] }], environOf, home: root })).toBeNull();
-    // If process environment cannot be read, the reported custom path does not match the default store.
-    expect(await piTranscriptPath("pane", join(root, "default-sessions"), { agent, processes, environOf: () => null, home: root })).toBeNull();
-    const otherProfile = join(root, "other-profile");
-    mkdirSync(join(otherProfile, "sessions"), { recursive: true });
-    expect(await piTranscriptPath("pane", undefined, {
-      agent,
-      processes: [{ pid: 781, argv: ["pi"] }, { pid: 783, argv: ["pi"] }],
-      environOf: (pid) => [`PI_CODING_AGENT_DIR=${pid === 781 ? profile : otherProfile}`],
-      home: root,
-    })).toBeNull();
-    // one store named by both, but two agent directories: neither one's catalogs are the pane's
-    expect(await piTranscriptPath("pane", undefined, {
-      agent,
-      processes: [{ pid: 781, argv: ["pi"] }, { pid: 783, argv: ["pi"] }],
-      environOf: (pid) => [`PI_CODING_AGENT_SESSION_DIR=${profileStore}`, `PI_CODING_AGENT_DIR=${pid === 781 ? profile : otherProfile}`],
-      home: root,
-    })).toEqual({ path: target, agentDir: null, identity: expect.any(String) });
-    // pi decodes a file: URL, and one directory named through a link is still one directory
-    expect(await piTranscriptPath("pane", undefined, {
-      agent, processes, environOf: () => [`PI_CODING_AGENT_DIR=${pathToFileURL(profile).href}`], home: root,
+    expect(await piTranscriptPath("pane", join(bridgeHome, ".pi", "agent", "sessions"), {
+      agent: piAgent(target), processes: [{ pid: child.pid, name: "pi", cwd: root }], home: bridgeHome,
     })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
-    if (canSymlink) {
-      const alias = join(root, "profile-alias");
-      symlinkSync(profile, alias, "dir");
-      try {
-        expect(await piTranscriptPath("pane", undefined, {
-          agent,
-          processes: [{ pid: 781, argv: ["pi"] }, { pid: 783, argv: ["pi"] }],
-          environOf: (pid) => [`PI_CODING_AGENT_DIR=${pid === 781 ? profile : alias}`],
-          home: root,
-        })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
-      } finally { rmSync(alias, { force: true }); }
-    }
-    if (canSymlink) {
-      const escaped = join(root, "escaped.jsonl");
-      writeFileSync(escaped, "{\"type\":\"session\"}\n");
-      const link = join(profileStore, "escape.jsonl");
-      symlinkSync(escaped, link);
-      const escapedAgent = { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: link } } as never;
-      expect(await piTranscriptPath("pane", undefined, { agent: escapedAgent, processes, environOf, home: root })).toBeNull();
-    }
-  } finally { rmSync(profile, { recursive: true, force: true }); }
+  } finally { child.kill(); await child.exited; }
 });
 
-it("keeps a fresh unmessaged session inside the pane's custom profile", async () => {
-  const profileStore = join(root, "fresh-profile", "sessions");
-  mkdirSync(profileStore, { recursive: true });
-  const reported = join(profileStore, "--fresh-project--", "fresh.jsonl");
-  const result = await piTranscriptPath("fresh-pi-pane", join(root, "bridge-default", "sessions"), {
-    agent: { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: reported } } as never,
-    processes: [{ pid: 799, argv: ["/usr/bin/pi"] }],
-    environOf: () => [`PI_CODING_AGENT_DIR=${dirname(profileStore)}`],
-    home: root,
+it("scopes custom profiles to canonical stores, rejects unverified/ambiguous configs, and falls back when argv is unavailable", async () => {
+  const { profile, sessions: profileStore, target } = makeProfile("profile-identity", "active.jsonl");
+  const agent = piAgent(target), processes = [{ pid: 781, argv: ["pi"] }], environOf = () => [`PI_CODING_AGENT_DIR=${profile}`];
+  const defaultSession = session("default-profile");
+  expect(await piTranscriptPath("pane", store, { agent: piAgent(defaultSession), processes, environOf: () => null, home: root })).toEqual({ path: defaultSession, agentDir: null, identity: expect.any(String) });
+  expect(await piTranscriptPath("pane", undefined, { agent, processes, environOf, home: root })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
+  expect(await piTranscriptPath("pane", undefined, { agent: piAgent(target, "omp", "herdr:omp"), processes, environOf, home: root })).toBeNull();
+  expect(await piTranscriptPath("pane", undefined, { agent, processes: [{ pid: 782, argv: ["shell"] }], environOf, home: root })).toBeNull();
+  expect(await piTranscriptPath("pane", join(root, "default-sessions"), { agent, processes, environOf: () => null, home: root })).toBeNull();
+
+  const other = makeProfile("other-profile");
+  const twoProcs = [{ pid: 781, argv: ["pi"] }, { pid: 783, argv: ["pi"] }];
+  expect(await piTranscriptPath("pane", undefined, { agent, processes: twoProcs, environOf: (pid) => [`PI_CODING_AGENT_DIR=${pid === 781 ? profile : other.profile}`], home: root })).toBeNull();
+  expect(await piTranscriptPath("pane", undefined, { agent, processes: twoProcs, environOf: (pid) => [`PI_CODING_AGENT_SESSION_DIR=${profileStore}`, `PI_CODING_AGENT_DIR=${pid === 781 ? profile : other.profile}`], home: root })).toEqual({ path: target, agentDir: null, identity: expect.any(String) });
+  expect(await piTranscriptPath("pane", undefined, { agent, processes, environOf: () => [`PI_CODING_AGENT_DIR=${pathToFileURL(profile).href}`], home: root })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
+
+  if (canSymlink) {
+    const alias = join(root, "profile-alias");
+    symlinkSync(profile, alias, "dir");
+    try {
+      expect(await piTranscriptPath("pane", undefined, { agent, processes: twoProcs, environOf: (pid) => [`PI_CODING_AGENT_DIR=${pid === 781 ? profile : alias}`], home: root })).toEqual({ path: target, agentDir: profile, identity: expect.any(String) });
+    } finally { rmSync(alias, { force: true }); }
+    const escaped = join(root, "escaped.jsonl"), link = join(profileStore, "escape.jsonl");
+    writeFileSync(escaped, '{"type":"session"}\n');
+    symlinkSync(escaped, link);
+    expect(await piTranscriptPath("pane", undefined, { agent: piAgent(link), processes, environOf, home: root })).toBeNull();
+  }
+
+  const unverified = session("unverified-process");
+  const custom = makeProfile("unverified-profile", "custom.jsonl");
+  const opts = { processes: [{ pid: 802, name: "pi" }], argvOf: () => null, environOf: () => null, home: root };
+  expect(await piTranscriptPath("pane", store, { ...opts, agent: piAgent(unverified) })).toEqual({ path: unverified, agentDir: null, identity: expect.any(String) });
+  expect(await piTranscriptPath("pane", store, { ...opts, agent: piAgent(custom.target) })).toBeNull();
+  await withEnv({ PI_CODING_AGENT_DIR: root }, async () => {
+    expect(await piTranscriptPath("pane", store, { ...opts, agent: piAgent(unverified) })).toEqual({ path: unverified, agentDir: piAgentDir(), identity: expect.any(String) });
+    expect(await piTranscriptPath("pane", store, { ...opts, processes: [], agent: piAgent(unverified) })).toEqual({ path: unverified, agentDir: root, identity: expect.any(String) });
   });
-  expect(result).toEqual({ unwritten: { id: "fresh", path: join(realpathSync(profileStore), "--fresh-project--", "fresh.jsonl") } });
-});
 
-it("does not fall back to the bridge default when the pane names a custom Pi profile", async () => {
-  const defaultStore = join(root, "stale-default", "sessions");
-  mkdirSync(defaultStore, { recursive: true });
-  const stale = join(defaultStore, "stale.jsonl");
-  writeFileSync(stale, "{\"type\":\"session\"}\n");
-  const result = await piTranscriptPath("pane", defaultStore, {
-    agent: { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: stale } } as never,
-    processes: [{ pid: 800, argv: ["/usr/bin/pi"] }],
-    environOf: () => [`PI_CODING_AGENT_DIR=${join(root, "different-profile")}`],
-    home: root,
-  });
-  expect(result).toBeNull();
-});
+  const cliTarget = session("cli-session-dir");
+  expect(await piTranscriptPath("pane", store, { agent: piAgent(cliTarget), processes: [{ pid: 801, argv: ["/usr/bin/pi", "--session-dir", join(root, "other")] }], environOf: () => [], home: root })).toBeNull();
 
-it("keeps native default-store reports when process argv is unavailable", async () => {
-  const target = session("unverified-process");
-  const customStore = join(root, "unverified-profile", "sessions");
-  mkdirSync(customStore, { recursive: true });
-  const customTarget = join(customStore, "custom.jsonl");
-  writeFileSync(customTarget, "{\"type\":\"session\"}\n");
-  const processInfo = [{ pid: 802, name: "pi" }];
-  const reported = (value: string) => ({ agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value } }) as never;
-  const options = { processes: processInfo, argvOf: () => null, environOf: () => null, home: root };
-  // the store is shared (PI_CODING_AGENT_SESSION_DIR), not the one inside the bridge's agent dir: no catalog is the pane's
-  expect(await piTranscriptPath("pane", store, {
-    ...options, agent: reported(target),
-  })).toEqual({ path: target, agentDir: null, identity: expect.any(String) });
-  expect(await piTranscriptPath("pane", store, {
-    ...options, agent: reported(customTarget),
-  })).toBeNull();
-  const old = process.env["PI_CODING_AGENT_DIR"];
-  process.env["PI_CODING_AGENT_DIR"] = root;
-  try {
-    expect(await piTranscriptPath("pane", store, { ...options, agent: reported(target) })).toEqual({ path: target, agentDir: piAgentDir(), identity: expect.any(String) });
-    expect(await piTranscriptPath("pane", store, { ...options, processes: [], agent: reported(target) })).toEqual({ path: target, agentDir: root, identity: expect.any(String) });
-  } finally {
-    if (old === undefined) delete process.env["PI_CODING_AGENT_DIR"]; else process.env["PI_CODING_AGENT_DIR"] = old;
-  }
-});
-
-it("rejects Pi session-dir command-line overrides it cannot verify", async () => {
-  const target = session("cli-session-dir");
-  expect(await piTranscriptPath("pane", store, {
-    agent: { agent: "pi", agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: target } } as never,
-    processes: [{ pid: 801, argv: ["/usr/bin/pi", "--session-dir", join(root, "other") ] }],
-    environOf: () => [],
-    home: root,
-  })).toBeNull();
-});
-
-it.skipIf(process.platform === "win32")("offers the commands pi's extensions registered, as the pane's one pi names them through the web UI's extension (#1448)", async () => {
-  // short: a unix socket path must fit in about 100 bytes, and macOS's temp dir is long
-  const profile = mkdtempSync(join(tmpdir(), "pic-"));
-  const sockets = join(profile, "herdr-web-ui-ask");
-  mkdirSync(sockets, { recursive: true, mode: 0o700 });
-  let status = 200;
-  let answer: unknown = { version: 1, pid: 840, commands: [
-    { name: "team", description: "Start specialist agents", scope: "user", origin: "top-level" },
-    { name: "ponytail", scope: "user", origin: "package" },
-    { name: "deploy", description: "Deploy", scope: "project", origin: "top-level" },
-    // pi's own command wins when typed, and its menu leaves it out; a name only like one stays
-    { name: "model", scope: "user", origin: "top-level" },
-    { name: "model:2", scope: "user", origin: "top-level" },
-    { name: "", scope: "user", origin: "top-level" },
-    { name: "two words", scope: "user", origin: "top-level" },
-  ] };
-  const server = Bun.serve({ unix: join(sockets, "840.sock"), fetch: (request) => new URL(request.url).pathname === "/v1/commands" ? Response.json(answer, { status }) : new Response(null, { status: 404 }) });
-  const processes = [{ pid: 840, argv: ["/usr/bin/pi"] }];
-  const options = { processes, processesAfter: async () => processes, environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
-  try {
-    expect(await piExtensionCommands("pane", undefined, options)).toEqual([
-      { name: "team", description: "Start specialist agents", source: "user" },
-      { name: "ponytail", description: "", source: "plugin" },
-      { name: "deploy", description: "Deploy", source: "project" },
-      { name: "model:2", description: "", source: "user" },
-    ]);
-    // a pi that left the front while its extension answered no longer speaks for the pane
-    expect(await piExtensionCommands("pane", undefined, { ...options, processesAfter: async () => [{ pid: 843, argv: ["bash"] }] })).toBeNull();
-    // or another pi joined it in front
-    expect(await piExtensionCommands("pane", undefined, { ...options, processesAfter: async () => [...processes, { pid: 844, argv: ["/usr/bin/pi"] }] })).toBeNull();
-    // pi could not say, or the socket answers for another pid
-    answer = { version: 1, pid: 840, commands: null };
-    expect(await piExtensionCommands("pane", undefined, options)).toBeNull();
-    answer = { version: 1, pid: 841, commands: [] };
-    expect(await piExtensionCommands("pane", undefined, options)).toBeNull();
-    // an extension installed before #1448 has no such route
-    status = 404;
-    expect(await piExtensionCommands("pane", undefined, options)).toBeNull();
-    status = 200;
-    answer = { version: 1, pid: 840, commands: [] };
-    expect(await piExtensionCommands("pane", undefined, options)).toEqual([]);
-    // a process in front that is not pi, and a second pi beside it, are not asked
-    expect(await piExtensionCommands("pane", undefined, { ...options, processes: [{ pid: 840, argv: ["bash"] }] })).toBeNull();
-    expect(await piExtensionCommands("pane", undefined, { ...options, processes: [{ pid: 840, argv: ["/usr/bin/pi"] }, { pid: 842, argv: ["/usr/bin/pi"] }] })).toBeNull();
-  } finally {
-    await server.stop(true);
-    rmSync(profile, { recursive: true, force: true });
-  }
-});
-
-it.skipIf(process.platform === "win32")("finds the pane's one foreground pi and its own extension socket, with no transcript, and asks again whether it is still there", async () => {
-  const profile = mkdtempSync(join(tmpdir(), "pif-"));
-  const sockets = join(profile, "herdr-web-ui-ask");
-  mkdirSync(sockets, { recursive: true, mode: 0o700 });
-  const socket = join(sockets, "850.sock");
-  const server = Bun.serve({ unix: socket, fetch: () => new Response(null, { status: 404 }) });
-  const pi = { pid: 850, argv: ["/usr/bin/pi"] };
-  let after: { pid: number; argv: string[] }[] = [pi];
-  const options = { processes: [pi], processesAfter: async () => after, environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
-  try {
-    const found = (await piForegroundBridge("pane", undefined, options))!;
-    expect({ pid: found.pid, socket: found.socket }).toEqual({ pid: 850, socket });
-    expect(await found.still()).toBe(true);
-    // replaced by another pi with the same agent directory, or joined by a second one
-    after = [{ pid: 851, argv: ["/usr/bin/pi"] }];
-    expect(await found.still()).toBe(false);
-    after = [pi, { pid: 851, argv: ["/usr/bin/pi"] }];
-    expect(await found.still()).toBe(false);
-    // two pis in front, none, or one whose agent directory has no socket of the user's own
-    expect(await piForegroundBridge("pane", undefined, { ...options, processes: [pi, { pid: 851, argv: ["/usr/bin/pi"] }] })).toBeNull();
-    expect(await piForegroundBridge("pane", undefined, { ...options, processes: [{ pid: 850, argv: ["bash"] }] })).toBeNull();
-    expect(await piForegroundBridge("pane", undefined, { ...options, environOf: () => [`PI_CODING_AGENT_DIR=${join(profile, "elsewhere")}`] })).toBeNull();
-  } finally {
-    await server.stop(true);
-    rmSync(profile, { recursive: true, force: true });
-  }
-});
-
-it("names the agent directory of a pane's pi whatever its session store, for the web UI's extension", async () => {
-  const profile = join(root, "custom-pi-profile");
-  // a --session-dir the bridge cannot follow says nothing about where pi runs its extensions
+  const customDir = join(root, "custom-pi-profile");
   for (const argv of [["/usr/bin/pi", "--session-dir", "/elsewhere"], ["/usr/bin/pi", "--session-dir=/elsewhere"], ["/usr/bin/pi"]]) {
-    const found = await piPaneAgentDirs("pane", { processes: [{ pid: 901, argv }], environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root });
+    const found = await piPaneAgentDirs("pane", { processes: [{ pid: 901, argv }], environOf: () => [`PI_CODING_AGENT_DIR=${customDir}`], home: root });
     expect(found.pids).toEqual([901]);
-    expect(found.agentDirs).toContain(profile);
+    expect(found.agentDirs).toContain(customDir);
     expect(found.agentDirs).toContain(piAgentDir());
   }
 });
 
-it.skipIf(process.platform === "win32")("reads the session the pane's pi names through the web UI's extension when herdr reports none", async () => {
-  // herdr-core runs no herdr pi integration, so agent.get names the agent and no session (#2935)
-  const profile = join(root, "core-profile");
-  const sessions = join(profile, "sessions", "--core-project--");
-  mkdirSync(sessions, { recursive: true });
-  const written = join(sessions, "2026-11-05T09-00-00-000Z_0b0e7f1c-3c62-4a51-9b5e-5d1f2a3b4c5d.jsonl");
-  writeFileSync(written, "{\"type\":\"session\"}\n");
-  const sockets = join(profile, "herdr-web-ui-ask");
-  mkdirSync(sockets, { mode: 0o700 });
+it.skipIf(process.platform === "win32")("offers extension commands and foreground bridge sockets for the pane's sole pi", async () => {
+  await withTempDir("pic-", async (profile) => {
+    let status = 200;
+    let answer: unknown = { version: 1, pid: 840, commands: [
+      { name: "team", description: "Start specialist agents", scope: "user", origin: "top-level" },
+      { name: "ponytail", scope: "user", origin: "package" },
+      { name: "deploy", description: "Deploy", scope: "project", origin: "top-level" },
+      { name: "model", scope: "user", origin: "top-level" },
+      { name: "model:2", scope: "user", origin: "top-level" },
+      { name: "", scope: "user", origin: "top-level" },
+      { name: "two words", scope: "user", origin: "top-level" },
+    ] };
+    await withExtSocket(profile, 840, (req) => new URL(req.url).pathname === "/v1/commands" ? Response.json(answer, { status }) : new Response(null, { status: 404 }), async () => {
+      const processes = [{ pid: 840, argv: ["/usr/bin/pi"] }];
+      const options = { processes, processesAfter: async () => processes, environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
+      expect(await piExtensionCommands("pane", undefined, options)).toEqual([
+        { name: "team", description: "Start specialist agents", source: "user" },
+        { name: "ponytail", description: "", source: "plugin" },
+        { name: "deploy", description: "Deploy", source: "project" },
+        { name: "model:2", description: "", source: "user" },
+      ]);
+      expect(await piExtensionCommands("pane", undefined, { ...options, processesAfter: async () => [{ pid: 843, argv: ["bash"] }] })).toBeNull();
+      expect(await piExtensionCommands("pane", undefined, { ...options, processesAfter: async () => [...processes, { pid: 844, argv: ["/usr/bin/pi"] }] })).toBeNull();
+      answer = { version: 1, pid: 840, commands: null };
+      expect(await piExtensionCommands("pane", undefined, options)).toBeNull();
+      answer = { version: 1, pid: 841, commands: [] };
+      expect(await piExtensionCommands("pane", undefined, options)).toBeNull();
+      status = 404;
+      expect(await piExtensionCommands("pane", undefined, options)).toBeNull();
+      status = 200;
+      answer = { version: 1, pid: 840, commands: [] };
+      expect(await piExtensionCommands("pane", undefined, options)).toEqual([]);
+      expect(await piExtensionCommands("pane", undefined, { ...options, processes: [{ pid: 840, argv: ["bash"] }] })).toBeNull();
+      expect(await piExtensionCommands("pane", undefined, { ...options, processes: [...processes, { pid: 842, argv: ["/usr/bin/pi"] }] })).toBeNull();
+    });
+  });
+
+  await withTempDir("pif-", async (profile) => {
+    await withExtSocket(profile, 850, () => new Response(null, { status: 404 }), async (socket) => {
+      const pi = { pid: 850, argv: ["/usr/bin/pi"] };
+      let after = [pi];
+      const options = { processes: [pi], processesAfter: async () => after, environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
+      const found = (await piForegroundBridge("pane", undefined, options))!;
+      expect({ pid: found.pid, socket: found.socket }).toEqual({ pid: 850, socket });
+      expect(await found.still()).toBe(true);
+      after = [{ pid: 851, argv: ["/usr/bin/pi"] }];
+      expect(await found.still()).toBe(false);
+      after = [pi, { pid: 851, argv: ["/usr/bin/pi"] }];
+      expect(await found.still()).toBe(false);
+      expect(await piForegroundBridge("pane", undefined, { ...options, processes: [pi, { pid: 851, argv: ["/usr/bin/pi"] }] })).toBeNull();
+      expect(await piForegroundBridge("pane", undefined, { ...options, processes: [{ pid: 850, argv: ["bash"] }] })).toBeNull();
+      expect(await piForegroundBridge("pane", undefined, { ...options, environOf: () => [`PI_CODING_AGENT_DIR=${join(profile, "elsewhere")}`] })).toBeNull();
+    });
+  });
+});
+
+it.skipIf(process.platform === "win32")("reads extension-reported sessions when herdr reports none, including gentle-shell panes (#2935, #4198)", async () => {
+  const { profile, sessions, target: written } = makeProfile("core-profile", "2026-11-05T09-00-00-000Z_0b0e7f1c-3c62-4a51-9b5e-5d1f2a3b4c5d.jsonl", "--core-project--");
   let state: { pid: number; sessionFile: string | null } = { pid: 830, sessionFile: written };
-  const server = Bun.serve({ unix: join(sockets, "830.sock"), fetch: () => Response.json({ version: 1, flows: [], openCalls: [], ...state }) });
-  const agent = { agent: "pi", agent_status: "idle" } as never;
-  const processes = [{ pid: 830, argv: ["/usr/bin/pi"] }];
-  const options = { agent, processes, processesAfter: async () => processes, environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
-  try {
+  await withExtSocket(profile, 830, () => Response.json({ version: 1, flows: [], openCalls: [], ...state }), async () => {
+    const processes = [{ pid: 830, argv: ["/usr/bin/pi"] }];
+    const options = { agent: { agent: "pi", agent_status: "idle" } as never, processes, processesAfter: async () => processes, environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
     expect(await piTranscriptPath("core-pane", undefined, options)).toEqual({ path: written, agentDir: profile, identity: expect.any(String) });
-    // a session pi has named and not written yet
     const fresh = join(sessions, "2026-11-05T09-01-00-000Z_1b0e7f1c-3c62-4a51-9b5e-5d1f2a3b4c5d.jsonl");
     state = { pid: 830, sessionFile: fresh };
     expect(await piTranscriptPath("core-pane", undefined, options)).toEqual({ unwritten: { id: basename(fresh, ".jsonl"), path: join(realpathSync(sessions), basename(fresh)) } });
-    // a file outside pi's store, a socket that answers for another pid, or pi without a session: Terminal
     const outside = join(root, "outside-store.jsonl");
     writeFileSync(outside, "{}\n");
-    state = { pid: 830, sessionFile: outside };
-    expect(await piTranscriptPath("core-pane", undefined, options)).toBeNull();
-    state = { pid: 831, sessionFile: written };
-    expect(await piTranscriptPath("core-pane", undefined, options)).toBeNull();
-    state = { pid: 830, sessionFile: null };
-    expect(await piTranscriptPath("core-pane", undefined, options)).toBeNull();
-    // a pi that left the front while its extension answered no longer speaks for the pane
+    for (const bad of [{ pid: 830, sessionFile: outside }, { pid: 831, sessionFile: written }, { pid: 830, sessionFile: null }]) {
+      state = bad;
+      expect(await piTranscriptPath("core-pane", undefined, options)).toBeNull();
+    }
     state = { pid: 830, sessionFile: written };
     expect(await piTranscriptPath("core-pane", undefined, { ...options, processesAfter: async () => [{ pid: 833, argv: ["bash"] }] })).toBeNull();
     expect(await piTranscriptPath("core-pane", undefined, { ...options, processesAfter: async () => null })).toBeNull();
     const switched = join(dirname(written), "2026-11-17T14-06-52-131Z_01a1e9d4-fce1-73a2-82b6-11a1ac60faa9.jsonl");
-    writeFileSync(switched, "{\"type\":\"session\"}\n");
-    expect(await piTranscriptPath("core-pane", undefined, {
-      ...options, confirmExtensionSession: true,
-      processesAfter: async () => {
-        state = { pid: 830, sessionFile: switched };
-        return options.processes;
-      },
-    })).toBeNull();
-    // a process in front that is not pi, and a second pi beside it, are not asked
+    writeFileSync(switched, '{"type":"session"}\n');
+    expect(await piTranscriptPath("core-pane", undefined, { ...options, confirmExtensionSession: true, processesAfter: async () => { state = { pid: 830, sessionFile: switched }; return options.processes; } })).toBeNull();
     expect(await piTranscriptPath("core-pane", undefined, { ...options, processes: [{ pid: 830, argv: ["bash"] }] })).toBeNull();
-    expect(await piTranscriptPath("core-pane", undefined, { ...options, processes: [{ pid: 830, argv: ["/usr/bin/pi"] }, { pid: 832, argv: ["/usr/bin/pi"] }] })).toBeNull();
-  } finally {
-    await server.stop(true);
-    rmSync(profile, { recursive: true, force: true });
-  }
-});
+    expect(await piTranscriptPath("core-pane", undefined, { ...options, processes: [...processes, { pid: 832, argv: ["/usr/bin/pi"] }] })).toBeNull();
+  });
 
-it.skipIf(process.platform === "win32")("reads the pi a pane herdr labels gentle-shell runs, from gentle-shell's own home (#4198)", async () => {
-  // herdr 0.9.5's answers for a gentle-shell pane: its own agent name, no session (herdr drops a custom source's)
   const recorded = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "herdr-0.9.5-gentle-shell-pane.json"), "utf8"));
-  const agent = recorded["agent.get"].agent;
-  const processes = recorded["pane.process_info"].process_info.foreground_processes;
+  const agent = recorded["agent.get"].agent, processes = recorded["pane.process_info"].process_info.foreground_processes;
   const pid: number = processes[0].pid;
-  const profile = join(root, "gentle-shell-home");
-  const sessions = join(profile, "sessions", "--home-user-project--");
-  mkdirSync(sessions, { recursive: true });
-  const written = join(sessions, "2026-11-17T14-06-52-131Z_01a1e9d4-fce1-73a2-82b6-11a1ac60faa8.jsonl");
-  writeFileSync(written, "{\"type\":\"session\"}\n");
-  const sockets = join(profile, "herdr-web-ui-ask");
-  mkdirSync(sockets, { mode: 0o700 });
-  const server = Bun.serve({ unix: join(sockets, `${pid}.sock`), fetch: () => Response.json({ version: 1, flows: [], openCalls: [], pid, sessionFile: written }) });
-  const options = { agent, processes, processesAfter: async () => processes, environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
-  try {
-    expect(await piTranscriptPath(agent.pane_id, undefined, options)).toEqual({ path: written, agentDir: profile, identity: expect.any(String) });
-    // the name alone is no pi: a process in front that is not pi keeps the terminal
+  const gs = makeProfile("gentle-shell-home", "2026-11-17T14-06-52-131Z_01a1e9d4-fce1-73a2-82b6-11a1ac60faa8.jsonl", "--home-user-project--");
+  await withExtSocket(gs.profile, pid, () => Response.json({ version: 1, flows: [], openCalls: [], pid, sessionFile: gs.target }), async () => {
+    const options = { agent, processes, processesAfter: async () => processes, environOf: () => [`PI_CODING_AGENT_DIR=${gs.profile}`], home: root };
+    expect(await piTranscriptPath(agent.pane_id, undefined, options)).toEqual({ path: gs.target, agentDir: gs.profile, identity: expect.any(String) });
     expect(await piTranscriptPath(agent.pane_id, undefined, { ...options, processes: [{ pid, argv: ["node", "/home/user/server.js"] }] })).toBeNull();
-  } finally {
-    await server.stop(true);
-    rmSync(profile, { recursive: true, force: true });
-  }
+  });
 });

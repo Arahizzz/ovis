@@ -13,9 +13,9 @@ async function* sseEvents(response: Response): AsyncGenerator<unknown> {
   let buffered = "";
   try {
     for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) return;
-      buffered += decoder.decode(chunk.value, { stream: true });
+      const { done, value } = await reader.read();
+      if (done) return;
+      buffered += decoder.decode(value, { stream: true });
       for (let end = buffered.indexOf("\n\n"); end !== -1; end = buffered.indexOf("\n\n")) {
         const block = buffered.slice(0, end);
         buffered = buffered.slice(end + 2);
@@ -40,7 +40,6 @@ function socketEvents(url: string, headers: Record<string, string>, made: Pc): R
   });
 }
 
-// A preferences event is a fence on the same document: anything already sent precedes it.
 async function throughPreferences(next: () => Promise<{ readonly done?: boolean; readonly value?: unknown }>, revision: unknown): Promise<unknown[]> {
   const pending: unknown[] = [];
   for (;;) {
@@ -52,33 +51,29 @@ async function throughPreferences(next: () => Promise<{ readonly done?: boolean;
   }
 }
 
-for (const transport of ["SSE", "WebSocket"] as const) {
-  test(`S31/T71: late ${transport} drive subscribers see waiting keys and changes, watch subscribers see neither`, async () => {
+test.each(["SSE", "WebSocket"] as const)(
+  "S31/T71: late %s drive subscribers see waiting keys and changes, watch subscribers see neither",
+  async (transport) => {
     const made = await pairingPc({ rows: [(await memberRow("acct_1")).row], server: { accountOpensAll: true, platform: "linux" } });
     const abort = new AbortController();
     try {
       await firstPairingRead(made);
-      const observer = made.devices.pair(made.devices.startPairing().code, "Observer", "watch");
-      if (!observer) throw new Error("Could not pair the watch fixture");
+      const observer = made.devices.pair(made.devices.startPairing().code, "Observer", "watch")!;
       expect(made.devices.match(observer.token)?.role).toBe("watch");
       const paired = await provingDevice(made, await made.offerCode());
       await paired.pending;
 
-      const base = `http://127.0.0.1:${made.app.port}`;
       const open = async (headers: Record<string, string>) => {
         if (transport === "WebSocket") {
           const reader = socketEvents(`ws://127.0.0.1:${made.app.port}/ws`, headers, made).getReader();
           return () => reader.read();
         }
-        const events = sseEvents(await fetch(`${base}/api/machines/events`, { headers, signal: abort.signal }));
+        const events = sseEvents(await fetch(`http://127.0.0.1:${made.app.port}/api/machines/events`, { headers, signal: abort.signal }));
         return () => events.next();
       };
-      const drive = await open({});
-      const watch = await open({ cookie: `${DEVICE_COOKIE}=${observer.token}` });
-      const initial = await made.local("/api/preferences");
-      const revision = initial.body.revision;
+      const [drive, watch] = [await open({}), await open({ cookie: `${DEVICE_COOKIE}=${observer.token}` })];
+      const revision = (await made.local("/api/preferences")).body.revision;
       expect(typeof revision).toBe("number");
-      // The initial preferences arrive before pairings; a new revision fences the snapshot.
       const [driveBefore, watchBefore] = await bounded(Promise.all([throughPreferences(drive, revision), throughPreferences(watch, revision)]), 2_000);
       const fence = async (language: string) => {
         const written = await made.local("/api/preferences", { method: "PUT", body: { settings: { language } } });
@@ -91,12 +86,7 @@ for (const transport of ["SSE", "WebSocket"] as const) {
 
       paired.link.stop();
       await bounded(paired.link.closed, 2_000);
-      const [driveChanges, watchChanges] = await fence("en");
-      expect(driveChanges).toEqual([[]]);
-      expect(watchChanges).toEqual([]);
-    } finally {
-      abort.abort();
-      await made.close();
-    }
-  });
-}
+      expect(await fence("en")).toEqual([[[]], []]);
+    } finally { abort.abort(); await made.close(); }
+  },
+);

@@ -1,522 +1,344 @@
 import { expect, it, spyOn } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { appBuild } from "./app-revision.ts";
-import { handleRequest, type ServerContext } from "./dispatch.ts";
-import type { SocketData } from "./core/index.ts";
-import * as herdr from "./herdr/client.ts";
-import { createServer } from "./index.ts";
-import { PortalService } from "./portal.ts";
-import { MachineManager } from "./machines.ts";
-import type { MachineRelay } from "./machine-relay.ts";
 import * as bridge from "./bridge.ts";
+import type { SocketData } from "./core/index.ts";
+import { handleRequest, type ServerContext } from "./dispatch.ts";
+import * as herdr from "./herdr/client.ts";
 import * as discovery from "./herdr-discovery.ts";
+import type { MachineRelay } from "./machine-relay.ts";
+import { MachineManager } from "./machines.ts";
+import { PortalService } from "./portal.ts";
+import { withTempDir, withTestServer, type TestServerHandle, type TestServerOptions } from "./server-test-helpers.ts";
 
-it("returns account sessions only to an authorized bridge discovery request", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-bridge-discovery-"));
-  const sessions = [{ socket_path: "/home/fixture/.config/herdr/herdr.sock", label: "Default session" }];
-  const identity = spyOn(bridge, "bridgeIdentity").mockResolvedValue({ pid: 42, managed_remote: false, bridge_protocol: 1, bundle_version: "43", socket_path: "/fixture/core.sock", socket_id: "1:2", herdr: { version: "fixture", protocol: 22, runtime: "herdr-core" } });
-  const discover = spyOn(discovery, "discoverHerdrSessions").mockResolvedValue(sessions);
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "owner-token", bridgeToken: "bridge-token", tailscaleOwner: null, machines: false, sidecar: false });
-  try {
-    const get = (path: string, token: string) => fetch(`http://127.0.0.1:${app.port}${path}`, { headers: { authorization: `Bearer ${token}` } });
-    expect((await get("/api/bridge?discover=herdr", "wrong")).status).toBe(401);
-    expect(discover).not.toHaveBeenCalled();
-    const normal = await get("/api/bridge", "bridge-token");
-    expect(await normal.json()).not.toHaveProperty("found_herdr_sessions");
-    expect(discover).not.toHaveBeenCalled();
-    const found = await get("/api/bridge?discover=herdr", "bridge-token");
-    expect(await found.json()).toMatchObject({ herdr: { runtime: "herdr-core" }, found_herdr_sessions: sessions });
-    const watching = app.context.services.devices.pair(app.context.services.devices.startPairing().code, "Watcher", "watch");
-    if (!watching) throw new Error("Fixture pairing failed");
-    const refused = await fetch(`http://127.0.0.1:${app.port}/api/bridge?discover=herdr`, { headers: { cookie: `ovis_device=${watching.token}` } });
-    expect(refused.status).toBe(403);
-  } finally { app.stop(); identity.mockRestore(); discover.mockRestore(); rmSync(stateDir, { recursive: true, force: true }); }
-});
+const BRIDGE_ID = {
+  pid: 42, managed_remote: false, bridge_protocol: 1, bundle_version: "43",
+  socket_path: "/fixture/core.sock", socket_id: "1:2",
+  herdr: { version: "fixture", protocol: 22, runtime: "herdr-core" as const },
+};
+const PING_REPLY = { version: "fixture", protocol: 22, terminal_attach: false, terminal_mirror: true };
+const PORTAL_VOUCHED = { "x-portal-proof": "fixture", "x-portal-user": "visitor", "x-portal-auth": "credential" };
 
-// a tokenless installation: the owner reaches it through a paired device or their Tailscale login, never a token
-it.each(["paired owner", "tailscale owner", "open LAN visitor", "watching device", "portal visitor"])("discovers sessions on a tokenless installation only for the owner: %s", async (principal) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-tokenless-discovery-"));
-  const identity = spyOn(bridge, "bridgeIdentity").mockResolvedValue({ pid: 42, managed_remote: false, bridge_protocol: 1, bundle_version: "43", socket_path: "/fixture/core.sock", socket_id: "1:2", herdr: { version: "fixture", protocol: 22, runtime: "herdr-core" } });
-  const discover = spyOn(discovery, "discoverHerdrSessions").mockResolvedValue([]);
+const withApp = <T>(opts: Omit<TestServerOptions, "port">, fn: (h: TestServerHandle) => Promise<T>) =>
+  withTestServer({ tailscaleOwner: null, machines: false, sidecar: false, ...opts }, fn);
+
+const withPortalApp = <T>(
+  opts: Omit<TestServerOptions, "port" | "stateDir" | "portal">,
+  vouch: boolean | ((v: string) => boolean),
+  fn: (h: TestServerHandle, portal: PortalService) => Promise<T>,
+) => withTempDir("ovis-dispatch-portal-", async (stateDir) => {
   const portal = new PortalService({ stateDir });
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, portal, token: "", bridgeToken: "bridge-token", tailscaleOwner: null, machines: false, sidecar: false });
-  const tailnet = spyOn(app.context.services, "identityOf").mockResolvedValue({ owner: "owner@example.com", tagged: false, soleLogin: null, dnsName: null, tailnetIp: null });
-  const proof = spyOn(portal, "vouches").mockReturnValue(principal === "portal visitor");
+  const proof = typeof vouch === "function" ? spyOn(portal, "vouches").mockImplementation(vouch) : spyOn(portal, "vouches").mockReturnValue(vouch);
   const role = spyOn(portal, "roleFor").mockReturnValue("drive");
-  try {
-    const headers = new Headers({ host: `127.0.0.1:${app.port}` });
-    let address = "192.0.2.10";
-    if (principal === "paired owner" || principal === "watching device") {
-      const store = app.context.services.devices;
-      const device = store.pair(store.startPairing().code, "Fixture device", principal === "watching device" ? "watch" : "drive");
-      if (!device) throw new Error("Fixture pairing failed");
-      headers.set("cookie", `ovis_device=${device.token}`);
-    }
-    if (principal === "tailscale owner") { address = "127.0.0.1"; headers.set("tailscale-user-login", "owner@example.com"); headers.set("x-forwarded-for", "100.64.0.1"); }
-    if (principal === "portal visitor") { address = "127.0.0.1"; headers.set("x-portal-proof", "fixture"); headers.set("x-portal-user", "visitor"); headers.set("x-portal-auth", "credential"); }
-    const ctx: ServerContext = { ...app.context, requestIP: () => ({ address }), timeout() {}, upgrade() { throw new Error("Unexpected WebSocket upgrade"); } };
-    const get = (path: string, extra?: Record<string, string>) => {
-      const sent = new Headers(headers);
-      for (const [name, value] of Object.entries(extra ?? {})) sent.set(name, value);
-      return handleRequest(new Request(`http://127.0.0.1:${app.port}${path}`, { headers: sent }), ctx);
-    };
-    const response = await get("/api/bridge?discover=herdr");
-    if (principal === "paired owner" || principal === "tailscale owner") {
-      expect(response?.status).toBe(200);
-      expect(await response!.json()).toMatchObject({ herdr: { runtime: "herdr-core" }, found_herdr_sessions: [] });
-      expect(discover).toHaveBeenCalledTimes(1);
-      // the identity alone stays the connection server's, as before
-      expect((await get("/api/bridge"))?.status).toBe(401);
-    } else {
-      expect([401, 403]).toContain(response?.status ?? 0);
-      expect(discover).not.toHaveBeenCalled();
-    }
-    expect((await get("/api/bridge?discover=herdr", { authorization: "Bearer bridge-token" }))?.status).toBe(200);
-  } finally { app.stop(); identity.mockRestore(); discover.mockRestore(); tailnet.mockRestore(); proof.mockRestore(); role.mockRestore(); rmSync(stateDir, { recursive: true, force: true }); }
+  try { return await withApp({ stateDir, portal, ...opts }, (h) => fn(h, portal)); }
+  finally { proof.mockRestore(); role.mockRestore(); await portal.shutdown(); }
 });
 
-for (const [path, status, expectedTimeouts] of [["/api/health", 200, [60]], ["/api/nope", 404, [60]]] as const) {
-  it(`dispatches GET ${path} with a fake socket context`, async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-"));
-    const ping = spyOn(herdr, "ping").mockResolvedValue({ version: "fixture", protocol: 22, terminal_attach: false, terminal_mirror: true });
-    let app: ReturnType<typeof createServer> | undefined;
+const pairDevice = (h: TestServerHandle, role: "watch" | "drive", label = "Fixture device") => {
+  const store = h.server.context.services.devices;
+  const device = store.pair(store.startPairing().code, label, role);
+  if (!device) throw new Error("Fixture pairing failed");
+  return device;
+};
+
+const makeCtx = (h: TestServerHandle, address = "127.0.0.1", extra: Partial<ServerContext> = {}): ServerContext => ({
+  ...h.server.context, requestIP: () => ({ address }), timeout() {},
+  upgrade() { throw new Error("Unexpected WebSocket upgrade"); }, ...extra,
+});
+
+const relayPeer = (id: string, role: "drive" | "watch", sessionId = "session-a", label = "Relay") =>
+  ({ kind: "relay" as const, device: { id, label, role }, sessionId, serverId: "0123456789abcdef0123456789abcdef", key: "" });
+
+it("gates bridge discovery on bearer/owner auth and dispatches fake-socket requests", async () => {
+  const sessions = [{ socket_path: "/home/fixture/.config/herdr/herdr.sock", label: "Default session" }];
+  const identity = spyOn(bridge, "bridgeIdentity").mockResolvedValue(BRIDGE_ID);
+  const discover = spyOn(discovery, "discoverHerdrSessions").mockResolvedValue(sessions);
+  const ping = spyOn(herdr, "ping").mockResolvedValue(PING_REPLY);
+  try {
+    await withApp({ token: "owner-token", bridgeToken: "bridge-token" }, async (h) => {
+      const get = (path: string, token: string) => h.fetch(path, { headers: { authorization: `Bearer ${token}` } });
+      expect((await get("/api/bridge?discover=herdr", "wrong")).status).toBe(401);
+      expect(await (await get("/api/bridge", "bridge-token")).json()).not.toHaveProperty("found_herdr_sessions");
+      expect(discover).not.toHaveBeenCalled();
+      expect(await (await get("/api/bridge?discover=herdr", "bridge-token")).json()).toMatchObject({ herdr: { runtime: "herdr-core" }, found_herdr_sessions: sessions });
+      expect((await h.fetch("/api/bridge?discover=herdr", { headers: { cookie: `ovis_device=${pairDevice(h, "watch", "Watcher").token}` } })).status).toBe(403);
+    });
+
+    await withApp({ token: "" }, async (h) => {
+      for (const [path, status] of [["/api/health", 200], ["/api/nope", 404]] as const) {
+        const request = new Request(h.url(path), { headers: { host: `127.0.0.1:${h.server.port}` } });
+        const timeouts: Array<{ request: Request; seconds: number }> = [];
+        const res = await handleRequest(request, makeCtx(h, "127.0.0.1", { timeout: (r, s) => { timeouts.push({ request: r, seconds: s }); } }));
+        expect([res?.status, timeouts]).toEqual([status, [{ request, seconds: 60 }]]);
+        expect(res?.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
+      }
+    });
+  } finally { identity.mockRestore(); discover.mockRestore(); ping.mockRestore(); }
+});
+
+it.each(["paired owner", "tailscale owner", "open LAN visitor", "watching device", "portal visitor"])("discovers sessions on a tokenless installation only for the owner: %s", async (principal) => {
+  const identity = spyOn(bridge, "bridgeIdentity").mockResolvedValue(BRIDGE_ID);
+  const discover = spyOn(discovery, "discoverHerdrSessions").mockResolvedValue([]);
+  try {
+    await withPortalApp({ token: "", bridgeToken: "bridge-token" }, principal === "portal visitor", async (h) => {
+      const tailnet = spyOn(h.server.context.services, "identityOf").mockResolvedValue({ owner: "owner@example.com", tagged: false, soleLogin: null, dnsName: null, tailnetIp: null });
+      try {
+        const headers = new Headers({ host: `127.0.0.1:${h.server.port}` });
+        let address = "192.0.2.10";
+        if (principal === "paired owner" || principal === "watching device") headers.set("cookie", `ovis_device=${pairDevice(h, principal === "watching device" ? "watch" : "drive").token}`);
+        if (principal === "tailscale owner") { address = "127.0.0.1"; headers.set("tailscale-user-login", "owner@example.com"); headers.set("x-forwarded-for", "100.64.0.1"); }
+        if (principal === "portal visitor") { address = "127.0.0.1"; for (const [k, v] of Object.entries(PORTAL_VOUCHED)) headers.set(k, v); }
+        const ctx = makeCtx(h, address);
+        const get = (path: string, extra?: Record<string, string>) => {
+          const sent = new Headers(headers);
+          for (const [k, v] of Object.entries(extra ?? {})) sent.set(k, v);
+          return handleRequest(new Request(h.url(path), { headers: sent }), ctx);
+        };
+        const res = await get("/api/bridge?discover=herdr");
+        if (principal === "paired owner" || principal === "tailscale owner") {
+          expect(res?.status).toBe(200);
+          expect(await res!.json()).toMatchObject({ herdr: { runtime: "herdr-core" }, found_herdr_sessions: [] });
+          expect(discover).toHaveBeenCalledTimes(1);
+          expect((await get("/api/bridge"))?.status).toBe(401);
+        } else {
+          expect([401, 403]).toContain(res?.status ?? 0);
+          expect(discover).not.toHaveBeenCalled();
+        }
+        expect((await get("/api/bridge?discover=herdr", { authorization: "Bearer bridge-token" }))?.status).toBe(200);
+      } finally { tailnet.mockRestore(); }
+    });
+  } finally { identity.mockRestore(); discover.mockRestore(); }
+});
+
+it("uses only the relay principal, ignoring cookies, bridge tokens, Tailscale and Portal headers", async () => {
+  await withPortalApp({ token: "shared-token", bridgeToken: "bridge-token" }, true, async (h, portal) => {
+    const cookie = pairDevice(h, "drive", "Driving cookie");
+    const cookieMatch = spyOn(h.server.context.services.devices, "match").mockImplementation(() => { throw new Error("Relay must not inspect cookies"); });
+    const identity = spyOn(h.server.context.services, "identityOf").mockImplementation(() => { throw new Error("Relay must not inspect Tailscale"); });
+    const proof = spyOn(portal, "vouches").mockReturnValue(true);
+    const principalId = "0123456789abcdef";
+    const ctx = makeCtx(h, "127.0.0.1", {
+      peer: relayPeer(principalId, "watch", "session-a", "Relay watcher"),
+      requestIP: () => { throw new Error("Relay must not inspect the socket"); },
+      upgrade: (_req, { data }) => { expect([data.readOnly, data.bridge, data.deviceId]).toEqual([true, false, principalId]); return true; },
+    });
+    const headers = {
+      cookie: `ovis_device=${cookie.token}; ovis_token=shared-token`, authorization: "Bearer shared-token",
+      "tailscale-user-login": "owner@example.com", "x-forwarded-for": "100.64.0.1",
+      "x-portal-proof": "valid-portal-proof", "x-portal-user": "owner", "x-portal-auth": "credential",
+      origin: "https://relay.ovis.invalid", "x-herdr-machine": "1",
+    };
+    const req = (path: string, method = "GET") => new Request(`https://relay.ovis.invalid${path}`, { method, headers });
     try {
-      app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
-      const request = new Request(`http://127.0.0.1:${app.port}${path}`, { headers: { host: `127.0.0.1:${app.port}` } });
-      const timeouts: Array<{ request: Request; seconds: number }> = [];
-      const ctx: ServerContext = {
-        ...app.context,
-        requestIP: () => ({ address: "127.0.0.1" }),
-        timeout: (request, seconds) => { timeouts.push({ request, seconds }); },
-        upgrade: () => { throw new Error("Unexpected WebSocket upgrade"); },
-      };
-      const response = await handleRequest(request, ctx);
-      expect(response?.status).toBe(status);
-      expect(timeouts).toEqual(expectedTimeouts.map((seconds) => ({ request, seconds })));
-      expect(response?.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
-    } finally {
-      app?.stop();
-      ping.mockRestore();
-      rmSync(stateDir, { recursive: true, force: true });
+      expect(await (await handleRequest(req("/api/health?scope=bridge"), ctx))?.json()).toMatchObject({ auth: { via: "relay", role: "watch", authenticated: true }, security: { observed_ingress: "relay" } });
+      const mutation = await handleRequest(req("/api/preferences", "PUT"), ctx);
+      expect([mutation?.status, (await mutation?.json()).error.code]).toEqual([403, "read_only"]);
+      const auth = await handleRequest(req("/api/auth", "POST"), ctx);
+      expect([auth?.status, auth?.headers.has("set-cookie")]).toEqual([403, false]);
+      expect(await handleRequest(new Request("https://relay.ovis.invalid/ws", { headers: { ...headers, authorization: "Bearer bridge-token" } }), ctx)).toBeUndefined();
+      expect(h.server.context.services.devices.gated).toBe(false);
+      expect([cookieMatch.mock.calls.length, identity.mock.calls.length, proof.mock.calls.length]).toEqual([0, 0, 0]);
+    } finally { cookieMatch.mockRestore(); identity.mockRestore(); proof.mockRestore(); }
+  });
+});
+
+it("recognizes managed bridge receipts, keys relay budgets by device, refuses open LAN pairing, and scopes version to signed-in clients", async () => {
+  await withApp({ token: "fixture-managed-token", bridgeOnly: true }, async (h) => {
+    const browser = crypto.randomUUID();
+    const ctx = makeCtx(h, "127.0.0.1", {
+      upgrade: (_req, { data }) => { expect(data).toMatchObject({ managedReceipts: true, commandBrowser: browser, bridge: false }); expect(data.deviceId).toBeUndefined(); return true; },
+    });
+    expect(await handleRequest(new Request(h.url(`/ws?receipt_resume_id=${browser}`), { headers: { host: new URL(h.baseUrl).host, origin: h.baseUrl, authorization: "Bearer fixture-managed-token" } }), ctx)).toBeUndefined();
+  });
+
+  await withApp({ token: "" }, async (h) => {
+    const send = (id: string, sessionId: string, forwarded: string) => handleRequest(
+      new Request("https://relay.ovis.invalid/api/connection-diagnostics", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": forwarded }, body: "{}" }),
+      makeCtx(h, "127.0.0.1", { peer: relayPeer(id, "drive", sessionId) }),
+    );
+    const log = spyOn(h.server.context.services.clientConnectionLog, "handle");
+    try {
+      for (let i = 0; i < 4; i++) expect((await send("aaaaaaaaaaaaaaaa", `session-${i}`, `100.64.0.${i}`))?.status).toBe(400);
+      expect((await send("aaaaaaaaaaaaaaaa", "new-session", "203.0.113.1"))?.status).toBe(429);
+      expect((await send("bbbbbbbbbbbbbbbb", "new-session", "203.0.113.1"))?.status).toBe(400);
+      expect(log.mock.calls.map((c) => c[1])).toEqual([...Array<string>(5).fill("relay:aaaaaaaaaaaaaaaa"), "relay:bbbbbbbbbbbbbbbb"]);
+    } finally { log.mockRestore(); }
+
+    const base = `http://192.168.1.10:${h.server.port}`, lanCtx = makeCtx(h, "192.168.1.50", { upgrade: () => false });
+    for (const path of ["/api/relay/link", "/api/relay/pairing", "/api/account/records"]) {
+      const res = await handleRequest(new Request(base + path, {
+        method: "POST", headers: { host: `192.168.1.10:${h.server.port}`, origin: base, "x-herdr-update": "1", "content-type": "application/json" },
+        body: JSON.stringify({ id: "0011223344556677", decision: "approve" }),
+      }), lanCtx);
+      expect([res?.status, ((await res!.json()) as { error: { code: string } }).error.code]).toEqual([403, "owner_only"]);
     }
   });
-}
 
-it("uses only the relay principal, even with valid driving cookies, bridge tokens and Portal proof", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-relay-"));
-  const portal = new PortalService({ stateDir });
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, portal, token: "shared-token", bridgeToken: "bridge-token", tailscaleOwner: null, machines: false, sidecar: false });
-  const store = app.context.services.devices;
-  const cookie = store.pair(store.startPairing().code, "Driving cookie", "drive");
-  if (!cookie) throw new Error("Expected cookie pairing");
-  const cookieMatch = spyOn(store, "match").mockImplementation(() => { throw new Error("Relay must not inspect cookies"); });
-  const identity = spyOn(app.context.services, "identityOf").mockImplementation(() => { throw new Error("Relay must not inspect Tailscale"); });
-  const proof = spyOn(portal, "vouches").mockReturnValue(true);
-  const principal = { id: "0123456789abcdef", label: "Relay watcher", role: "watch" as const };
-  const ctx: ServerContext = {
-    ...app.context, peer: { kind: "relay", device: principal, sessionId: "session-a", serverId: "0123456789abcdef0123456789abcdef", key: "" },
-    requestIP: () => { throw new Error("Relay must not inspect the socket"); },
-    timeout: () => {},
-    upgrade: (_request, options) => {
-      expect(options.data.readOnly).toBe(true);
-      expect(options.data.bridge).toBe(false);
-      expect(options.data.deviceId).toBe(principal.id);
-      return true;
-    },
-  };
-  const headers = {
-    cookie: `ovis_device=${cookie.token}; ovis_token=shared-token`, authorization: "Bearer shared-token",
-    "tailscale-user-login": "owner@example.com", "x-forwarded-for": "100.64.0.1",
-    "x-portal-proof": "valid-portal-proof", "x-portal-user": "owner", "x-portal-auth": "credential",
-    origin: "https://relay.ovis.invalid", "x-herdr-machine": "1",
-  };
-  const request = (path: string, method = "GET") => new Request(`https://relay.ovis.invalid${path}`, { method, headers });
+  const ping = spyOn(herdr, "ping").mockResolvedValue(PING_REPLY);
+  const stamped = spyOn(appBuild, "version").mockReturnValue("9.9.9-beta.1");
   try {
-    const health = await handleRequest(request("/api/health?scope=bridge"), ctx);
-    expect(await health?.json()).toMatchObject({
-      auth: { via: "relay", role: "watch", authenticated: true },
-      security: { observed_ingress: "relay" },
+    await withApp({ token: "owner-token" }, async (h) => {
+      const ctx = makeCtx(h);
+      const health = async (headers: Record<string, string>, scope = "") =>
+        (await (await handleRequest(new Request(h.url(`/api/health${scope}`), { headers: { host: `127.0.0.1:${h.server.port}`, ...headers } }), ctx))!.json()) as { auth: { authenticated: boolean; role?: string }; version?: unknown };
+      expect(await health({ authorization: "Bearer owner-token" })).toMatchObject({ auth: { authenticated: true, role: "drive" }, version: "9.9.9-beta.1" });
+      expect(await health({ cookie: `ovis_device=${pairDevice(h, "watch", "Watcher").token}` })).toMatchObject({ auth: { authenticated: true, role: "watch" }, version: "9.9.9-beta.1" });
+      for (const headers of [{}, { authorization: "Bearer wrong" }] as Record<string, string>[]) {
+        const stranger = await health(headers);
+        expect(stranger.auth.authenticated).toBe(false);
+        expect(stranger).not.toHaveProperty("version");
+      }
+      expect(await health({}, "?scope=bridge")).not.toHaveProperty("version");
     });
-    const mutation = await handleRequest(request("/api/preferences", "PUT"), ctx);
-    expect(mutation?.status).toBe(403);
-    expect(await mutation?.json()).toMatchObject({ error: { code: "read_only" } });
-    const auth = await handleRequest(request("/api/auth", "POST"), ctx);
-    expect(auth?.status).toBe(403);
-    expect(auth?.headers.has("set-cookie")).toBe(false);
-    expect(await handleRequest(new Request("https://relay.ovis.invalid/ws", { headers: { ...headers, authorization: "Bearer bridge-token" } }), ctx)).toBeUndefined();
-    expect(store.gated).toBe(false);
-    expect(cookieMatch).not.toHaveBeenCalled();
-    expect(identity).not.toHaveBeenCalled();
-    expect(proof).not.toHaveBeenCalled();
-  } finally {
-    cookieMatch.mockRestore();
-    identity.mockRestore();
-    proof.mockRestore();
-    await portal.shutdown();
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
+  } finally { ping.mockRestore(); stamped.mockRestore(); }
 });
 
-it("recognizes a managed bridge bearer for submit receipts without granting bridge privileges", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-managed-receipts-"));
-  const token = "fixture-managed-token", app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token, bridgeOnly: true, machines: false, sidecar: false });
-  const browser = crypto.randomUUID(), origin = `http://127.0.0.1:${app.port}`;
-  try {
-    const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout() {},
-      upgrade(_request, { data }) {
-        expect(data).toMatchObject({ managedReceipts: true, commandBrowser: browser, bridge: false });
-        expect(data.deviceId).toBeUndefined();
-        return true;
-      } };
-    expect(await handleRequest(new Request(`${origin}/ws?receipt_resume_id=${browser}`,
-      { headers: { host: new URL(origin).host, origin, authorization: `Bearer ${token}` } }), ctx)).toBeUndefined();
-  } finally { app.stop(); rmSync(stateDir, { recursive: true, force: true }); }
-});
-
-it("scopes a remote PC's receipt identity to the Portal user, not only to a browser two sign-ins share", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-portal-receipts-"));
-  const portal = new PortalService({ stateDir });
-  const forwarded: Array<string | undefined> = [];
-  const handshakes: Array<string | null> = [];
+it("scopes remote PC receipt identity to Portal user, marks open-LAN vs bridge WS sockets, and attributes visit ingress", async () => {
+  const forwarded: Array<string | undefined> = [], handshakes: Array<string | null> = [], relays: MachineRelay[] = [];
   let heard: (() => void) | undefined;
   const upstream = Bun.serve({
     port: 0, hostname: "127.0.0.1",
-    fetch(request, instance) { handshakes.push(new URL(request.url).searchParams.get("receipt_resume_id")); return instance.upgrade(request) ? undefined : new Response(null, { status: 426 }); },
-    websocket: { message(_socket, raw) { forwarded.push(JSON.parse(String(raw)).receipt_resume_id); heard?.(); } },
+    fetch(req, inst) { handshakes.push(new URL(req.url).searchParams.get("receipt_resume_id")); return inst.upgrade(req) ? undefined : new Response(null, { status: 426 }); },
+    websocket: { message(_s, raw) { forwarded.push(JSON.parse(String(raw)).receipt_resume_id); heard?.(); } },
   });
-  const endpoint = spyOn(MachineManager.prototype, "endpoint").mockImplementation((id) =>
-    id === "remote" ? { url: `http://127.0.0.1:${upstream.port}`, token: "remote" } : undefined);
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, portal, token: "shared-token", tailscaleOwner: null, sidecar: false });
-  const proof = spyOn(portal, "vouches").mockReturnValue(true);
-  const role = spyOn(portal, "roleFor").mockReturnValue("drive");
-  const relays: MachineRelay[] = [];
-  const ctx: ServerContext = {
-    ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout: () => {},
-    upgrade: (_request, options) => { relays.push(options.data.relay!); return true; },
-  };
-  const browser = crypto.randomUUID();
-  const attachAs = async (user: string) => {
-    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}/ws?machine_id=remote&receipt_resume_id=${browser}`, { headers: {
-      host: `127.0.0.1:${app.port}`, origin: `http://127.0.0.1:${app.port}`, "x-forwarded-for": "100.64.0.1",
-      "x-portal-proof": "valid-portal-proof", "x-portal-user": user, "x-portal-auth": "credential",
-    } }), ctx);
-    expect(response).toBeUndefined();
-    const arrived = new Promise<void>((resolve) => { heard = resolve; });
-    relays.at(-1)!.message(JSON.stringify({ type: "attach", pane_id: "p", cols: 80, rows: 24, receipt_resume_id: browser }));
-    await arrived;
-  };
+  const endpoint = spyOn(MachineManager.prototype, "endpoint").mockImplementation((id) => id === "remote" ? { url: `http://127.0.0.1:${upstream.port}`, token: "remote" } : undefined);
   try {
-    await attachAs("alice"); await attachAs("bob"); await attachAs("alice");
-    const [alice, bob, aliceAgain] = forwarded;
-    expect(alice).toBeString();
-    expect(aliceAgain).toBe(alice);
-    expect(bob).toBeString();
-    expect(bob).not.toBe(alice);
-    expect(handshakes).toEqual(forwarded.map((id) => id ?? null));
-  } finally {
-    for (const relay of relays) relay.close();
-    proof.mockRestore(); role.mockRestore(); endpoint.mockRestore();
-    await portal.shutdown();
-    app.stop();
-    upstream.stop(true);
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
+    await withPortalApp({ token: "shared-token", machines: true }, true, async (h) => {
+      const ctx = makeCtx(h, "127.0.0.1", { upgrade: (_req, { data }) => { relays.push(data.relay!); return true; } });
+      const browser = crypto.randomUUID();
+      for (const user of ["alice", "bob", "alice"]) {
+        expect(await handleRequest(new Request(h.url(`/ws?machine_id=remote&receipt_resume_id=${browser}`), { headers: {
+          host: `127.0.0.1:${h.server.port}`, origin: h.baseUrl, "x-forwarded-for": "100.64.0.1",
+          "x-portal-proof": "valid-portal-proof", "x-portal-user": user, "x-portal-auth": "credential",
+        } }), ctx)).toBeUndefined();
+        const arrived = new Promise<void>((r) => { heard = r; });
+        relays.at(-1)!.message(JSON.stringify({ type: "attach", pane_id: "p", cols: 80, rows: 24, receipt_resume_id: browser }));
+        await arrived;
+      }
+      const [alice, bob, aliceAgain] = forwarded;
+      expect(alice).toBeString(); expect(aliceAgain).toBe(alice);
+      expect(bob).toBeString(); expect(bob).not.toBe(alice);
+      expect(handshakes).toEqual(forwarded.map((id) => id ?? null));
+    });
 
-it("keys relay request budgets by device rather than session or forged source address", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-relay-client-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
-  const send = (id: string, sessionId: string, forwarded: string) => handleRequest(new Request("https://relay.ovis.invalid/api/connection-diagnostics", {
-    method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": forwarded }, body: "{}",
-  }), {
-    ...app.context, peer: { kind: "relay", device: { id, label: "Relay", role: "drive" }, sessionId, serverId: "0123456789abcdef0123456789abcdef", key: "" }, timeout: () => {},
-  });
-  const log = spyOn(app.context.services.clientConnectionLog, "handle");
-  try {
-    for (let i = 0; i < 4; i++) expect((await send("aaaaaaaaaaaaaaaa", `session-${i}`, `100.64.0.${i}`))?.status).toBe(400);
-    expect((await send("aaaaaaaaaaaaaaaa", "new-session", "203.0.113.1"))?.status).toBe(429);
-    expect((await send("bbbbbbbbbbbbbbbb", "new-session", "203.0.113.1"))?.status).toBe(400);
-    expect(log.mock.calls.map((call) => call[1])).toEqual([...Array<string>(5).fill("relay:aaaaaaaaaaaaaaaa"), "relay:bbbbbbbbbbbbbbbb"]);
-  } finally {
-    log.mockRestore();
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
+    await withApp({ token: "", bridgeToken: "bridge-token", machines: true }, async (h) => {
+      const taken: { open?: boolean; bridge?: boolean; relay?: MachineRelay }[] = [];
+      const upgrade = async (address: string, path: string, headers: Record<string, string> = {}) => {
+        const ctx = makeCtx(h, address, { upgrade: (_req, { data }) => { taken.push(data); return true; } });
+        expect(await handleRequest(new Request(h.url(path), { headers: { host: `127.0.0.1:${h.server.port}`, origin: h.baseUrl, ...headers } }), ctx)).toBeUndefined();
+        return taken.at(-1)!;
+      };
+      expect((await upgrade("192.168.0.20", "/ws")).open).toBe(true);
+      const relayed = await upgrade("192.168.0.20", "/ws?machine_id=remote");
+      expect([relayed.open, relayed.relay !== undefined]).toEqual([true, true]);
+      relayed.relay!.close();
+      const bridged = await upgrade("192.168.0.20", "/ws", { authorization: "Bearer bridge-token" });
+      expect([bridged.open, bridged.bridge]).toEqual([undefined, true]);
+      const bridgedRelay = await upgrade("192.168.0.20", "/ws?machine_id=remote", { authorization: "Bearer bridge-token" });
+      expect([bridgedRelay.open, bridgedRelay.relay !== undefined]).toEqual([true, true]);
+      bridgedRelay.relay!.close();
+      expect((await upgrade("127.0.0.1", "/ws")).open).toBeUndefined();
+    });
+  } finally { for (const r of relays) r.close(); endpoint.mockRestore(); upstream.stop(true); }
 
-it("refuses pairing without a code to an open LAN window, which never hears of a phone waiting", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-open-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
-  try {
-    const base = `http://192.168.1.10:${app.port}`;
-    const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "192.168.1.50" }), timeout: () => {}, upgrade: () => false };
-    for (const path of ["/api/relay/link", "/api/relay/pairing", "/api/account/records"]) {
-      const response = await handleRequest(new Request(base + path, {
-        method: "POST", headers: { host: `192.168.1.10:${app.port}`, origin: base, "x-herdr-update": "1", "content-type": "application/json" },
-        body: JSON.stringify({ id: "0011223344556677", decision: "approve" }),
-      }), ctx);
-      expect(response?.status).toBe(403);
-      expect(((await response!.json()) as { error: { code: string } }).error.code).toBe("owner_only");
-    }
-  } finally {
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
-it("marks a socket that only the open LAN let in, one relayed to another PC too, and never one that holds the bridge token", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-open-mark-"));
-  const upstream = Bun.serve({
-    port: 0, hostname: "127.0.0.1",
-    fetch(request, instance) { return instance.upgrade(request) ? undefined : new Response(null, { status: 426 }); },
-    websocket: { message() {} },
-  });
-  const endpoint = spyOn(MachineManager.prototype, "endpoint").mockImplementation((id) =>
-    id === "remote" ? { url: `http://127.0.0.1:${upstream.port}`, token: "remote" } : undefined);
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", bridgeToken: "bridge-token", tailscaleOwner: null, sidecar: false });
-  const taken: { open?: boolean; bridge?: boolean; relay?: MachineRelay }[] = [];
-  const from = (address: string): ServerContext => ({
-    ...app.context, requestIP: () => ({ address }), timeout: () => {},
-    upgrade: (_request, options) => { taken.push(options.data); return true; },
-  });
-  const upgrade = async (ctx: ServerContext, path: string, headers: Record<string, string> = {}) => {
-    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}${path}`, { headers: { host: `127.0.0.1:${app.port}`, origin: `http://127.0.0.1:${app.port}`, ...headers } }), ctx);
-    expect(response).toBeUndefined();
-    return taken.at(-1)!;
-  };
-  try {
-    // another machine on the LAN while nothing is paired: the gate closing ends what it holds
-    const lan = from("192.168.0.20");
-    expect((await upgrade(lan, "/ws")).open).toBe(true);
-    const relayed = await upgrade(lan, "/ws?machine_id=remote");
-    expect([relayed.open, relayed.relay !== undefined]).toEqual([true, true]);
-    relayed.relay!.close();
-    // another Ovis server reading this PC over the address it is bound to: its bridge token let it in, whatever the gate
-    const bridged = await upgrade(lan, "/ws", { authorization: "Bearer bridge-token" });
-    expect([bridged.open, bridged.bridge]).toEqual([undefined, true]);
-    // a socket the same holder opens to another PC through this one is the open LAN's: the bridge token opens this
-    // PC's bridge, and a new request for that route is refused once the gate closes
-    const bridgedRelay = await upgrade(lan, "/ws?machine_id=remote", { authorization: "Bearer bridge-token" });
-    expect([bridgedRelay.open, bridgedRelay.relay !== undefined]).toEqual([true, true]);
-    bridgedRelay.relay!.close();
-    expect((await upgrade(from("127.0.0.1"), "/ws")).open).toBeUndefined();
-  } finally {
-    app.stop(); endpoint.mockRestore(); upstream.stop(true);
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
-it("names a visit's way in from what the server knows, its relay session or Portal's proof, never from forwarding headers alone", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-visit-ingress-"));
-  const portal = new PortalService({ stateDir });
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, portal, token: "", bridgeToken: "bridge-token", tailscaleOwner: null, machines: false, sidecar: false });
-  const proof = spyOn(portal, "vouches").mockImplementation((value) => value === "valid-portal-proof");
-  const role = spyOn(portal, "roleFor").mockReturnValue("drive");
-  const taken: (string | undefined)[] = [];
-  const local: ServerContext = {
-    ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout: () => {},
-    upgrade: (_request, options) => { taken.push(options.data.ingress); return true; },
-  };
-  const relay: ServerContext = { ...local, requestIP: () => null,
-    peer: { kind: "relay", device: { id: "0123456789abcdef", label: "Relay phone", role: "drive" }, sessionId: "session-a", serverId: "0123456789abcdef0123456789abcdef", key: "" } };
-  const visit = async (ctx: ServerContext, origin: string, headers: Record<string, string> = {}) => {
-    const response = await handleRequest(new Request(`${origin}/ws?surface=browser`, { headers: { host: new URL(origin).host, origin, ...headers } }), ctx);
-    expect(response).toBeUndefined();
-    return taken.at(-1);
-  };
-  const here = `http://127.0.0.1:${app.port}`;
-  // what Portal forwards: a page it served over HTTPS, under this PC's address
-  const forwarded = { "x-forwarded-for": "203.0.113.7", "x-forwarded-proto": "https", origin: `https://127.0.0.1:${app.port}` };
-  const portalHeaders = { "x-portal-user": "owner", "x-portal-auth": "credential" };
-  try {
+  await withPortalApp({ token: "", bridgeToken: "bridge-token" }, (v) => v === "valid-portal-proof", async (h, portal) => {
+    const taken: (string | undefined)[] = [];
+    const local = makeCtx(h, "127.0.0.1", { upgrade: (_req, { data }) => { taken.push(data.ingress); return true; } });
+    const relay = makeCtx(h, "127.0.0.1", { requestIP: () => null, peer: relayPeer("0123456789abcdef", "drive", "session-a", "Relay phone"), upgrade: local.upgrade });
+    const visit = async (ctx: ServerContext, origin: string, headers: Record<string, string> = {}) => {
+      expect(await handleRequest(new Request(`${origin}/ws?surface=browser`, { headers: { host: new URL(origin).host, origin, ...headers } }), ctx)).toBeUndefined();
+      return taken.at(-1);
+    };
+    const forwarded = { "x-forwarded-for": "203.0.113.7", "x-forwarded-proto": "https", origin: `https://127.0.0.1:${h.server.port}` };
+    const portalHeaders = { "x-portal-user": "owner", "x-portal-auth": "credential" };
     expect(await visit(relay, "https://relay.ovis.invalid", { ...forwarded, origin: "https://relay.ovis.invalid" })).toBe("relay");
-    expect(await visit(local, here, { ...forwarded, ...portalHeaders, "x-portal-proof": "valid-portal-proof" })).toBe("portal");
-    // Portal's headers without its proof are any proxy's
-    expect(await visit(local, here, { ...forwarded, ...portalHeaders, "x-portal-proof": "forged" })).toBe("proxy");
-    // a Portal with no sign-in sends no proof: /api/health takes its shape (from this PC, over HTTPS, to an address
-    // Portal serves) as Portal's, but that shape is headers, so a visit counts it as any proxy
-    const serves = spyOn(portal, "serves").mockReturnValue(true);
-    const ping = spyOn(herdr, "ping").mockResolvedValue({ version: "fixture", protocol: 22, terminal_attach: false, terminal_mirror: true });
+    expect(await visit(local, h.baseUrl, { ...forwarded, ...portalHeaders, "x-portal-proof": "valid-portal-proof" })).toBe("portal");
+    expect(await visit(local, h.baseUrl, { ...forwarded, ...portalHeaders, "x-portal-proof": "forged" })).toBe("proxy");
+    const serves = spyOn(portal, "serves").mockReturnValue(true), ping = spyOn(herdr, "ping").mockResolvedValue(PING_REPLY);
     try {
-      expect(await visit(local, here, forwarded)).toBe("proxy");
-      const health = await handleRequest(new Request(`${here}/api/health`, { headers: { host: new URL(here).host, ...forwarded } }), local);
-      expect(await health?.json()).toMatchObject({ security: { observed_ingress: "portal" } });
-      // another server's bridge is not a visit: nothing is worked out for it
+      expect(await visit(local, h.baseUrl, forwarded)).toBe("proxy");
+      expect(await (await handleRequest(new Request(h.url("/api/health"), { headers: { host: `127.0.0.1:${h.server.port}`, ...forwarded } }), local))?.json()).toMatchObject({ security: { observed_ingress: "portal" } });
       serves.mockClear();
-      expect(await visit(local, here, { ...forwarded, authorization: "Bearer bridge-token" })).toBeUndefined();
+      expect(await visit(local, h.baseUrl, { ...forwarded, authorization: "Bearer bridge-token" })).toBeUndefined();
       expect(serves).not.toHaveBeenCalled();
     } finally { serves.mockRestore(); ping.mockRestore(); }
-    expect(await visit(local, here)).toBe("local");
-  } finally {
-    proof.mockRestore(); role.mockRestore();
-    await portal.shutdown();
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
-it("tells the server's built version to a signed-in client only: a beta's, where package.json names the release before it", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-version-"));
-  const ping = spyOn(herdr, "ping").mockResolvedValue({ version: "fixture", protocol: 22, terminal_attach: false, terminal_mirror: true });
-  const built = "9.9.9-beta.1";
-  const stamped = spyOn(appBuild, "version").mockReturnValue(built);
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "owner-token", tailscaleOwner: null, machines: false, sidecar: false });
-  try {
-    const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout() {}, upgrade() { throw new Error("Unexpected WebSocket upgrade"); } };
-    const health = async (headers: Record<string, string>, scope = "") =>
-      (await (await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/health${scope}`, { headers: { host: `127.0.0.1:${app.port}`, ...headers } }), ctx))!.json()) as { auth: { authenticated: boolean; role?: string }; version?: unknown };
-    const owner = await health({ authorization: "Bearer owner-token" });
-    expect(owner.auth).toMatchObject({ authenticated: true, role: "drive" });
-    expect(owner.version).toBe(built);
-    const store = app.context.services.devices;
-    const watching = store.pair(store.startPairing().code, "Watcher", "watch");
-    if (!watching) throw new Error("Fixture pairing failed");
-    const watcher = await health({ cookie: `ovis_device=${watching.token}` });
-    expect(watcher.auth).toMatchObject({ authenticated: true, role: "watch" });
-    expect(watcher.version).toBe(built);
-    for (const headers of [{}, { authorization: "Bearer wrong" }] as Record<string, string>[]) {
-      const stranger = await health(headers);
-      expect(stranger.auth.authenticated).toBe(false);
-      expect(stranger).not.toHaveProperty("version");
-    }
-    expect(await health({}, "?scope=bridge")).not.toHaveProperty("version");
-  } finally { app.stop(); ping.mockRestore(); stamped.mockRestore(); rmSync(stateDir, { recursive: true, force: true }); }
-});
-
-// the right panel's cards of a PC's own browser: a paired device (a watching one too) and the connection server's bridge
-// token reach them; an open-LAN visitor and Portal do not
-it.each(["paired owner", "watching device", "open LAN visitor", "portal visitor", "bridge token on a PC with a token"])("lets only a paired device or the bridge read the server browser's tabs: %s", async (principal) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-server-browser-access-"));
-  const portal = new PortalService({ stateDir });
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, portal, token: principal === "bridge token on a PC with a token" ? "shared-token" : "", bridgeToken: "bridge-token", tailscaleOwner: null, machines: false, sidecar: false });
-  const proof = spyOn(portal, "vouches").mockReturnValue(principal === "portal visitor");
-  const role = spyOn(portal, "roleFor").mockReturnValue("drive");
-  try {
-    const headers = new Headers({ host: `127.0.0.1:${app.port}` });
-    let address = "192.168.1.10";
-    if (principal === "paired owner" || principal === "watching device") {
-      const store = app.context.services.devices;
-      const device = store.pair(store.startPairing().code, "Fixture device", principal === "watching device" ? "watch" : "drive");
-      if (!device) throw new Error("Fixture pairing failed");
-      headers.set("cookie", `ovis_device=${device.token}`);
-    }
-    if (principal === "portal visitor") { address = "127.0.0.1"; headers.set("x-portal-proof", "fixture"); headers.set("x-portal-user", "visitor"); headers.set("x-portal-auth", "credential"); }
-    if (principal === "bridge token on a PC with a token") { address = "127.0.0.1"; headers.set("authorization", "Bearer bridge-token"); }
-    const ctx: ServerContext = { ...app.context, requestIP: () => ({ address }), timeout() {}, upgrade() { throw new Error("Unexpected WebSocket upgrade"); } };
-    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/browser/tabs`, { headers }), ctx);
-    // past the access check, a PC whose browser is off (or that has none) answers that it runs none
-    const passed = response?.status === 404 && (await response.json() as { error?: { code?: string } }).error?.code === "no_server_browser";
-    expect(passed).toBe(principal === "paired owner" || principal === "watching device" || principal === "bridge token on a PC with a token");
-    // what the agents did in a browser: to the same readers, answered whether or not the PC's own browser is on
-    const steps = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/browser/steps`, { headers }), ctx);
-    expect(steps?.status === 200).toBe(passed);
-    // another PC's cards through this one: refused to the same visitors before anything is forwarded
-    const remote = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/machines/remote/browser/tabs`, { headers }), ctx);
-    expect(remote?.status === 403).toBe(principal === "open LAN visitor" || principal === "portal visitor");
-  } finally { app.stop(); proof.mockRestore(); role.mockRestore(); await portal.shutdown(); rmSync(stateDir, { recursive: true, force: true }); }
-});
-
-// the files a person holding a tab of another PC's browser sends go through this PC's bridge, with that PC's bridge token
-it.each(["PUT /api/browser/tabs/T1/files/0", "POST /api/browser/tabs/T1/files"])("lets the bridge token send a held tab's files: %s", async (asked) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-server-browser-files-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "shared-token", bridgeToken: "bridge-token", tailscaleOwner: null, machines: false, sidecar: false });
-  try {
-    const [method, path] = asked.split(" ") as [string, string];
-    const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout() {}, upgrade() { throw new Error("Unexpected WebSocket upgrade"); } };
-    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}${path}?ticket=t&name=a&offset=0`, { method, body: "x", headers: { host: `127.0.0.1:${app.port}`, authorization: "Bearer bridge-token" } }), ctx);
-    // past the access check, a PC whose browser is off answers that it runs none
-    expect(response?.status).toBe(404);
-    expect((await response!.json() as { error?: { code?: string } }).error?.code).toBe("no_server_browser");
-  } finally { app.stop(); rmSync(stateDir, { recursive: true, force: true }); }
-});
-
-// a watch of another PC's browser carried for a phone on the relay: that PC holds it to the relay's limits too
-it.each([["relay", true], ["socket", false]] as const)("asks the other PC for the relay's limits only for a viewer on the relay: %s", async (kind, relayed) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-live-proxy-"));
-  const asked = Promise.withResolvers<URL>();
-  const upstream = Bun.serve({
-    port: 0, hostname: "127.0.0.1",
-    fetch(request, instance) { asked.resolve(new URL(request.url)); return instance.upgrade(request) ? undefined : new Response(null, { status: 426 }); },
-    websocket: { message() {} },
+    expect(await visit(local, h.baseUrl)).toBe("local");
   });
-  const endpoint = spyOn(MachineManager.prototype, "endpoint").mockImplementation((id) =>
-    id === "remote" ? { url: `http://127.0.0.1:${upstream.port}`, token: "remote" } : undefined);
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false });
-  let live: SocketData["browserLive"];
-  const device = { id: "0123456789abcdef", label: "Phone", role: "drive" as const };
-  const ctx: ServerContext = {
-    ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout: () => {},
-    ...(kind === "relay" ? { peer: { kind: "relay", device, sessionId: "s", serverId: "0123456789abcdef0123456789abcdef", key: "" } } : {}),
-    upgrade: (_request, options) => { live = options.data.browserLive; return true; },
-  };
-  try {
-    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}/api/machines/remote/browser/live?tab=T1`, { headers: { host: `127.0.0.1:${app.port}` } }), ctx);
-    expect(response).toBeUndefined();
-    live!.open({ send: () => {}, close: () => {}, getBufferedAmount: () => 0 });
-    const url = await asked.promise;
-    expect([url.pathname, url.searchParams.get("tab"), url.searchParams.get("limits"), url.searchParams.get("acks")]).toEqual(["/api/browser/live", "T1", relayed ? "relay" : null, relayed ? "carrier" : null]);
-    live!.close();
-  } finally {
-    endpoint.mockRestore();
-    app.stop();
-    upstream.stop(true);
-    rmSync(stateDir, { recursive: true, force: true });
-  }
 });
 
-it.each(["/api/browser/live?tab=T1", "/api/machines/remote/browser/live?tab=T1"])("refuses a live watch a page of another site opens: %s", async (path) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-live-origin-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false });
-  const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "127.0.0.1" }), timeout: () => {}, upgrade: () => { throw new Error("Unexpected WebSocket upgrade"); } };
-  try {
-    const response = await handleRequest(new Request(`http://127.0.0.1:${app.port}${path}`, { headers: { host: `127.0.0.1:${app.port}`, origin: "https://elsewhere.example", "sec-fetch-site": "cross-site" } }), ctx);
-    expect(response?.status).toBe(403);
-  } finally {
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
+it.each(["paired owner", "watching device", "open LAN visitor", "portal visitor", "bridge token on a PC with a token"])("lets only a paired device or the bridge read the server browser's tabs: %s", async (principal) => {
+  await withPortalApp({ token: principal === "bridge token on a PC with a token" ? "shared-token" : "", bridgeToken: "bridge-token" }, principal === "portal visitor", async (h) => {
+    const headers = new Headers({ host: `127.0.0.1:${h.server.port}` });
+    let address = "192.168.1.10";
+    if (principal === "paired owner" || principal === "watching device") headers.set("cookie", `ovis_device=${pairDevice(h, principal === "watching device" ? "watch" : "drive").token}`);
+    if (principal === "portal visitor") { address = "127.0.0.1"; for (const [k, v] of Object.entries(PORTAL_VOUCHED)) headers.set(k, v); }
+    if (principal === "bridge token on a PC with a token") { address = "127.0.0.1"; headers.set("authorization", "Bearer bridge-token"); }
+    const ctx = makeCtx(h, address);
+    const res = await handleRequest(new Request(h.url("/api/browser/tabs"), { headers }), ctx);
+    const passed = res?.status === 404 && (await res.json() as { error?: { code?: string } }).error?.code === "no_server_browser";
+    expect(passed).toBe(principal === "paired owner" || principal === "watching device" || principal === "bridge token on a PC with a token");
+    const steps = await handleRequest(new Request(h.url("/api/browser/steps"), { headers }), ctx);
+    expect(steps?.status === 200).toBe(passed);
+    const remote = await handleRequest(new Request(h.url("/api/machines/remote/browser/tabs"), { headers }), ctx);
+    expect(remote?.status === 403).toBe(principal === "open LAN visitor" || principal === "portal visitor");
+  });
 });
 
-// what the agents did in a browser is told whichever browser Ovis drives for them: also by a PC that runs none of its own
 it("tells a watching device what the agents did in a browser, on a PC whose own browser is off", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-steps-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
-  const store = app.context.services.devices;
-  const watcher = store.pair(store.startPairing().code, "Watcher", "watch");
-  if (!watcher) throw new Error("Fixture pairing failed");
-  const panes = [{ pane: "w1:p1", agent: "claude", steps: [{ at: 1, call: "open" as const, target: null, title: "Shop", address: "https://shop.test/", tab: "T1" }] }];
-  const ctx: ServerContext = { ...app.context, services: { ...app.context.services, browserSteps: () => panes }, requestIP: () => ({ address: "192.168.1.10" }), timeout: () => {}, upgrade: () => { throw new Error("Unexpected WebSocket upgrade"); } };
-  const ask = (method: string) => handleRequest(new Request(`http://127.0.0.1:${app.port}/api/browser/steps`, { method, headers: { host: `127.0.0.1:${app.port}`, cookie: `ovis_device=${watcher.token}` } }), ctx);
-  try {
-    expect(app.context.services.serverBrowser?.enabled ?? false).toBe(false);
+  await withApp({ token: "" }, async (h) => {
+    const watcher = pairDevice(h, "watch", "Watcher");
+    const panes = [{ pane: "w1:p1", agent: "claude", steps: [{ at: 1, call: "open" as const, target: null, title: "Shop", address: "https://shop.test/", tab: "T1" }] }];
+    const ctx = makeCtx(h, "192.168.1.10", { services: { ...h.server.context.services, browserSteps: () => panes } });
+    const ask = (method: string) => handleRequest(new Request(h.url("/api/browser/steps"), { method, headers: { host: `127.0.0.1:${h.server.port}`, cookie: `ovis_device=${watcher.token}` } }), ctx);
+    expect(h.server.context.services.serverBrowser?.enabled ?? false).toBe(false);
     const answer = await ask("GET");
     expect([answer?.status, await answer?.json()]).toEqual([200, { panes }]);
     expect((await ask("POST"))?.status).toBe(403);
-  } finally {
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
+  });
 });
 
-// a download's bytes are a file of the PC: a device that only watches sees the list, never the file, here or through this PC
-it.each(["/api/browser/results/G1", "/api/machines/remote/browser/results/G1"])("refuses a download's file to a device that only watches: %s", async (path) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "ovis-dispatch-results-watch-"));
-  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, machines: false, sidecar: false });
-  const store = app.context.services.devices;
-  const watcher = store.pair(store.startPairing().code, "Watcher", "watch");
-  if (!watcher) throw new Error("Fixture pairing failed");
-  const ctx: ServerContext = { ...app.context, requestIP: () => ({ address: "192.168.1.10" }), timeout: () => {}, upgrade: () => { throw new Error("Unexpected WebSocket upgrade"); } };
-  const ask = (target: string) => handleRequest(new Request(`http://127.0.0.1:${app.port}${target}`, { headers: { host: `127.0.0.1:${app.port}`, cookie: `ovis_device=${watcher.token}` } }), ctx);
-  try {
-    const refused = await ask(path);
-    expect([refused?.status, (await refused!.json() as { error: { code: string } }).error.code]).toEqual([403, "read_only"]);
-    // the list is no file: it is read past the access check (a PC without its browser on answers that it runs none)
-    expect((await ask("/api/browser/results"))?.status).toBe(404);
-  } finally {
-    app.stop();
-    rmSync(stateDir, { recursive: true, force: true });
+it("enforces server browser file upload, relay live limits, cross-site live origin, and watcher download access", async () => {
+  await withApp({ token: "shared-token", bridgeToken: "bridge-token" }, async (h) => {
+    const ctx = makeCtx(h);
+    for (const [method, path] of [["PUT", "/api/browser/tabs/T1/files/0"], ["POST", "/api/browser/tabs/T1/files"]] as const) {
+      const res = await handleRequest(new Request(h.url(`${path}?ticket=t&name=a&offset=0`), { method, body: "x", headers: { host: `127.0.0.1:${h.server.port}`, authorization: "Bearer bridge-token" } }), ctx);
+      expect([res?.status, (await res!.json() as { error?: { code?: string } }).error?.code]).toEqual([404, "no_server_browser"]);
+    }
+  });
+
+  for (const [kind, relayed] of [["relay", true], ["socket", false]] as const) {
+    const asked = Promise.withResolvers<URL>();
+    const upstream = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch(req, inst) { asked.resolve(new URL(req.url)); return inst.upgrade(req) ? undefined : new Response(null, { status: 426 }); },
+      websocket: { message() {} },
+    });
+    const endpoint = spyOn(MachineManager.prototype, "endpoint").mockImplementation((id) => id === "remote" ? { url: `http://127.0.0.1:${upstream.port}`, token: "remote" } : undefined);
+    try {
+      await withApp({ token: "", machines: true }, async (h) => {
+        let live: SocketData["browserLive"];
+        const ctx = makeCtx(h, "127.0.0.1", {
+          ...(kind === "relay" ? { peer: relayPeer("0123456789abcdef", "drive", "s", "Phone") } : {}),
+          upgrade: (_req, { data }) => { live = data.browserLive; return true; },
+        });
+        expect(await handleRequest(new Request(h.url("/api/machines/remote/browser/live?tab=T1"), { headers: { host: `127.0.0.1:${h.server.port}` } }), ctx)).toBeUndefined();
+        live!.open({ send: () => {}, close: () => {}, getBufferedAmount: () => 0 });
+        const url = await asked.promise;
+        expect([url.pathname, url.searchParams.get("tab"), url.searchParams.get("limits"), url.searchParams.get("acks")]).toEqual(["/api/browser/live", "T1", relayed ? "relay" : null, relayed ? "carrier" : null]);
+        live!.close();
+        for (const path of ["/api/browser/live?tab=T1", "/api/machines/remote/browser/live?tab=T1"]) {
+          expect((await handleRequest(new Request(h.url(path), { headers: { host: `127.0.0.1:${h.server.port}`, origin: "https://elsewhere.example", "sec-fetch-site": "cross-site" } }), makeCtx(h)))?.status).toBe(403);
+        }
+      });
+    } finally { endpoint.mockRestore(); upstream.stop(true); }
   }
+
+  await withApp({ token: "" }, async (h) => {
+    const watcher = pairDevice(h, "watch", "Watcher"), ctx = makeCtx(h, "192.168.1.10");
+    const ask = (path: string) => handleRequest(new Request(h.url(path), { headers: { host: `127.0.0.1:${h.server.port}`, cookie: `ovis_device=${watcher.token}` } }), ctx);
+    for (const path of ["/api/browser/results/G1", "/api/machines/remote/browser/results/G1"]) {
+      const refused = await ask(path);
+      expect([refused?.status, (await refused!.json() as { error: { code: string } }).error.code]).toEqual([403, "read_only"]);
+    }
+    expect((await ask("/api/browser/results"))?.status).toBe(404);
+  });
 });

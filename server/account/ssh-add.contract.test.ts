@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { startBunRelay, type BunRelay } from "../../relay/bun.ts";
+import { withEnv } from "../../shared/fs-test-helpers.ts";
 import { importPublicKey } from "../../shared/relay-e2ee.ts";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
 import { handleRequest } from "../dispatch.ts";
@@ -42,6 +43,12 @@ async function admitAt(f: Pc, account: string): Promise<void> {
     f.account.fetch(new Request(`https://account.test${path}`, { method, headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
   expect((await call(`/v1/pcs/${identity.server_id}`, "PUT", { label: "PC", public_key: bytesToHex(importPublicKey(identity.public_key)), relay: "wss://relay.ovis.sh" })).ok).toBe(true);
   expect((await call(`/v1/pcs/${identity.server_id}/admit`, "POST", {})).ok).toBe(true);
+}
+
+async function bindOnePress(f: Pc, account: string) {
+  await setUpFor(f, account);
+  await admitAt(f, account);
+  expect((await f.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account } })).status).toBe(200);
 }
 
 const sshAdd = (f: Pc, body: unknown) => f.local("/api/account/ssh-add", { method: "POST", headers: { "x-herdr-machine": "1" }, body });
@@ -86,9 +93,7 @@ test.skipIf(process.platform === "win32")("a PC already in that account whose re
   // in the account by its own page's one press, its relay never turned on: no switch saved
   const b = await pc({ relayPort: localRelay(), startRelay: false });
   const { server_id } = await askRecovery(b.stateDir, { act: "account_add_inspect" }) as { server_id: string };
-  await setUpFor(b, "acct_1");
-  await admitAt(b, "acct_1");
-  expect((await b.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account: "acct_1" } })).status).toBe(200);
+  await bindOnePress(b, "acct_1");
   expect(existsSync(join(b.stateDir, "relay", "state.json"))).toBe(false);
   expect(await askRecovery(b.stateDir, { act: "account_add_take", account: "acct_1", server_id })).toEqual({ account: "acct_1", relay: { phase: "online", blocked: null } });
   expect(await relayPhase(b)).toBe("online");
@@ -98,13 +103,10 @@ test.skipIf(process.platform === "win32")("a take refused as another account's P
   const b = await pc({ relayPort: localRelay(), startRelay: false });
   const { server_id } = await askRecovery(b.stateDir, { act: "account_add_inspect" }) as { server_id: string };
   expect(await askRecovery(b.stateDir, { act: "account_add_take", account: "acct_1", server_id: "0".repeat(32) })).toMatchObject({ code: "identity_changed" });
-  const before = process.env["OVIS_REMOTE"];
-  process.env["OVIS_REMOTE"] = "1";
-  try { expect(await askRecovery(b.stateDir, { act: "account_add_take", account: "acct_1", server_id })).toMatchObject({ code: "managed" }); }
-  finally { if (before === undefined) delete process.env["OVIS_REMOTE"]; else process.env["OVIS_REMOTE"] = before; }
-  await setUpFor(b, "acct_other");
-  await admitAt(b, "acct_other");
-  expect((await b.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account: "acct_other" } })).status).toBe(200);
+  await withEnv({ OVIS_REMOTE: "1" }, async () => {
+    expect(await askRecovery(b.stateDir, { act: "account_add_take", account: "acct_1", server_id })).toMatchObject({ code: "managed" });
+  });
+  await bindOnePress(b, "acct_other");
   expect(await askRecovery(b.stateDir, { act: "account_add_take", account: "acct_1", server_id })).toMatchObject({ code: "other_account" });
   expect(await relayPhase(b)).toBe("off");
   expect(existsSync(join(b.stateDir, "relay", "state.json"))).toBe(false);
@@ -127,23 +129,17 @@ test.skipIf(process.platform === "win32")("the added PC tells its public relay f
 
 test.skipIf(process.platform === "win32")("a bridge another PC started answers neither inspect nor take", async () => {
   const b = await pc();
-  const before = process.env["OVIS_REMOTE"];
-  process.env["OVIS_REMOTE"] = "1";
-  try {
+  await withEnv({ OVIS_REMOTE: "1" }, async () => {
     expect(await askRecovery(b.stateDir, { act: "account_add_inspect" })).toMatchObject({ code: "managed" });
     const serverId = b.app.context.services.relay.currentIdentity()!.server_id;
     expect(await askRecovery(b.stateDir, { act: "account_add_take", account: "acct_1", server_id: serverId })).toMatchObject({ code: "managed" });
-  } finally {
-    if (before === undefined) delete process.env["OVIS_REMOTE"]; else process.env["OVIS_REMOTE"] = before;
-  }
+  });
   expect(b.devices.account()).toBeNull();
 });
 
 test.skipIf(process.platform === "win32")("a PC in another account binds nothing for a take", async () => {
   const b = await pc();
-  await setUpFor(b, "acct_other");
-  await admitAt(b, "acct_other");
-  expect((await b.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account: "acct_other" } })).status).toBe(200);
+  await bindOnePress(b, "acct_other");
   const serverId = b.app.context.services.relay.currentIdentity()!.server_id;
   expect(await askRecovery(b.stateDir, { act: "account_add_take", account: "acct_1", server_id: serverId })).toMatchObject({ code: "other_account" });
   expect(b.devices.account()).toBe("acct_other");
@@ -159,9 +155,7 @@ test("a bound PC's completion receipt the service did not take is sent again aft
   b.account.opensAll = true;
   b.account.completions = true;
   pcs.push(b);
-  await setUpFor(b, "acct_1");
-  await admitAt(b, "acct_1");
-  expect((await b.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account: "acct_1" } })).status).toBe(200);
+  await bindOnePress(b, "acct_1");
   const serverId = b.app.context.services.relay.currentIdentity()!.server_id;
   const completedAt = async () => {
     const answer = await b.account.fetch(new Request("https://account.test/v1/pcs", { headers: { authorization: `Bearer ${b.account.issueToken("acct_1")}` } }));
@@ -189,9 +183,7 @@ test("a PC in no account has no account to vouch with", async () => {
 
 test("the account is this PC's own binding's: the body names none, and a job it does not hold adds nothing", async () => {
   const a = await pc();
-  await setUpFor(a, "acct_1");
-  await admitAt(a, "acct_1");
-  expect((await a.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account: "acct_1" } })).status).toBe(200);
+  await bindOnePress(a, "acct_1");
   const self = await sshAdd(a, { job_id: "x", server_id: a.app.context.services.relay.currentIdentity()!.server_id });
   expect([self.status, self.body.error?.code]).toEqual([409, "self"]);
   const unknown = await sshAdd(a, { job_id: "x", server_id: "0".repeat(32), account: "acct_other" });

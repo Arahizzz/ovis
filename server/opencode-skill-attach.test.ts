@@ -4,26 +4,27 @@ import { join } from "node:path";
 
 import { OPENCODE_SKILL_ACCEPT_KEY, OPENCODE_SKILL_ACCEPT_WAIT_MS, OPENCODE_SKILL_ROW_WAIT_MS, skillAccepted, skillRowSelected, skillTokens, typeWithSkills, type SkillAttachIo } from "./opencode-skill-attach.ts";
 
-const fixture = (width: "narrow" | "wide") => readFileSync(join(import.meta.dir, "fixtures", `opencode-autocomplete-2.0.32-skill-${width}.txt`), "utf8");
-/** OpenCode 2.0.32 recorded with its colours: three rows (@effect, @effect-two, effect.ts) with one selected, then accepted or closed */
-const ansi = (name: "first-selected" | "second-selected" | "third-selected" | "accepted" | "closed") => readFileSync(join(import.meta.dir, "fixtures", `opencode-autocomplete-2.0.32-ansi-${name}.ansi`), "utf8");
-const narrow = (name: "first-selected" | "accepted") => readFileSync(join(import.meta.dir, "fixtures", `opencode-autocomplete-2.0.32-ansi-narrow-${name}.ansi`), "utf8");
-const withoutDropdown = (screen: string) => screen.split("\n").filter((line) => !/^ *┃ .* ┃$/u.test(line.replace(/\u001b\[[0-9;:]*m/gu, "").trimEnd())).join("\n");
+const readFix = (file: string) => readFileSync(join(import.meta.dir, "fixtures", file), "utf8");
+const fixture = (width: "narrow" | "wide") => readFix(`opencode-autocomplete-2.0.32-skill-${width}.txt`);
+const ansi = (name: "first-selected" | "second-selected" | "third-selected" | "accepted" | "closed") => readFix(`opencode-autocomplete-2.0.32-ansi-${name}.ansi`);
+const narrow = (name: "first-selected" | "second-selected" | "third-selected" | "accepted" | "closed") => readFix(`opencode-autocomplete-2.0.32-ansi-narrow-${name}.ansi`);
+const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;:]*m/gu, "");
+const withoutDropdown = (screen: string) => screen.split("\n").filter((line) => !/^ *┃ .* ┃$/u.test(stripAnsi(line).trimEnd())).join("\n");
 const AGENT = "                      ┃  Build · MiniMax M3.1 Flash Free OpenCode";
-const samePadding = (screen: string) => screen.replaceAll("\u001b[38;2;238;238;238m", "\u001b[38;2;255;255;255m");
 const MODEL_ONLY = " \u2503 MiniMax M3.1 Flash Free";
+const ACCEPT = `keys:${OPENCODE_SKILL_ACCEPT_KEY}`;
+const samePadding = (screen: string) => screen.replaceAll("\u001b[38;2;238;238;238m", "\u001b[38;2;255;255;255m");
+const noBold = (screen: string) => screen.replace(/\u001b\[1m/gu, "");
+const plainSpaced = () => noBold(ansi("accepted")).replace("157;124;216", "238;238;238");
 const acceptedTwo = () => ansi("accepted").replace("@effect", "@effect-two");
-const typedTwo = (screen: string) => screen.split("\n").map((line) => /┃ {2}@effect$/u.test(line.replace(/\u001b\[[0-9;:]*m/gu, "").trimEnd()) ? line.replace("@effect", "@effect-two") : line).join("\n");
+const replaceInput = (screen: string, next: string) =>
+  screen.split("\n").map((line) => /┃ {2}@effect$/u.test(stripAnsi(line).trimEnd()) ? line.replace("@effect", next) : line).join("\n");
 const acceptedVariation = (kind: string) => {
   const screen = ansi("accepted");
   if (kind === "redrawn agent") return screen.replace("Build", " Build ").replace("MiniMax M3.1 Flash Free", "another model");
   if (kind === "bordered content") return `┃ unrelated content ┃\n${screen}`;
-  return screen.replace(/\u001b\[1m/gu, "");
+  return noBold(screen);
 };
-function reads(screens: (read: number, writes: string[]) => string): SkillAttachIo & { writes: string[] } {
-  let read = 0;
-  return pane((writes) => screens(read++, writes));
-}
 
 function pane(screens: (writes: string[]) => string): SkillAttachIo & { writes: string[] } {
   const writes: string[] = [];
@@ -38,430 +39,226 @@ function pane(screens: (writes: string[]) => string): SkillAttachIo & { writes: 
   };
 }
 
+function reads(screens: (read: number, writes: string[]) => string): SkillAttachIo & { writes: string[] } {
+  let read = 0;
+  return pane((writes) => screens(read++, writes));
+}
+
 function simulatedInput(screen: (now: number) => string, afterTab: string, before = ansi("first-selected")): SkillAttachIo & { writes: string[]; input: () => string; entered: () => boolean } {
-  let input = "";
-  let entered = false;
-  const io: SkillAttachIo & { writes: string[] } = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? screen(io.now()) : before);
+  let input = "", entered = false;
+  const io = pane((writes) => writes.includes(ACCEPT) ? screen(io.now()) : before);
   return {
-    ...io,
-    input: () => input,
-    entered: () => entered,
-    sendText: async (text, guard) => {
-      await io.sendText(text, guard);
-      input += text.replace(/^\u001b\[200~/u, "").replace(/\u001b\[201~$/u, "");
-    },
-    sendKeys: async (keys, guard) => {
-      await io.sendKeys(keys, guard);
-      if (keys.includes(OPENCODE_SKILL_ACCEPT_KEY)) input = afterTab;
-      if (keys.includes("Enter")) entered = true;
-    },
+    ...io, input: () => input, entered: () => entered,
+    sendText: async (text, guard) => { await io.sendText(text, guard); input += text.replace(/^\u001b\[200~/u, "").replace(/\u001b\[201~$/u, ""); },
+    sendKeys: async (keys, guard) => { await io.sendKeys(keys, guard); if (keys.includes(OPENCODE_SKILL_ACCEPT_KEY)) input = afterTab; if (keys.includes("Enter")) entered = true; },
   };
 }
 
-describe("skillRowSelected", () => {
-  it.each(["narrow", "wide"] as const)("finds no selection in the recorded %s box of three rows without its colours", (width) => {
-    // the first row is not assumed selected: the selection is drawn only in colour
-    expect(skillRowSelected(fixture(width), "effect")).toBe(false);
-  });
+const run = (text: string, skills: string[], io: SkillAttachIo) => typeWithSkills(text, skills, () => true, io, async () => {});
+const promptText = (r: Awaited<ReturnType<typeof typeWithSkills>>) => r.prompt.map((p) => "typed" in p ? p.typed : p.pasted).join("");
 
-  it("reads the selected row from the recorded screen's colours", () => {
-    expect([skillRowSelected(ansi("first-selected"), "effect"), skillRowSelected(ansi("first-selected"), "effect-two")]).toEqual([true, false]);
-    expect([skillRowSelected(ansi("second-selected"), "effect"), skillRowSelected(typedTwo(ansi("second-selected")), "effect-two")]).toEqual([false, true]);
-    expect([skillRowSelected(ansi("third-selected"), "effect"), skillRowSelected(typedTwo(ansi("third-selected")), "effect-two")]).toEqual([false, false]);
-    expect(skillRowSelected(ansi("closed"), "effect")).toBe(false);
-  });
+async function expectSubmitChanged(
+  text: string, skills: string[], io: ReturnType<typeof simulatedInput>,
+  opts: { input?: string; writes?: string[]; message?: string } = {},
+) {
+  let recorded: Awaited<ReturnType<typeof typeWithSkills>> | undefined;
+  const delivery = run(text, skills, io).then(async (result) => { recorded = result; await io.sendKeys(["Enter"], () => true); });
+  await expect(delivery).rejects.toMatchObject({ code: "submit_changed", ...(opts.message ? { message: expect.stringContaining(opts.message) } : {}) });
+  if (opts.input !== undefined) expect(io.input()).toBe(opts.input);
+  if (opts.writes) expect(io.writes).toEqual(opts.writes);
+  expect([recorded, io.entered()]).toEqual([undefined, false]);
+}
 
-  it("reads the selection and the accept the same way in the narrow (40x24) recording", () => {
-    const narrow = (name: string) => readFileSync(join(import.meta.dir, "fixtures", `opencode-autocomplete-2.0.32-ansi-narrow-${name}.ansi`), "utf8");
-    expect([skillRowSelected(narrow("first-selected"), "effect"), skillRowSelected(narrow("second-selected"), "effect"), skillRowSelected(narrow("third-selected"), "effect")]).toEqual([true, false, false]);
-    expect(skillAccepted(narrow("accepted"), "effect", " ┃ MiniMax M3.1 Flash Free")).toBe(true);
-    expect(skillAccepted(narrow("closed"), "effect", " ┃ MiniMax M3.1 Flash Free")).toBe(false);
-  });
-
-  it("takes a box of a single skill row as selected, with or without colours", () => {
-    const single = ansi("first-selected").split("\n").filter((line) => !/@effect-two|effect\.ts/u.test(line.replace(/\u001b\[[0-9;:]*m/gu, ""))).join("\n");
-    expect(skillRowSelected(single, "effect")).toBe(true);
-    expect(skillRowSelected(single.replace(/\u001b\[[0-9;:]*m/gu, ""), "effect")).toBe(true);
-  });
-
-  it.each(["narrow", "wide"] as const)("refuses another id, a prefix, and a box whose first row is another option (%s)", (width) => {
-    const screen = fixture(width);
-    expect(skillRowSelected(screen, "eff")).toBe(false);
-    expect(skillRowSelected(screen, "later")).toBe(false);
-    const lines = screen.split("\n");
-    const first = lines.findIndex((line) => line.includes("┃ @effect "));
-    const second = lines[first + 1]!;
-    const swapped = [...lines.slice(0, first), second, lines[first]!, ...lines.slice(first + 2)].join("\n");
-    expect(skillRowSelected(swapped, "effect")).toBe(false);
-  });
-
+describe("skillRowSelected, skillAccepted and skillTokens", () => {
   const mutate = (width: "narrow" | "wide", edit: (lines: string[], row: number) => void): string => {
     const lines = fixture(width).split("\n");
-    const row = lines.findIndex((line) => line.includes("┃ @effect "));
-    edit(lines, row);
+    edit(lines, lines.findIndex((line) => line.includes("┃ @effect ")));
     return lines.join("\n");
   };
 
-  it.each(["narrow", "wide"] as const)("refuses a row of another kind with the same @id (%s)", (width) => {
-    // the recorded row ends in the kind label "skill"; a file or agent row names no such kind
-    expect(skillRowSelected(mutate(width, (lines, row) => { lines[row] = lines[row]!.replace(/skill ┃/u, " file ┃"); }), "effect")).toBe(false);
-    expect(skillRowSelected(mutate(width, (lines, row) => { lines[row] = lines[row]!.replace(/@effect .* ┃$/u, (match) => `${"@effect file".padEnd(match.length - 2)} ┃`); }), "effect")).toBe(false);
-  });
+  it("reads selection from recorded ANSI colours, single-row boxes, narrow recordings, and closed screens", () => {
+    expect([skillRowSelected(ansi("first-selected"), "effect"), skillRowSelected(ansi("first-selected"), "effect-two")]).toEqual([true, false]);
+    expect([skillRowSelected(ansi("second-selected"), "effect"), skillRowSelected(replaceInput(ansi("second-selected"), "@effect-two"), "effect-two")]).toEqual([false, true]);
+    expect([skillRowSelected(ansi("third-selected"), "effect"), skillRowSelected(replaceInput(ansi("third-selected"), "@effect-two"), "effect-two")]).toEqual([false, false]);
+    expect(skillRowSelected(ansi("closed"), "effect")).toBe(false);
 
-  it.each(["narrow", "wide"] as const)("refuses a box whose rows do not share its right border (%s)", (width) => {
-    expect(skillRowSelected(mutate(width, (lines, row) => { lines[row + 1] = `${lines[row + 1]!.trimEnd().slice(0, -1).trimEnd()} ┃`; }), "effect")).toBe(false);
-  });
+    expect([skillRowSelected(narrow("first-selected"), "effect"), skillRowSelected(narrow("second-selected"), "effect"), skillRowSelected(narrow("third-selected"), "effect")]).toEqual([true, false, false]);
+    expect([skillAccepted(narrow("accepted"), "effect", MODEL_ONLY), skillAccepted(narrow("closed"), "effect", MODEL_ONLY)]).toEqual([true, false]);
 
-  it.each(["narrow", "wide"] as const)("refuses the box without the recorded input area under it (%s)", (width) => {
-    expect(skillRowSelected(mutate(width, (lines, row) => { lines.splice(row + 3, 1); }), "effect")).toBe(false);
-    expect(skillRowSelected(mutate(width, (lines) => { for (const [index, line] of lines.entries()) if (line.includes("╹")) lines[index] = ""; }), "effect")).toBe(false);
-  });
+    const single = ansi("first-selected").split("\n").filter((l) => !/@effect-two|effect\.ts/u.test(stripAnsi(l))).join("\n");
+    expect([skillRowSelected(single, "effect"), skillRowSelected(stripAnsi(single), "effect")]).toEqual([true, true]);
 
-  it.each(["narrow", "wide"] as const)("refuses a prompt bottom that is not the recorded full-width border (%s)", (width) => {
-    expect(skillRowSelected(mutate(width, (lines) => {
-      const at = lines.findIndex((line) => line.includes("╹▀"));
-      lines[at] = `${lines[at]!.slice(0, lines[at]!.indexOf("╹"))}╹▀`;
-    }), "effect")).toBe(false);
-  });
-
-  it("refuses a two-line layout that only looks like a box and an input row", () => {
     expect(skillRowSelected("┃ @effect Apply  skill ┃\n┃ @effect", "effect")).toBe(false);
     expect(skillRowSelected("┃ @effect file ┃\n┃\n┃ @effect\n┃\n┃ x\n╹▀▀▀▀", "effect")).toBe(false);
+    expect(skillRowSelected(fixture("wide").split("\n").filter((l) => !/┃.*┃$/u.test(l.trimEnd())).join("\n"), "effect")).toBe(false);
   });
 
-  it("refuses the screen once the box has closed", () => {
-    const closed = fixture("wide").split("\n").filter((line) => !/┃.*┃$/u.test(line.trimEnd())).join("\n");
-    expect(skillRowSelected(closed, "effect")).toBe(false);
+  it.each(["narrow", "wide"] as const)("refuses uncoloured, mismatched, non-skill, misaligned, or incomplete boxes (%s)", (width) => {
+    const screen = fixture(width);
+    expect([skillRowSelected(screen, "effect"), skillRowSelected(screen, "eff"), skillRowSelected(screen, "later")]).toEqual([false, false, false]);
+    expect(skillRowSelected(mutate(width, (l, r) => { [l[r], l[r + 1]] = [l[r + 1]!, l[r]!]; }), "effect")).toBe(false);
+    expect(skillRowSelected(mutate(width, (l, r) => { l[r] = l[r]!.replace(/skill ┃/u, " file ┃"); }), "effect")).toBe(false);
+    expect(skillRowSelected(mutate(width, (l, r) => { l[r] = l[r]!.replace(/@effect .* ┃$/u, (m) => `${"@effect file".padEnd(m.length - 2)} ┃`); }), "effect")).toBe(false);
+    expect(skillRowSelected(mutate(width, (l, r) => { l[r + 1] = `${l[r + 1]!.trimEnd().slice(0, -1).trimEnd()} ┃`; }), "effect")).toBe(false);
+    expect(skillRowSelected(mutate(width, (l, r) => { l.splice(r + 3, 1); }), "effect")).toBe(false);
+    expect(skillRowSelected(mutate(width, (l) => { l.forEach((line, i) => { if (line.includes("╹")) l[i] = ""; }); }), "effect")).toBe(false);
+    expect(skillRowSelected(mutate(width, (l) => { const at = l.findIndex((line) => line.includes("╹▀")); l[at] = `${l[at]!.slice(0, l[at]!.indexOf("╹"))}╹▀`; }), "effect")).toBe(false);
   });
-});
 
-describe("skillAccepted", () => {
-  it("rejects ordinary input colour after the recorded dropdown closes", () => {
+  it("recognizes skillAccepted variations, resizes, emoji offsets, and rejects plain/switched screens", () => {
     expect(skillAccepted(withoutDropdown(ansi("first-selected")), "effect", AGENT)).toBe(false);
-  });
-
-  it("accepts a styled token after a model-only status row changes", () => {
-    const screen = narrow("accepted").replace("MiniMax M3.1 Flash Free", "Another Model");
-    expect(skillAccepted(screen, "effect", " ┃ MiniMax M3.1 Flash Free")).toBe(true);
-  });
-
-  it("accepts a styled token across a resize during Tab, whichever row names no agent", () => {
-    expect(skillAccepted(narrow("accepted"), "effect", AGENT)).toBe(true);
-    expect(skillAccepted(ansi("accepted"), "effect", MODEL_ONLY)).toBe(true);
-    expect(skillAccepted(ansi("accepted").replace("Build", "Plan "), "effect", AGENT)).toBe(false);
-  });
-
-  it.each(["redrawn agent", "bordered content", "no bold"])("recognizes an attached token with %s", (kind) => {
-    expect(skillAccepted(acceptedVariation(kind), "effect", AGENT)).toBe(true);
-  });
-
-  it("does not accept plain text without bold or token colour", () => {
-    expect(skillAccepted(ansi("accepted").replace(/\u001b\[[0-9;:]*m/gu, ""), "effect", AGENT)).toBe(false);
-    expect(skillAccepted(ansi("closed").replace(/\u001b\[1m/gu, ""), "effect", AGENT)).toBe(false);
-  });
-  it("sees an attached skill only as the recorded accept draws it", () => {
-    expect(skillAccepted(ansi("accepted"), "effect", AGENT)).toBe(true);
-    expect(skillAccepted(ansi("closed"), "effect", AGENT)).toBe(false);
-    expect(skillAccepted(ansi("first-selected"), "effect", AGENT)).toBe(false);
-    expect(skillAccepted(ansi("accepted").replace("Build", "Plan "), "effect", AGENT)).toBe(false);
-  });
-
-  it("finds the attached token after an emoji, which is one cell but two UTF-16 units", () => {
+    expect(skillAccepted(narrow("accepted").replace("MiniMax M3.1 Flash Free", "Another Model"), "effect", MODEL_ONLY)).toBe(true);
+    expect([skillAccepted(narrow("accepted"), "effect", AGENT), skillAccepted(ansi("accepted"), "effect", MODEL_ONLY), skillAccepted(ansi("accepted").replace("Build", "Plan "), "effect", AGENT)]).toEqual([true, true, false]);
+    for (const kind of ["redrawn agent", "bordered content", "no bold"]) expect(skillAccepted(acceptedVariation(kind), "effect", AGENT)).toBe(true);
+    expect([skillAccepted(stripAnsi(ansi("accepted")), "effect", AGENT), skillAccepted(noBold(ansi("closed")), "effect", AGENT)]).toEqual([false, false]);
+    expect([skillAccepted(ansi("accepted"), "effect", AGENT), skillAccepted(ansi("closed"), "effect", AGENT), skillAccepted(ansi("first-selected"), "effect", AGENT)]).toEqual([true, false, false]);
     const bold = "\u001b[1m\u001b[38;2;157;124;216m\u001b[48;2;30;30;30m@effect";
     expect(ansi("accepted").includes(bold)).toBe(true);
     expect(skillAccepted(ansi("accepted").replace(bold, `😀 ${bold}`), "effect", AGENT)).toBe(true);
-  });
-});
 
-describe("skillTokens", () => {
-  it("keeps only known skill ids, in order and once", () => {
     expect(skillTokens("@effect apply it @other and @effect again, mail@effect", ["effect", "review"])).toEqual(["effect"]);
     expect(skillTokens("@review then @effect", ["effect", "review"])).toEqual(["review", "effect"]);
   });
 });
 
 describe("typeWithSkills", () => {
-  it("refuses another accepted skill when the token wraps after the typed prefix", async () => {
-    const before = ansi("first-selected").split("\n").map((line) => /┃ {2}@effect$/u.test(line.replace(/\u001b\[[0-9;:]*m/gu, "").trimEnd()) ? line.replace("@effect", "hello @effect") : line).join("\n");
-    const after = acceptedTwo().split("\n").flatMap((line) => /┃ {2}@effect-two$/u.test(line.replace(/\u001b\[[0-9;:]*m/gu, "").trimEnd())
-      ? [line.replace(/@effect-two.*$/u, "hello\u001b[0m"), line] : [line]).join("\n");
-    const io = simulatedInput(() => after, "hello @effect-two ", before);
-    let recorded: Awaited<ReturnType<typeof typeWithSkills>> | undefined;
-    const delivery = typeWithSkills("hello @effect go", ["effect"], () => true, io, async () => {}).then(async (result) => {
-      recorded = result;
-      await io.sendKeys(["Enter"], () => true);
-    });
-    await expect(delivery).rejects.toMatchObject({ code: "submit_changed" });
-    expect(io.input()).toBe("hello @effect-two ");
-    expect(recorded).toBeUndefined();
-    expect(io.entered()).toBe(false);
+  it.each([
+    ["wrapped after typed prefix", "hello @effect go", () => {
+      const before = replaceInput(ansi("first-selected"), "hello @effect");
+      const after = acceptedTwo().split("\n").flatMap((l) => /┃ {2}@effect-two$/u.test(stripAnsi(l).trimEnd()) ? [l.replace(/@effect-two.*$/u, "hello\u001b[0m"), l] : [l]).join("\n");
+      return simulatedInput(() => after, "hello @effect-two ", before);
+    }, "hello @effect-two "],
+    ["wrapped skill name without bold", "@effect go", () => {
+      const tab = "@effect\u001b[0m\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m \u001b[0m";
+      const after = noBold(ansi("accepted")).split("\n").flatMap((l) => l.includes(tab)
+        ? [l.replace(tab, "@effect\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;30;30;30m \u001b[0m"), l.replace("@effect", "-two")] : [l]).join("\n");
+      return simulatedInput(() => after, "@effect-two ");
+    }, "@effect-two "],
+    ["wrong accepted skill", "@effect go", () => simulatedInput(() => acceptedTwo(), "@effect-two "), "@effect-two "],
+    ["bold agent switch with same padding colour", "@effect go", () => simulatedInput(() => samePadding(ansi("accepted")).replace("Build", "Plan "), "@effect ", samePadding(ansi("first-selected"))), "@effect "],
+    ["no-bold agent switch with same padding colour", "@effect go", () => simulatedInput(() => noBold(samePadding(ansi("accepted")).replace("Build", "Plan ")), "@effect ", samePadding(ansi("first-selected"))), "@effect "],
+  ] as const)("refuses submit_changed before recording or Enter: %s", async (_label, text, makeIo, expectedInput) => {
+    await expectSubmitChanged(text, ["effect"], makeIo(), { input: expectedInput });
   });
 
-  it("refuses another accepted skill whose own name wraps across rows, without bold", async () => {
-    const tab = "@effect\u001b[0m\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m \u001b[0m";
-    const after = ansi("accepted").replace(/\u001b\[1m/gu, "").split("\n").flatMap((line) => line.includes(tab)
-      ? [line.replace(tab, "@effect\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;30;30;30m \u001b[0m"), line.replace("@effect", "-two")] : [line]).join("\n");
-    const io = simulatedInput(() => after, "@effect-two ");
-    let recorded: Awaited<ReturnType<typeof typeWithSkills>> | undefined;
-    const delivery = typeWithSkills("@effect go", ["effect"], () => true, io, async () => {}).then(async (result) => {
-      recorded = result;
-      await io.sendKeys(["Enter"], () => true);
-    });
-    await expect(delivery).rejects.toMatchObject({ code: "submit_changed" });
-    expect(io.input()).toBe("@effect-two ");
-    expect(recorded).toBeUndefined();
-    expect(io.entered()).toBe(false);
-  });
-
-  it("ignores an earlier token's space during a partial redraw with input-record parity", async () => {
-    const before = ansi("first-selected").split("\n").map((line) => /┃ {2}@effect$/u.test(line.replace(/\u001b\[[0-9;:]*m/gu, "").trimEnd()) ? line.replace("@effect", "@a.ts @effect") : line).join("\n");
-    const earlier = ansi("accepted").replace(/\u001b\[1m/gu, "").replace("157;124;216", "238;238;238").replace("@effect", "@a.ts");
-    const io = simulatedInput((now) => now === 0 ? earlier : withoutDropdown(before), "@a.ts @effect", before);
-    const result = await typeWithSkills("@a.ts @effect go", ["effect"], () => true, io, async () => {});
-    expect(result.missed).toEqual(["effect"]);
-    expect(io.input()).toBe("@a.ts @effect go");
-    expect(result.prompt.map((piece) => "typed" in piece ? piece.typed : piece.pasted).join("")).toBe(io.input());
-  });
-
-  it.each(["bold", "no bold"])("refuses a confirmed agent switch with %s styling when input and padding colours match", async (style) => {
-    const before = ansi("first-selected").replaceAll("\u001b[38;2;238;238;238m", "\u001b[38;2;255;255;255m");
-    const after = ansi("accepted").replaceAll("\u001b[38;2;238;238;238m", "\u001b[38;2;255;255;255m").replace("Build", "Plan ");
-    const io = simulatedInput(() => style === "bold" ? after : after.replace(/\u001b\[1m/gu, ""), "@effect ", before);
-    let recorded: Awaited<ReturnType<typeof typeWithSkills>> | undefined;
-    const delivery = typeWithSkills("@effect go", ["effect"], () => true, io, async () => {}).then(async (result) => {
-      recorded = result;
-      await io.sendKeys(["Enter"], () => true);
-    });
-    await expect(delivery).rejects.toMatchObject({ code: "submit_changed" });
-    expect(io.input()).toBe("@effect ");
-    expect(recorded).toBeUndefined();
-    expect(io.entered()).toBe(false);
-  });
-
-  it("refuses another accepted skill before recording the prompt or sending the rest and Enter", async () => {
-    const io = simulatedInput(() => acceptedTwo(), "@effect-two ");
-    let recorded: Awaited<ReturnType<typeof typeWithSkills>> | undefined;
-    const delivery = typeWithSkills("@effect go", ["effect"], () => true, io, async () => {}).then(async (result) => {
-      recorded = result;
-      await io.sendKeys(["Enter"], () => true);
-    });
-    await expect(delivery).rejects.toMatchObject({ code: "submit_changed" });
-    expect(io.input()).toBe("@effect-two ");
-    expect(recorded).toBeUndefined();
-    expect(io.entered()).toBe(false);
-  });
-
-  it("keeps input and record equal when an unconfirmed separator redraw is delayed", async () => {
-    const early = withoutDropdown(ansi("first-selected"));
-    const settled = ansi("accepted").replace(/\u001b\[1m/gu, "").replace("157;124;216", "238;238;238");
-    const io = simulatedInput((now) => now < 200 ? early : settled, "@effect ");
-    const result = await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {});
-    expect(result.missed).toEqual(["effect"]);
-    expect(io.input()).toBe("@effect go");
-    expect(result.prompt.map((piece) => "typed" in piece ? piece.typed : piece.pasted).join("")).toBe(io.input());
-  });
-
-  it("keeps observed separator evidence through a partial redraw with input-record parity", async () => {
-    const spaced = ansi("accepted").replace(/\u001b\[1m/gu, "").replace("157;124;216", "238;238;238");
-    const partial = withoutDropdown(ansi("first-selected"));
-    const io = simulatedInput((now) => now === 0 ? spaced : partial, "@effect ");
-    const result = await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {});
-    expect(result.missed).toEqual(["effect"]);
-    expect(io.input()).toBe("@effect go");
-    expect(result.prompt.map((piece) => "typed" in piece ? piece.typed : piece.pasted).join("")).toBe(io.input());
-  });
-
-  it.each(["bold", "no bold"])("records Tab's space with %s skill styling when input and padding colours match", async (style) => {
-    const before = ansi("first-selected").replaceAll("\u001b[38;2;238;238;238m", "\u001b[38;2;255;255;255m");
-    const after = ansi("accepted").replaceAll("\u001b[38;2;238;238;238m", "\u001b[38;2;255;255;255m");
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? style === "bold" ? after : after.replace(/\u001b\[1m/gu, "") : before);
-    expect(await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {})).toEqual({
-      attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "go" }],
-    });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`, "text:\u001b[200~go\u001b[201~"]);
-  });
-
-  it("ignores a transient agent row that settles back after Tab", async () => {
-    const screens = [ansi("accepted").replace("Build", "Plan "), ansi("accepted")];
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? screens.shift() ?? ansi("accepted") : ansi("first-selected"));
-    expect(await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {})).toEqual({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "go" }] });
-  });
-
-  it.each(["shows first on the deadline read", "shows on a first read that used the whole budget"])("refuses an agent switch that %s, with no remainder or Enter", async (timing) => {
-    const plain = withoutDropdown(ansi("first-selected"));
-    const switched = plain.replace("Build", "Plan ");
-    const io = simulatedInput((now) => now >= OPENCODE_SKILL_ACCEPT_WAIT_MS ? switched : plain, "@effect");
-    if (timing !== "shows first on the deadline read") {
+  it.each([
+    ["deadline read", (now: number) => now >= OPENCODE_SKILL_ACCEPT_WAIT_MS ? withoutDropdown(ansi("first-selected")).replace("Build", "Plan ") : withoutDropdown(ansi("first-selected")), false, "@effect"],
+    ["first read exhausting budget", (now: number) => now >= OPENCODE_SKILL_ACCEPT_WAIT_MS ? withoutDropdown(ansi("first-selected")).replace("Build", "Plan ") : withoutDropdown(ansi("first-selected")), true, "@effect"],
+    ["hidden by model-only then settles on other agent", (now: number) => now === 0 || now >= 100 ? ansi("accepted").replace("Build", "Plan ") : narrow("accepted"), false, "@effect "],
+    ["hidden by model-only until deadline", (now: number) => now === 0 ? ansi("accepted").replace("Build", "Plan ") : narrow("accepted"), false, "@effect "],
+    ["only after first model-only read", (now: number) => now === 0 ? narrow("accepted") : ansi("accepted").replace("Build", "Plan "), false, "@effect "],
+  ] as const)("refuses timed/model-only agent switch (%s) with no remainder or Enter", async (_label, screenFn, spendFirst, afterTab) => {
+    const io = simulatedInput(screenFn, afterTab);
+    if (spendFirst) {
       const read = io.screen;
       let spent = false;
-      io.screen = async () => {
-        if (io.writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) && !spent) { spent = true; await io.wait(OPENCODE_SKILL_ACCEPT_WAIT_MS); }
-        return read();
-      };
+      io.screen = async () => { if (io.writes.includes(ACCEPT) && !spent) { spent = true; await io.wait(OPENCODE_SKILL_ACCEPT_WAIT_MS); } return read(); };
     }
-    const delivery = typeWithSkills("@effect go", ["effect"], () => true, io, async () => {}).then(async () => { await io.sendKeys(["Enter"], () => true); });
-    await expect(delivery).rejects.toMatchObject({ code: "submit_changed", message: expect.stringContaining(JSON.stringify("Plan")) });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`]);
-    expect(io.entered()).toBe(false);
+    await expectSubmitChanged("@effect go", ["effect"], io, { writes: ["text:@effect", ACCEPT], message: JSON.stringify("Plan") });
   });
 
-  it("stops at the first confirmed agent change before typing later skill tokens", async () => {
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? ansi("accepted").replace("Build", "Plan ") : ansi("first-selected"));
-    await expect(typeWithSkills("@effect @effect-two go", ["effect", "effect-two"], () => true, io, async () => {})).rejects.toMatchObject({ code: "submit_changed" });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`]);
+  it.each([
+    ["confirmed switch before later skill tokens", "@effect @effect-two go", ["effect", "effect-two"], ansi("accepted").replace("Build", "Plan ")],
+    ["confirmed switch with plain token", "@effect go", ["effect"], withoutDropdown(ansi("first-selected")).replace("Build", "Plan ")],
+    ["confirmed switch with styled token and separator", "@effect go", ["effect"], ansi("accepted").replace("Build", "Plan ")],
+  ] as const)("stops on %s", async (_label, text, skills, after) => {
+    const io = pane((writes) => writes.includes(ACCEPT) ? after : ansi("first-selected"));
+    await expect(run(text, [...skills], io)).rejects.toMatchObject({ code: "submit_changed" });
+    expect(io.writes).toEqual(["text:@effect", ACCEPT]);
   });
 
-  it("refuses a confirmed agent switch when the token stayed plain", async () => {
-    const after = withoutDropdown(ansi("first-selected")).replace("Build", "Plan ");
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? after : ansi("first-selected"));
-    await expect(typeWithSkills("@effect go", ["effect"], () => true, io, async () => {})).rejects.toMatchObject({ code: "submit_changed" });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`]);
+  it.each([
+    ["earlier token space on partial redraw", "@a.ts @effect go", () => {
+      const before = replaceInput(ansi("first-selected"), "@a.ts @effect");
+      return simulatedInput((now) => now === 0 ? plainSpaced().replace("@effect", "@a.ts") : withoutDropdown(before), "@a.ts @effect", before);
+    }, "@a.ts @effect go", { missed: ["effect"] }],
+    ["delayed unconfirmed separator redraw", "@effect go", () => simulatedInput((now) => now < 200 ? withoutDropdown(ansi("first-selected")) : plainSpaced(), "@effect "), "@effect go", { missed: ["effect"] }],
+    ["observed separator through partial redraw", "@effect go", () => simulatedInput((now) => now === 0 ? plainSpaced() : withoutDropdown(ansi("first-selected")), "@effect "), "@effect go", { missed: ["effect"] }],
+    ["narrow redraw with matching padding colour", "@effect go", () => simulatedInput(() => samePadding(narrow("accepted")), "@effect ", samePadding(ansi("first-selected"))), "@effect go", { attached: ["effect"] }],
+    ["model-only wait ending on blank redraw", "@effect go", () => simulatedInput((now) => now >= OPENCODE_SKILL_ACCEPT_WAIT_MS ? "" : samePadding(narrow("accepted")), "@effect ", samePadding(ansi("first-selected"))), "@effect go", {}],
+  ] as const)("preserves input-record parity: %s", async (_label, text, makeIo, expectedInput, expected) => {
+    const io = makeIo();
+    const result = await run(text, ["effect"], io);
+    expect(result).toMatchObject(expected);
+    expect(io.input()).toBe(expectedInput);
+    expect(promptText(result)).toBe(io.input());
   });
 
-  it.each([["wide", "narrow"], ["narrow", "wide"]] as const)("records a skill attached when the pane resizes from %s to %s during Tab", async (from, to) => {
-    const before = from === "wide" ? ansi("first-selected") : narrow("first-selected");
-    const after = to === "wide" ? ansi("accepted") : narrow("accepted");
-    const io = simulatedInput(() => after, "@effect ", before);
-    const result = await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {});
-    expect(result).toEqual({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "go" }] });
-    expect(io.input()).toBe("@effect go");
-  });
-
-  it.each(["settles on the other agent", "stays model-only until the deadline"])("refuses a switch seen after Tab that a model-only redraw hides and then %s", async (kind) => {
-    const switched = ansi("accepted").replace("Build", "Plan ");
-    const io = simulatedInput((now) => now === 0 || kind === "settles on the other agent" && now >= 100 ? switched : narrow("accepted"), "@effect ");
-    const delivery = typeWithSkills("@effect go", ["effect"], () => true, io, async () => {}).then(async () => { await io.sendKeys(["Enter"], () => true); });
-    await expect(delivery).rejects.toMatchObject({ code: "submit_changed", message: expect.stringContaining(JSON.stringify("Plan")) });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`]);
-    expect(io.entered()).toBe(false);
-  });
-
-  it("refuses a switch that shows only after a first model-only read", async () => {
-    const io = simulatedInput((now) => now === 0 ? narrow("accepted") : ansi("accepted").replace("Build", "Plan "), "@effect ");
-    const delivery = typeWithSkills("@effect go", ["effect"], () => true, io, async () => {}).then(async () => { await io.sendKeys(["Enter"], () => true); });
-    await expect(delivery).rejects.toMatchObject({ code: "submit_changed", message: expect.stringContaining(JSON.stringify("Plan")) });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`]);
-    expect(io.entered()).toBe(false);
-  });
-
-  it("accepts after a transient other agent is named back before a model-only redraw", async () => {
-    const screens = [ansi("accepted").replace("Build", "Plan "), withoutDropdown(ansi("first-selected")), narrow("accepted")];
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? screens.shift() ?? narrow("accepted") : ansi("first-selected"));
-    expect(await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {})).toEqual({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "go" }] });
-  });
-
-  it("keeps input and record equal when a narrow redraw drops the agent and input matches the padding colour", async () => {
-    const io = simulatedInput(() => samePadding(narrow("accepted")), "@effect ", samePadding(ansi("first-selected")));
-    const result = await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {});
-    expect(result.attached).toEqual(["effect"]);
-    expect(io.input()).toBe("@effect go");
-    expect(result.prompt.map((piece) => "typed" in piece ? piece.typed : piece.pasted).join("")).toBe(io.input());
-  });
-
-  it("types Tab's padding-coloured space once when a model-only wait ends on a blank redraw", async () => {
-    const io = simulatedInput((now) => now >= OPENCODE_SKILL_ACCEPT_WAIT_MS ? "" : samePadding(narrow("accepted")), "@effect ", samePadding(ansi("first-selected")));
-    const result = await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {});
-    expect(io.input()).toBe("@effect go");
-    expect(result.prompt.map((piece) => "typed" in piece ? piece.typed : piece.pasted).join("")).toBe(io.input());
-  });
-
-  it("does not record a model-only redraw as an agent switch after attachment", async () => {
-    const after = narrow("accepted").replace("MiniMax M3.1 Flash Free", "Another Model");
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? after : narrow("first-selected"));
-    const result = await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {});
-    expect(result).toEqual({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "go" }] });
+  it.each([
+    ["bold matching padding", () => pane((w) => w.includes(ACCEPT) ? samePadding(ansi("accepted")) : samePadding(ansi("first-selected"))), true],
+    ["no-bold matching padding", () => pane((w) => w.includes(ACCEPT) ? noBold(samePadding(ansi("accepted"))) : samePadding(ansi("first-selected"))), true],
+    ["transient agent row settling back", () => { const s = [ansi("accepted").replace("Build", "Plan "), ansi("accepted")]; return pane((w) => w.includes(ACCEPT) ? s.shift() ?? ansi("accepted") : ansi("first-selected")); }, false],
+    ["transient other agent before model-only redraw", () => { const s = [ansi("accepted").replace("Build", "Plan "), withoutDropdown(ansi("first-selected")), narrow("accepted")]; return pane((w) => w.includes(ACCEPT) ? s.shift() ?? narrow("accepted") : ansi("first-selected")); }, false],
+    ["resize wide -> narrow", () => simulatedInput(() => narrow("accepted"), "@effect ", ansi("first-selected")), false],
+    ["resize narrow -> wide", () => simulatedInput(() => ansi("accepted"), "@effect ", narrow("first-selected")), false],
+    ["model-only redraw with changed model", () => pane((w) => w.includes(ACCEPT) ? narrow("accepted").replace("MiniMax M3.1 Flash Free", "Another Model") : narrow("first-selected")), false],
+  ] as const)("attaches @effect cleanly: %s", async (_label, makeIo, checkWrites) => {
+    const io = makeIo();
+    expect(await run("@effect go", ["effect"], io)).toEqual({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "go" }] });
+    if (checkWrites) expect(io.writes).toEqual(["text:@effect", ACCEPT, "text:\u001b[200~go\u001b[201~"]);
+    if ("input" in io && typeof io.input === "function") expect(io.input()).toBe("@effect go");
   });
 
   it.each(["blank redraw", "open dropdown", "plain token", "input space"])("delivers the rest as plain text after an unconfirmed Tab with %s", async (kind) => {
-    const screen = kind === "blank redraw" ? "" : kind === "open dropdown" ? ansi("first-selected")
-      : kind === "plain token" ? withoutDropdown(ansi("first-selected"))
-      : ansi("accepted").replace(/\u001b\[1m/gu, "").replace("157;124;216", "238;238;238");
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? screen : ansi("first-selected"));
-    const result = await typeWithSkills("@effect go", ["effect"], () => true, io, async () => {});
+    const screen = kind === "blank redraw" ? "" : kind === "open dropdown" ? ansi("first-selected") : kind === "plain token" ? withoutDropdown(ansi("first-selected")) : plainSpaced();
+    const io = pane((w) => w.includes(ACCEPT) ? screen : ansi("first-selected"));
     const inserted = kind === "input space";
-    expect(result).toEqual({ attached: [], missed: ["effect"], prompt: [{ typed: inserted ? "@effect " : "@effect" }, { pasted: inserted ? "go" : " go" }] });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`, `text:\u001b[200~${inserted ? "" : " "}go\u001b[201~`]);
+    expect(await run("@effect go", ["effect"], io)).toEqual({ attached: [], missed: ["effect"], prompt: [{ typed: inserted ? "@effect " : "@effect" }, { pasted: inserted ? "go" : " go" }] });
+    expect(io.writes).toEqual(["text:@effect", ACCEPT, `text:\u001b[200~${inserted ? "" : " "}go\u001b[201~`]);
   });
 
   it.each(["redrawn agent", "bordered content", "no bold"])("records the inserted space exactly once with %s", async (kind) => {
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? acceptedVariation(kind) : ansi("first-selected"));
-    const result = await typeWithSkills("@effect", ["effect"], () => true, io, async () => {});
-    expect(result).toMatchObject({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }] });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`]);
+    const io = pane((w) => w.includes(ACCEPT) ? acceptedVariation(kind) : ansi("first-selected"));
+    expect(await run("@effect", ["effect"], io)).toMatchObject({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }] });
+    expect(io.writes).toEqual(["text:@effect", ACCEPT]);
   });
 
-  it("refuses a confirmed agent switch even with a styled token and visible separator", async () => {
-    const io = pane((writes) => writes.includes(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`) ? ansi("accepted").replace("Build", "Plan ") : ansi("first-selected"));
-    await expect(typeWithSkills("@effect go", ["effect"], () => true, io, async () => {})).rejects.toMatchObject({ code: "submit_changed" });
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`]);
-  });
-  it("types the token, accepts its recognized row with the recorded key, then types the rest once", async () => {
-    const io = pane((writes) => writes.at(-1) === "text:@effect" ? ansi("first-selected") : writes.at(-1) === `keys:${OPENCODE_SKILL_ACCEPT_KEY}` ? ansi("accepted") : "");
-    expect(await typeWithSkills("@effect apply it", ["effect"], () => true, io, async () => {})).toEqual({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "apply it" }] });
-    // the accepted row inserts its own space
-    expect(io.writes).toEqual(["text:@effect", `keys:${OPENCODE_SKILL_ACCEPT_KEY}`, "text:\u001b[200~apply it\u001b[201~"]);
-  });
+  it("handles happy-path attachment, unrecognized tokens, trailing mentions, second-row accept, and re-validation/cancellation", async () => {
+    // Happy path + trailing @file mention
+    const happyIo = () => pane((w) => w.at(-1) === "text:@effect" ? ansi("first-selected") : w.at(-1) === ACCEPT ? ansi("accepted") : "");
+    const io1 = happyIo();
+    expect(await run("@effect apply it", ["effect"], io1)).toEqual({ attached: ["effect"], missed: [], prompt: [{ typed: "@effect " }, { pasted: "apply it" }] });
+    expect(io1.writes).toEqual(["text:@effect", ACCEPT, "text:\u001b[200~apply it\u001b[201~"]);
 
-  it("leaves an unrecognized token as plain text after the wait, closing the box with the text's own space", async () => {
-    const io = pane(() => "");
-    expect(await typeWithSkills("please @effect apply it", ["effect"], () => true, io, async () => {})).toEqual({ attached: [], missed: ["effect"], prompt: [{ pasted: "please " }, { typed: "@effect" }, { pasted: " apply it" }] });
-    expect(io.writes).toEqual(["text:\u001b[200~please \u001b[201~", "text:@effect", "text:\u001b[200~ apply it\u001b[201~"]);
-    expect(io.now()).toBeGreaterThanOrEqual(OPENCODE_SKILL_ROW_WAIT_MS);
-  });
+    const io2 = happyIo();
+    const { prompt } = await run("@effect see @src/app.ts", ["effect"], io2);
+    expect([io2.writes.at(-1), prompt.at(-1)]).toEqual(["text:\u001b[200~see @src/app.ts \u001b[201~", { pasted: "see @src/app.ts " }]);
 
-  it("closes a trailing @file mention after an attached skill with a space, as the paste path does", async () => {
-    const io = pane((writes) => writes.at(-1) === "text:@effect" ? ansi("first-selected") : writes.at(-1) === `keys:${OPENCODE_SKILL_ACCEPT_KEY}` ? ansi("accepted") : "");
-    const { prompt } = await typeWithSkills("@effect see @src/app.ts", ["effect"], () => true, io, async () => {});
-    expect(io.writes.at(-1)).toBe("text:\u001b[200~see @src/app.ts \u001b[201~");
-    expect(prompt.at(-1)).toEqual({ pasted: "see @src/app.ts " });
-  });
+    // Unrecognized token + trailing unrecognized space
+    const io3 = pane(() => "");
+    expect(await run("please @effect apply it", ["effect"], io3)).toEqual({ attached: [], missed: ["effect"], prompt: [{ pasted: "please " }, { typed: "@effect" }, { pasted: " apply it" }] });
+    expect(io3.writes).toEqual(["text:\u001b[200~please \u001b[201~", "text:@effect", "text:\u001b[200~ apply it\u001b[201~"]);
+    expect(io3.now()).toBeGreaterThanOrEqual(OPENCODE_SKILL_ROW_WAIT_MS);
+    const io4 = pane(() => "");
+    await run("run @effect", ["effect"], io4);
+    expect(io4.writes.at(-1)).toBe("text: ");
 
-  it("adds a space after a trailing unrecognized token, so Enter cannot take the box", async () => {
-    const io = pane(() => "");
-    await typeWithSkills("run @effect", ["effect"], () => true, io, async () => {});
-    expect(io.writes.at(-1)).toBe("text: ");
-  });
+    // Box closed or selection moved before Tab, and post-Tab unattached
+    for (const next of [ansi("closed"), ansi("second-selected")]) {
+      const io = reads((r) => r === 0 ? ansi("first-selected") : next);
+      expect(await run("@effect apply it", ["effect"], io)).toMatchObject({ attached: [], missed: ["effect"] });
+      expect(io.writes).not.toContain(ACCEPT);
+    }
+    const io5 = pane((w) => w.at(-1) === "text:@effect" ? ansi("first-selected") : w.at(-1) === ACCEPT ? withoutDropdown(ansi("first-selected")) : "");
+    expect(await run("@effect apply it", ["effect"], io5)).toMatchObject({ attached: [], missed: ["effect"] });
 
-  it("sends no key when the box closed between recognising the row and the key, and the skill goes as plain text", async () => {
-    const io = reads((read) => read === 0 ? ansi("first-selected") : ansi("closed"));
-    expect(await typeWithSkills("@effect apply it", ["effect"], () => true, io, async () => {})).toMatchObject({ attached: [], missed: ["effect"] });
-    expect(io.writes).not.toContain(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`);
-  });
+    // Non-first selected row accepted
+    const io6 = pane((w) => w.at(-1) === "text:@effect-two" ? replaceInput(ansi("second-selected"), "@effect-two") : w.at(-1) === ACCEPT ? acceptedTwo() : "");
+    expect(await run("@effect-two go", ["effect-two"], io6)).toMatchObject({ attached: ["effect-two"], missed: [] });
+    expect(io6.writes).toContain(ACCEPT);
 
-  it("sends no key when another row became selected before the key", async () => {
-    const io = reads((read) => read === 0 ? ansi("first-selected") : ansi("second-selected"));
-    expect(await typeWithSkills("@effect apply it", ["effect"], () => true, io, async () => {})).toMatchObject({ attached: [], missed: ["effect"] });
-    expect(io.writes).not.toContain(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`);
-  });
-
-  it("accepts a selected skill row that is not the first, and records it from the screen after the key", async () => {
-    const io = pane((writes) => writes.at(-1) === "text:@effect-two" ? typedTwo(ansi("second-selected")) : writes.at(-1) === `keys:${OPENCODE_SKILL_ACCEPT_KEY}` ? acceptedTwo() : "");
-    expect(await typeWithSkills("@effect-two go", ["effect-two"], () => true, io, async () => {})).toMatchObject({ attached: ["effect-two"], missed: [] });
-    expect(io.writes).toContain(`keys:${OPENCODE_SKILL_ACCEPT_KEY}`);
-  });
-
-  it("records a skill as not attached when the screen after the key does not show it attached", async () => {
-    const io = pane((writes) => writes.at(-1) === "text:@effect" ? ansi("first-selected") : writes.at(-1) === `keys:${OPENCODE_SKILL_ACCEPT_KEY}` ? withoutDropdown(ansi("first-selected")) : "");
-    expect(await typeWithSkills("@effect apply it", ["effect"], () => true, io, async () => {})).toMatchObject({ attached: [], missed: ["effect"] });
-  });
-
-  it("re-checks before every write, and stops typing at the first refused check", async () => {
-    const io = pane((writes) => writes.at(-1) === "text:@effect" ? ansi("first-selected") : "");
+    // Revalidate stops before second write, first-check failure writes nothing, cancelled sender writes nothing
+    const io7 = pane((w) => w.at(-1) === "text:@effect" ? ansi("first-selected") : "");
     let checks = 0;
-    const revalidate = async () => { if (++checks === 2) throw Object.assign(new Error("changed"), { code: "pending_target_changed" }); };
-    await expect(typeWithSkills("@effect apply it", ["effect"], () => true, io, revalidate)).rejects.toMatchObject({ code: "pending_target_changed" });
-    expect(io.writes).toEqual(["text:@effect"]);
-  });
+    await expect(typeWithSkills("@effect apply it", ["effect"], () => true, io7, async () => { if (++checks === 2) throw Object.assign(new Error("changed"), { code: "pending_target_changed" }); })).rejects.toMatchObject({ code: "pending_target_changed" });
+    expect(io7.writes).toEqual(["text:@effect"]);
 
-  it("types nothing when the first check refuses", async () => {
-    const io = pane(() => fixture("wide"));
-    await expect(typeWithSkills("please @effect", ["effect"], () => true, io, async () => { throw new Error("session changed"); })).rejects.toThrow("session changed");
-    expect(io.writes).toEqual([]);
-  });
+    const io8 = pane(() => fixture("wide"));
+    await expect(typeWithSkills("please @effect", ["effect"], () => true, io8, async () => { throw new Error("session changed"); })).rejects.toThrow("session changed");
+    expect(io8.writes).toEqual([]);
 
-  it("writes nothing once the sender may no longer type", async () => {
-    const io = pane(() => fixture("wide"));
-    await expect(typeWithSkills("@effect apply it", ["effect"], () => false, io, async () => {})).rejects.toMatchObject({ code: "cancelled" });
-    expect(io.writes).toEqual([]);
+    const io9 = pane(() => fixture("wide"));
+    await expect(typeWithSkills("@effect apply it", ["effect"], () => false, io9, async () => {})).rejects.toMatchObject({ code: "cancelled" });
+    expect(io9.writes).toEqual([]);
   });
 });

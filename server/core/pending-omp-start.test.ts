@@ -6,8 +6,10 @@ import { connectionData } from "./connections.ts";
 import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
 
 const ends: Array<() => Promise<void>> = [];
+const REAL_NOW = Date.now.bind(Date);
+const endAll = async () => { for (const end of ends.splice(0)) await end(); };
 afterEach(async () => {
-  for (const end of ends.splice(0)) await end();
+  await endAll();
   mock.restore();
 });
 
@@ -17,18 +19,19 @@ const SHELL = 41000, OMP = 41001;
 const INTEGRATED = ["omp", "-e", "/opt/herdr/herdr-omp-agent-state.ts"];
 const SESSION = { agent: "omp", kind: "path", source: "herdr:omp", value: "/fixture/session.jsonl" };
 const PASTE = "\u001b[200~first words\u001b[201~";
+const SECOND = "\u001b[200~second words\u001b[201~";
 const GONE = { code: "pane_not_found", message: "The pane ended; its pending messages were not sent" };
 
 function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: boolean; realSubmit?: boolean } = {}) {
   const calls: string[] = [], frames: Frame[] = [];
-  const pane: Record<string, unknown> = { pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "omp", agent_status: "idle", focused: false, revision: 0,
-    ...(setup.reported ? { agent_session: SESSION } : {}) };
-  const hooks: { look?: (looks: number) => void; read?: (reads: number) => void | Promise<void>; authorize?: () => void;
-    processes?: (start: boolean) => "fail" | "empty" | undefined } = {};
+  const pane: Record<string, unknown> = {
+    pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "omp", agent_status: "idle", focused: false, revision: 0,
+    ...(setup.reported ? { agent_session: SESSION } : {}),
+  };
+  const hooks: { look?: (n: number) => void; read?: (n: number) => void | Promise<void>; authorize?: () => void; processes?: (start: boolean) => "fail" | "empty" | undefined } = {};
   let looks = 0, reads = 0, asked = 0, allowed = true, skew = 0, typedCount = 0;
   const herdrNow = { silent: false, paneGone: false };
-  const realNow = Date.now.bind(Date);
-  spyOn(Date, "now").mockImplementation(() => realNow() + skew);
+  spyOn(Date, "now").mockImplementation(() => REAL_NOW() + skew);
   let started: number | undefined;
   spyOn(processStart, "processStartedAt").mockImplementation(() => started ??= Date.now() - (setup.startedAgo ?? 0));
   spyOn(processStart, "processStartedAtAsync").mockResolvedValue(1000);
@@ -36,8 +39,10 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
     asked += 1;
     const answer = hooks.processes?.((new Error().stack ?? "").includes("startingOmp"));
     if (answer === "fail") throw new herdr.HerdrError("herdr_unavailable", "herdr did not answer");
-    return { pane_id: "p", shell_pid: SHELL,
-      foreground_processes: answer === "empty" ? [] : pane["agent"] === "omp" ? [{ pid: OMP, name: "omp", argv: setup.argv ?? INTEGRATED }] : [{ pid: SHELL, name: "bash", argv: ["bash"] }] } as Awaited<ReturnType<typeof herdr.paneProcessInfo>>;
+    return {
+      pane_id: "p", shell_pid: SHELL,
+      foreground_processes: answer === "empty" ? [] : pane["agent"] === "omp" ? [{ pid: OMP, name: "omp", argv: setup.argv ?? INTEGRATED }] : [{ pid: SHELL, name: "bash", argv: ["bash"] }],
+    } as Awaited<ReturnType<typeof herdr.paneProcessInfo>>;
   });
   spyOn(herdr, "paneGet").mockImplementation(async () => {
     looks += 1; hooks.look?.(looks); calls.push("look");
@@ -47,28 +52,30 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
   spyOn(herdr, "paneRead").mockImplementation(async () => { reads += 1; await hooks.read?.(reads); return { text: "" } as Awaited<ReturnType<typeof herdr.paneRead>>; });
   spyOn(herdr, "paneSendText").mockImplementation(async (_pane, text) => { calls.push(text); });
   spyOn(herdr, "paneSendKeys").mockImplementation(async (_pane, keys) => { calls.push(keys.join(",")); });
-  const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value) as Frame); return 1; } };
-  owner.data.attached.set("p", { keepSize: false });
+  const makePage = (sink: Frame[]) => {
+    const page = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { sink.push(JSON.parse(value) as Frame); return 1; } };
+    page.data.attached.set("p", { keepSize: false });
+    return page;
+  };
+  const owner = makePage(frames);
   const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 80 };
   let tail: Promise<unknown> = Promise.resolve();
   const serialize = <T,>(_pane: string, run: () => T | Promise<T>): Promise<T> => { const next = tail.catch(() => {}).then(run); tail = next; return next; };
   const clients = new Set<unknown>([owner]);
   const delivery = createPendingDelivery({
-    options: { submitDelayMs: 0, ompReportPollMs: 1 },
-    clients, attachments: new Map(), sight: (() => ({ facts: () => facts, write: () => {} })), serialize,
-    lastTyped: new Map(), typedInto: () => typedCount,
+    options: { submitDelayMs: 0, ompReportPollMs: 1 }, clients, attachments: new Map(),
+    sight: () => ({ facts: () => facts, write: () => {} }), serialize, lastTyped: new Map(), typedInto: () => typedCount,
     submitText: setup.realSubmit
       ? createSubmitText({ options: { submitDelayMs: 0 }, lastTyped: new Map(), attachments: new Map(), terminalAttach: async () => true, SUBMIT_DEADLINE_MS: 45_000, TYPED_SETTLE_MS: 0, DRAFT_CLEAR_WAIT_MS: 0, DRAFT_CLEAR_POLL_MS: 1, SUBMIT_DELAY_MS: 0 })
       : async () => { calls.push("immediate"); },
     authorizeSocket: () => { hooks.authorize?.(); if (!allowed) throw new herdr.HerdrError("read_only", "this device may only watch"); },
-    clientSnapshot: async () => {
-      if (herdrNow.silent) throw new herdr.HerdrError("herdr_unavailable", "herdr did not answer");
-      return { panes: herdrNow.paneGone ? [] : [pane] };
-    },
+    clientSnapshot: async () => { if (herdrNow.silent) throw new herdr.HerdrError("herdr_unavailable", "herdr did not answer"); return { panes: herdrNow.paneGone ? [] : [pane] }; },
     omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 45_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
   } as unknown as Parameters<typeof createPendingDelivery>[0]);
-  const result = (type: string, id: number) => frames.find((frame) => frame.type === type && frame.id === id);
-  const listed = () => (frames.filter((frame) => frame.type === "pending-messages").at(-1)?.["messages"] ?? []) as Row[];
+  const result = (type: string, id: number) => frames.find((f) => f.type === type && f.id === id);
+  const submitRes = (id = 5) => result("submit-result", id);
+  const pendingRes = (id = 9) => result("pending-result", id);
+  const listed = () => (frames.filter((f) => f.type === "pending-messages").at(-1)?.["messages"] ?? []) as Row[];
   const settled = async () => {
     for (let turn = 0; turn < 20; turn++) {
       for (let before: unknown; before !== tail;) { before = tail; await tail.catch(() => {}); }
@@ -83,55 +90,64 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
     await settled();
   };
   const rest = async () => { delivery.pending.status("p", "idle"); delivery.drainPending("p"); await settled(); };
+  const submit = (opts: { id?: number; text?: string; payload?: string; delivery: "immediate" | "queue" | "hold"; typed?: boolean; page?: unknown }) =>
+    delivery.pendingFrames.submit((opts.page ?? owner) as never, {
+      type: "submit", id: opts.id ?? 5, pane_id: "p", text: opts.text ?? "second words",
+      payload: opts.payload ?? (opts.delivery === "immediate" ? (opts.text ?? "second words") : "unused"),
+      delivery: opts.delivery, ...(opts.typed ? { typed: true } : {}),
+    } as never);
+  const submitS = async (opts: Parameters<typeof submit>[0]) => { await submit(opts); await settled(); return submitRes(opts.id ?? 5); };
+  const action = (pendingId: string, kind: "steer" | "discard", id = 9) =>
+    delivery.pendingFrames["pending-action"](owner as never, { type: "pending-action", id, pane_id: "p", pending_id: pendingId, action: kind } as never);
+  const actionS = async (pendingId: string, kind: "steer" | "discard", id = 9) => { await action(pendingId, kind, id); await settled(); return pendingRes(id); };
   const first = async (queued?: () => void): Promise<Row> => {
     const message = await delivery.queueFirstMessage("p", "first words", "omp", owner.data.connectionId, OMP);
-    queued?.();
-    await rest();
+    queued?.(); await rest();
     return message as unknown as Row;
   };
+  const waitForOmp = async (): Promise<Row> => { const m = await first(); await eventually("the wait for omp", () => looks >= 2); return m; };
+  const type = () => serialize("p", () => { typedCount += 1; calls.push("typed in the terminal"); });
+  const typeAndHold = async () => { await type(); await eventually("the hold", () => listed()[0]?.state === "held"); };
+  const report = () => { pane["agent_session"] = SESSION; };
+  const firstSentThenTurnEnds = async () => {
+    report(); await eventually("the first message's send", () => calls.includes("Enter"));
+    pane["agent_status"] = "working"; delivery.pending.status("p", "working"); delivery.drainPending("p"); await settled();
+    pane["agent_status"] = "idle"; await rest();
+  };
   const ways = {
-    "a queue request typed at once": async (): Promise<Frame | undefined> => {
-      await delivery.pendingFrames.submit(owner as never, { type: "submit", id: 1, pane_id: "p", text: "first words", payload: "unused", delivery: "queue" } as never);
-      await settled();
-      return result("submit-result", 1);
-    },
-    "Send now of a held message": async (): Promise<Frame | undefined> => {
-      await delivery.pendingFrames.submit(owner as never, { type: "submit", id: 1, pane_id: "p", text: "first words", payload: "unused", delivery: "hold" } as never);
-      const held = result("submit-result", 1) as unknown as { pending: { id: string } };
-      await delivery.pendingFrames["pending-action"](owner as never, { type: "pending-action", id: 2, pane_id: "p", pending_id: held.pending.id, action: "steer" } as never);
-      await settled();
-      return result("pending-result", 2);
+    "a queue request typed at once": () => submitS({ id: 1, text: "first words", delivery: "queue" }),
+    "Send now of a held message": async () => {
+      await submit({ id: 1, text: "first words", delivery: "hold" });
+      return actionS((submitRes(1) as unknown as { pending: { id: string } }).pending.id, "steer", 2);
     },
     "a new pane's first message": async (until: () => boolean = () => calls.includes("Enter"), queued?: () => void): Promise<Frame | undefined> => {
-      await first(queued);
-      await eventually("the first message's send", until);
-      return undefined;
+      await first(queued); await eventually("the first message's send", until); return undefined;
     },
   };
-  const typed = () => calls.filter((call) => call !== "look");
-  const type = () => serialize("p", () => { typedCount += 1; calls.push("typed in the terminal"); });
-  ends.push(async () => { paneEnds(); await settled(); });
+  const typed = () => calls.filter((c) => c !== "look");
+  const addPage = () => { const told: Frame[] = []; const page = makePage(told); clients.add(page); return { page, told }; };
   const paneEnds = () => { delivery.holdPendingPane("p", GONE); delivery.pending.forget("p"); };
-  return { calls, typed, looks: () => looks, asked: () => asked, pane, facts, hooks, ways, first, listed, rest, settled, eventually, serialize, delivery, owner, result, paneEnds, clients, herdrNow, type, frames,
-    report: () => { pane["agent_session"] = SESSION; }, revoke: () => { allowed = false; }, advance: (ms: number) => { skew += ms; } };
+  ends.push(async () => { paneEnds(); await settled(); });
+  return {
+    calls, typed, looks: () => looks, asked: () => asked, pane, facts, hooks, ways, first, waitForOmp, listed, rest, settled, eventually, serialize,
+    delivery, owner, result, submitRes, pendingRes, paneEnds, clients, herdrNow, type, typeAndHold, frames, submit, submitS, action, actionS, addPage,
+    firstSentThenTurnEnds, report, revoke: () => { allowed = false; }, advance: (ms: number) => { skew += ms; },
+  };
 }
+
 type Way = "a queue request typed at once" | "Send now of a held message" | "a new pane's first message";
 const WAYS: Way[] = ["a queue request typed at once", "Send now of a held message", "a new pane's first message"];
 const BY_HAND: Way[] = ["a queue request typed at once", "Send now of a held message"];
+const pendingRows = (frames: Frame[]) => frames.filter((f) => f.type === "pending-messages")
+  .map((f) => (f["messages"] as Row[]).map((m) => `${m.state}${m.waiting ? " waiting" : ""}`).join());
 
-// omp draws its input box, and herdr shows it at rest, seconds before it takes an Enter: a message typed meanwhile stays
-// in the box and never runs, while its row says sent.
 it.each(WAYS)("types %s into an omp still starting only once its session is reported", async (way) => {
   const d = omp();
-  d.hooks.look = (looks) => {
-    if (looks !== 3) return;
-    expect(d.typed(), "nothing is typed before omp takes an Enter").toEqual([]);
-    d.report();
-  };
+  d.hooks.look = (n) => { if (n === 3) { expect(d.typed(), "nothing is typed before omp takes an Enter").toEqual([]); d.report(); } };
   const answer = await d.ways[way]();
   expect(d.calls).toEqual(["look", "look", "look", PASTE, "Enter"]);
   if (answer) expect(answer).toMatchObject({ ok: true });
-  expect(d.listed().filter((message) => message.state !== "sending")).toEqual([]);
+  expect(d.listed().filter((m) => m.state !== "sending")).toEqual([]);
 });
 
 it.each(WAYS)("types %s at once into an omp whose session is reported, with no look at its start", async (way) => {
@@ -152,7 +168,7 @@ it.each([
 it.each(WAYS)("types %s once the wait for an omp that never reports runs out, and says so in the server log", async (way) => {
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   const d = omp();
-  d.hooks.look = (looks) => { if (looks === 3) d.advance(30_001); };
+  d.hooks.look = (n) => { if (n === 3) d.advance(30_001); };
   await d.ways[way]();
   expect(d.calls).toEqual(["look", "look", "look", PASTE, "Enter"]);
   expect(warn.mock.calls.flat().join(" ")).toContain("reported no session");
@@ -160,552 +176,394 @@ it.each(WAYS)("types %s once the wait for an omp that never reports runs out, an
 
 it.each(BY_HAND)("types nothing of %s when the omp it waited for quits while it starts, and says the pane changed", async (way) => {
   const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) d.pane["agent"] = null; };
+  d.hooks.look = (n) => { if (n === 2) d.pane["agent"] = null; };
   expect(await d.ways[way]()).toMatchObject({ ok: false, code: "pending_target_changed" });
   expect(d.calls).toEqual(["look", "look"]);
-  if (way === "Send now of a held message") expect(d.listed().map((message) => [message.state, message.error?.code])).toEqual([["held", "pending_target_changed"]]);
+  if (way === "Send now of a held message") expect(d.listed().map((m) => [m.state, m.error?.code])).toEqual([["held", "pending_target_changed"]]);
 });
 
 it("holds a new pane's first message when the omp started for it quits while it starts, with that reason", async () => {
   const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) d.pane["agent"] = null; };
+  d.hooks.look = (n) => { if (n === 2) d.pane["agent"] = null; };
   await d.ways["a new pane's first message"](() => d.listed()[0]?.state === "held");
-  expect(d.typed()).toEqual([]);
-  expect(d.listed().map((message) => [message.state, message.error?.code])).toEqual([["held", "first_message_launch_ended"]]);
+  expect([d.typed(), d.listed().map((m) => [m.state, m.error?.code])]).toEqual([[], [["held", "first_message_launch_ended"]]]);
 });
 
 it.each(BY_HAND.flatMap((way) => [[way, "its device may no longer type"], [way, "its page no longer has the pane ready"]] as const))(
   "stops waiting to type %s once %s, and types nothing", async (way, loss) => {
     const d = omp();
-    d.hooks.look = (looks) => {
-      if (looks !== 2) return;
-      if (loss === "its device may no longer type") d.revoke(); else d.facts.ready = false;
-    };
+    d.hooks.look = (n) => { if (n === 2) { if (loss === "its device may no longer type") d.revoke(); else d.facts.ready = false; } };
     expect(await d.ways[way]()).toMatchObject({ ok: false });
     expect(d.calls).toEqual(["look", "look"]);
   });
 
 it("leaves a new pane's first message queued for its page when that page may no longer type by omp's report", async () => {
   const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) d.revoke(); else if (looks === 3) d.report(); };
+  d.hooks.look = (n) => { if (n === 2) d.revoke(); else if (n === 3) d.report(); };
   await d.ways["a new pane's first message"](() => d.looks() >= 3);
-  expect(d.calls).toEqual(["look", "look", "look"]);
-  expect(d.listed().map((message) => message.state)).toEqual(["queued"]);
+  expect([d.calls, d.listed().map((m) => m.state)]).toEqual([["look", "look", "look"], ["queued"]]);
 });
 
-it("types nothing of a message a person sends that waited for a starting omp past its deadline, counted from when it was asked for", async () => {
-  const during = omp();
-  during.hooks.look = (looks) => { if (looks === 2) during.advance(45_001); };
-  expect(await during.ways["a queue request typed at once"]()).toMatchObject({ ok: false, code: "submit_timeout" });
-  expect(during.calls).toEqual(["look", "look"]);
-  mock.restore();
-  const before = omp();
-  before.hooks.read = (reads) => { if (reads === 2) before.advance(45_001); };
-  expect(await before.ways["a queue request typed at once"]()).toMatchObject({ ok: false, code: "submit_timeout" });
-  expect(before.calls).toEqual([]);
-});
-
-it("queues a queue request whose omp is at work by its report, and types it at that turn's end", async () => {
+it.each([
+  ["during the wait", "look", ["look", "look"]],
+  ["before the wait", "read", []],
+] as const)("types nothing of a message that waited past its deadline (%s)", async (_case, hook, expectedCalls) => {
   const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) { d.report(); d.pane["agent_status"] = "working"; } };
-  expect(await d.ways["a queue request typed at once"]()).toMatchObject({ ok: true, pending: { state: "queued" } });
+  d.hooks[hook] = (n) => { if (n === 2) d.advance(45_001); };
+  expect(await d.ways["a queue request typed at once"]()).toMatchObject({ ok: false, code: "submit_timeout" });
+  expect(d.calls).toEqual([...expectedCalls]);
+});
+
+it.each([
+  ["a queue request typed at once", false],
+  ["a new pane's first message", true],
+] as const)("waits until rest when omp is at work by its report: %s", async (way, isFirst) => {
+  const d = omp();
+  d.hooks.look = (n) => { if (n === 2) { d.report(); d.pane["agent_status"] = "working"; } };
+  if (isFirst) {
+    await d.ways["a new pane's first message"](() => d.looks() >= 2);
+    expect(d.listed().map((m) => m.state)).toEqual(["queued"]);
+  } else expect(await d.ways[way]()).toMatchObject({ ok: true, pending: { state: "queued" } });
   expect(d.typed()).toEqual([]);
   d.pane["agent_status"] = "idle";
   await d.rest();
-  expect(d.typed()).toEqual([PASTE, "Enter"]);
-});
-
-it("types a new pane's first message that waited for a starting omp only while the pane is still at rest", async () => {
-  const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) { d.report(); d.pane["agent_status"] = "working"; } };
-  await d.ways["a new pane's first message"](() => d.looks() >= 2);
-  expect(d.typed()).toEqual([]);
-  expect(d.listed().map((message) => message.state)).toEqual(["queued"]);
-  d.pane["agent_status"] = "idle";
-  await d.rest();
-  expect(d.calls).toEqual(["look", "look", PASTE, "Enter"]);
+  expect(isFirst ? d.calls : d.typed()).toEqual(isFirst ? ["look", "look", PASTE, "Enter"] : [PASTE, "Enter"]);
 });
 
 it("lets what is typed into the pane through while its first message waits for omp, and holds the message for it", async () => {
   const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) void d.type(); };
+  d.hooks.look = (n) => { if (n === 2) void d.type(); };
   await d.ways["a new pane's first message"](() => d.listed()[0]?.state === "held");
-  expect(d.calls).toEqual(["look", "look", "typed in the terminal"]);
-  expect(d.listed().map((message) => [message.state, message.error?.code, message.waiting])).toEqual([["held", "typed_while_waiting", undefined]]);
-  d.report();
-  await d.rest();
+  expect([d.calls, d.listed().map((m) => [m.state, m.error?.code, m.waiting])]).toEqual([["look", "look", "typed in the terminal"], [["held", "typed_while_waiting", undefined]]]);
+  d.report(); await d.rest();
   expect(d.typed()).toEqual(["typed in the terminal"]);
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: d.listed()[0]!.id, action: "steer" } as never);
-  await d.settled();
+  await d.actionS(d.listed()[0]!.id, "steer");
   expect(d.typed()).toEqual(["typed in the terminal", PASTE, "Enter"]);
 });
 
 it("holds every message that waits behind a starting omp once something is typed there, and none when nothing is", async () => {
   const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 4, pane_id: "p", text: "second words", payload: "unused", delivery: "queue" } as never);
+  await d.waitForOmp();
+  await d.submit({ id: 4, delivery: "queue" });
   await d.type();
   const rows = () => [...d.delivery.pending.list(FIRST_MESSAGE_OWNER, "p"), ...d.delivery.pending.list(d.owner as never, "p")];
-  await d.eventually("the hold", () => rows().every((message) => message.state === "held"));
-  expect(rows().map((message) => [message.text, message.error?.code])).toEqual([["first words", "typed_while_waiting"], ["second words", "typed_while_waiting"]]);
-  expect(d.typed()).toEqual(["typed in the terminal"]);
+  await d.eventually("the hold", () => rows().every((m) => m.state === "held"));
+  expect([rows().map((m) => [m.text, m.error?.code]), d.typed()]).toEqual([[["first words", "typed_while_waiting"], ["second words", "typed_while_waiting"]], ["typed in the terminal"]]);
 });
 
-it("shows a new pane's first message as queued and waiting for omp, not as being sent, and takes the note away with the wait", async () => {
+it.each([
+  ["a new pane's first message", ["queued", "queued waiting", "queued", "sending", ""]],
+  ["Send now of a held message", ["held", "sending", "sending waiting", "sending", ""]],
+] as const)("shows waiting-for-omp state on row for %s and clears it with the wait", async (way, expected) => {
   const d = omp();
   let shown: Array<[string, string | undefined]> | undefined;
-  d.hooks.look = (looks) => { if (looks === 2) shown = d.listed().map((message) => [message.state, message.waiting]); else if (looks === 3) d.report(); };
-  await d.ways["a new pane's first message"]();
-  expect(shown).toEqual([["queued", "omp_starting"]]);
-  const rows = d.frames.filter((frame) => frame.type === "pending-messages").map((frame) => (frame["messages"] as Row[]).map((message) => `${message.state}${message.waiting ? " waiting" : ""}`).join());
-  expect(rows).toEqual(["queued", "queued waiting", "queued", "sending", ""]);
-});
-
-it("says on the row of a Send now that it waits for omp, for as long as it does", async () => {
-  const d = omp();
-  d.hooks.look = (looks) => { if (looks === 3) d.report(); };
-  expect(await d.ways["Send now of a held message"]()).toMatchObject({ ok: true });
-  const rows = d.frames.filter((frame) => frame.type === "pending-messages").map((frame) => (frame["messages"] as Row[]).map((message) => `${message.state}${message.waiting ? " waiting" : ""}`).join());
-  expect(rows).toEqual(["held", "sending", "sending waiting", "sending", ""]);
+  d.hooks.look = (n) => {
+    if (n === 2 && way === "a new pane's first message") shown = d.listed().map((m) => [m.state, m.waiting]);
+    if (n === 3) d.report();
+  };
+  const answer = await d.ways[way]();
+  if (way === "a new pane's first message") expect(shown).toEqual([["queued", "omp_starting"]]);
+  else expect(answer).toMatchObject({ ok: true });
+  expect(pendingRows(d.frames)).toEqual([...expected]);
 });
 
 it("says nothing of a wait on a row sent to an omp that takes input", async () => {
   const d = omp({ reported: true });
   await d.ways["a new pane's first message"]();
-  expect(d.frames.filter((frame) => frame.type === "pending-messages").flatMap((frame) => (frame["messages"] as Row[]).map((message) => message.waiting))).toEqual([undefined, undefined]);
+  expect(d.frames.filter((f) => f.type === "pending-messages").flatMap((f) => (f["messages"] as Row[]).map((m) => m.waiting))).toEqual([undefined, undefined]);
 });
 
-it("takes a first message with its pane when the pane ends while the message waits for omp", async () => {
-  const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) d.paneEnds(); };
-  await d.first();
-  await d.eventually("the pane's end", () => d.looks() >= 2);
-  expect([d.typed(), d.listed(), d.delivery.pending.holds("p")]).toEqual([[], [], false]);
-  const looks = d.looks();
-  await d.settled();
-  expect(d.looks()).toBe(looks);
-});
+it("takes a first message with its pane when the pane ends during wait, send, or Send now", async () => {
+  // while waiting for omp
+  const d1 = omp();
+  d1.hooks.look = (n) => { if (n === 2) d1.paneEnds(); };
+  await d1.first();
+  await d1.eventually("the pane's end", () => d1.looks() >= 2);
+  expect([d1.typed(), d1.listed(), d1.delivery.pending.holds("p")]).toEqual([[], [], false]);
+  const looks = d1.looks(); await d1.settled();
+  expect(d1.looks()).toBe(looks);
 
-it("takes a first message with its pane once its send has ended, when the pane ended while the queue was sending it", async () => {
-  const d = omp({ reported: true });
-  d.hooks.read = (reads) => { if (reads === 1) d.paneEnds(); };
-  await d.first();
-  expect([d.typed(), d.listed(), d.delivery.pending.holds("p")]).toEqual([[], [], false]);
-  expect((await d.delivery.queueFirstMessage("p", "another", "omp", d.owner.data.connectionId, OMP)).state).toBe("queued");
-});
+  // once its send has ended, leaving nothing for the next pane of that id
+  await endAll();
+  const d2 = omp({ reported: true });
+  d2.hooks.read = (n) => { if (n === 1) d2.paneEnds(); };
+  await d2.first();
+  expect([d2.typed(), d2.listed(), d2.delivery.pending.holds("p")]).toEqual([[], [], false]);
+  const { page, told } = d2.addPage();
+  d2.delivery.attached(page as never, "p");
+  expect(told.filter((f) => f.type === "pending-messages" && ((f["messages"] as unknown[]).length > 0 || f["removed"] !== undefined))).toEqual([]);
+  expect((await d2.delivery.queueFirstMessage("p", "another", "omp", d2.owner.data.connectionId, OMP)).state).toBe("queued");
 
-it("takes a first message with its pane once its Send now has ended, when the pane ended while that waited for omp", async () => {
-  const d = omp();
-  const message = await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
+  // once its Send now has ended while waiting for omp
+  await endAll();
+  const d3 = omp();
+  const msg = await d3.waitForOmp();
   let ended = false;
-  d.hooks.look = () => { if (!ended && d.delivery.pending.get(FIRST_MESSAGE_OWNER, "p", message.id)?.inFlight) { ended = true; d.paneEnds(); } };
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action: "steer" } as never);
-  await d.settled();
-  expect(ended).toBe(true);
-  expect(d.result("pending-result", 9)).toMatchObject({ ok: false });
-  expect([d.typed(), d.listed(), d.delivery.pending.holds("p")]).toEqual([[], [], false]);
+  d3.hooks.look = () => { if (!ended && d3.delivery.pending.get(FIRST_MESSAGE_OWNER, "p", msg.id)?.inFlight) { ended = true; d3.paneEnds(); } };
+  expect(await d3.actionS(msg.id, "steer")).toMatchObject({ ok: false });
+  expect([ended, d3.typed(), d3.listed(), d3.delivery.pending.holds("p")]).toEqual([true, [], [], false]);
 });
 
 it.each(["steer", "discard"] as const)("lets Send now or Discard take a first message that waits for omp: %s", async (action) => {
   const d = omp();
-  const message = await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
+  const message = await d.waitForOmp();
   d.hooks.look = () => { d.report(); };
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action } as never);
-  await d.settled();
-  expect(d.result("pending-result", 9)).toMatchObject({ ok: true });
+  expect(await d.actionS(message.id, action)).toMatchObject({ ok: true });
   expect(d.typed()).toEqual(action === "steer" ? [PASTE, "Enter"] : []);
-  const looks = d.looks();
-  await d.settled();
+  const looks = d.looks(); await d.settled();
   expect(d.looks()).toBe(looks);
 });
 
 it("leaves a pane's first message queued when only an earlier pane of that id ended", async () => {
   const d = omp({ reported: true });
-  d.paneEnds();
-  d.advance(5);
-  d.hooks.read = (reads) => { if (reads === 1) d.facts.ready = false; };
+  d.paneEnds(); d.advance(5);
+  d.hooks.read = (n) => { if (n === 1) d.facts.ready = false; };
   await d.first();
-  expect([d.typed(), d.listed().map((message) => message.state), d.delivery.pending.holds("p")]).toEqual([[], ["queued"], true]);
+  expect([d.typed(), d.listed().map((m) => m.state), d.delivery.pending.holds("p")]).toEqual([[], ["queued"], true]);
 });
 
-it("goes on waiting for omp while herdr does not answer, and sends the first message at the report", async () => {
+it("handles herdr silence during wait, pane_not_found, and lane release when omp is starting after all", async () => {
   const warn = spyOn(console, "warn").mockImplementation(() => {});
-  const d = omp();
-  d.hooks.look = (looks) => {
-    d.herdrNow.silent = looks === 2 || looks === 3;
-    if (d.herdrNow.silent) throw new herdr.HerdrError("herdr_unavailable", "herdr did not answer");
-    if (looks === 5) d.report();
+  const d1 = omp();
+  d1.hooks.look = (n) => {
+    d1.herdrNow.silent = n === 2 || n === 3;
+    if (d1.herdrNow.silent) throw new herdr.HerdrError("herdr_unavailable", "herdr did not answer");
+    if (n === 5) d1.report();
   };
-  await d.ways["a new pane's first message"]();
-  expect([d.looks(), d.typed()]).toEqual([5, [PASTE, "Enter"]]);
-  expect(warn.mock.calls).toEqual([]);
-});
+  await d1.ways["a new pane's first message"]();
+  expect([d1.looks(), d1.typed(), warn.mock.calls]).toEqual([5, [PASTE, "Enter"], []]);
 
-it("ends the queue's wait for omp when the pane is gone", async () => {
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
-  const d = omp();
-  d.hooks.look = (looks) => { if (looks === 2) d.herdrNow.paneGone = true; };
-  await d.first();
-  await d.eventually("the look that finds no pane", () => d.looks() >= 2);
-  const looks = d.looks();
-  await d.settled();
-  expect([d.looks(), d.typed()]).toEqual([looks, []]);
+  await endAll();
+  const d2 = omp();
+  d2.hooks.look = (n) => { if (n === 2) d2.herdrNow.paneGone = true; };
+  await d2.first();
+  await d2.eventually("the look that finds no pane", () => d2.looks() >= 2);
+  const looks = d2.looks(); await d2.settled();
+  expect([d2.looks(), d2.typed()]).toEqual([looks, []]);
   expect(warn.mock.calls.flat().join(" ")).toContain("pane_not_found");
-});
 
-it("never holds the pane's lane for a send of the queue's own: one that finds omp starting after all goes back to the queue", async () => {
-  const d = omp();
-  d.hooks.look = (looks) => {
-    if (looks === 2) void d.serialize("p", () => { d.calls.push("typed in the terminal"); });
-    if (looks === 5) d.report();
-  };
+  await endAll();
+  const d3 = omp();
+  d3.hooks.look = (n) => { if (n === 2) void d3.serialize("p", () => { d3.calls.push("typed in the terminal"); }); if (n === 5) d3.report(); };
   let missed = 0;
-  d.hooks.processes = (start) => start && missed === 0 && ++missed > 0 ? "empty" : undefined;
-  await d.ways["a new pane's first message"]();
-  expect(missed).toBe(1);
-  expect(d.typed()).toEqual(["typed in the terminal", PASTE, "Enter"]);
-  expect(d.calls.indexOf("typed in the terminal")).toBeLessThan(d.calls.lastIndexOf("look"));
+  d3.hooks.processes = (start) => start && missed === 0 && ++missed > 0 ? "empty" : undefined;
+  await d3.ways["a new pane's first message"]();
+  expect([missed, d3.typed()]).toEqual([1, ["typed in the terminal", PASTE, "Enter"]]);
+  expect(d3.calls.indexOf("typed in the terminal")).toBeLessThan(d3.calls.lastIndexOf("look"));
 });
 
-it("keeps a connection's own message for it when its pane ends while the queue is sending it", async () => {
-  const d = omp({ reported: true });
-  d.pane["agent_status"] = "working";
-  expect(await d.ways["a queue request typed at once"]()).toMatchObject({ ok: true, pending: { state: "queued" } });
-  d.hooks.read = () => { d.paneEnds(); d.hooks.read = undefined; };
-  d.pane["agent_status"] = "idle";
-  await d.rest();
-  expect([d.typed(), d.listed().map((message) => message.state), d.delivery.pending.holds("p")]).toEqual([[], ["held"], true]);
+it("keeps a connection's own message when pane ends during send, and types queue request at once on working read without wait", async () => {
+  const d1 = omp({ reported: true });
+  d1.pane["agent_status"] = "working";
+  expect(await d1.ways["a queue request typed at once"]()).toMatchObject({ ok: true, pending: { state: "queued" } });
+  d1.hooks.read = () => { d1.paneEnds(); d1.hooks.read = undefined; };
+  d1.pane["agent_status"] = "idle"; await d1.rest();
+  expect([d1.typed(), d1.listed().map((m) => m.state), d1.delivery.pending.holds("p")]).toEqual([[], ["held"], true]);
+
+  await endAll();
+  const d2 = omp({ reported: true });
+  d2.hooks.read = (n) => { if (n === 2) d2.pane["agent_status"] = "working"; };
+  expect(await d2.ways["a queue request typed at once"]()).toMatchObject({ ok: true, typed_now: true });
+  expect(d2.typed()).toEqual([PASTE, "Enter"]);
 });
 
-it("types a queue request at once into an omp that is at work by the send's own read, when nothing was waited for: as before", async () => {
-  const d = omp({ reported: true });
-  d.hooks.read = (reads) => { if (reads === 2) d.pane["agent_status"] = "working"; };
-  expect(await d.ways["a queue request typed at once"]()).toMatchObject({ ok: true, typed_now: true });
-  expect(d.typed()).toEqual([PASTE, "Enter"]);
+it("queues an immediate chat behind a waiting first message, and sends normally with none waiting", async () => {
+  const d1 = omp();
+  await d1.waitForOmp();
+  const res = await d1.submitS({ delivery: "immediate" });
+  expect(res).toMatchObject({ ok: true, pending: { state: "queued", text: "second words" } });
+  expect([res?.["typed_now"], d1.calls.includes("immediate")]).toEqual([undefined, false]);
+  await d1.firstSentThenTurnEnds();
+  expect(d1.typed()).toEqual([PASTE, "Enter", SECOND, "Enter"]);
+
+  await endAll();
+  const d2 = omp({ reported: true });
+  const r2 = await d2.submitS({ delivery: "immediate" });
+  expect(r2).toMatchObject({ ok: true });
+  expect([r2?.["pending"], d2.calls]).toEqual([undefined, ["immediate"]]);
 });
 
-it("leaves nothing of a first message taken with its pane for the next pane of that id", async () => {
-  const d = omp({ reported: true });
-  d.hooks.read = (reads) => { if (reads === 1) d.paneEnds(); };
-  await d.first();
-  const told: Frame[] = [];
-  const page = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { told.push(JSON.parse(value) as Frame); return 1; } };
-  page.data.attached.set("p", { keepSize: false });
-  d.clients.add(page);
-  d.delivery.attached(page as never, "p");
-  expect(told.filter((frame) => frame.type === "pending-messages" && ((frame["messages"] as unknown[]).length > 0 || frame["removed"] !== undefined))).toEqual([]);
-});
+it("holds what waits for a starting omp on terminal input line or overtaken admission", async () => {
+  const d1 = omp({ realSubmit: true });
+  await d1.waitForOmp();
+  await d1.submit({ text: "manual words", delivery: "immediate", typed: true });
+  expect(d1.submitRes()).toMatchObject({ ok: true });
+  expect(d1.typed()).toEqual(["manual words", "Enter"]);
+  await d1.eventually("the hold", () => d1.listed()[0]?.state === "held");
+  expect(d1.listed().map((m) => m.error?.code)).toEqual(["typed_while_waiting"]);
+  d1.report(); await d1.rest();
+  expect(d1.typed()).toEqual(["manual words", "Enter"]);
 
-it("queues a chat message sent at once behind a first message that waits for omp, and sends them in that order", async () => {
-  const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
-  await d.settled();
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: true, pending: { state: "queued", text: "second words" } });
-  expect(d.result("submit-result", 5)?.["typed_now"]).toBeUndefined();
-  expect(d.calls).not.toContain("immediate");
-  d.report();
-  await d.eventually("the first message's send", () => d.calls.includes("Enter"));
-  expect(d.typed()).toEqual([PASTE, "Enter"]);
-  d.pane["agent_status"] = "working"; d.delivery.pending.status("p", "working"); d.delivery.drainPending("p"); await d.settled();
-  d.pane["agent_status"] = "idle";
-  await d.rest();
-  expect(d.typed()).toEqual([PASTE, "Enter", "\u001b[200~second words\u001b[201~", "Enter"]);
-});
-
-it("sends a message sent at once as before with no message waiting for omp", async () => {
-  const d = omp({ reported: true });
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
-  await d.settled();
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: true });
-  expect(d.result("submit-result", 5)?.["pending"]).toBeUndefined();
-  expect(d.calls).toEqual(["immediate"]);
-});
-
-it("holds what waits for a starting omp once a line is sent from the terminal's input line, which goes as typed", async () => {
-  const d = omp({ realSubmit: true });
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "manual words", payload: "manual words", typed: true, delivery: "immediate" } as never);
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: true });
-  expect(d.typed()).toEqual(["manual words", "Enter"]);
-  await d.eventually("the hold", () => d.listed()[0]?.state === "held");
-  expect(d.listed().map((message) => message.error?.code)).toEqual(["typed_while_waiting"]);
-  d.report();
-  await d.rest();
-  expect(d.typed()).toEqual(["manual words", "Enter"]);
-});
-
-it("holds a chat message sent at once whose admission the hold overtook: typed into the terminal, then sent", async () => {
-  const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  d.hooks.read = async () => {
-    d.hooks.read = undefined;
-    const deadline = performance.now() + 4_000;
-    while (d.listed()[0]?.state !== "held" && performance.now() < deadline) await Bun.sleep(1);
+  await endAll();
+  const d2 = omp();
+  await d2.waitForOmp(); await d2.type();
+  d2.hooks.read = async () => {
+    d2.hooks.read = undefined;
+    for (const deadline = performance.now() + 4_000; d2.listed()[0]?.state !== "held" && performance.now() < deadline;) await Bun.sleep(1);
   };
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: true, pending: { state: "held", error: { code: "typed_while_waiting" } } });
-  d.report();
-  await d.rest();
-  expect(d.typed()).toEqual(["typed in the terminal"]);
+  await d2.submit({ delivery: "immediate" });
+  expect(d2.submitRes()).toMatchObject({ ok: true, pending: { state: "held", error: { code: "typed_while_waiting" } } });
+  d2.report(); await d2.rest();
+  expect(d2.typed()).toEqual(["typed in the terminal"]);
 });
 
 it.each([
-  ["a chat message sent at once", { delivery: "immediate", payload: "second words" }],
-  ["a queue request, which a pane at rest would have typed at once", { delivery: "queue", payload: "unused" }],
-] as const)("holds %s after the terminal was typed into during omp's start, though no wait is on any more", async (_case, extra) => {
+  ["a chat message sent at once", "immediate"],
+  ["a queue request, which a pane at rest would have typed at once", "queue"],
+] as const)("holds %s after the terminal was typed into during omp's start, though no wait is on any more", async (_case, delivery) => {
   const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  await d.eventually("the hold", () => d.listed()[0]?.state === "held");
+  await d.waitForOmp(); await d.typeAndHold();
   const looks = d.looks();
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", ...extra } as never);
-  await d.settled();
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: true, pending: { state: "held", error: { code: "typed_while_waiting" } } });
-  d.report();
-  await d.rest();
+  expect(await d.submitS({ delivery })).toMatchObject({ ok: true, pending: { state: "held", error: { code: "typed_while_waiting" } } });
+  d.report(); await d.rest();
   expect([d.looks(), d.typed()]).toEqual([looks, ["typed in the terminal"]]);
 });
 
-it("sends a held message by its Send now though the terminal was typed into during omp's start: its sender says so", async () => {
-  const d = omp();
-  const message = await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  await d.eventually("the hold", () => d.listed()[0]?.state === "held");
-  d.report();
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action: "steer" } as never);
-  await d.settled();
-  expect(d.result("pending-result", 9)).toMatchObject({ ok: true });
-  expect(d.typed()).toEqual(["typed in the terminal", PASTE, "Enter"]);
-});
+it("sends a held message by Send now after typing, and holds nothing once omp took input or start window expired", async () => {
+  const d1 = omp();
+  const msg = await d1.waitForOmp(); await d1.typeAndHold(); d1.report();
+  expect(await d1.actionS(msg.id, "steer")).toMatchObject({ ok: true });
+  expect(d1.typed()).toEqual(["typed in the terminal", PASTE, "Enter"]);
 
-it("holds nothing for what is typed into the terminal once omp took input with nothing typed meanwhile", async () => {
-  const d = omp();
-  d.hooks.look = (looks) => { if (looks === 3) d.report(); };
-  await d.ways["a new pane's first message"]();
-  d.hooks.look = undefined;
-  d.pane["agent_status"] = "working"; d.delivery.pending.status("p", "working");
-  await d.type();
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "unused", delivery: "queue" } as never);
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: true, pending: { state: "queued" } });
-  d.pane["agent_status"] = "idle";
-  await d.rest();
-  expect(d.typed()).toEqual([PASTE, "Enter", "typed in the terminal", "\u001b[200~second words\u001b[201~", "Enter"]);
-});
+  await endAll();
+  const d2 = omp();
+  d2.hooks.look = (n) => { if (n === 3) d2.report(); };
+  await d2.ways["a new pane's first message"]();
+  d2.hooks.look = undefined;
+  d2.pane["agent_status"] = "working"; d2.delivery.pending.status("p", "working");
+  await d2.type(); await d2.submit({ delivery: "queue" });
+  expect(d2.submitRes()).toMatchObject({ ok: true, pending: { state: "queued" } });
+  d2.pane["agent_status"] = "idle"; await d2.rest();
+  expect(d2.typed()).toEqual([PASTE, "Enter", "typed in the terminal", SECOND, "Enter"]);
 
-it("holds nothing for what is typed once omp's start is waited for no more, half a minute after it began", async () => {
-  const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  await d.eventually("the hold", () => d.listed()[0]?.state === "held");
-  d.report();
-  d.advance(30_001);
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
-  await d.settled();
-  expect(d.result("submit-result", 5)?.["pending"]).toBeUndefined();
-  expect(d.typed()).toEqual(["typed in the terminal", "immediate"]);
+  await endAll();
+  const d3 = omp();
+  await d3.waitForOmp(); await d3.typeAndHold(); d3.report(); d3.advance(30_001);
+  expect((await d3.submitS({ delivery: "immediate" }))?.["pending"]).toBeUndefined();
+  expect(d3.typed()).toEqual(["typed in the terminal", "immediate"]);
 });
 
 it("types nothing of a Send now whose Discard comes while it waits for omp, and answers both truly", async () => {
   const d = omp();
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 1, pane_id: "p", text: "first words", payload: "unused", delivery: "hold" } as never);
-  const held = d.result("submit-result", 1) as unknown as { pending: { id: string } };
+  await d.submit({ id: 1, text: "first words", delivery: "hold" });
+  const held = d.submitRes(1) as unknown as { pending: { id: string } };
   let discard: Promise<void> | undefined;
-  d.hooks.look = (looks) => {
-    if (looks === 2) discard = d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 3, pane_id: "p", pending_id: held.pending.id, action: "discard" } as never);
-    if (looks === 4) d.report();
-  };
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 2, pane_id: "p", pending_id: held.pending.id, action: "steer" } as never);
-  await discard;
-  await d.settled();
-  expect(d.calls).toEqual(["look", "look"]);
-  const removed = d.frames.filter((frame) => frame.type === "pending-messages").flatMap((frame) => (frame["removed"] as Array<{ outcome: string }> | undefined) ?? []).map((entry) => entry.outcome);
-  expect(removed.filter((outcome) => outcome === "sent")).toEqual([]);
+  d.hooks.look = (n) => { if (n === 2) discard = d.action(held.pending.id, "discard", 3); if (n === 4) d.report(); };
+  await d.action(held.pending.id, "steer", 2);
+  await discard; await d.settled();
+  const removed = d.frames.filter((f) => f.type === "pending-messages").flatMap((f) => (f["removed"] as Array<{ outcome: string }> | undefined) ?? []).map((e) => e.outcome);
+  expect([d.calls, removed.filter((o) => o === "sent"), d.listed()]).toEqual([["look", "look"], [], []]);
   expect(removed).toContain("discarded");
-  expect([d.result("pending-result", 2), d.result("pending-result", 3)]).toMatchObject([{ ok: true }, { ok: true }]);
-  expect(d.listed()).toEqual([]);
+  expect([d.pendingRes(2), d.pendingRes(3)]).toMatchObject([{ ok: true }, { ok: true }]);
 });
 
-it("types nothing into an omp while herdr does not say whether it is starting, and sends the first message at its report", async () => {
-  const d = omp();
-  let failed = 0;
-  d.hooks.processes = (start) => start && failed < 2 && ++failed > 0 ? "fail" : undefined;
-  d.hooks.look = (looks) => { if (looks === 3) d.report(); };
-  await d.ways["a new pane's first message"]();
-  expect(failed).toBe(2);
-  expect(d.calls).toEqual(["look", "look", "look", PASTE, "Enter"]);
-});
-
-it("asks again a moment later when herdr's snapshot is not read for a queued message's look at omp's start", async () => {
+it("retries when herdr is silent on process info or snapshot, and holds first message after 30s of unanswered process info", async () => {
   const warn = spyOn(console, "warn").mockImplementation(() => {});
-  const d = omp();
-  d.pane["agent_status"] = "working";
-  expect(await d.ways["a queue request typed at once"]()).toMatchObject({ ok: true, pending: { state: "queued" } });
-  d.pane["agent_status"] = "idle";
-  d.herdrNow.silent = true;
-  d.hooks.look = (looks) => { if (looks === 2) d.report(); };
-  await d.rest();
-  expect(d.typed()).toEqual([]);
-  d.herdrNow.silent = false;
-  await d.eventually("the message's send", () => d.calls.includes("Enter"));
-  expect(d.typed()).toEqual([PASTE, "Enter"]);
-  expect(warn.mock.calls).toEqual([]);
+  const d1 = omp();
+  let failed = 0;
+  d1.hooks.processes = (start) => start && failed < 2 && ++failed > 0 ? "fail" : undefined;
+  d1.hooks.look = (n) => { if (n === 3) d1.report(); };
+  await d1.ways["a new pane's first message"]();
+  expect([failed, d1.calls]).toEqual([2, ["look", "look", "look", PASTE, "Enter"]]);
+
+  await endAll();
+  const d2 = omp();
+  d2.pane["agent_status"] = "working";
+  expect(await d2.ways["a queue request typed at once"]()).toMatchObject({ ok: true, pending: { state: "queued" } });
+  d2.pane["agent_status"] = "idle"; d2.herdrNow.silent = true;
+  d2.hooks.look = (n) => { if (n === 2) d2.report(); };
+  await d2.rest();
+  expect(d2.typed()).toEqual([]);
+  d2.herdrNow.silent = false;
+  await d2.eventually("the message's send", () => d2.calls.includes("Enter"));
+  expect([d2.typed(), warn.mock.calls]).toEqual([[PASTE, "Enter"], []]);
+
+  await endAll();
+  const d3 = omp();
+  let unanswered = 0;
+  d3.hooks.processes = (start) => start && ++unanswered > 0 ? "fail" : undefined;
+  await d3.first();
+  await d3.eventually("a few looks that are not answered", () => unanswered >= 3);
+  expect([d3.typed(), d3.listed().map((m) => m.state)]).toEqual([[], ["queued"]]);
+  d3.advance(30_001);
+  await d3.eventually("the hold", () => d3.listed()[0]?.state === "held");
+  expect([d3.typed(), d3.listed().map((m) => m.error?.code)]).toEqual([[], ["herdr_unavailable"]]);
 });
 
 it.each(BY_HAND)("types nothing of %s when herdr does not say whether its omp is starting, and says so", async (way) => {
   const d = omp();
   let failed = 0;
   d.hooks.processes = (start) => start && failed === 0 && ++failed > 0 ? "fail" : undefined;
-  const answer = await d.ways[way]();
-  expect(failed).toBe(1);
-  expect(answer).toMatchObject({ ok: false, code: "herdr_unavailable" });
-  expect(d.typed()).toEqual([]);
+  expect(await d.ways[way]()).toMatchObject({ ok: false, code: "herdr_unavailable" });
+  expect([failed, d.typed()]).toEqual([1, []]);
 });
 
-it("holds a first message with herdr's own word once herdr has not said for half a minute whether omp is starting", async () => {
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
+it.each(["steer", "discard", "held-from-start"] as const)("holds nothing typed after first message left by %s once omp took input", async (mode) => {
   const d = omp();
-  let unanswered = 0;
-  d.hooks.processes = (start) => start && ++unanswered > 0 ? "fail" : undefined;
-  await d.first();
-  await d.eventually("a few looks that are not answered", () => unanswered >= 3);
-  expect([d.typed(), d.listed().map((message) => message.state)]).toEqual([[], ["queued"]]);
-  d.advance(30_001);
-  await d.eventually("the hold", () => d.listed()[0]?.state === "held");
-  expect([d.typed(), d.listed().map((message) => message.error?.code)]).toEqual([[], ["herdr_unavailable"]]);
-  void warn;
-});
-
-it.each(["steer", "discard"] as const)("holds nothing typed after a first message left the queue by its %s while omp started with nothing typed", async (action) => {
-  const d = omp();
-  const message = await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
+  const msg = mode === "held-from-start"
+    ? await (async () => { const m = await d.delivery.queueFirstMessage("p", "first words", "omp", null, OMP) as unknown as Row; await d.rest(); expect(d.listed()[0]?.state).toBe("held"); return m; })()
+    : await d.waitForOmp();
   d.hooks.look = () => { d.hooks.look = undefined; d.report(); };
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action } as never);
-  await d.settled();
-  await d.eventually("the queue's wait", () => d.listed().length === 0);
+  const res = await d.actionS(msg.id, mode === "discard" ? "discard" : "steer");
+  if (mode === "held-from-start") expect(res).toMatchObject({ ok: true });
+  else await d.eventually("the queue's wait", () => d.listed().length === 0);
   await d.type();
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
-  await d.settled();
-  expect(d.result("submit-result", 5)?.["pending"]).toBeUndefined();
-  expect(d.calls.at(-1)).toBe("immediate");
-});
-
-it("holds nothing typed after a first message held from the start went by its Send now once omp took input", async () => {
-  const d = omp();
-  const message = await d.delivery.queueFirstMessage("p", "first words", "omp", null, OMP) as unknown as Row;
-  await d.rest();
-  expect(d.listed()[0]?.state).toBe("held");
-  d.hooks.look = () => { d.hooks.look = undefined; d.report(); };
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action: "steer" } as never);
-  await d.settled();
-  expect(d.result("pending-result", 9)).toMatchObject({ ok: true });
-  await d.type();
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
-  await d.settled();
-  expect(d.result("submit-result", 5)?.["pending"]).toBeUndefined();
+  expect((await d.submitS({ delivery: "immediate" }))?.["pending"]).toBeUndefined();
   expect(d.calls.at(-1)).toBe("immediate");
 });
 
 it.each(["immediate", "queue"] as const)("sends a %s message as before once a first message held for typing went by its Send now to the reported omp", async (delivery) => {
   const d = omp();
-  const message = await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  await d.eventually("the hold", () => d.listed()[0]?.state === "held");
-  d.report();
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action: "steer" } as never);
-  await d.settled();
+  const msg = await d.waitForOmp(); await d.typeAndHold(); d.report();
+  await d.actionS(msg.id, "steer");
   expect(d.typed()).toEqual(["typed in the terminal", PASTE, "Enter"]);
-  d.advance(5_000);
-  // herdr reads the Send now's turn and its end: a message sent to the queue goes behind no open wait (#4118)
-  d.delivery.pending.status("p", "working"); await d.rest();
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: delivery === "immediate" ? "second words" : "unused", delivery } as never);
-  await d.settled();
-  expect(d.result("submit-result", 5)?.["pending"]).toBeUndefined();
+  d.advance(5_000); d.delivery.pending.status("p", "working"); await d.rest();
+  expect((await d.submitS({ delivery }))?.["pending"]).toBeUndefined();
   expect(d.typed().length).toBeGreaterThan(3);
 });
 
 it.each(["a screen read before the paste", "the paste's write"] as const)("types nothing behind the typed words after a Send now to the reported omp failed at %s: the start is not over", async (failAt) => {
   const d = omp();
-  const message = await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  await d.eventually("the hold", () => d.listed()[0]?.state === "held");
-  d.report();
+  const msg = await d.waitForOmp(); await d.typeAndHold(); d.report();
   let reads = 0;
   if (failAt === "a screen read before the paste") d.hooks.read = () => { if (++reads >= 3) throw new herdr.HerdrError("herdr_unavailable", "herdr did not answer"); };
   const write = spyOn(herdr, "paneSendText");
   const written = write.getMockImplementation()!;
   if (failAt === "the paste's write") write.mockImplementation(async () => { throw new herdr.HerdrError("herdr_unavailable", "herdr did not answer"); });
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action: "steer" } as never);
-  await d.settled();
-  expect(d.result("pending-result", 9)).toMatchObject({ ok: false });
-  d.hooks.read = undefined;
-  write.mockImplementation(written);
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 11, pane_id: "p", text: "second words", payload: "unused", delivery: "queue" } as never);
-  await d.settled();
-  expect(d.result("submit-result", 11)?.["typed_now"]).toBeUndefined();
-  expect(d.typed().filter((call) => call.includes("second words"))).toEqual([]);
+  expect(await d.actionS(msg.id, "steer")).toMatchObject({ ok: false });
+  d.hooks.read = undefined; write.mockImplementation(written);
+  expect((await d.submitS({ id: 11, delivery: "queue" }))?.["typed_now"]).toBeUndefined();
+  expect(d.typed().filter((c) => c.includes("second words"))).toEqual([]);
 });
 
-it("holds a first message for what was typed just before omp's start is given up on, at the wait's look past it", async () => {
+it.each([false, true])("holds a first message for what was typed just before omp's start is given up on (chat before look=%s)", async (withChat) => {
   const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  d.advance(30_001);
-  await d.eventually("the hold or the send", () => d.listed()[0]?.state === "held" || d.calls.includes("Enter"));
-  expect(d.typed()).toEqual(["typed in the terminal"]);
-  expect(d.listed()[0]).toMatchObject({ state: "held", error: { code: "typed_while_waiting" } });
-});
-
-it("holds a first message for what was typed just before omp's start is given up on, though a chat message comes before the wait's next look", async () => {
-  const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.type();
-  d.advance(30_001);
-  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
-  const firstRow = () => d.frames.filter((frame) => frame.type === "pending-messages").flatMap((frame) => (frame["messages"] ?? []) as Row[])
-    .filter((row) => row.text === "first words").at(-1);
+  await d.waitForOmp(); await d.type(); d.advance(30_001);
+  if (withChat) await d.submit({ delivery: "immediate" });
+  const firstRow = () => d.frames.filter((f) => f.type === "pending-messages").flatMap((f) => (f["messages"] ?? []) as Row[]).filter((r) => r.text === "first words").at(-1);
   await d.eventually("the hold or the send", () => firstRow()?.state === "held" || d.calls.includes("Enter"));
   expect(d.typed()).toEqual(["typed in the terminal"]);
-  expect([firstRow()?.error?.code, (d.result("submit-result", 5)?.["pending"] as Row | undefined)?.error?.code]).toEqual(["typed_while_waiting", "typed_while_waiting"]);
+  expect(firstRow()).toMatchObject({ state: "held", error: { code: "typed_while_waiting" } });
+  if (withChat) expect((d.submitRes()?.["pending"] as Row | undefined)?.error?.code).toBe("typed_while_waiting");
 });
 
-it("holds a queued message for what was typed while herdr did not say whether its omp is starting", async () => {
-  const d = omp();
-  d.pane["agent_status"] = "working";
-  expect(await d.ways["a queue request typed at once"]()).toMatchObject({ ok: true, pending: { state: "queued" } });
-  d.pane["agent_status"] = "idle";
-  d.herdrNow.silent = true;
-  await d.rest();
-  await d.type();
-  d.herdrNow.silent = false;
-  d.hooks.look = (looks) => { if (looks === 2) d.report(); };
-  await d.eventually("the hold or the send", () => d.listed()[0]?.state === "held" || d.calls.includes("Enter"));
-  expect(d.typed()).toEqual(["typed in the terminal"]);
-  expect(d.listed()[0]).toMatchObject({ state: "held", error: { code: "typed_while_waiting" } });
-});
+it("holds messages for typing during herdr silence or before pane first came to rest", async () => {
+  const d1 = omp();
+  d1.pane["agent_status"] = "working";
+  expect(await d1.ways["a queue request typed at once"]()).toMatchObject({ ok: true, pending: { state: "queued" } });
+  d1.pane["agent_status"] = "idle"; d1.herdrNow.silent = true;
+  await d1.rest(); await d1.type(); d1.herdrNow.silent = false;
+  d1.hooks.look = (n) => { if (n === 2) d1.report(); };
+  await d1.eventually("the hold or the send", () => d1.listed()[0]?.state === "held" || d1.calls.includes("Enter"));
+  expect(d1.typed()).toEqual(["typed in the terminal"]);
+  expect(d1.listed()[0]).toMatchObject({ state: "held", error: { code: "typed_while_waiting" } });
 
-it("holds a new pane's first message when its terminal was typed into before the pane first came to rest", async () => {
-  const d = omp();
-  await d.ways["a new pane's first message"](() => d.listed()[0]?.state === "held", () => { void d.type(); });
-  expect([d.calls, d.listed().map((message) => message.error?.code)]).toEqual([["typed in the terminal"], ["typed_while_waiting"]]);
-  d.report();
-  await d.rest();
-  expect(d.typed()).toEqual(["typed in the terminal"]);
+  await endAll();
+  const d2 = omp();
+  await d2.ways["a new pane's first message"](() => d2.listed()[0]?.state === "held", () => { void d2.type(); });
+  expect([d2.calls, d2.listed().map((m) => m.error?.code)]).toEqual([["typed in the terminal"], ["typed_while_waiting"]]);
+  d2.report(); await d2.rest();
+  expect(d2.typed()).toEqual(["typed in the terminal"]);
 });
 
 it.each([
@@ -713,10 +571,8 @@ it.each([
   ["its deadline passed", "submit_timeout"],
 ] as const)("refuses a queue request typed at once when %s during the last look of a wait for omp that ran out before its first poll", async (what, code) => {
   const d = omp();
-  // the send's own read finds omp at work; its start then runs out between the look at the process and the first
-  // poll, so the wait returns the pane it was given after one more process read, during which this happens
   let step: "start" | "ran out" | "last look" | "done" = "start";
-  d.hooks.read = (reads) => { if (reads === 2) d.pane["agent_status"] = "working"; };
+  d.hooks.read = (n) => { if (n === 2) d.pane["agent_status"] = "working"; };
   d.hooks.processes = (start) => {
     if (start && step === "start") step = "ran out";
     else if (!start && step === "last look") {
@@ -727,106 +583,63 @@ it.each([
   };
   d.hooks.authorize = () => { if (step === "ran out") { step = "last look"; d.advance(31_000); } };
   expect(await d.ways["a queue request typed at once"]()).toMatchObject({ ok: false, code });
-  expect(step as string).toBe("done");
-  expect(d.delivery.pending.list(d.owner as never, "p"), "queued after all, its row would say it waits for the agent's turn").toEqual([]);
-  expect(d.typed()).toEqual([]);
+  expect([step as string, d.delivery.pending.list(d.owner as never, "p"), d.typed()]).toEqual(["done", [], []]);
 });
 
-const SECOND = "\u001b[200~second words\u001b[201~";
-const atOnce = (id = 5) => ({ type: "submit", id, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" }) as never;
-
-/** a second page on the pane, behind a first message that waits for omp */
 async function secondPage() {
   const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  const told: Frame[] = [];
-  const other = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { told.push(JSON.parse(value) as Frame); return 1; } };
-  other.data.attached.set("p", { keepSize: false });
-  d.clients.add(other);
-  // the harness's facts are every connection's: a page whose attach is still starting has no ready attachment
-  const starting = (yes: boolean): void => { Object.assign(d.facts, { attached: !yes, member: !yes, ready: !yes }); };
+  await d.waitForOmp();
+  const { page: other, told } = d.addPage();
+  const starting = (yes: boolean) => { Object.assign(d.facts, { attached: !yes, member: !yes, ready: !yes }); };
   const ahead = Promise.withResolvers<void>();
   void d.serialize("p", () => ahead.promise);
-  return { d, other, starting, ahead, answer: () => told.find((frame) => frame.type === "submit-result" && frame.id === 5) };
-}
-async function firstSentThenTurnEnds(d: ReturnType<typeof omp>): Promise<void> {
-  d.report();
-  await d.eventually("the first message's send", () => d.calls.includes("Enter"));
-  d.pane["agent_status"] = "working"; d.delivery.pending.status("p", "working"); d.delivery.drainPending("p"); await d.settled();
-  d.pane["agent_status"] = "idle";
-  await d.rest();
+  return { d, other, starting, ahead, answer: () => told.find((f) => f.type === "submit-result" && f.id === 5) };
 }
 
-it.each(["ready", "not ready yet"])("refuses a chat message sent at once that would wait behind a starting omp when its page, %s as the frame came, left the pane and came back while the frame waited its turn", async (as) => {
+it.each(["ready", "not ready yet", "stayed"] as const)("second page immediate chat behind starting omp: %s", async (as) => {
   const { d, other, starting, ahead, answer } = await secondPage();
   starting(as !== "ready");
-  const sent = d.delivery.pendingFrames.submit(other as never, atOnce());
-  // what terminals.ts detach() does; its new attach is ready before the frame's turn
-  d.delivery.holdPending(other as never, "p");
-  starting(false);
-  ahead.resolve();
-  await sent;
-  await d.settled();
-  expect(answer()).toMatchObject({ ok: false, code: "pending_lease_lost" });
-  expect(d.delivery.pending.list(other as never, "p")).toEqual([]);
-  await firstSentThenTurnEnds(d);
+  const sent = d.submit({ delivery: "immediate", page: other });
+  if (as !== "stayed") d.delivery.holdPending(other as never, "p");
+  starting(false); ahead.resolve();
+  await sent; await d.settled();
+  if (as === "stayed") {
+    expect(answer()).toMatchObject({ ok: true, pending: { state: "queued", text: "second words" } });
+    d.delivery.holdPending(other as never, "p");
+    await d.firstSentThenTurnEnds();
+    expect(d.delivery.pending.list(other as never, "p").map((r) => [r.state, r.error?.code])).toEqual([["held", "pending_lease_lost"]]);
+  } else {
+    expect(answer()).toMatchObject({ ok: false, code: "pending_lease_lost" });
+    expect(d.delivery.pending.list(other as never, "p")).toEqual([]);
+    await d.firstSentThenTurnEnds();
+  }
   expect(d.typed()).toEqual([PASTE, "Enter"]);
 });
 
-it("queues a chat message sent at once behind a starting omp from a page that stayed while its attach became ready, and holds it once the page leaves", async () => {
-  const { d, other, starting, ahead, answer } = await secondPage();
-  starting(true);
-  const sent = d.delivery.pendingFrames.submit(other as never, atOnce());
-  starting(false);
-  ahead.resolve();
-  await sent;
-  await d.settled();
-  expect(answer()).toMatchObject({ ok: true, pending: { state: "queued", text: "second words" } });
-  d.delivery.holdPending(other as never, "p");
-  await firstSentThenTurnEnds(d);
-  expect(d.delivery.pending.list(other as never, "p").map((row) => [row.state, row.error?.code])).toEqual([["held", "pending_lease_lost"]]);
-  expect(d.typed()).toEqual([PASTE, "Enter"]);
-});
-
-it("neither lists nor types again a chat message sent at once, queued behind a starting omp and discarded, when its frame comes twice", async () => {
+it.each(["discarded", "sent"] as const)("does not type again a chat message sent at once, queued behind a starting omp and %s, when its frame comes twice", async (outcome) => {
   const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  await d.settled();
-  const row = d.result("submit-result", 5) as unknown as { pending: { id: string } };
-  await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 6, pane_id: "p", pending_id: row.pending.id, action: "discard" } as never);
-  expect(d.result("pending-result", 6)).toMatchObject({ ok: true });
-  await d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  await d.settled();
-  expect(d.frames.filter((frame) => frame.type === "submit-result" && frame.id === 5).at(-1)).toMatchObject({ ok: true });
-  expect(d.delivery.pending.list(d.owner as never, "p")).toEqual([]);
-  await firstSentThenTurnEnds(d);
-  expect(d.typed()).toEqual([PASTE, "Enter"]);
-});
-
-it("does not type again a chat message sent at once, queued behind a starting omp and sent at its turn, when its frame comes twice", async () => {
-  const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  await d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  await d.settled();
-  await firstSentThenTurnEnds(d);
-  expect(d.typed()).toEqual([PASTE, "Enter", SECOND, "Enter"]);
-  await d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  await d.settled();
-  expect(d.typed()).toEqual([PASTE, "Enter", SECOND, "Enter"]);
+  await d.waitForOmp(); await d.submitS({ delivery: "immediate" });
+  if (outcome === "discarded") {
+    expect(await d.actionS((d.submitRes() as unknown as { pending: { id: string } }).pending.id, "discard", 6)).toMatchObject({ ok: true });
+    await d.submitS({ delivery: "immediate" });
+    expect(d.frames.filter((f) => f.type === "submit-result" && f.id === 5).at(-1)).toMatchObject({ ok: true });
+    expect(d.delivery.pending.list(d.owner as never, "p")).toEqual([]);
+    await d.firstSentThenTurnEnds();
+    expect(d.typed()).toEqual([PASTE, "Enter"]);
+  } else {
+    await d.firstSentThenTurnEnds();
+    expect(d.typed()).toEqual([PASTE, "Enter", SECOND, "Enter"]);
+    await d.submitS({ delivery: "immediate" });
+    expect(d.typed()).toEqual([PASTE, "Enter", SECOND, "Enter"]);
+  }
 });
 
 it("types once a chat message sent at once whose frame comes again before its turn, when omp reports between the two", async () => {
   const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
+  await d.waitForOmp();
   const ahead = Promise.withResolvers<void>();
   void d.serialize("p", () => ahead.promise);
-  const once = d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  // a task in the lane meanwhile, during which omp reports and the queue's wait for it ends (its poll runs outside the lane)
+  const once = d.submit({ delivery: "immediate" });
   void d.serialize("p", async () => {
     d.report();
     for (const deadline = performance.now() + 4_000; d.delivery.pending.waiting("p");) {
@@ -834,51 +647,32 @@ it("types once a chat message sent at once whose frame comes again before its tu
       await Bun.sleep(1);
     }
   });
-  const again = d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  ahead.resolve();
-  await once; await again; await d.settled();
-  expect(d.frames.filter((frame) => frame.type === "submit-result" && frame.id === 5)).toMatchObject([{ ok: true }, { ok: true }]);
-  await firstSentThenTurnEnds(d);
+  const again = d.submit({ delivery: "immediate" });
+  ahead.resolve(); await once; await again; await d.settled();
+  expect(d.frames.filter((f) => f.type === "submit-result" && f.id === 5)).toMatchObject([{ ok: true }, { ok: true }]);
+  await d.firstSentThenTurnEnds();
   expect(d.typed()).toEqual([PASTE, "Enter", SECOND, "Enter"]);
 });
 
 it("pastes nothing when the deadline passed while the paste's herdr connection opened", async () => {
   const d = omp({ reported: true });
-  // herdrRpc asks the guard once the connection is open, here 46 s after the call
   spyOn(herdr, "paneSendText").mockImplementation(async (_pane, text, _socket, guard) => {
     d.advance(46_000);
     if (guard && !guard()) throw new herdr.HerdrError("cancelled", "herdr pane.send_text was not sent: the sender may no longer send");
     d.calls.push(text);
   });
-  const answer = await d.ways["a queue request typed at once"]();
-  expect([answer, d.typed()]).toMatchObject([{ ok: false, code: "submit_timeout" }, []]);
+  expect([await d.ways["a queue request typed at once"](), d.typed()]).toMatchObject([{ ok: false, code: "submit_timeout" }, []]);
 });
 
-it("refuses a chat message sent at once that waited past its deadline where it would be queued behind a terminal typed into while omp started", async () => {
+it.each(["typed into while omp started", "a first message waiting for omp"] as const)("refuses a chat message sent at once that waited past its deadline behind %s", async (behind) => {
   const d = omp();
   const ahead = Promise.withResolvers<void>();
-  void d.serialize("p", () => ahead.promise);
-  const first = d.delivery.queueFirstMessage("p", "first words", "omp", d.owner.data.connectionId, 41001);
-  void d.type();
-  const sent = d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  d.advance(46_000);
-  ahead.resolve();
-  await first; await sent; await d.settled();
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: false, code: "submit_timeout" });
-  expect(d.delivery.pending.list(d.owner as never, "p")).toEqual([]);
-});
-
-it("refuses, and never types, a chat message sent at once that waited past its deadline behind a first message waiting for omp", async () => {
-  const d = omp();
-  await d.first();
-  await d.eventually("the wait for omp", () => d.looks() >= 2);
-  const ahead = Promise.withResolvers<void>();
-  void d.serialize("p", () => ahead.promise);
-  const sent = d.delivery.pendingFrames.submit(d.owner as never, atOnce());
-  d.advance(46_000);
-  ahead.resolve();
-  await sent; await d.settled();
-  expect(d.result("submit-result", 5)).toMatchObject({ ok: false, code: "submit_timeout" });
-  await firstSentThenTurnEnds(d);
-  expect(d.typed()).toEqual([PASTE, "Enter"]);
+  let first: Promise<unknown> | undefined;
+  if (behind === "a first message waiting for omp") { await d.waitForOmp(); void d.serialize("p", () => ahead.promise); }
+  else { void d.serialize("p", () => ahead.promise); first = d.delivery.queueFirstMessage("p", "first words", "omp", d.owner.data.connectionId, OMP); void d.type(); }
+  const sent = d.submit({ delivery: "immediate" });
+  d.advance(46_000); ahead.resolve(); await first; await sent; await d.settled();
+  expect(d.submitRes()).toMatchObject({ ok: false, code: "submit_timeout" });
+  if (behind === "a first message waiting for omp") { await d.firstSentThenTurnEnds(); expect(d.typed()).toEqual([PASTE, "Enter"]); }
+  else expect(d.delivery.pending.list(d.owner as never, "p")).toEqual([]);
 });
