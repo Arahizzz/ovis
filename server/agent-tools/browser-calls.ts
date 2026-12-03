@@ -348,6 +348,8 @@ export class BrowserCalls {
       return failure("device_unavailable", `${error.message} A person may have taken control of this tab in Ovis.`, "Take a snapshot before acting again.", "browser_timeout", { reason: "delivery_unknown" });
     }
     const message = error instanceof Error ? error.message : String(error);
+    // the person's own browser, chosen for agents, is closed or did not let Ovis in (server/browser-host/host.ts ownUnreachable)
+    if (/is not open to Ovis/.test(message)) return failure("unsupported", message, "Do not retry now: tell the person what the message says; call again once they did.", "browser_unreachable");
     // the desktop app's one refusal of a new tab names both reasons
     if (/blocked/i.test(message) && /most tabs/i.test(message)) return failure("scope_denied", message, "Close a tab you no longer need (ovis_browser_tabs) and open it once more; if it is refused again, the person blocked this site in Ovis.", "not_opened");
     if (/blocked/i.test(message)) return failure("scope_denied", message, "Do not retry: the person blocked this site in Ovis.", "blocked");

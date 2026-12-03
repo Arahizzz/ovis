@@ -63,6 +63,7 @@ import { sanitizeGroupNames, sanitizeGroupOf } from "./namedAgentGroups.ts";
 import { WEB_LINK_TARGETS, type WebLinkTarget } from "./webPanel.ts";
 import { FILE_OPEN_TARGETS, type FilePresentation } from "./filePresentation.ts";
 import { browserToolChoices, type BrowserToolChoices } from "../../shared/browser-tools.ts";
+import { agentBrowserChoice, OVIS_AGENT_BROWSER, type AgentBrowserChoice } from "../../shared/browser-own.ts";
 import { CLAUDE_EFFORTS, CLAUDE_LAUNCH_MODES, CODEX_EFFORTS, CODEX_LAUNCH_MODES, launchChoiceFault, sanitizeAgentModels, sanitizeAgentPermissions, type AgentModels, type AgentPermissions, type ClaudeLaunchMode, type CodexLaunchMode } from "./agentLaunchMode.ts";
 
 export interface Settings {
@@ -232,6 +233,8 @@ export interface Settings {
   codexLaunchEffort: (typeof CODEX_EFFORTS)[number] | "";
   /** the browser tool each agent this PC's server starts is given (shared/browser-tools.ts); an agent absent gets none */
   agentBrowserTools: BrowserToolChoices;
+  /** the browser agents' browser calls drive on the PC: the Ovis one, or the person's own (shared/browser-own.ts) */
+  agentBrowser: AgentBrowserChoice;
   agentHarnessTool: HarnessToolSetting;
   /** Settings -> Agents -> pi: a pi this PC's server starts asks before each shell command (server/approvals/pi.ts); off, it gets no approval extension */
   piApprovals: boolean;
@@ -249,7 +252,7 @@ export type DiffStyle = (typeof DIFF_STYLES)[number];
 type TelemetrySourceSettings = Omit<Settings,
   "keyBarExtras" | "keyBarItems" | "keyBarCustomItems" | "keyBarOwnKeys" | "keyBarCustomStyle" | "shortcutOverrides" | "herdrPrefixKeys" | "terminalFontFamily" | "chatFontFamily" | "uiFontFamily"
   | "quickReplies" | "agentLocks" | "lockedAgents" | "opencodeParentEnds" | "ompHeldFiles" | "restoreReplacedServer" | "restoreLostScreen" | "agentNamedGroups" | "agentGroupNames" | "agentGroupOf" | "usageOrder" | "usageHidden" | "fileOpen" | "filesPanel" | "webLinks" | "reuseExternalLinkTab" | "builtInBrowser" | "browserBlockedSites" | "claudeLaunchMode" | "codexLaunchMode"
-  | "claudeLaunchModel" | "claudeLaunchEffort" | "codexLaunchModel" | "codexLaunchEffort" | "agentBrowserTools"
+  | "claudeLaunchModel" | "claudeLaunchEffort" | "codexLaunchModel" | "codexLaunchEffort" | "agentBrowserTools" | "agentBrowser"
   | "agentHarnessTool" | "piApprovals" | "agentPermissions" | "agentModels"
   | "followHerdrFocus" | "sidebarPeek" | "phoneInbox" | "sidebarBackgroundWorkspaces" | "codexDrag" | "memoryNotes" | "composerArtifacts" | "composerPasteSend" | "composerBtw" | "terminalMirrorWrap" | "sidebarFilter" | "sidebarContext" | "sidebarAgentTree" | "foldHelpers" | "pcLoad"
   | "expandThinking" | "foldWork" | "customThemes" | "markdownStyle" | "autoTabNames" | "voiceEngine" | "agentGroups" | "agentGroupSort" | "terminalImages" | "terminalAttachButton"
@@ -361,6 +364,7 @@ export const SETTING_SCOPE = {
   claudeLaunchMode: "shared", codexLaunchMode: "shared",
   claudeLaunchModel: "shared", claudeLaunchEffort: "shared", codexLaunchModel: "shared", codexLaunchEffort: "shared",
   agentBrowserTools: "shared",
+  agentBrowser: "shared",
   agentHarnessTool: "shared",
   piApprovals: "shared",
   agentPermissions: "shared",
@@ -484,6 +488,7 @@ export const DEFAULT_SETTINGS: Settings = {
   codexLaunchModel: "",
   codexLaunchEffort: "",
   agentBrowserTools: {},
+  agentBrowser: OVIS_AGENT_BROWSER,
   agentHarnessTool: HARNESS_TOOL_DEFAULT,
   piApprovals: true,
   agentPermissions: {},
@@ -716,6 +721,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     codexLaunchModel: launchModel("codex", record["codexLaunchModel"]),
     codexLaunchEffort: CODEX_EFFORTS.find((level) => level === record["codexLaunchEffort"]) ?? DEFAULT_SETTINGS.codexLaunchEffort,
     agentBrowserTools: browserToolChoices(record["agentBrowserTools"]),
+    agentBrowser: agentBrowserChoice(record["agentBrowser"]),
     agentHarnessTool: harnessToolSetting(record["agentHarnessTool"]),
     piApprovals: typeof record["piApprovals"] === "boolean" ? record["piApprovals"] : DEFAULT_SETTINGS.piApprovals,
     agentPermissions: sanitizeAgentPermissions(record["agentPermissions"]),

@@ -110,7 +110,8 @@ import type { UsageService } from "./usage.ts";
 import type { VoiceService } from "./voice.ts";
 import type { MemoryStore } from "./memory/store.ts";
 import type { ServerBrowser } from "./browser-host/host.ts";
-import { handleServerBrowserRequest, SERVER_BROWSER_FILES, type ChromeDownloadService } from "./browser-host/routes.ts";
+import { handleServerBrowserRequest, SERVER_BROWSER_FILES, SERVER_BROWSER_FRONT, SERVER_BROWSER_OWN, type ChromeDownloadService } from "./browser-host/routes.ts";
+import type { OwnBrowsersAnswer } from "../shared/browser-own.ts";
 import { DIRECT, LIVE_PATH, RELAY } from "./browser-host/live.ts";
 import { LiveProxy, liveTarget } from "./browser-host/live-proxy.ts";
 
@@ -172,6 +173,8 @@ export interface RequestServices {
   readonly serverBrowser: ServerBrowser | null;
   /** Chrome for Testing for this PC's own browser where it has no Chrome or Edge (browser-host/download.ts) */
   readonly chromeDownload?: ChromeDownloadService | null;
+  /** the person's own browsers on this PC and the one its agents use (server/browser-host/own.ts) */
+  readonly ownBrowsers?: (() => OwnBrowsersAnswer) | null;
   readonly browserSnapshot: <S extends SessionSnapshot>(snapshot: S) => S;
   readonly core: ReturnType<typeof createCore>;
   readonly seen: SeenStore;
@@ -287,7 +290,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // the same server runs the move to herdr-core here for the person on its side (docs/runtime-move.md,
   // "On another PC"); each move route still asks for the app's own header and no query (updateRequestAllowed)
   const bridgeMovePath = RUNTIME_MOVE_ROUTE.test(pathname);
-  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || (request.method === "GET" && (pathname.startsWith("/api/browser/tabs") || pathname.startsWith("/api/browser/results") || pathname === LIVE_PATH)) || ((request.method === "PUT" || request.method === "POST") && SERVER_BROWSER_FILES.test(pathname)) || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
+  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || (request.method === "GET" && (pathname.startsWith("/api/browser/tabs") || pathname.startsWith("/api/browser/results") || pathname === LIVE_PATH || pathname === SERVER_BROWSER_OWN)) || ((request.method === "PUT" || request.method === "POST") && (SERVER_BROWSER_FILES.test(pathname) || SERVER_BROWSER_FRONT.test(pathname))) || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
   const ip = relayPeer === undefined ? ctx.requestIP(request) : null;
   const loopback = ip !== null && isLoopbackAddress(ip.address);
   const forwarded = relayPeer === undefined && cameThroughProxy(request.headers);
@@ -862,7 +865,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       const upgraded = ctx.upgrade(request, { data });
       return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
     }
-    return handleServerBrowserRequest(request, pathname, ctx.services.serverBrowser, ctx.services.chromeDownload ?? null, ownerAccess(access));
+    return handleServerBrowserRequest(request, pathname, ctx.services.serverBrowser, ctx.services.chromeDownload ?? null, ownerAccess(access), ctx.services.ownBrowsers ?? null);
   }
   // Settings → Memory: every change is a person's on a screen; the bridge token never reaches it (not a bridge path)
   if (pathname === "/api/memory" || pathname.startsWith("/api/memory/")) {

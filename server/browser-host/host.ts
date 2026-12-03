@@ -17,10 +17,10 @@ import { promisify } from "node:util";
 import { CDP_NOOP, CdpDoor, type AgentGrant, type CdpBack, type CdpCommand, type CdpPage, type CdpSend, type CdpSession } from "../../shared/browser-cdp-door.ts";
 import { decide, shownAddress, type BrowserPolicy } from "../../shared/browser-policy.ts";
 import type { BrowserInput } from "../../shared/browser-input.ts";
-import { CdpError, ChromePipe, type CdpMessage } from "./chrome.ts";
+import { CdpError, ChromePipe, ChromeSocket, type CdpLink, type CdpMessage } from "./chrome.ts";
 import { cdpInput, SELECTED_TEXT, TabHolds } from "./control.ts";
 import { Chooser, type ChunkRefusal } from "./upload.ts";
-import { PolicyProxy, type ProxyRules } from "./proxy.ts";
+import { PolicyProxy, reach, type ProxyRules } from "./proxy.ts";
 import { LiveViewer, MAX_VIEWERS, type LiveEndReason, type LiveLimits, type LiveSource } from "./live.ts";
 
 export const MAX_AGENT_TABS = 8;
@@ -81,6 +81,11 @@ export interface ServerBrowserOptions {
   tokensDir: string;
   /** the Chrome or Edge it runs (chrome.ts chromeProgram), or the Chrome for Testing downloaded for it (download.ts); null while the PC has none */
   program(): string | null;
+  /**
+   * The browser of the person's their agents use (own.ts), driven instead of one started; null to start one. Agents get
+   * windows of their own in it, never the person's tabs.
+   */
+  attach?(): OwnAttach | null;
   /** the shared Built-in browser setting */
   enabled(): boolean;
   /** the policy without the endpoint and the proxy, which are added to its Ovis servers */
@@ -94,6 +99,18 @@ export interface ServerBrowserOptions {
 }
 
 const refused = (message: string, code = -32000) => new CdpError(message, code);
+
+/** the person's own browser to attach to: which one, and its DevToolsActivePort file (chrome.ts attachEndpoint) */
+export interface OwnAttach {
+  id: string;
+  name: string;
+  portFile: string;
+}
+
+/** what an agent is told when the person's browser cannot be reached, with the step that fixes it */
+export function ownUnreachable(name: string, why: string): string {
+  return `${name} is not open to Ovis (${why}). The person opens ${name}, turns on chrome://inspect/#remote-debugging "Allow remote debugging for this browser instance" in it, and allows Ovis when ${name} asks; or picks another browser for agents in Ovis's Settings, under Browser.`;
+}
 
 /** one process of a table of them: its id, its parent's, and its resident memory in bytes */
 export type ProcessRow = [pid: number, parent: number, bytes: number];
@@ -193,8 +210,15 @@ class Running {
   /** downloads told cancelled in place of their completion (`overrules`), so a page's own word of it is told the same */
   private readonly overruled = new Set<string>();
   idleSince: number;
+  /**
+   * The person's own browser, which no proxy of Ovis's stands before: which one, and the rules each request of an agent's
+   * tab is screened by on the tab itself (ServerBrowser.screen); null for a browser Ovis started.
+   */
+  external: { browser: OwnAttach; rules: ProxyRules } | null = null;
+  /** told of each page the person's browser attached this connection to, paused until it is let go on (ServerBrowser.newPage) */
+  onPage: (params: Record<string, unknown>) => void = () => {};
 
-  constructor(readonly pipe: ChromePipe, readonly proxy: PolicyProxy, readonly policy: () => BrowserPolicy, readonly holds: TabHolds, readonly dir: string, private clock: () => number, readonly downloadDir: string, private owner: (grant: string) => string | null, private maxDownloadBytes: number, private maxDownloads: number) {
+  constructor(readonly pipe: CdpLink, readonly proxy: PolicyProxy | null, readonly policy: () => BrowserPolicy, readonly holds: TabHolds, readonly dir: string, private clock: () => number, readonly downloadDir: string, private owner: (grant: string) => string | null, private maxDownloadBytes: number, private maxDownloads: number) {
     this.idleSince = clock();
     pipe.listen((message) => this.receive(message));
   }
@@ -407,7 +431,11 @@ class Running {
       }
       case "Browser.downloadWillBegin":
       case "Browser.downloadProgress":
-        this.download(message.method, params);
+        // the person's own browser tells of their own downloads too, which are never Ovis's to keep or cancel
+        if (this.external === null) this.download(message.method, params);
+        return;
+      case "Target.attachedToTarget":
+        this.onPage(params);
         return;
       case "Target.detachedFromTarget": {
         const sessionId = params["sessionId"] as string;
@@ -673,7 +701,12 @@ class Client implements CdpSession {
         const url = typeof params["url"] === "string" && params["url"] !== "" ? params["url"] : "about:blank";
         if (params["browserContextId"] !== undefined) throw refused("The Ovis browser has one profile: open the tab without a browser context.");
         if (url !== "about:blank" && !decide(url, running.policy()).allowed) throw refused("That address is blocked or is not a web address.");
-        const targetId = await running.makeTab(this.grant.grant, async () => (await running.pipe.send("Target.createTarget", { url, ...(params["background"] === true ? { background: true } : {}) }) as { targetId: string }).targetId);
+        // in the person's own browser each agent tab is a window of its own, never one among their tabs, and it loads
+        // only once its requests are screened (ServerBrowser.ownSession)
+        const external = running.external !== null;
+        const targetId = await running.makeTab(this.grant.grant, async () => (await running.pipe.send("Target.createTarget", { url: external ? "about:blank" : url, ...(external ? { newWindow: true } : {}), ...(params["background"] === true ? { background: true } : {}) }) as { targetId: string }).targetId);
+        const own = running.pictures.get(targetId);
+        if (external && url !== "about:blank" && own !== undefined) await running.pipe.send("Page.navigate", { url }, await own);
         return { targetId };
       }
       case "Target.closeTarget":
@@ -772,13 +805,28 @@ export class ServerBrowser {
     this.ended(this.current);
     if (running === null) return this.closing;
     // the next start waits for it: the profile is this one's until its process ended
-    this.closing = running.then((each) => {
+    this.closing = running.then(async (each) => {
       for (const tab of [...each.owners.keys()]) each.holds.drop(tab);
+      // the person's own browser stays: only the agents' windows close
+      if (each.external !== null) await Promise.allSettled([...each.owners.keys()].map((targetId) => each.pipe.send("Target.closeTarget", { targetId })));
       each.pipe.close();
-      each.proxy.stop();
+      each.proxy?.stop();
       return each.pipe.exited;
     }, () => {});
     return this.closing;
+  }
+
+  /** the person's own browser Ovis holds a connection to now: its id and name; null for none */
+  get attached(): { id: string; name: string } | null {
+    const browser = this.current?.external?.browser;
+    return browser === undefined ? null : { id: browser.id, name: browser.name };
+  }
+
+  /** brings an agent's window in the person's own browser to the front on the PC: false for no such tab, or a browser without windows */
+  async front(targetId: string): Promise<boolean> {
+    const running = await this.running?.catch(() => null);
+    if (!running || running.external === null || !running.owners.has(targetId)) return false;
+    return running.pipe.send("Target.activateTarget", { targetId }).then(() => true, () => false);
   }
 
   /** the agents' tabs while the browser runs; none when it does not, which this never starts */
@@ -952,6 +1000,8 @@ export class ServerBrowser {
         running.own.set(sessionId, (message) => this.ownEvent(running, targetId, message));
         // its page's dialogs and file choosers come to this session (ownEvent)
         await running.pipe.send("Page.enable", {}, sessionId);
+        // in the person's own browser every request of the tab is screened here, as the proxy screens a started one's
+        if (running.external !== null) await this.screenOn(running, sessionId);
         // one the page opened before (a popup's, at its first script) is told to no one: it is cancelled now
         void running.pipe.send("Page.handleJavaScriptDialog", { accept: false }, sessionId).catch(() => {});
         return sessionId;
@@ -974,6 +1024,7 @@ export class ServerBrowser {
 
   private ownEvent(running: Running, targetId: string, message: CdpMessage): void {
     if (message.method === "Page.javascriptDialogOpening") return this.answerDialog(running, message);
+    if (this.screenEvent(running, targetId, message)) return;
     const holder = running.holds.holder(targetId);
     if (message.method !== "Page.fileChooserOpened" || holder === null) return;
     const params = message.params as { backendNodeId: number; mode: string };
@@ -994,6 +1045,100 @@ export class ServerBrowser {
     const { type } = message.params as { type: string };
     // the agent's own tool may have answered it first: then there is none to answer
     void running.pipe.send("Page.handleJavaScriptDialog", { accept: type === "alert" || type === "beforeunload" }, message.sessionId).catch(() => {});
+  }
+
+  /**
+   * Screening on a session of an agent's tab in the person's own browser, as the proxy screens every request of a
+   * browser Ovis started: each request pauses until it is decided (screen); the page's service worker is passed by, so
+   * its requests are the page's own; and its frames in other processes and its workers come to this connection paused,
+   * to be screened the same way before they run (screenChild).
+   */
+  private async screenOn(running: Running, sessionId: string): Promise<void> {
+    await running.pipe.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }, sessionId);
+    await running.pipe.send("Network.enable", {}, sessionId);
+    await running.pipe.send("Network.setBypassServiceWorker", { bypass: true }, sessionId);
+    await running.pipe.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
+  }
+
+  /** an event of a screened session of `targetId` (screenOn): whether it was screening's */
+  private screenEvent(running: Running, targetId: string, message: CdpMessage): boolean {
+    const external = running.external;
+    if (external === null) return false;
+    const params = message.params ?? {};
+    switch (message.method) {
+      case "Fetch.requestPaused":
+        this.screen(running, external.rules, message);
+        return true;
+      case "Target.attachedToTarget":
+        void this.screenChild(running, targetId, params["sessionId"] as string, (params["targetInfo"] as TargetInfo).type);
+        return true;
+      case "Target.detachedFromTarget":
+        running.own.delete(params["sessionId"] as string);
+        return true;
+      case "Network.webSocketCreated": {
+        // a socket is neither paused nor refused by the browser for a debugger: one to a refused address closes the tab
+        const url = String(params["url"]);
+        void reach(url, external.rules).then((reached) => {
+          if (typeof reached !== "string" || !running.owners.has(targetId)) return;
+          console.warn(`The person's browser: an agent's tab opened a socket to a refused address (${reached}); the tab is closed`);
+          return running.pipe.send("Target.closeTarget", { targetId });
+        }).catch(() => {});
+        return true;
+      }
+      default:
+        return message.method?.startsWith("Network.") === true;
+    }
+  }
+
+  /**
+   * A frame or worker of an agent's tab, paused as it starts: screened as the tab is, then let run. One that cannot be
+   * screened stays paused: it never runs unscreened.
+   */
+  private async screenChild(running: Running, targetId: string, sessionId: string, type: string): Promise<void> {
+    running.own.set(sessionId, (message) => { this.screenEvent(running, targetId, message); });
+    try {
+      // a worker's requests are its page's (screened there), and it has no Fetch of its own: only its sockets are its own
+      if (type === "worker") await running.pipe.send("Network.enable", {}, sessionId);
+      else await this.screenOn(running, sessionId);
+    } catch (error) {
+      console.warn(`The person's browser: a frame or worker of an agent's tab could not be screened and is kept paused: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    await running.pipe.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {});
+  }
+
+  /**
+   * A page the person's browser opened, paused before its first request (launch asks for every new page so): a popup
+   * of an agent's tab is that agent's (Running.receive), so it is screened before it goes on; any other page, the
+   * person's own or an agent's new tab (screened before it navigates), goes on at once and is let go of.
+   */
+  private async newPage(running: Running, params: Record<string, unknown>): Promise<void> {
+    // every attach of this connection's own is told too: only a page paused as it starts is newPage's
+    if (params["waitingForDebugger"] !== true) return;
+    const sessionId = params["sessionId"] as string;
+    const info = params["targetInfo"] as TargetInfo;
+    try {
+      if (info.openerId !== undefined && running.owners.has(info.openerId)) await this.ownSession(running, info.targetId);
+    } catch {
+      // not screened: it does not go on
+      await running.pipe.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
+      return;
+    }
+    await running.pipe.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {});
+    await running.pipe.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+  }
+
+  /**
+   * A request of an agent's tab in the person's own browser, decided as the proxy decides (proxy.ts reach): the block
+   * list, an Ovis server, this PC's own addresses. Only requests that leave for the network are; the browser connects by
+   * itself afterwards, so a name that resolves anew in between is not caught as the proxy catches it.
+   */
+  private screen(running: Running, rules: ProxyRules, message: CdpMessage): void {
+    const { requestId, request } = message.params as { requestId: string; request: { url: string } };
+    const decided = /^(https?|wss?):/i.test(request.url) ? reach(request.url, rules) : Promise.resolve(null);
+    void decided.then((reached) => typeof reached === "string"
+      ? running.pipe.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, message.sessionId)
+      : running.pipe.send("Fetch.continueRequest", { requestId }, message.sessionId)).catch(() => {});
   }
 
   /** while a person holds a tab its page's file choosers come to them, not to a dialog nobody sees on the PC */
@@ -1033,7 +1178,14 @@ export class ServerBrowser {
     };
   }
 
+  /** whether `running` is the browser chosen for the agents now: the person's own one chosen, or the one Ovis starts */
+  private chosen(running: Running): boolean {
+    return (this.options.attach?.()?.portFile ?? null) === (running.external?.browser.portFile ?? null);
+  }
+
   private ensure(): Promise<Running> {
+    // another browser was chosen meanwhile: this one is let go of, and the chosen one is the next
+    if (this.current !== null && !this.chosen(this.current)) void this.close();
     this.running ??= this.launch();
     const running = this.running;
     // a start that failed is tried again by the next command
@@ -1043,10 +1195,11 @@ export class ServerBrowser {
 
   private async launch(): Promise<Running> {
     await this.closing;
-    const program = this.options.program();
-    if (program === null) throw refused("This PC has no Chrome or Edge for the Ovis browser: download Chrome for Testing in Ovis's Settings, under Browser.");
+    const attach = this.options.attach?.() ?? null;
+    const program = attach === null ? this.options.program() : null;
+    if (attach === null && program === null) throw refused("This PC has no Chrome or Edge for the Ovis browser: download Chrome for Testing in Ovis's Settings, under Browser.");
     const profile = join(this.options.dir, "profile");
-    mkdirSync(profile, { recursive: true, mode: 0o700 });
+    if (attach === null) mkdirSync(profile, { recursive: true, mode: 0o700 });
     // before anything starts: a folder that cannot be cleared fails the launch with nothing left running
     const downloads = join(this.options.dir, "downloads");
     // what a run before kept is no one's now: its list went with it
@@ -1058,15 +1211,26 @@ export class ServerBrowser {
       const base = this.options.rules.policy();
       return { ...base, ovis: [...base.ovis, ...ports.map((port) => ({ host: "localhost", port }))] };
     };
-    const proxy = new PolicyProxy({ ...this.options.rules, policy });
-    const proxyPort = await proxy.start();
-    ports = [proxyPort, ...(this.door.address === null ? [] : [this.door.address])];
-    let pipe: ChromePipe;
-    try {
-      pipe = await ChromePipe.start({ program, profile, proxyPort });
-    } catch (error) {
-      proxy.stop();
-      throw refused(error instanceof Error ? error.message : String(error));
+    const rules: ProxyRules = { ...this.options.rules, policy };
+    let pipe: CdpLink, proxy: PolicyProxy | null = null;
+    if (attach !== null) {
+      ports = this.door.address === null ? [] : [this.door.address];
+      if (!existsSync(attach.portFile)) throw refused(ownUnreachable(attach.name, "it is closed, or not opened to agents"));
+      try {
+        pipe = await ChromeSocket.connect(attach.portFile);
+      } catch (error) {
+        throw refused(ownUnreachable(attach.name, error instanceof Error ? error.message : String(error)));
+      }
+    } else {
+      proxy = new PolicyProxy(rules);
+      const proxyPort = await proxy.start();
+      ports = [proxyPort, ...(this.door.address === null ? [] : [this.door.address])];
+      try {
+        pipe = await ChromePipe.start({ program: program!, profile, proxyPort });
+      } catch (error) {
+        proxy.stop();
+        throw refused(error instanceof Error ? error.message : String(error));
+      }
     }
     const holds = new TabHolds((tab, holder) => {
       for (const listener of this.heldListeners) listener(tab, holder);
@@ -1074,16 +1238,27 @@ export class ServerBrowser {
       if (running.targets.has(tab)) void this.intercept(running, tab, holder !== null).catch((error: unknown) => console.warn(`The server's browser could not ${holder === null ? "stop taking" : "take"} a tab's file choosers: ${error instanceof Error ? error.message : String(error)}`));
     });
     const running: Running = new Running(pipe, proxy, policy, holds, this.options.dir, this.now, downloads, (grant) => this.paneOf(grant), this.options.maxDownloadBytes ?? MAX_DOWNLOAD_BYTES, this.options.maxDownloads ?? MAX_DOWNLOADS);
+    if (attach !== null) {
+      running.external = { browser: attach, rules };
+      // the person's pages open already are attached as the asking starts, not paused: let go of at once
+      running.onPage = (params) => void pipe.send("Target.detachFromTarget", { sessionId: params["sessionId"] }).catch(() => {});
+    }
     // the server's own session on each agent's tab from the start: it answers the page's dialogs (answerDialog)
     running.onAdopt = (targetId) => void this.ownSession(running, targetId).catch(() => {});
     void pipe.exited.then(() => {
-      proxy.stop();
+      proxy?.stop();
       this.ended(running);
       if (this.running !== null) void this.running.then((current) => { if (current === running) this.running = null; }, () => {});
     });
     try {
       await pipe.send("Target.setDiscoverTargets", { discover: true });
-      await pipe.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: downloads, eventsEnabled: true });
+      // the person's own browser keeps how it downloads: this setting is the whole browser's, their tabs' too. Each new
+      // page in it waits for this connection before its first request (newPage), so an agent's popup is screened first
+      if (attach === null) await pipe.send("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: downloads, eventsEnabled: true });
+      else {
+        await pipe.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: "page" }] });
+        running.onPage = (params) => void this.newPage(running, params);
+      }
     } catch (error) {
       // a browser that would not be set up goes (its proxy with it), and the profile is free once its process ended
       pipe.close();
@@ -1113,7 +1288,7 @@ export class ServerBrowser {
     } catch {
       return;
     }
-    if (!this.options.enabled()) return this.close();
+    if (!this.options.enabled() || !this.chosen(running)) return this.close();
     // its owner stays until Chrome says the tab is gone (a popup opened meanwhile is still that launch's); a connection
     // made while it closes does not see it, and a tab that did not close is tried again by the next sweep
     for (const [targetId, grant] of [...running.owners]) {
@@ -1124,7 +1299,8 @@ export class ServerBrowser {
     const now = this.now();
     // a tab closing is not in use
     if (running.owners.size > running.closing.size || running.clients.size > 0) running.idleSince = now;
-    else if (now - running.idleSince >= IDLE_MS) return this.close();
+    // the person's own browser is never left for being idle: connecting again asks them to allow Ovis again
+    else if (running.external === null && now - running.idleSince >= IDLE_MS) return this.close();
     const pid = running.pipe.pid;
     const used = pid === undefined ? null : await (this.options.memory ?? processTreeMemory)(pid);
     if (used !== null && used > MEMORY_CAP) await this.closeHeaviest(running, used);

@@ -31,7 +31,9 @@ import { BROWSER_TOKENS_DIR } from "../shared/browser-tools.ts";
 import { addressPcEndpoints, browserBlockedSites, ownAddresses } from "../shared/browser-policy.ts";
 import { chromeProgram } from "./browser-host/chrome.ts";
 import { cftPlatform, ChromeDownload } from "./browser-host/download.ts";
-import { ServerBrowser } from "./browser-host/host.ts";
+import { ServerBrowser, type OwnAttach } from "./browser-host/host.ts";
+import { ownBrowsers, ownBrowsersStatus } from "./browser-host/own.ts";
+import { agentBrowserChoice, ownBrowser, OVIS_AGENT_BROWSER, type OwnBrowserId } from "../shared/browser-own.ts";
 import { entryCommand } from "./entries.ts";
 import { ApprovalHub } from "./approvals/hub.ts";
 import { AgentToolHub } from "./agent-tools/hub.ts";
@@ -474,16 +476,31 @@ export function createServer(
   // agent's browser tool starts through this same program's browser-cdp entry (server/browser-cdp.ts). Without the app,
   // the server runs a browser of its own where the PC has one (server/browser-host/host.ts), its endpoint open while
   // the setting is on. A PC without Chrome or Edge gets Chrome for Testing once its owner asks for it in Settings
-  // (server/browser-host/download.ts)
+  // (server/browser-host/download.ts). Or the person's own browser, when they chose it for their agents (Settings →
+  // Browser, the shared `agentBrowser` setting): driven by this server on every PC, the desktop app's too
+  // (server/browser-host/own.ts)
   const desktopApp = process.env["OVIS_DESKTOP_APP"] === "1";
   const browserDir = join(stateDir, "browser");
   const installedBrowser = desktopApp ? null : chromeProgram(process.platform, process.env);
   const testingPlatform = desktopApp || installedBrowser !== null ? null : cftPlatform(process.platform, process.arch);
   const chromeDownload = testingPlatform === null ? null : new ChromeDownload(browserDir, testingPlatform);
   const browserProgram = (): string | null => installedBrowser ?? chromeDownload?.installed() ?? null;
-  const serverBrowser = installedBrowser === null && chromeDownload === null ? null : new ServerBrowser({
-    dir: browserDir, tokensDir: join(stateDir, BROWSER_TOKENS_DIR), program: browserProgram,
-    enabled: () => preferences.get().settings.builtInBrowser === true,
+  // whether this PC's server runs the Ovis browser itself (no desktop app lends its built-in one)
+  const runsOvisBrowser = installedBrowser !== null || chromeDownload !== null;
+  const ownChoice = (): OwnBrowserId | null => {
+    const chosen = agentBrowserChoice(preferences.get().settings.agentBrowser);
+    return chosen === OVIS_AGENT_BROWSER ? null : chosen;
+  };
+  const ownAttach = (): OwnAttach | null => {
+    const id = ownChoice();
+    if (id === null) return null;
+    // one not installed (any more) has no file: its agents are told to open it, never given another browser
+    const found = ownBrowsers(process.platform, process.env).find((browser) => browser.id === id);
+    return { id, name: ownBrowser(id)!.name, portFile: found?.portFile ?? "" };
+  };
+  const serverBrowser = new ServerBrowser({
+    dir: browserDir, tokensDir: join(stateDir, BROWSER_TOKENS_DIR), program: browserProgram, attach: ownAttach,
+    enabled: () => ownChoice() !== null || (runsOvisBrowser && preferences.get().settings.builtInBrowser === true),
     rules: {
       policy: () => ({
         blocked: browserBlockedSites(preferences.get().settings.browserBlockedSites),
@@ -499,8 +516,8 @@ export function createServer(
   // set once the server stops: a download that ends after that opens nothing
   let browserStopped = false;
   const followBrowserSetting = (): void => {
-    const on = preferences.get().settings.builtInBrowser === true && browserProgram() !== null;
-    if (serverBrowser === null || browserStopped || on === serverBrowserOn) return;
+    const on = serverBrowser.enabled && (ownChoice() !== null || browserProgram() !== null);
+    if (browserStopped || on === serverBrowserOn) return;
     serverBrowserOn = on;
     if (on) serverBrowser.start().catch((error: unknown) => console.error(`The server's browser endpoint did not open: ${error instanceof Error ? error.message : String(error)}`));
     // turned off: the endpoint closes, and every launch's token with it
@@ -522,10 +539,11 @@ export function createServer(
     restoreLostScreen = on;
     writeRestoreScreen(on);
   });
-  const browserDoor = desktopApp ? process.env["OVIS_BROWSER_CDP"] || null : serverBrowser?.portFile ?? null;
+  // the Ovis browser's endpoint, or this server's own, which drives the person's browser when they chose it
+  const ovisBrowserDoor = desktopApp ? process.env["OVIS_BROWSER_CDP"] || null : runsOvisBrowser ? serverBrowser.portFile : null;
   readBrowserToolSetting(() => preferences.get().settings.agentBrowserTools, join(stateDir, "browser tools"), {
-    door: browserDoor,
-    enabled: () => preferences.get().settings.builtInBrowser === true,
+    door: () => ownChoice() !== null ? serverBrowser.portFile : ovisBrowserDoor,
+    enabled: () => ownChoice() !== null || preferences.get().settings.builtInBrowser === true,
     tokensDir: join(stateDir, BROWSER_TOKENS_DIR),
     command: entryCommand("browser-cdp"),
   });
@@ -654,13 +672,21 @@ export function createServer(
   const shownSnapshot = <S extends SessionSnapshot>(snapshot: S): S => options.bridgeOnly ? snapshot : snapshotWithoutHiddenTokens(herdrSidebar.get(), snapshot);
   const browserSnapshot = options.profile === "machine" ? <S extends SessionSnapshot>(snapshot: S): S => machineSnapshot(shownSnapshot(snapshot)) : shownSnapshot;
   let agentTools: AgentToolHub | null = null;
-  const core = createCore({ options: { ...options, acp, codexServers, stateDir, serverBrowser, serverBrowserFeature: () => serverBrowser === null ? null : browserProgram() === null ? "server-browser-download" : "server-browser", openCodeState, orderSequence, ...(options.profile === "machine" ? { herdrFailure: machineFailure } : {}), serverId: () => ovisRelay.serverId(), seenMoved: (from, to, renumber) => { void seen.moved(LOCAL_MACHINE, from, to, renumber).catch((error) => console.warn("seen: could not carry local reads:", error)); },
+  const core = createCore({ options: { ...options, acp, codexServers, stateDir, serverBrowser, serverBrowserFeature: () => ownChoice() !== null ? "server-browser" : !runsOvisBrowser ? null : browserProgram() === null ? "server-browser-download" : "server-browser", openCodeState, orderSequence, ...(options.profile === "machine" ? { herdrFailure: machineFailure } : {}), serverId: () => ovisRelay.serverId(), seenMoved: (from, to, renumber) => { void seen.moved(LOCAL_MACHINE, from, to, renumber).catch((error) => console.warn("seen: could not carry local reads:", error)); },
     hookContextOf: (paneId, kind) => approvals.contextOf(paneId, kind),
     chatLeft: () => approvals.releaseUnwatched(),
     observeHookAgent: (paneId, kind) => approvals.observeContextAgent(paneId, kind),
     paneVacated: (paneId) => { approvals.forget(paneId); codexServers.forget(paneId); agentTools?.runs.forgetTerminal(paneId); },
   }, devices, preferences, usage, usageLogin, browserSnapshot, TYPED_SETTLE_MS, KEY_SETTLE_MS, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS });
   const { machines, collector, queueFirstMessage, push } = core;
+  // the person's own browser chosen or let go: every device hears whether this PC now shows agents' tabs
+  let ownChosen = ownChoice();
+  preferences.subscribe(() => {
+    const chosen = ownChoice();
+    if (chosen === ownChosen) return;
+    ownChosen = chosen;
+    core.featuresChanged();
+  });
   const seen = new SeenStore(stateDir, (pc, epoch) => machines?.finishEnded(pc, epoch) ?? false);
   machines?.subscribe((event) => {
     if (event.type !== "machine-message" || event.machine_id === LOCAL_MACHINE || event.message.type !== "pane-moved") return;
@@ -871,6 +897,7 @@ export function createServer(
     options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), hostname, token, windowSecret, bridgeToken, bootId, devices, joins, accountMailbox, accountIntroductions: new AccountIntroductions(Date.now, join(stateDir, "account-introductions.json")), accountHolds, safetyLog, catchUp, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, acp, cliProxyRoutes, usageLogin, usage, usageAccounts, systemSampler, fontsDir: join(stateDir, "fonts"), voice, memory, browserSnapshot, core, seen, piReader, orderSequence, clientConnectionLog, requestLog, portalStartup, recoveryReleases, lockSignal,
     accountMove,
     serverBrowser,
+    ownBrowsers: () => ownBrowsersStatus(ownBrowsers(process.platform, process.env), agentBrowserChoice(preferences.get().settings.agentBrowser), serverBrowser.attached?.id ?? null),
     chromeDownload: chromeDownload === null ? null : {
       get state() { return chromeDownload.state; },
       // once it is in, the endpoint opens where the setting is on, and every device hears this PC now runs a browser
@@ -1037,7 +1064,7 @@ export function createServer(
       stopFollowingBrowserSetting();
       // its agents keep running in the core: their tokens and the endpoint's port serve again once the server is back
       browserStopped = true;
-      void serverBrowser?.stop(true);
+      void serverBrowser.stop(true);
       server.stop(true);
       ipv6?.stop(true);
       ownerListener?.stop(true);
