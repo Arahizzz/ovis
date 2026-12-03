@@ -165,6 +165,7 @@ await withLiveBrowser({
 const openFilePage = <T>(options: BrowserPageOptions, run: (session: BrowserPageSession) => Promise<T>): Promise<T> =>
   openPage({
     ...options,
+    contextOptions: { ...options.contextOptions, serviceWorkers: "allow" },
     beforeGoto: async (page, context) => {
       await withoutWorker(context);
       await drawsNoDroplet(context);

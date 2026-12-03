@@ -125,7 +125,7 @@ setInterval(() => {}, 1 << 30);
     let asked: string[] = [];
     await openPage({
       viewport: { width: 390, height: 844 },
-      contextOptions: { isMobile: true, hasTouch: true },
+      contextOptions: { isMobile: true, hasTouch: true, serviceWorkers: "allow" },
       settings: { language: "en", defaultView: "terminal", alertsOn: false, terminalFontFamily: FAMILY },
       timeoutMs: WAIT_MS,
       url: paneUrl,

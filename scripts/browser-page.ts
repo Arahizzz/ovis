@@ -112,6 +112,7 @@ export async function withBrowserPage<T>(
         : null;
     if (mergedSettings !== null || options.holdTurn || options.storage) {
       await context.addInitScript(({ settings, preserve, holdTurn, storage }) => {
+        if (window.top !== window) return;
         if (settings !== null && (!preserve || localStorage.getItem("ovis:settings") === null)) {
           localStorage.setItem("ovis:settings", JSON.stringify(settings));
         }

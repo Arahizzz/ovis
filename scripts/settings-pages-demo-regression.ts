@@ -162,7 +162,7 @@ await withSettingsDemoBrowser({ tempPrefix: "herdr-settings-demo-", afterTranspo
             await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
           },
           checkErrors: true,
-        }, async ({ page, label }) => {
+        }, async ({ page, errors, label }) => {
           await page.locator(".conn-live").waitFor({ state: "attached" });
           const terminal = page.locator(".pane-terminal");
           await terminal.waitFor({ state: "attached" });

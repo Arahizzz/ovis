@@ -74,6 +74,7 @@ await withDemoBrowser({
     return openPage({
       url: `${root}${query}`,
       theme,
+      settings: false,
       ...rest,
       beforeGoto: async (page, context) => {
         await context.addInitScript(([value, guide]) => {

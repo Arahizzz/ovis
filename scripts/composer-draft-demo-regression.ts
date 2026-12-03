@@ -468,7 +468,7 @@ await withComposerFitDemo(async ({ app, browser, withCard }) => {
 
       // CSS layout zoom exercises fractional geometry and rewrapping; it is not native browser
       // zoom or mobile pinch zoom. Keep one draft mounted while changing each scale.
-      for (const width of [390, 1440]) await withCard(browser, width, { model: "gpt-5.6-sol", status: "idle" }, async (page) => {
+      for (const width of [390, 1440]) await withCard(browser, width, { model: "gpt-5.6-sol", status: "idle", freezeConversation: true }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         const drafts = ["", "A short message. 짧은 메시지", "long_unbroken_text_".repeat(100), Array.from({ length: 40 }, (_, i) => `Line ${i + 1}: a long draft`).join("\n")];
         for (const text of drafts) {

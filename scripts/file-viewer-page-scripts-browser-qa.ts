@@ -63,6 +63,8 @@ await withBunFixtureBrowser({
   try {
     await withBrowserPage(activeBrowser, {
       url: `${origin}/`, width: 1280, height: 800, timeoutMs: 10_000,
+      // Playwright's serviceWorkers: "block" init script reads navigator.serviceWorker in every frame, which throws a page error inside opaque sandboxed iframes; this fixture registers no worker.
+      contextOptions: { serviceWorkers: "allow" },
       beforeGoto: async (page) => {
         await page.addInitScript(() => { if (window === top) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", darkTheme: "codex" })); });
       },
