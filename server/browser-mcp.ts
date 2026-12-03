@@ -4,7 +4,7 @@
  * tools of shared/browser-broker.ts and passes each call to the app's socket with the pane's token,
  * read from its file on every call; it holds no browser and no state of its own.
  */
-import { lineCall, LineClosed, LineTimeout } from "./line-call.ts";
+import { argvOption, lineCall, LineClosed, LineTimeout } from "./line-call.ts";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { BROWSER_TOOLS, type BrowserAnswer } from "../shared/browser-broker.ts";
@@ -20,11 +20,7 @@ interface Message {
 }
 
 export function brokerOptions(argv: readonly string[]): { socket: string; tokenFile: string } | null {
-  const value = (name: string) => {
-    const at = argv.indexOf(name);
-    return at >= 0 && typeof argv[at + 1] === "string" && argv[at + 1] !== "" ? argv[at + 1]! : null;
-  };
-  const socket = value("--socket"), tokenFile = value("--token-file");
+  const socket = argvOption(argv, "--socket"), tokenFile = argvOption(argv, "--token-file");
   return socket === null || tokenFile === null ? null : { socket, tokenFile };
 }
 

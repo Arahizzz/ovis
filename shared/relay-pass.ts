@@ -18,9 +18,8 @@
 
 /** The upgrade request header a PC sends its pass in; never the URL. */
 export const RELAY_PASS_HEADER = "x-ovis-relay-pass";
-/** How long a pass is good for, and when the PC asks for the next one (seconds from issue). */
+/** How long a pass is good for (seconds from issue). */
 export const RELAY_PASS_LIFETIME_S = 48 * 3600;
-export const RELAY_PASS_REFRESH_S = 12 * 3600;
 /** Clock difference the relay allows between itself and the account service. */
 export const RELAY_PASS_SKEW_S = 300;
 /** The only audience: Ovis's relays. */

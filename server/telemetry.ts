@@ -17,6 +17,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
+import { writeTextAtomic } from "./fs-json.ts";
 import { ACTIVE_LATE_DAYS, countBucket, COUNTS_LATE_DAYS, emptyUsage, harnessOf, sameUsage, TELEMETRY_ANSWER_WAYS, telemetryAgentVersion, TELEMETRY_VERSIONS_MAX, type TelemetryAgentDay, type TelemetryAnswerWay, TELEMETRY_COUNT_MAX, TELEMETRY_COUNTERS, TELEMETRY_SHOWN, telemetryCountsChange, telemetryHarnesses, telemetrySettings, telemetrySurface, telemetryUsage, type InstallMethod, type TelemetryActive, type TelemetryBucket, type TelemetryChange, type TelemetryCounter, type TelemetryCounts, type TelemetryCountsChange, type TelemetryEvent, type TelemetryHarness, type TelemetryIngress, type TelemetryRuntime, type TelemetrySettings, type TelemetryShown, type TelemetryStatus, type TelemetrySurface, type TelemetryUsage, type TelemetryUsageCount, type TelemetryWidthCounts } from "../shared/telemetry.ts";
 import { COUNTS_ON, NOTICE_VERSION } from "../shared/telemetry-notice.ts";
 import { badRequest, errorResponse, isJsonObject, jsonResponse } from "./http.ts";
@@ -557,14 +558,7 @@ export class Telemetry {
   }
 
   private markOff(): void {
-    mkdirSync(this.options.stateDir, { recursive: true, mode: 0o700 });
-    const mark = randomUUID();
-    const temp = `${this.offFile}.${mark}.tmp`;
-    writeFileSync(temp, mark, { mode: 0o600 });
-    try { renameSync(temp, this.offFile); } catch (error) {
-      rmSync(temp, { force: true });
-      throw error;
-    }
+    writeTextAtomic(this.offFile, randomUUID());
   }
 
   private persist(): boolean {
@@ -909,6 +903,26 @@ export class Telemetry {
    * receiver took is also remembered in this process, so one whose removal could not be written is not sent twice
    * while it runs; after a restart such a day is in the file and goes again (the receiver keeps the first message).
    */
+  private pruneLocked(label: string): boolean {
+    return this.locked(() => {
+      this.refresh();
+      try { return !this.prune() || this.persist(); } catch (error) {
+        console.error(`telemetry: ${this.file} could not be written (${message(error)})`);
+        return false;
+      }
+    }, () => { this.skipped(label); return false; });
+  }
+
+  private async postJson(url: string, body: unknown, signal: AbortSignal): Promise<void> {
+    const response = await this.options.fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(SEND_TIMEOUT_MS)]),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  }
+
   private flushCounts(): Promise<void> {
     if (!this.countsOn()) return Promise.resolve();
     if (this.countsSending) return this.countsSending;
@@ -917,14 +931,7 @@ export class Telemetry {
     const seen = this.saved.notice_seen_at === null ? NaN : Date.parse(this.saved.notice_seen_at);
     if (!this.saved.enabled || Number.isNaN(seen) || this.blocked()) return Promise.resolve();
     if (this.now() < seen + (this.options.noticeGraceMs ?? NOTICE_GRACE_MS)) return Promise.resolve();
-    const pruned = this.locked(() => {
-      this.refresh();
-      try { return !this.prune() || this.persist(); } catch (error) {
-        console.error(`telemetry: ${this.file} could not be written (${message(error)})`);
-        return false;
-      }
-    }, () => { this.skipped("the counts to send"); return false; });
-    if (!pruned) return Promise.resolve();
+    if (!this.pruneLocked("the counts to send")) return Promise.resolve();
     // a day goes once it has ended and COUNTS_SETTLE_MS more have passed, for the batches still on their way
     const settled = utcDay(this.now() - COUNTS_SETTLE_MS);
     const generation = this.saved.forgotten;
@@ -953,14 +960,8 @@ export class Telemetry {
               || !this.saved.counts.some((entry) => entry.day === day && entry.claim?.id === next.claim.id)) return;
             // last, the statement before the POST: an off marked since the reads above
             if (offMark(this.offFile) !== this.saved.enabled_mark) return;
-            const response = await this.options.fetch(this.options.countsUrl ?? COUNTS_URL, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(next.counts),
-              signal: AbortSignal.any([abort.signal, AbortSignal.timeout(SEND_TIMEOUT_MS)]),
-            });
-            delivered = response.ok;
-            if (!delivered) throw new Error(`HTTP ${response.status}`);
+            await this.postJson(this.options.countsUrl ?? COUNTS_URL, next.counts, abort.signal);
+            delivered = true;
           } catch (error) {
             if (!abort.signal.aborted) console.error(`telemetry: the counts message was not delivered (${message(error)})`);
             return;
@@ -1119,14 +1120,7 @@ export class Telemetry {
    */
   private flushActive(visit = false): Promise<void> {
     if (!this.writable) return Promise.resolve();
-    const pruned = this.locked(() => {
-      this.refresh();
-      try { return !this.prune() || this.persist(); } catch (error) {
-        console.error(`telemetry: ${this.file} could not be written (${message(error)})`);
-        return false;
-      }
-    }, () => { this.skipped("the visit days to send"); return false; });
-    if (!pruned) return Promise.resolve();
+    if (!this.pruneLocked("the visit days to send")) return Promise.resolve();
     const seen = this.saved.notice_seen_at === null ? NaN : Date.parse(this.saved.notice_seen_at);
     if (!this.saved.enabled || Number.isNaN(seen) || this.blocked()) return Promise.resolve();
     const today = utcDay(this.now());
@@ -1183,14 +1177,8 @@ export class Telemetry {
             }, () => false);
             // last, after the lock is let go and right before the POST: an off marked meanwhile
             if (!current || abort.signal.aborted || offMark(this.offFile) !== this.saved.enabled_mark) return;
-            const response = await this.options.fetch(this.options.activeUrl ?? ACTIVE_URL, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(active),
-              signal: AbortSignal.any([abort.signal, AbortSignal.timeout(SEND_TIMEOUT_MS)]),
-            });
-            delivered = response.ok;
-            if (!delivered) throw new Error(`HTTP ${response.status}`);
+            await this.postJson(this.options.activeUrl ?? ACTIVE_URL, active, abort.signal);
+            delivered = true;
           } catch (error) {
             if (!abort.signal.aborted) console.error(`telemetry: the active message was not delivered (${message(error)})`);
             return;

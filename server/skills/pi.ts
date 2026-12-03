@@ -1,7 +1,11 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { AgentCommandContext, AgentCommandSource } from "./index.ts";
-import { ancestorsToRepoRoot, environValue, piTemplates, plainObject, readFrontmatter, walkSkills } from "./walk.ts";
+import { readJsonSync } from "../fs-json.ts";
+import {
+  ancestorsToRepoRoot, BARE_OTHER_TERMINAL, BARE_TERMINAL, BARE_TERMINAL_OTHER_NONE, BARE_UNKNOWN,
+  canonicalFile as canonical, environValue, expandHome, formMap, piTemplates, plainObject, readFrontmatter, stringList, walkSkills,
+} from "./walk.ts";
 import type { SlashCommand } from "../../shared/protocol.ts";
 
 // Docs-based, pi 0.87.1: upstream pi is not installed here, so what pi loads is built from its
@@ -39,46 +43,24 @@ const PI_TERMINAL_BOUND = [
   "tree",
 ];
 const PI_FORMS: NonNullable<AgentCommandSource["forms"]> = {
+  ...formMap([
+    "tree", "fork", "resume", "settings", "scoped-models", "session", "hotkeys", "changelog",
+    "logout", "copy", "share", "trust", "reload", "quit", "debug", "arminsayshi", "dementedelves",
+  ], BARE_TERMINAL),
+  ...formMap(["login", "import", "export", "bug"], BARE_OTHER_TERMINAL),
+  ...formMap(["new", "clone"], BARE_UNKNOWN),
   model: [{ match: "bare", interaction: "dialog", dialog: "pi-model" }, { match: "other", interaction: "none" }],
   thinking: [{ match: "bare", interaction: "dialog", dialog: "pi-thinking" }, { match: "other", interaction: "none" }],
-  tree: [{ match: "bare", interaction: "terminal" }],
-  fork: [{ match: "bare", interaction: "terminal" }],
-  resume: [{ match: "bare", interaction: "terminal" }],
-  settings: [{ match: "bare", interaction: "terminal" }],
-  "scoped-models": [{ match: "bare", interaction: "terminal" }],
-  login: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }],
   // `/compact <instructions>` focuses the summary
   compact: [{ match: "bare", interaction: "none" }, { match: "other", interaction: "none" }],
-  session: [{ match: "bare", interaction: "terminal" }],
-  hotkeys: [{ match: "bare", interaction: "terminal" }],
-  changelog: [{ match: "bare", interaction: "terminal" }],
-  logout: [{ match: "bare", interaction: "terminal" }],
-  new: [{ match: "bare", interaction: "unknown" }],
-  name: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }],
-  clone: [{ match: "bare", interaction: "unknown" }],
-  import: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }],
-  copy: [{ match: "bare", interaction: "terminal" }],
-  export: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }],
-  share: [{ match: "bare", interaction: "terminal" }],
-  bug: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }],
-  trust: [{ match: "bare", interaction: "terminal" }],
-  reload: [{ match: "bare", interaction: "terminal" }],
-  quit: [{ match: "bare", interaction: "terminal" }],
-  debug: [{ match: "bare", interaction: "terminal" }],
-  arminsayshi: [{ match: "bare", interaction: "terminal" }],
-  dementedelves: [{ match: "bare", interaction: "terminal" }],
+  name: BARE_TERMINAL_OTHER_NONE,
 };
-
-
-const readJson = (path: string): unknown => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; } };
-const canonical = (path: string): string => { try { return realpathSync(path); } catch { return resolve(path); } };
 
 /** PI_CODING_AGENT_DIR from the pane's own environ first, then the server's, else ~/.pi/agent. */
 function agentDirectory(home: string, env: readonly string[] | null, serverEnv: AgentCommandContext["serverEnv"]): string {
   const own = environValue(env, "PI_CODING_AGENT_DIR");
   const dir = own || (serverEnv ?? process.env)["PI_CODING_AGENT_DIR"];
-  if (!dir) return join(home, ".pi", "agent");
-  return dir === "~" || dir.startsWith("~/") ? join(home, dir.slice(2)) : dir;
+  return dir ? expandHome(dir, home) : join(home, ".pi", "agent");
 }
 
 /** Saved decisions in trust.json: an absolute path mapped to true/false, or a list of trusted paths. */
@@ -98,7 +80,7 @@ function savedDecisions(value: unknown, into = new Map<string, boolean>()): Map<
 
 /** pi's order without an interactive prompt: the closest saved decision, else defaultProjectTrust. */
 function projectTrusted(agentDir: string, settings: Record<string, unknown>, cwd: string): boolean {
-  const decisions = savedDecisions(readJson(join(agentDir, "trust.json")));
+  const decisions = savedDecisions(readJsonSync(join(agentDir, "trust.json")));
   for (let directory = canonical(cwd); ; directory = dirname(directory)) {
     const decision = decisions.get(directory);
     if (decision !== undefined) return decision;
@@ -125,8 +107,8 @@ function entrySkills(path: string): ReturnType<typeof walkSkills> {
 
 /** The settings `skills` array: plain paths add, `+path` forces in, `-path` and `!glob` exclude. */
 function settingsSkills(home: string, agentDir: string, settings: Record<string, unknown>): { added: ReturnType<typeof walkSkills>; forced: ReturnType<typeof walkSkills>; excluded: (path: string) => boolean } {
-  const entries = Array.isArray(settings["skills"]) ? settings["skills"].filter((entry): entry is string => typeof entry === "string") : [];
-  const location = (entry: string): string => resolve(agentDir, entry === "~" || entry.startsWith("~/") ? join(home, entry.slice(2)) : entry);
+  const entries = stringList(settings["skills"]);
+  const location = (entry: string): string => resolve(agentDir, expandHome(entry, home));
   const expand = (entry: string): string[] => {
     if (!/[*?[{]/.test(entry)) return [location(entry)];
     try { return [...new Bun.Glob(entry).scanSync({ cwd: agentDir, absolute: true, onlyFiles: false })]; } catch { return []; }
@@ -151,7 +133,7 @@ function settingsSkills(home: string, agentDir: string, settings: Record<string,
 
 function discoverSkills({ home, cwd, env, serverEnv }: AgentCommandContext): SlashCommand[] {
   const agentDir = agentDirectory(home, env, serverEnv);
-  const settings = plainObject(readJson(join(agentDir, "settings.json")));
+  const settings = plainObject(readJsonSync(join(agentDir, "settings.json")));
   const listed = settingsSkills(home, agentDir, settings);
   const user = [...recursive(join(agentDir, "skills")), ...recursive(join(home, ".agents", "skills")), ...listed.added].filter((skill) => !listed.excluded(skill.path));
   const result = asCommands([...user, ...listed.forced], "user");
@@ -176,7 +158,7 @@ export const source: AgentCommandSource = {
   discover(ctx) {
     const { home, cwd } = ctx;
     const agentDir = agentDirectory(home, ctx.env, ctx.serverEnv);
-    const trusted = cwd !== null && cwd !== undefined && projectTrusted(agentDir, plainObject(readJson(join(agentDir, "settings.json"))), cwd);
+    const trusted = cwd !== null && cwd !== undefined && projectTrusted(agentDir, plainObject(readJsonSync(join(agentDir, "settings.json"))), cwd);
     return [
       ...piTemplates(join(agentDir, "prompts"), "user"),
       ...(trusted && existsSync(join(cwd, ".pi", "prompts")) ? piTemplates(join(cwd, ".pi", "prompts"), "project") : []),

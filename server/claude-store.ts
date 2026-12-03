@@ -25,6 +25,7 @@ import { processAlive, processStartUpperBoundAsync } from "./process-start.ts";
 import { psEnvironmentLine } from "./process-env.ts";
 import { jobProcessesBelow, type JobProcess } from "./foreground-job.ts";
 import { descendantProcesses, type ProcessRow } from "./windows-processes.ts";
+import { lruSet } from "./transcript-store.ts";
 import { userHome } from "./user-home.ts";
 
 const MAX_PROJECT_NAME = 200;
@@ -362,8 +363,7 @@ async function processRead(pid: number, argv: readonly string[], home: string, p
   // Claude writes its PID record as it starts: on Windows a miss is asked again on the next read,
   // and two stores holding it are remembered no more than a miss
   if (platform === "win32" && missed(read)) return read;
-  processDirs.set(key, { read, at: Date.now() });
-  if (processDirs.size > 256) processDirs.delete(processDirs.keys().next().value!);
+  lruSet(processDirs, key, { read, at: Date.now() }, 256);
   return read;
 }
 
@@ -609,7 +609,7 @@ const found = new Map<string, string>();
 /** How much of a transcript's end is read for a `continued-in` record: only metadata follows one. */
 const CONTINUED_TAIL_BYTES = 64 * 1024;
 
-async function transcriptTail(path: string): Promise<{ text: string; identity: string } | null> {
+async function transcriptTail(path: string, maxBytes = CONTINUED_TAIL_BYTES, dropFirst = true): Promise<{ text: string; identity: string } | null> {
   try {
     if (!await ownedClaudeFile(path)) return null;
     // no links and no blocking: a FIFO in its place must not hold the lookup (as branchedFrom)
@@ -618,11 +618,16 @@ async function transcriptTail(path: string): Promise<{ text: string; identity: s
       const info = await file.stat({ bigint: true });
       if (!info.isFile() || !ownUid(info.uid)) return null;
       const size = Number(info.size);
-      const start = Math.max(0, size - CONTINUED_TAIL_BYTES);
+      const start = Math.max(0, size - maxBytes);
       const buffer = Buffer.alloc(size - start);
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-      const text = buffer.subarray(0, bytesRead).toString("utf8");
-      return { text: start > 0 ? text.slice(text.indexOf("\n") + 1) : text, identity: `${info.dev}:${info.ino}` };
+      let read = 0;
+      while (read < buffer.length) {
+        const { bytesRead } = await file.read(buffer, read, buffer.length - read, start + read);
+        if (bytesRead === 0) break;
+        read += bytesRead;
+      }
+      const text = buffer.subarray(0, read).toString("utf8");
+      return { text: dropFirst && start > 0 ? text.slice(text.indexOf("\n") + 1) : text, identity: `${info.dev}:${info.ino}` };
     } finally {
       await file.close();
     }
@@ -1227,6 +1232,16 @@ export async function claudeAttachSession(
   return { session: job === null ? null : await claudeJobSession(configDir, job) };
 }
 
+function singleClaudeProcess<T extends { pid: number; name?: string | null; argv0?: string | null; argv?: readonly string[] | null }>(
+  processes: readonly T[],
+): T | null {
+  const claude = processes.filter((entry) => isClaudeProcess({ name: entry.name ?? undefined, argv0: entry.argv0 ?? undefined, argv: entry.argv ?? undefined }));
+  return claude.length === 1 ? claude[0]! : null;
+}
+
+const configDirForClaude = (only: { pid: number; name?: string | null; argv0?: string | null; argv?: readonly string[] | null }, home: string): Promise<string> =>
+  processClaudeConfigDir(only.pid, only.argv ?? [only.argv0 ?? only.name ?? ""], home).then((dir) => dir || defaultClaudeConfigDir(home));
+
 /**
  * The session a pane's one Claude process names in its own PID record, which Claude rewrites when
  * /clear or /resume switches it to another session in the same process, or, for a `claude attach`
@@ -1237,11 +1252,10 @@ export async function claudeForegroundSession(
   processes: readonly { pid: number; name?: string | null; argv0?: string | null; argv?: readonly string[] | null }[],
   home = userHome(),
 ): Promise<string | null> {
-  const claude = processes.filter((entry) => isClaudeProcess({ name: entry.name ?? undefined, argv0: entry.argv0 ?? undefined, argv: entry.argv ?? undefined }));
-  if (claude.length !== 1) return null;
-  const only = claude[0]!;
+  const only = singleClaudeProcess(processes);
+  if (!only) return null;
   try {
-    const dir = await processClaudeConfigDir(only.pid, only.argv ?? [only.argv0 ?? only.name ?? ""], home) || defaultClaudeConfigDir(home);
+    const dir = await configDirForClaude(only, home);
     // a `claude attach` client keeps no PID record: its job's state names the session it shows (#1876)
     const attach = await claudeAttachSession(dir, only.pid, only.argv);
     if (attach !== null) return attach.session;
@@ -1271,12 +1285,11 @@ export async function claudeRestoredPaste(
   box: string, sent: string, home = userHome(),
 ): Promise<boolean> {
   const shown = /^\[Pastedtext#(\d+)((?:\+\d+lines?)?)\]$/.exec(box.replace(/^❯/, "").replace(/\s+/g, ""));
-  const claude = processes.filter((entry) => isClaudeProcess({ name: entry.name ?? undefined, argv0: entry.argv0 ?? undefined, argv: entry.argv ?? undefined }));
-  if (shown === null || claude.length !== 1) return false;
+  const only = singleClaudeProcess(processes);
+  if (shown === null || !only) return false;
   const number = Number(shown[1]) - 1;
-  const only = claude[0]!;
   try {
-    const dir = await processClaudeConfigDir(only.pid, only.argv ?? [only.argv0 ?? only.name ?? ""], home) || defaultClaudeConfigDir(home);
+    const dir = await configDirForClaude(only, home);
     const session = await claudeProcessSession(home, only.pid, dir);
     if (session === null) return false;
     const lines = (await readClaudeFileTail(join(dir, "history.jsonl"), HISTORY_TAIL_BYTES)).split("\n");
@@ -1324,11 +1337,10 @@ export async function claudeForegroundWaiting(
   processes: readonly { pid: number; name?: string | null; argv0?: string | null; argv?: readonly string[] | null }[],
   home = userHome(),
 ): Promise<string | null> {
-  const claude = processes.filter((entry) => isClaudeProcess({ name: entry.name ?? undefined, argv0: entry.argv0 ?? undefined, argv: entry.argv ?? undefined }));
-  if (claude.length !== 1) return null;
-  const only = claude[0]!;
+  const only = singleClaudeProcess(processes);
+  if (!only) return null;
   try {
-    const dir = await processClaudeConfigDir(only.pid, only.argv ?? [only.argv0 ?? only.name ?? ""], home) || defaultClaudeConfigDir(home);
+    const dir = await configDirForClaude(only, home);
     // as claudeForegroundSession tells them: `attach` behind options in a background session's own Claude is no client
     if (await claudeAttachSession(dir, only.pid, only.argv) !== null) return null;
     return (await claudeProcessRecord(home, only.pid, dir))?.waitingFor ?? null;
@@ -1440,34 +1452,17 @@ const ENTRYPOINT_TAIL_BYTES = 256 * 1024;
  * Non-blocking and no symlinks, as branchedFrom.
  */
 async function lastEntrypoint(path: string): Promise<string | null> {
-  let file;
-  try {
-    if (!await ownedClaudeFile(path)) return null;
-    file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-  } catch { return null; }
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || !ownUid(info.uid)) return null;
-    const length = Math.min(info.size, ENTRYPOINT_TAIL_BYTES);
-    const bytes = Buffer.alloc(length);
-    let read = 0;
-    while (read < length) {
-      const { bytesRead } = await file.read(bytes, read, length - read, info.size - length + read);
-      if (bytesRead === 0) break;
-      read += bytesRead;
-    }
-    const lines = bytes.subarray(0, read).toString("utf8").split("\n");
-    for (let index = lines.length - 1; index >= 0; index--) {
-      const line = lines[index]!.trim();
-      if (line === "") continue;
-      let entry: { entrypoint?: unknown };
-      try { entry = JSON.parse(line); } catch { continue; }
-      if (typeof entry?.entrypoint === "string") return entry.entrypoint;
-    }
-    return null;
-  } catch {
-    return null;
-  } finally { await file.close(); }
+  const tail = await transcriptTail(path, ENTRYPOINT_TAIL_BYTES, false);
+  if (tail === null) return null;
+  const lines = tail.text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]!.trim();
+    if (line === "") continue;
+    let entry: { entrypoint?: unknown };
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (typeof entry?.entrypoint === "string") return entry.entrypoint;
+  }
+  return null;
 }
 
 /** Print mode and the SDK (`claude -p`) write an `sdk-…` entrypoint. */

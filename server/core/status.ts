@@ -491,6 +491,13 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     mark.read = file.size;
     return end;
   }
+  function publishObservedRest(paneId: string, agent: "claude" | "codex", rest: "answered" | "failed", withWaits: boolean): void {
+    const status = completions.observe(paneId, "idle", agent, rest);
+    pending.status(paneId, queueStatus(paneId, status)); drainPending(paneId);
+    waits.status(paneId, status);
+    broadcastAll(paneStatus(paneId, status));
+    alert(paneId, withWaits ? alertStatus(status, waits.waiting(paneId)) : status);
+  }
   function claudeLate(paneId: string): void {
     const told = completions.current(paneId);
     if (told === undefined || told === "working" || told === "blocked") return;
@@ -498,20 +505,12 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     if (end === "answered") claudeLooked.delete(paneId);
     if (end === "answered" && claudeFailed.delete(paneId)) {
       claudeFailHeld.delete(paneId);
-      const status = completions.observe(paneId, "idle", "claude", "answered");
-      pending.status(paneId, queueStatus(paneId, status)); drainPending(paneId);
-      waits.status(paneId, status);
-      broadcastAll(paneStatus(paneId, status));
-      alert(paneId, alertStatus(status, waits.waiting(paneId)));
+      publishObservedRest(paneId, "claude", "answered", true);
       return;
     }
     if (end !== "failed" || claudeFailed.has(paneId)) return;
     claudeFailed.add(paneId);
-    const status = completions.observe(paneId, "idle", "claude", "failed");
-    pending.status(paneId, queueStatus(paneId, status)); drainPending(paneId);
-    waits.status(paneId, status);
-    broadcastAll(paneStatus(paneId, status));
-    alert(paneId, alertStatus(status, waits.waiting(paneId)));
+    publishObservedRest(paneId, "claude", "failed", true);
     if (!toldFailures.has(paneId)) claudeFailedAlert(paneId);
   }
   /** herdr calls such a pane's rest DONE as it calls any finish it did not see, or `unknown`: it is at rest, and READY */
@@ -572,21 +571,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     for (const paneId of [...agentNow.keys()]) {
       if (ids.has(paneId) || (agentRead.get(paneId) ?? 0) > read) continue;
       if (codexTurns.has(paneId)) codexWorking(paneId, false);
-      agentNow.delete(paneId);
-      agentRead.delete(paneId);
-      agentExited.delete(paneId);
-      agentLifetime.delete(paneId);
-      eventAgent.delete(paneId);
-      heard.delete(paneId);
-      restedOnTranscript.delete(paneId);
-      stoppedOnHook.delete(paneId);
-      hookPrompts.delete(paneId);
-      copilotPrompted.delete(paneId);
-      droppedPrompts.delete(paneId);
-      lateClaudeFailure.delete(paneId);
-      toldClaudePrompts.delete(paneId);
-      toldFailures.delete(paneId);
-      codexAlertTurn.delete(paneId);
+      clearPaneTracking(paneId, true);
     }
     for (const pane of named.panes) {
       if ((agentRead.get(pane.pane_id) ?? 0) > read) continue;
@@ -1133,11 +1118,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     if (end === "answered") {
       if (!codexFailed.has(paneId)) return;
       codexFailed.delete(paneId); codexFailedAt.delete(paneId);
-      const status = completions.observe(paneId, "idle", "codex", "answered");
-      pending.status(paneId, queueStatus(paneId, status)); drainPending(paneId);
-      waits.status(paneId, status);
-      broadcastAll(paneStatus(paneId, status));
-      alert(paneId, status);
+      publishObservedRest(paneId, "codex", "answered", false);
       return;
     }
     const now = completions.current(paneId);
@@ -1146,11 +1127,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     codexFailedAt.set(paneId, codexReads);
     const told = codexAlertTurn.get(paneId);
     if (told !== undefined) told.afterFailure = false;
-    const status = completions.observe(paneId, "idle", "codex", "failed");
-    pending.status(paneId, queueStatus(paneId, status)); drainPending(paneId);
-    waits.status(paneId, status);
-    broadcastAll(paneStatus(paneId, status));
-    alert(paneId, status);
+    publishObservedRest(paneId, "codex", "failed", false);
     if (toldFailures.has(paneId)) notifyToldFailure(paneId);
     else push.onFailed(paneId).catch(logPushError);
   }
@@ -1178,6 +1155,19 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     waits.forget(paneId);
     taskAgents.forget(paneId);
     completions.forget(paneId);
+    clearPaneTracking(paneId, false);
+    agentRead.set(paneId, opencodeAgents.beginRead());
+    forgetPaneTranscriptState(paneId);
+    bridgeAgents?.ended(paneId);
+  }
+  function clearPaneTracking(paneId: string, clearLifetime: boolean): void {
+    agentNow.delete(paneId);
+    if (clearLifetime) {
+      agentRead.delete(paneId);
+      agentLifetime.delete(paneId);
+    }
+    agentExited.delete(paneId);
+    eventAgent.delete(paneId);
     heard.delete(paneId);
     restedOnTranscript.delete(paneId);
     stoppedOnHook.delete(paneId);
@@ -1188,12 +1178,6 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     toldClaudePrompts.delete(paneId);
     toldFailures.delete(paneId);
     codexAlertTurn.delete(paneId);
-    agentNow.delete(paneId);
-    agentRead.set(paneId, opencodeAgents.beginRead());
-    agentExited.delete(paneId);
-    eventAgent.delete(paneId);
-    forgetPaneTranscriptState(paneId);
-    bridgeAgents?.ended(paneId);
   }
   let alertRoster = new Map<string, string | null>();
   const collector = startStatusCollector({

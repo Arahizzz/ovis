@@ -5,6 +5,7 @@ import {
   KEY,
   SOLID_RULE_RE,
   cleanLine,
+  dialogReader,
   findLastIndex,
   finishPrompt,
   isDivider,
@@ -12,6 +13,7 @@ import {
   keySteps,
   navigationKeys,
   own,
+  plainLines,
   screenWidth,
   toggleMultiSelectKeys,
   wrapped,
@@ -77,7 +79,7 @@ export function agyWriteInWaits(screen: string): boolean {
  * wraps onto) and its input rows, with the first row's `> ` taken off.
  */
 function agyWriteInEditor(screen: string): { lines: string[]; answerIndex: number; rows: string[] } | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const shown = lines.map(cleanLine).filter(Boolean);
   if (!shown.slice(-6).some((_, at, tail) => AGY_WRITE_IN_HINT_RE.test(tail.slice(at, at + 3).join(" ")))) return null;
   const hintIndex = findLastIndex(lines, (_, index) => AGY_WRITE_IN_HINT_RE.test(wrapped(lines, index)));
@@ -133,7 +135,7 @@ export function agyCustomEditorMatches(screen: string, expected: ParsedPrompt, c
 }
 
 export function parseAgyQuestion(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const shown = lines.map(cleanLine).filter(Boolean);
   if (!shown.slice(-6).some((_, at, tail) => AGY_ASK_HINT_RE.test(tail.slice(at, at + 3).join(" ")))) return null;
   const hintIndex = findLastIndex(lines, (_, index) => AGY_ASK_HINT_RE.test(wrapped(lines, index)));
@@ -238,7 +240,6 @@ export function parseAgyQuestion(screen: string): ParsedPrompt | null {
     selectedIndex,
     checkedOptionIndices: checked,
     customMenuIndex: choices.length,
-    rejectWithEscapeIndex: null,
     customSteps: (text: string, picked?: number[]) => {
       const normalized = agyTypedWriteIn(text);
       const { keys, cursor } = multi && picked !== undefined
@@ -273,13 +274,4 @@ export function agySameQuestion(shown: ParsedPrompt | null | undefined, expected
   return id !== undefined && id === questionIds.get(expected);
 }
 
-export const readers: readonly DialogReader[] = [{
-  id: "agy-question",
-  agents: ["agy"],
-  priority: 10,
-  reread: "none",
-  list: "none",
-  parse(screen) {
-    return parseAgyQuestion(screen);
-  },
-}];
+export const readers: readonly DialogReader[] = [dialogReader("agy-question", ["agy"], 10, parseAgyQuestion)];

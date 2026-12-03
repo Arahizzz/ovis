@@ -7,6 +7,7 @@ import { ConversationNotStarted, ConversationUnavailable, paginateTurns, TRANSCR
 import { jobProcessesBelow } from "./foreground-job.ts";
 import { ompProcessMemory, processStartTicks } from "./omp-process.ts";
 import { processAlive } from "./process-start.ts";
+import { readBoundedStream } from "./remote-json.ts";
 import { trimOutput } from "./tool-output.ts";
 
 type Processes = { foreground_processes?: { pid?: number; argv?: unknown }[] };
@@ -231,18 +232,10 @@ async function readDsh(binding: DshTranscript): Promise<{ text: string; identity
     if (path.endsWith(".zstd")) {
       const complete = completeDshFrames(bytes);
       if (!complete) return unavailable();
-      const reader = new Blob([bytes.subarray(0, complete)]).stream().pipeThrough(new DecompressionStream("zstd" as ConstructorParameters<typeof DecompressionStream>[0])).getReader();
-      const chunks: Uint8Array[] = []; let size = 0;
-      try {
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          size += value.length;
-          if (size > TRANSCRIPT_WINDOW_BYTES) { await reader.cancel(); return unavailable(); }
-          chunks.push(value);
-        }
-      } finally { reader.releaseLock(); }
-      text = Buffer.concat(chunks).toString("utf8");
+      const stream = new Blob([bytes.subarray(0, complete)]).stream().pipeThrough(new DecompressionStream("zstd" as ConstructorParameters<typeof DecompressionStream>[0]));
+      const inflated = await readBoundedStream(stream, TRANSCRIPT_WINDOW_BYTES);
+      if (inflated === null) return unavailable();
+      text = new TextDecoder().decode(inflated);
     } else text = bytes.toString("utf8");
     return { text: text.slice(0, text.lastIndexOf("\n") + 1), identity: binding.identity };
   } catch { return unavailable(); } finally { await file.close(); }

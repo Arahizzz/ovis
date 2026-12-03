@@ -841,6 +841,14 @@ interface Served { dir: string; connection: Connection | null; stopWaiting: () =
 
 const instances = new Set<CodexServers>();
 
+function connectionFor(paneId: string) {
+  for (const servers of instances) {
+    const connection = servers.connection(paneId);
+    if (connection) return connection;
+  }
+  return null;
+}
+
 /**
  * The last turn's end of the Codex Ovis started on its own server in `paneId`, as the server said (`turn/completed`):
  * null where Ovis has no connection to one there.
@@ -858,11 +866,7 @@ export function servedTurnEnd(paneId: string): TurnEnd | null {
  * no connection to one there, or the server has named no thread yet.
  */
 export function servedStatus(paneId: string): ServedStatus | null {
-  for (const servers of instances) {
-    const status = servers.connection(paneId)?.status() ?? null;
-    if (status !== null) return status;
-  }
-  return null;
+  return connectionFor(paneId)?.status() ?? null;
 }
 
 /**
@@ -880,12 +884,7 @@ export async function servedConversations(paneId: string, argv: readonly string[
 
 /** The pane transcript reader bound this thread to the pane; let its own app server follow that binding. */
 export function followServedThread(paneId: string, threadId: string): void {
-  for (const servers of instances) {
-    const connection = servers.connection(paneId);
-    if (connection === null) continue;
-    connection.observe(threadId);
-    return;
-  }
+  connectionFor(paneId)?.observe(threadId);
 }
 
 /**
@@ -894,11 +893,7 @@ export function followServedThread(paneId: string, threadId: string): void {
  * answer and ignores a later one (serverRequest/resolved tells every client).
  */
 export function answerServedQuestion(paneId: string, key: string, answers: Record<string, { answers: string[] }>): boolean {
-  for (const servers of instances) {
-    const connection = servers.connection(paneId);
-    if (connection) return connection.answer(key, answers);
-  }
-  return false;
+  return connectionFor(paneId)?.answer(key, answers) ?? false;
 }
 
 /**
@@ -915,11 +910,7 @@ export function servedAnswered(paneId: string): CodexAsk[] {
 
 /** Whether the Codex server Ovis is connected to in `paneId` is known to wait on no question of the pane's own thread. */
 export function servedWaitsOnNone(paneId: string): boolean {
-  for (const servers of instances) {
-    const connection = servers.connection(paneId);
-    if (connection) return connection.waitsOnNone();
-  }
-  return false;
+  return connectionFor(paneId)?.waitsOnNone() ?? false;
 }
 
 /**
@@ -927,11 +918,8 @@ export function servedWaitsOnNone(paneId: string): boolean {
  * `unsent` where Ovis has no connection there.
  */
 export async function servedPlan(paneId: string, threadId: string, mayWrite: () => boolean): Promise<"unsent" | "applied" | "unknown"> {
-  for (const servers of instances) {
-    const connection = servers.connection(paneId);
-    if (connection) return await connection.plan(threadId, mayWrite);
-  }
-  return "unsent";
+  const connection = connectionFor(paneId);
+  return connection ? await connection.plan(threadId, mayWrite) : "unsent";
 }
 
 /**
@@ -939,11 +927,8 @@ export async function servedPlan(paneId: string, threadId: string, mayWrite: () 
  * (Connection.startTurn): `unsent` where Ovis has no connection there.
  */
 export async function servedTurn(paneId: string, threadId: string, input: string, clientId: string, mayWrite: () => boolean): Promise<"unsent" | "accepted" | "unknown"> {
-  for (const servers of instances) {
-    const connection = servers.connection(paneId);
-    if (connection) return await connection.startTurn(threadId, input, clientId, mayWrite);
-  }
-  return "unsent";
+  const connection = connectionFor(paneId);
+  return connection ? await connection.startTurn(threadId, input, clientId, mayWrite) : "unsent";
 }
 
 /**
@@ -957,11 +942,7 @@ export function servesCommands(paneId: string): boolean {
 
 /** The questions the Codex server Ovis started in `paneId` waits on for the pane's own thread, oldest first. */
 export function servedQuestions(paneId: string): CodexAsk[] {
-  for (const servers of instances) {
-    const connection = servers.connection(paneId);
-    if (connection) return connection.questions();
-  }
-  return [];
+  return connectionFor(paneId)?.questions() ?? [];
 }
 
 const listeners = new Set<(paneId: string) => void>();

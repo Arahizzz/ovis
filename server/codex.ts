@@ -985,15 +985,7 @@ export function codexHistorySegments(path: string, home = defaultCodexHome()): H
  * shows only its latest turns, so nothing before the budget is read.
  */
 export function codexHistoryTail(path: string, budget: number, home = defaultCodexHome()): string {
-  const chunks: string[] = [];
-  let remaining = budget;
-  for (const segment of [{ path, end: statSync(path).size }, ...liveChain(path, home)]) {
-    if (remaining <= 0) break;
-    const start = Math.max(0, segment.end - remaining);
-    chunks.unshift(readRange(segment.path, start, segment.end));
-    remaining -= segment.end - start;
-  }
-  return chunks.join("\n");
+  return historyTailWithLead(path, budget, home).text;
 }
 
 const normalizeDisplay = (text: string): string => text.normalize("NFKC").replace(/[^\p{L}\p{N}]/gu, "");

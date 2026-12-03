@@ -18,6 +18,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { connect } from "node:net";
+import { argvOption } from "../line-call.ts";
 
 /** The most of a line either side sends: an event, sealed and encoded, and its envelope. */
 export const LINE_MAX = 2 * 1024 * 1024;
@@ -71,11 +72,7 @@ export function lineObject(line: string): Record<string, unknown> | null {
 }
 
 export function relayOptions(argv: readonly string[]): { socket: string; launchFile: string } | null {
-  const value = (name: string) => {
-    const at = argv.indexOf(name);
-    return at >= 0 && typeof argv[at + 1] === "string" && argv[at + 1] !== "" ? argv[at + 1]! : null;
-  };
-  const socket = value("--socket"), launchFile = value("--launch-file");
+  const socket = argvOption(argv, "--socket"), launchFile = argvOption(argv, "--launch-file");
   return socket === null || launchFile === null ? null : { socket, launchFile };
 }
 

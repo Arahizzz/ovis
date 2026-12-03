@@ -10,6 +10,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { cardBinding } from "./account-list.ts";
 import { canonicalBase64Url, isListHash, isListKeyEncoding, isListPoint, verifySignature } from "./account-list-entry.ts";
+import { signingBytes } from "./account-records.ts";
 
 /** What a machine signs to redeem an invite starts with these bytes. */
 export const INVITE_REDEEM_PREFIX = "ovis-invite-redeem/1";
@@ -68,21 +69,17 @@ export function isAccountId(text: string): boolean {
   return ACCOUNT_FORM.test(text);
 }
 
-/** A tag, then each value as its length (4 bytes, big-endian) and its UTF-8 bytes: the form of every proof a device or a machine signs for the account service. */
-function tagged(tag: string, values: readonly string[]): Uint8Array<ArrayBuffer> {
-  const encoder = new TextEncoder();
-  const parts = values.map((value) => encoder.encode(value));
-  const prefix = encoder.encode(tag);
-  const bytes = new Uint8Array(prefix.length + parts.reduce((sum, part) => sum + 4 + part.length, 0));
-  bytes.set(prefix);
-  const view = new DataView(bytes.buffer);
-  let offset = prefix.length;
-  for (const part of parts) {
-    view.setUint32(offset, part.length);
-    bytes.set(part, offset + 4);
-    offset += 4 + part.length;
+async function verifySigned(build: () => Uint8Array, signature: unknown, key: unknown): Promise<boolean> {
+  if (typeof signature !== "string" || signature.length !== INVITE_SIGNATURE_CHARS || typeof key !== "string") return false;
+  const signed = canonicalBase64Url(signature);
+  if (signed === null) return false;
+  let bytes: Uint8Array;
+  try { bytes = build(); }
+  catch (error) {
+    if (error instanceof InviteRedeemError) return false;
+    throw error;
   }
-  return bytes;
+  return await verifySignature(bytes, signed, key);
 }
 
 /**
@@ -98,7 +95,7 @@ export function inviteRedeemBytes(redeem: InviteRedeem): Uint8Array<ArrayBuffer>
   if (typeof server_id !== "string" || !HEX_32.test(server_id)) throw new InviteRedeemError("server_id is 32 of 0-9a-f");
   if (typeof public_key !== "string" || !HEX_64.test(public_key)) throw new InviteRedeemError("public_key is 64 of 0-9a-f");
   if (typeof challenge_id !== "string" || !HEX_32.test(challenge_id)) throw new InviteRedeemError("challenge_id is 32 of 0-9a-f");
-  return tagged(INVITE_REDEEM_PREFIX, [account, server_id, public_key, challenge_id]);
+  return signingBytes([account, server_id, public_key, challenge_id], INVITE_REDEEM_PREFIX);
 }
 
 /**
@@ -120,18 +117,8 @@ export async function signInviteRedeem(
  * as in an entry. Nothing here says whether the invite is open: the account service looks it up by `key`. A
  * redeem signature counts for nothing else: no entry and no other proof starts with its bytes.
  */
-export async function verifyInviteRedeem(redeem: InviteRedeem, signature: unknown, key: unknown): Promise<boolean> {
-  if (typeof signature !== "string" || signature.length !== INVITE_SIGNATURE_CHARS || typeof key !== "string") return false;
-  const signed = canonicalBase64Url(signature);
-  if (signed === null) return false;
-  let bytes: Uint8Array;
-  try {
-    bytes = inviteRedeemBytes(redeem);
-  } catch (error) {
-    if (error instanceof InviteRedeemError) return false;
-    throw error;
-  }
-  return await verifySignature(bytes, signed, key);
+export function verifyInviteRedeem(redeem: InviteRedeem, signature: unknown, key: unknown): Promise<boolean> {
+  return verifySigned(() => inviteRedeemBytes(redeem), signature, key);
 }
 
 /**
@@ -152,7 +139,7 @@ export function inviteMakeBytes(make: InviteMake): Uint8Array<ArrayBuffer> {
   if (typeof challenge !== "string" || challenge.length < 1 || challenge.length > CHALLENGE_MAX_CHARS) throw new InviteRedeemError("challenge is the text the account service gave");
   // Half of a pair alone has no UTF-8 bytes of its own: it would be signed as U+FFFD, the bytes of another text.
   if (HALF_PAIR.test(challenge)) throw new InviteRedeemError("challenge is text in its one encoding: no half of a surrogate pair alone");
-  return tagged(INVITE_MAKE_PREFIX, [auto ? "invite-auto" : "invite", account, "", invite_key, challenge_id, challenge]);
+  return signingBytes([auto ? "invite-auto" : "invite", account, "", invite_key, challenge_id, challenge], INVITE_MAKE_PREFIX);
 }
 
 /**
@@ -211,7 +198,7 @@ export function lineProofBytes(proof: LineProof): Uint8Array<ArrayBuffer> {
   if (typeof account !== "string" || !isAccountId(account)) throw new InviteRedeemError("account is an account's id: 1 to 64 of A-Z a-z 0-9 _ -");
   if (typeof server_id !== "string" || !HEX_32.test(server_id)) throw new InviteRedeemError("server_id is 32 of 0-9a-f");
   const challenge = lineChallenge(list, card);
-  return tagged(LINE_PROOF_PREFIX, [account, server_id, card.endpoint, challenge]);
+  return signingBytes([account, server_id, card.endpoint, challenge], LINE_PROOF_PREFIX);
 }
 
 /**
@@ -220,16 +207,6 @@ export function lineProofBytes(proof: LineProof): Uint8Array<ArrayBuffer> {
  * hold, as verifyInviteRedeem. Nothing here says whether the invite is open, or that the list holds it: the reader
  * looks that up in its own copy of the list.
  */
-export async function verifyLineProof(proof: LineProof, signature: unknown, key: unknown): Promise<boolean> {
-  if (typeof signature !== "string" || signature.length !== INVITE_SIGNATURE_CHARS || typeof key !== "string") return false;
-  const signed = canonicalBase64Url(signature);
-  if (signed === null) return false;
-  let bytes: Uint8Array;
-  try {
-    bytes = lineProofBytes(proof);
-  } catch (error) {
-    if (error instanceof InviteRedeemError) return false;
-    throw error;
-  }
-  return await verifySignature(bytes, signed, key);
+export function verifyLineProof(proof: LineProof, signature: unknown, key: unknown): Promise<boolean> {
+  return verifySigned(() => lineProofBytes(proof), signature, key);
 }

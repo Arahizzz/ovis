@@ -4,13 +4,15 @@
  * log line or error message carries it.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeJsonAtomic } from "./fs-json.ts";
 import {
   VOICE_DEFAULTS, VOICE_FORM, VOICE_KEYWORD_MAX_CHARS, VOICE_KEYWORDS_MAX, VOICE_MAX_AUDIO_BYTES,
   type VoiceErrorCode, type VoiceEvent, type VoiceMode, type VoiceStatus,
 } from "../shared/voice.ts";
 import { errorResponse, isJsonObject, jsonResponse, setRequestRoute } from "./http.ts";
+import { readBoundedStream } from "./remote-json.ts";
 
 const ENV_KEY = "OVIS_OPENAI_API_KEY";
 const ENV_BASE_URL = "OVIS_OPENAI_BASE_URL";
@@ -76,14 +78,6 @@ export interface VoiceServiceOptions {
   fetch(url: string, init: RequestInit): Promise<Response>;
 }
 
-/** Owner-only, and written whole: a crash mid-write must not leave half a key file. */
-function writeJsonPrivate(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, path);
-}
-
 function baseUrlOf(value: string): string {
   let url: URL;
   try { url = new URL(value.trim()); } catch { throw invalid("base_url must be an http(s) URL"); }
@@ -94,21 +88,9 @@ function baseUrlOf(value: string): string {
 const tooLarge = () => new VoiceError("audio_too_large", 413, `A recording may hold at most ${VOICE_MAX_AUDIO_BYTES} bytes`);
 
 async function readLimited(request: Request, limit: number): Promise<Uint8Array<ArrayBuffer>> {
-  if (!request.body) return new Uint8Array();
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) { await reader.cancel(); throw tooLarge(); }
-    chunks.push(value);
-  }
-  const body = new Uint8Array(size);
-  let at = 0;
-  for (const chunk of chunks) { body.set(chunk, at); at += chunk.byteLength; }
-  return body;
+  const bytes = await readBoundedStream(request.body, limit);
+  if (bytes === null) throw tooLarge();
+  return bytes;
 }
 
 /** a provider's words for a failure, without the key it may quote back */
@@ -277,7 +259,7 @@ export class VoiceService {
       if (field === "api_key" && /\s/.test(value.trim())) throw invalid("api_key must not contain spaces");
       next[field] = field === "base_url" ? baseUrlOf(value) : value.trim();
     }
-    writeJsonPrivate(this.path, next);
+    writeJsonAtomic(this.path, next, { pretty: true });
     return this.status();
   }
 

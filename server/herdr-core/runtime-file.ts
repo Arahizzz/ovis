@@ -1,7 +1,7 @@
-import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { RuntimeName as Runtime } from "../../shared/machines.ts";
+import { readJsonSync, writeTextAtomic } from "../fs-json.ts";
 
 export function runtimeFile(port: number): string {
   return `runtime-${port}.json`;
@@ -15,8 +15,7 @@ export interface SavedRuntime {
 }
 
 export function readSavedRuntime(stateDir: string, port: number): SavedRuntime | null {
-  let value: unknown;
-  try { value = JSON.parse(readFileSync(join(stateDir, runtimeFile(port)), "utf8")); } catch { return null; }
+  const value = readJsonSync(join(stateDir, runtimeFile(port)));
   if (value === null || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   const known = (input: unknown): Runtime | null => input === "herdr" || input === "herdr-core" || input === "alt-runtime" ? input : null;
@@ -30,16 +29,7 @@ export function readSavedRuntime(stateDir: string, port: number): SavedRuntime |
  * there beforehand, a link included, is written through.
  */
 export function saveRuntime(stateDir: string, port: number, saved: SavedRuntime): void {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const path = join(stateDir, runtimeFile(port));
-  const temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify(saved)}\n`, { mode: 0o600, flag: "wx" });
-    renameSync(temporary, path);
-  } catch (error) {
-    rmSync(temporary, { force: true });
-    throw error;
-  }
+  writeTextAtomic(join(stateDir, runtimeFile(port)), `${JSON.stringify(saved)}\n`, { exclusive: true });
 }
 
 export function restoreRuntime(stateDir: string, port: number, id: string): boolean {

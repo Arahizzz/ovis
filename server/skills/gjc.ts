@@ -1,8 +1,10 @@
-import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { AgentCommandSource } from "./index.ts";
 import type { SlashCommand } from "../../shared/protocol.ts";
-import { ancestorsToRepoRoot, description, environRecord, walkSkills } from "./walk.ts";
+import {
+  ancestorsToRepoRoot, BARE_NONE, BARE_TERMINAL, BARE_TERMINAL_OTHER_NONE, customCommands,
+  environRecord, expandHome, formMap, plainObject, readYamlObject, stringList, walkSkills,
+} from "./walk.ts";
 
 // From GJC's builtin-registry.ts at e9179a14cb19d0f34e0da199f10f89793ddac60a (v0.18.12).
 // TUI-only commands come from handleTui registry entries; /tree is likewise TUI-local.
@@ -72,34 +74,17 @@ const TERMINAL_FORMS = [
   // the transcript viewer overlay (slash-commands/builtin-registry.ts:1577-1581)
   "transcript",
 ] as const;
-const FORMS: NonNullable<AgentCommandSource["forms"]> = Object.fromEntries([
-  ...TERMINAL_FORMS.map((name) => [name, [{ match: "bare" as const, interaction: "terminal" as const }]]),
-  ["model", [
-    { match: "bare" as const, interaction: "dialog" as const, dialog: "fallback-gjc-menu" },
-    { match: "other" as const, interaction: "none" as const },
-  ]],
-  ["effort", [
-    { match: "bare" as const, interaction: "dialog" as const, dialog: "fallback-gjc-menu" },
-    { match: "other" as const, interaction: "none" as const },
-  ]],
-  ["handoff", [{ match: "bare" as const, interaction: "none" as const }]],
+const FORMS: NonNullable<AgentCommandSource["forms"]> = {
+  ...formMap(TERMINAL_FORMS, BARE_TERMINAL),
+  model: [{ match: "bare", interaction: "dialog", dialog: "fallback-gjc-menu" }, { match: "other", interaction: "none" }],
+  effort: [{ match: "bare", interaction: "dialog", dialog: "fallback-gjc-menu" }, { match: "other", interaction: "none" }],
+  handoff: BARE_NONE,
   // bare opens a model selector or the provider onboarding selector, `/provider login` the OAuth selector and
   // `/session delete` a confirmation (builtin-registry.ts:1358-1384, 1979-2043; modes/controllers/selector-controller.ts:3681-3697)
-  ["routing", [
-    { match: "bare" as const, interaction: "terminal" as const },
-    { match: "other" as const, interaction: "none" as const },
-  ]],
-  ["provider", [
-    { match: "bare" as const, interaction: "terminal" as const },
-    { match: { sub: "login" }, interaction: "terminal" as const },
-    { match: "other" as const, interaction: "unknown" as const },
-  ]],
-  ["session", [
-    { match: "bare" as const, interaction: "unknown" as const },
-    { match: { sub: "delete" }, interaction: "terminal" as const },
-    { match: "other" as const, interaction: "unknown" as const },
-  ]],
-]);
+  routing: BARE_TERMINAL_OTHER_NONE,
+  provider: [{ match: "bare", interaction: "terminal" }, { match: { sub: "login" }, interaction: "terminal" }, { match: "other", interaction: "unknown" }],
+  session: [{ match: "bare", interaction: "unknown" }, { match: { sub: "delete" }, interaction: "terminal" }, { match: "other", interaction: "unknown" }],
+};
 
 // Match the pinned interactive registry: utility rows are quarantined, and
 // import-session is offered only where its retained-descriptor authority exists.
@@ -120,43 +105,7 @@ const BUNDLED = {
   ultragoal: "Create and execute durable repo-native multi-goal plans over GJC goal mode artifacts.",
 } as const;
 
-function settings(agentDir: string): Readonly<Record<string, unknown>> {
-  try {
-    const config: unknown = Bun.YAML.parse(readFileSync(join(agentDir, "config.yml"), "utf8"));
-    return typeof config === "object" && config !== null && !Array.isArray(config) ? Object.fromEntries(Object.entries(config)) : {};
-  } catch { return {}; /* missing or invalid YAML uses gjc's defaults */ }
-}
-function record(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : {};
-}
-function strings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-function customCommandFiles(root: string, origin: "user" | "project"): SlashCommand[] {
-  const commands: SlashCommand[] = [];
-  const ancestors = new Set<string>();
-  const visit = (directory: string): void => {
-    let canonical: string;
-    try { canonical = realpathSync(directory); } catch { return; }
-    if (ancestors.has(canonical)) return;
-    ancestors.add(canonical);
-    try {
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        const path = join(directory, entry.name);
-        try {
-          const target = statSync(path);
-          if (target.isDirectory()) visit(path);
-          else if (target.isFile() && entry.name.endsWith(".md")) {
-            const name = relative(root, path).slice(0, -3).split(sep).join(":");
-            commands.push({ name, description: description(readFileSync(path, "utf8")), source: origin, id: realpathSync(path) });
-          }
-        } catch { continue; }
-      }
-    } finally { ancestors.delete(canonical); }
-  };
-  visit(root);
-  return commands;
-}
+const settings = (agentDir: string): Readonly<Record<string, unknown>> => readYamlObject(join(agentDir, "config.yml"));
 
 export const source: AgentCommandSource = {
   builtins: ACTIVE_BUILTINS,
@@ -166,13 +115,12 @@ export const source: AgentCommandSource = {
   pin: "0.18.12",
   discover({ home, cwd, env }) {
     const environ = environRecord(env);
-    const expand = (path: string): string => path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
-    const agentDir = expand(environ.GJC_CODING_AGENT_DIR || environ.PI_CODING_AGENT_DIR || join(home, ".gjc", "agent"));
+    const agentDir = expandHome(environ.GJC_CODING_AGENT_DIR || environ.PI_CODING_AGENT_DIR || join(home, ".gjc", "agent"), home);
     const configDir = environ.GJC_CONFIG_DIR || environ.PI_CONFIG_DIR || ".gjc";
     const config = settings(agentDir);
     const ancestors = cwd ? ancestorsToRepoRoot(cwd, home) : [];
     const projectRootConfig = cwd ? settings(join(cwd, ".gjc")) : {};
-    const projectConfig = record(projectRootConfig.skills);
+    const projectConfig = plainObject(projectRootConfig.skills);
     const requestedProfile = environ.GJC_PROFILE || environ.PI_PROFILE ||
       (typeof config.profile === "string" ? config.profile : "");
     const profile = requestedProfile !== "default" &&
@@ -182,7 +130,7 @@ export const source: AgentCommandSource = {
     const activeConfig = profile ? { ...config, ...settings(profileAgentDir) } : config;
     const commands = new Map<string, SlashCommand>();
     const addCommands = (root: string, origin: "user" | "project"): void => {
-      for (const command of customCommandFiles(root, origin)) {
+      for (const command of customCommands(root, origin)) {
         if (!commands.has(command.name)) commands.set(command.name, command);
       }
     };
@@ -191,13 +139,13 @@ export const source: AgentCommandSource = {
     const skills = new Map<string, SlashCommand>(Object.entries(BUNDLED).map(([name, description]) => [
       name, { name: `skill:${name}`, description, source: "skill", origin: "bundled", id: `skill:${name}` },
     ]));
-    const settingsSkills = { ...record(config.skills), ...record(activeConfig.skills) };
+    const settingsSkills = { ...plainObject(config.skills), ...plainObject(activeConfig.skills) };
     const enabled = settingsSkills.enabled !== false && projectConfig.enabled !== false;
-    const ignored = [...strings(settingsSkills.ignoredSkills), ...strings(projectConfig.ignoredSkills)]
+    const ignored = [...stringList(settingsSkills.ignoredSkills), ...stringList(projectConfig.ignoredSkills)]
       .map((pattern) => new Bun.Glob(pattern));
-    const includedValues = [...strings(settingsSkills.includeSkills), ...strings(projectConfig.includeSkills)];
+    const includedValues = [...stringList(settingsSkills.includeSkills), ...stringList(projectConfig.includeSkills)];
     const included = includedValues.map((pattern) => new Bun.Glob(pattern));
-    const disabledExtensions = [...strings(activeConfig.disabledExtensions), ...strings(projectRootConfig.disabledExtensions)];
+    const disabledExtensions = [...stringList(activeConfig.disabledExtensions), ...stringList(projectRootConfig.disabledExtensions)];
     const addConfiguredSkills = (root: string, origin: "user" | "project"): void => {
       for (const skill of walkSkills(root, { depth: "one", looseMarkdown: "none", ignoreFiles: false, requireDescription: true })) {
         const name = skill.name;
@@ -220,12 +168,9 @@ export const source: AgentCommandSource = {
         join(home, configDir, "skills"),
         join(home, ".gjc", "skills"),
       ]) addConfiguredSkills(root, "user");
-      if (Array.isArray(settingsSkills.customDirectories)) {
-        for (const directory of settingsSkills.customDirectories) {
-          if (typeof directory !== "string") continue;
-          const expanded = expand(directory);
-          addConfiguredSkills(isAbsolute(expanded) ? expanded : join(cwd ?? home, expanded), "user");
-        }
+      for (const directory of stringList(settingsSkills.customDirectories)) {
+        const expanded = expandHome(directory, home);
+        addConfiguredSkills(isAbsolute(expanded) ? expanded : join(cwd ?? home, expanded), "user");
       }
     }
     return [...commands.values(), ...skills.values()];

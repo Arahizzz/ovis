@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { DeviceNotice, NoticeKind, NoticeReplay } from "../../shared/account-devices-api.ts";
+import type { DeviceNotice, DeviceNoticeFields, NoticeReplay } from "../../shared/account-devices-api.ts";
 import { writePrivateState } from "../private-state.ts";
 import { DEVICE_JOURNAL_FILE, type SafetyLog } from "./safety-log.ts";
 import type { JournalEntry as AccountRowEntry } from "./account-devices.ts";
@@ -21,19 +21,7 @@ export const JOURNAL_FILE = DEVICE_JOURNAL_FILE;
 export const JOURNAL_MAX = 1_000;
 export const OPEN_NOTICES_MAX = 64;
 
-export interface JournalEntry extends Pick<AccountRowEntry, "provider" | "two_step"> {
-  readonly seq: number;
-  readonly id: string;
-  readonly at: string;
-  readonly kind: NoticeKind;
-  readonly how: string;
-  readonly key: string | null;
-  /** the subject row's admission number on this PC, which places it against the row told */
-  readonly no: number | null;
-  readonly row: string | null;
-  readonly label: string;
-  readonly by: string | null;
-  readonly account: string | null;
+export interface JournalEntry extends DeviceNoticeFields, Pick<AccountRowEntry, "provider" | "two_step"> {
   /** a recovery's undo names the release it ends (kind `release`) */
   readonly undo?: string;
   /** A list admission recorded before its row passed waiting blocks; history, not yet a notice. */

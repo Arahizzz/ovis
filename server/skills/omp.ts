@@ -3,7 +3,12 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
 import type { AgentCommandContext, AgentCommandSource } from "./index.ts";
 import { SkillIgnore } from "../skill-ignore.ts";
-import { description, environRecord, plainObject, readFrontmatter, readSkillText, walkSkills } from "./walk.ts";
+import {
+  BARE_OTHER_TERMINAL, BARE_TERMINAL_OTHER_NONE, BARE_TERMINAL_OTHER_UNKNOWN,
+  canonicalFile, description, environRecord, expandHome, formMap, plainObject,
+  readFrontmatter, readSkillText, readYamlObject, stringList, walkSkills,
+} from "./walk.ts";
+import { readJsonSync } from "../fs-json.ts";
 
 /**
  * Builtins follow omp's own registry, can1357/oh-my-pi 53a0377db6845e0dae606146130766ec92d407fd
@@ -46,9 +51,8 @@ const TERMINAL_BOUND = [
   // (modes/controllers/command-controller.ts:1633-1675)
   "move",
 ] as const;
-const TERMINAL_FORMS: CommandForm[] = [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }];
 const FORMS: Record<string, CommandForm[]> = {
-  ...Object.fromEntries(TERMINAL_BOUND.map((name) => [name, TERMINAL_FORMS])),
+  ...formMap(TERMINAL_BOUND, BARE_OTHER_TERMINAL),
   // The chat sends a bare /model as /switch (server/core/composer.ts): omp's own /model opens its
   // Models hub, which saves the default role for later sessions, and /switch its session-only
   // picker, which the omp-model card answers. /model <args> sets the model and is stored as a model change.
@@ -60,21 +64,18 @@ const FORMS: Record<string, CommandForm[]> = {
   handoff: [{ match: "bare", interaction: "dialog", dialog: "omp-handoff" }, { match: "other", interaction: "dialog", dialog: "omp-handoff" }],
   // bare opens the BTW history overlay, which keeps focus until Esc (modes/controllers/btw-controller.ts:394-401);
   // a question is answered in a panel while the editor keeps focus
-  btw: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }],
+  btw: BARE_TERMINAL_OTHER_NONE,
   // bare opens a selector (builtin-modes.ts:857-880, slash-commands/builtin-marketplace.ts:246); the subcommands report a status
-  modelpreset: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }],
-  marketplace: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "unknown" }],
+  modelpreset: BARE_TERMINAL_OTHER_NONE,
+  marketplace: BARE_TERMINAL_OTHER_UNKNOWN,
   // `/advisor configure` and `/todo edit` open the PC's editor (slash-commands/builtin-collaboration.ts:171,
   // modes/controllers/todo-command-controller.ts:166)
   advisor: [{ match: "bare", interaction: "unknown" }, { match: { sub: "configure" }, interaction: "terminal" }, { match: "other", interaction: "unknown" }],
   todo: [{ match: "bare", interaction: "unknown" }, { match: { sub: "edit" }, interaction: "terminal" }, { match: "other", interaction: "unknown" }],
 };
 
-const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-function config(path: string): Record<string, unknown> {
-  try { return plainObject(path.endsWith(".json") ? JSON.parse(readFileSync(path, "utf8")) : Bun.YAML.parse(readFileSync(path, "utf8"))); }
-  catch { return {}; }
-}
+const strings = (value: unknown): string[] => stringList(value);
+const config = (path: string): Record<string, unknown> => path.endsWith(".json") ? plainObject(readJsonSync(path)) : readYamlObject(path);
 function files(directory: string, recursive = false): string[] {
   const ignore = new SkillIgnore();
   const ancestors: string[] = [];
@@ -126,9 +127,7 @@ function identical(left: Admitted, right: Admitted): boolean {
   } catch { return false; }
 }
 
-function canonicalPath(path: string): string {
-  try { return realpathSync(path); } catch { return path; }
-}
+const canonicalPath = canonicalFile;
 
 type Level = "user" | "project";
 interface Root {
@@ -143,7 +142,7 @@ function discover(ctx: AgentCommandContext): SlashCommand[] {
   const { home } = ctx;
   const cwd = ctx.cwd ?? home;
   const env = environRecord(ctx.env);
-  const expand = (path: string): string => resolve(cwd, path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path);
+  const expand = (path: string): string => resolve(cwd, expandHome(path, home));
   const configRoot = join(home, env.PI_CONFIG_DIR || ".omp");
   const baseConfig = config(join(configRoot, "agent", "config.yml"));
   const profile = env.OMP_PROFILE ?? env.PI_PROFILE ?? (typeof baseConfig.profile === "string" ? baseConfig.profile : "");
