@@ -546,7 +546,6 @@ describe("the demo app's file server", () => {
     "scripts/droplet-demo-regression.ts": "rewrites the CSS safe-area inset",
     "scripts/film/capture.ts": "serves the built site, not the demo app",
     "scripts/film/render.ts": "serves the film's stage page and footage",
-    "scripts/install-state-demo-regression.ts": "answers manifest.webmanifest with its own body",
     "scripts/old-safari-demo-regression.ts": "sends the page's CSP header",
     "scripts/pages-static.ts": "serves the built Pages site as GitHub Pages does",
     "scripts/pane-mute-demo-run.ts": "answers /fixture/preferences",
