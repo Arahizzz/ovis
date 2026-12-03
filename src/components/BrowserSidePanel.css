@@ -204,3 +204,68 @@
   color: var(--accent);
   font-weight: 600;
 }
+
+/* an agent's window in the person's own browser: under the picture, who uses it and the card's one action, Show in
+   <browser>, with that the window did not come. One under the other in the narrow panel, so every card is alike
+   whatever the agent's name; on a sheet, which has the room, who and the action share a line. The lines stand a
+   focus ring's reach apart, so the action's ring touches neither the line over it nor the one under it */
+.browser-side-card-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  row-gap: var(--space-1);
+  padding: 0 var(--space-1) var(--space-1);
+}
+
+.browser-side-card-foot > .browser-side-card-who {
+  padding: 0 var(--space-1);
+}
+
+.browser-side-popup .browser-side-card-foot {
+  flex-flow: row wrap;
+  align-items: center;
+  column-gap: var(--space-2);
+}
+
+.browser-side-popup .browser-side-card-foot > .browser-side-card-who {
+  margin-inline-end: auto;
+}
+
+.browser-side-card-show {
+  min-height: var(--pointer-target);
+  padding: 0 var(--space-1);
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .browser-side-card-show:hover:not([aria-disabled="true"]) {
+    background: var(--bg-hover);
+  }
+}
+
+.browser-side-card-show:active:not([aria-disabled="true"]) {
+  background: var(--bg-hover);
+}
+
+.browser-side-card-show[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.browser-side-card-failed {
+  padding: 0 var(--space-1);
+  color: var(--status-blocked);
+  font-size: var(--fs-xs);
+}
+
+@media (pointer: coarse) {
+  .browser-side-card-show {
+    min-height: var(--touch-target);
+  }
+}

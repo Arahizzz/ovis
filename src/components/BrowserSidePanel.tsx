@@ -12,8 +12,9 @@ import { useLocale, useT } from "../lib/i18n.ts";
 import { agentName } from "../lib/runtimeMove.ts";
 import { useSettings } from "../lib/settings.ts";
 import { BROWSER_TOOL_AGENTS, BUILT_IN_BROWSER_TOOL, isBrowserToolAgent } from "../../shared/browser-tools.ts";
+import { OVIS_AGENT_BROWSER } from "../../shared/browser-own.ts";
 import { ExternalLink } from "../lib/externalLink.ts";
-import { downloadServerBrowserResult, serverBrowserPicture, type ServerBrowserResult, type ServerBrowserTab } from "../lib/serverBrowser.ts";
+import { downloadServerBrowserResult, serverBrowserPicture, showServerBrowserTab, type ServerBrowserResult, type ServerBrowserTab } from "../lib/serverBrowser.ts";
 import type { AgentStatus } from "../../shared/protocol.ts";
 
 /** how often a card's picture is taken again while the panel shows it */
@@ -35,6 +36,10 @@ export interface ServerBrowserTabs {
   tabs: ServerBrowserTab[];
   /** what its agents' tabs downloaded, kept on that PC */
   results?: ServerBrowserResult[];
+  /** the person's own browser those tabs are windows of, while its agents use that one; null for the Ovis browser */
+  browser?: string | null;
+  /** this device only watches that PC: it is offered no action on its tabs */
+  watching?: boolean;
 }
 
 /** a card's tab, wherever it runs */
@@ -48,7 +53,12 @@ interface CardTab {
   picture: () => Promise<string | null>;
   close?: () => void;
   open?: () => void;
+  /** an agent's window in the person's own browser: that browser's name, and bringing the window to the front on its PC (false: it did not come) */
+  shown?: { browser: string; show: () => Promise<boolean> };
 }
+
+/** an address as a card's title has room for it: without its scheme, which the full one in the tooltip keeps */
+const shortAddress = (address: string): string => address.replace(/^https?:\/\//, "").replace(/\/$/, "");
 
 /**
  * The right panel of the built-in browser (shown only while it is on): what came out of the work (the files the
@@ -61,8 +71,11 @@ export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen
   const t = useT();
   const locale = useLocale();
   const artifacts = usePaneArtifacts(pane?.agent === "claude" ? pane.id : null, pane?.status, false);
+  // in the person's own browser a card is named by that browser and where the agent's window is: there the agent is signed in as the person
+  const own = server?.browser ?? null;
   const cards: CardTab[] = server !== null
-    ? server.tabs.map((tab) => ({ key: tab.id, title: tab.title, address: tab.address, loading: false, held: false, agent: tab.agent, picture: () => serverBrowserPicture(server.machineId, tab.id), ...(onOpenServer ? { open: () => onOpenServer(tab.id) } : {}) }))
+    ? server.tabs.map((tab) => ({ key: tab.id, title: own === null ? tab.title : [own, shortAddress(tab.address)].filter(Boolean).join(" · "), address: tab.address, loading: false, held: false, agent: tab.agent, picture: () => serverBrowserPicture(server.machineId, tab.id), ...(onOpenServer ? { open: () => onOpenServer(tab.id) } : {}),
+      ...(own !== null && server.watching !== true ? { shown: { browser: own, show: () => showServerBrowserTab(server.machineId, tab.id) } } : {}) }))
     : (browser?.tabs ?? []).filter((tab) => tab.profile === "agent").map((tab) => ({
       key: String(tab.id), title: tab.title, address: tab.address, loading: tab.loading, held: tab.held, agent: tab.owner === null ? null : agentOf(tab.owner),
       picture: () => browserTabThumbnail(tab.id), close: () => closeBrowserTab(tab.id), open: () => onOpen(tab.id),
@@ -73,7 +86,8 @@ export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen
   // the selected pane's agent told to browse here but started without the tool (before the setting, or from a terminal):
   // its own browser tools are all it has, so the person is told to start a new one rather than wonder why it browses elsewhere
   const [lookup, setLookup] = useState<{ readonly paneId: string; readonly hasTool: boolean } | null>(null);
-  const told = pane !== null && pane.agent !== null && isBrowserToolAgent(pane.agent) && settings.agentBrowserTools[pane.agent] === BUILT_IN_BROWSER_TOOL ? pane : null;
+  // not while agents use the person's own browser: the desktop app, which is asked, knows only who holds its built-in one
+  const told = settings.agentBrowser === OVIS_AGENT_BROWSER && pane !== null && pane.agent !== null && isBrowserToolAgent(pane.agent) && settings.agentBrowserTools[pane.agent] === BUILT_IN_BROWSER_TOOL ? pane : null;
   const paneId = told?.id;
   useEffect(() => {
     if (paneId === undefined) return;
@@ -171,6 +185,14 @@ function ServerResultRow({ machineId, result, time }: { machineId: string; resul
 function TabCard({ tab }: { tab: CardTab }) {
   const t = useT();
   const [picture, setPicture] = useState<string | null>(null);
+  // Show in <browser>: one request at a time, and a window that did not come is said beside the button until the next press
+  const [showing, setShowing] = useState<"asked" | "failed" | null>(null);
+  const show = tab.shown?.show;
+  const press = () => {
+    if (show === undefined || showing === "asked") return;
+    setShowing("asked");
+    void show().then((came) => setShowing(came ? null : "failed"));
+  };
   // a live picture: taken when the page settles and every few seconds after; main takes it on request and keeps none
   useEffect(() => {
     if (tab.loading) return;
@@ -206,15 +228,22 @@ function TabCard({ tab }: { tab: CardTab }) {
         <span className="browser-side-card-title" title={tab.address}>{name}</span>
         {tab.close && <button type="button" className="icon-button browser-side-card-close" aria-label={t("Close tab")} title={t("Close tab")} onClick={tab.close}><X aria-hidden="true" /></button>}
       </header>
+      {/* who uses it is the open button's own line, but where the card has an action it shares the line under the picture with that */}
       {tab.open
         ? <button type="button" className="browser-side-card-open" aria-label={t("Open {name}", { name })} onClick={tab.open}>
           <span className="browser-side-card-shot">{picture !== null && <img src={picture} alt="" />}</span>
-          <span className={`browser-side-card-who${tab.held ? " is-held" : ""}`}>{who}</span>
+          {!tab.shown && <span className={`browser-side-card-who${tab.held ? " is-held" : ""}`}>{who}</span>}
         </button>
         : <div className="browser-side-card-open">
           <span className="browser-side-card-shot">{picture !== null && <img src={picture} alt="" />}</span>
-          <span className="browser-side-card-who">{who}</span>
+          {!tab.shown && <span className="browser-side-card-who">{who}</span>}
         </div>}
+      {tab.shown && <div className="browser-side-card-foot">
+        <span className="browser-side-card-who">{who}</span>
+        {/* aria-disabled while it is asked, not disabled: the keyboard's focus stays on the button */}
+        <button type="button" className="browser-side-card-show" aria-disabled={showing === "asked" || undefined} onClick={press}>{t("Show in {browser}", { browser: tab.shown.browser })}</button>
+        {showing === "failed" && <span className="browser-side-card-failed" role="alert">{t("Could not show it")}</span>}
+      </div>}
     </article>
   );
 }

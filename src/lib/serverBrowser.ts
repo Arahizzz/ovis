@@ -42,6 +42,15 @@ export function serverBrowserTabs(value: unknown): ServerBrowserTab[] | null {
   });
 }
 
+/**
+ * The person's own browser the tabs are in, as the PC names it in the same answer, while its agents use that one
+ * (shared/browser-own.ts); null for the Ovis browser, and from a server that names none.
+ */
+export function serverBrowserName(value: unknown): string | null {
+  const name = typeof value === "object" && value !== null ? text((value as { browser?: unknown }).browser) : null;
+  return name === "" ? null : name;
+}
+
 /** a file an agent's tab downloaded, kept on that PC (server/browser-host/host.ts ServerBrowserResult) */
 export interface ServerBrowserResult {
   id: string;
@@ -68,6 +77,8 @@ export function serverBrowserResults(value: unknown): ServerBrowserResult[] | nu
 export interface ServerBrowserState {
   tabs: ServerBrowserTab[];
   results: ServerBrowserResult[];
+  /** the person's own browser those tabs are in (serverBrowserName) */
+  browser: string | null;
 }
 
 /** the agents' tabs of `candidate`'s own browser and what they downloaded, while it runs one with its setting on; null otherwise or while not asked */
@@ -85,8 +96,9 @@ export function useServerBrowserTabs(candidate: string | null, sessions?: Machin
       const get = <T,>(path: string, parse: (value: unknown) => T | null) => apiFetch(machinePath(machineId, path), { cache: "no-store" })
         .then(async (answer) => answer.ok ? parse(await answer.json()) : null);
       // a read that did not reach the PC keeps what is shown; only the PC's answer (none, or a list) changes it
-      void Promise.all([get("browser/tabs", serverBrowserTabs), get("browser/results", serverBrowserResults)])
-        .then(([tabs, results]) => { if (alive) setState(tabs === null ? null : { tabs, results: results ?? [] }); }, () => {});
+      const listed = (value: unknown) => { const tabs = serverBrowserTabs(value); return tabs === null ? null : { tabs, browser: serverBrowserName(value) }; };
+      void Promise.all([get("browser/tabs", listed), get("browser/results", serverBrowserResults)])
+        .then(([tabs, results]) => { if (alive) setState(tabs === null ? null : { ...tabs, results: results ?? [] }); }, () => {});
     };
     read();
     const timer = setInterval(read, SERVER_BROWSER_POLL_MS);
@@ -141,7 +153,22 @@ export function useServerBrowserPanel(machineId: string | null, wide: boolean, s
   const openSheet = useCallback(() => setOpened("cards"), []);
   // the tab opened from the sheet, or the sheet itself, also while its list is on its way or once that tab is gone
   const sheet = wide || machineId === null || opened === null ? null : opened === "live" && live !== null ? "live" : "cards";
-  return { tabs, results: state?.results ?? [], live, open, close, offered: hosts && !wide && machineId !== null, sheet, openSheet };
+  return { tabs, results: state?.results ?? [], browser: state?.browser ?? null, live, open, close, offered: hosts && !wide && machineId !== null, sheet, openSheet };
+}
+
+/** how long a PC has to bring a window forward: a browser that hangs answers nothing, and the card's button waits for the answer */
+const SHOW_TAB_DEADLINE_MS = 8000;
+
+/**
+ * Brings an agent's window in the person's own browser to the front on that PC; false when the PC did not (the window
+ * is gone, a device that only watches) or did not answer in time.
+ */
+export async function showServerBrowserTab(machineId: string, id: string): Promise<boolean> {
+  try {
+    return (await apiFetch(machinePath(machineId, `browser/tabs/${id}/front`), { method: "POST", headers: { "x-herdr-machine": "1" }, signal: AbortSignal.timeout(SHOW_TAB_DEADLINE_MS) })).ok;
+  } catch {
+    return false;
+  }
 }
 
 /** a still picture of one of those tabs as a data URL, kept nowhere; null when the server has none */

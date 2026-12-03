@@ -260,5 +260,7 @@ export const FILES_KO: Record<string, string> = {
   "You have control": "내가 제어 중",
   "{agent} is using it": "{agent} · 쓰는 중",
   "An agent is using it": "에이전트가 쓰는 중",
+  "Show in {browser}": "{browser}에서 보기",
+  "Could not show it": "보여 주지 못함",
   "Open {name}": "{name} 열기",
 };

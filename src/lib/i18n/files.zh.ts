@@ -260,5 +260,7 @@ export const FILES_ZH: Record<string, string> = {
   "You have control": "由你控制",
   "{agent} is using it": "{agent} · 使用中",
   "An agent is using it": "Agent 使用中",
+  "Show in {browser}": "在 {browser} 中显示",
+  "Could not show it": "无法显示",
   "Open {name}": "打开 {name}",
 };
