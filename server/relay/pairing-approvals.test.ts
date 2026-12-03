@@ -16,7 +16,7 @@ function fixture() {
   const clock = { at: 1_700_000_000_000 };
   return {
     path, clock,
-    open: (extra: Partial<ConstructorParameters<typeof RelayPairingApprovals>[0]> = {}) => new RelayPairingApprovals({ path, now: () => clock.at, ...extra }),
+    open: () => new RelayPairingApprovals({ path, now: () => clock.at }),
     write(value: unknown) {
       mkdirSync(join(stateDir, "relay"), { recursive: true });
       writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value));

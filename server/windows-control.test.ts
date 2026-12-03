@@ -18,9 +18,9 @@ it.skipIf(process.platform === "win32")("passes a Windows socket path without th
   await withTempDir("ovis-control-path-", async (root) => {
     const command = join(root, "read-socket");
     writeFileSync(command, `#!${process.execPath}
-  const bytes = Buffer.from(process.env.HERDR_SOCKET_PATH).toString("base64");
-  console.log(JSON.stringify({type:"terminal.frame",full:true,width:80,height:24,encoding:"ansi",bytes}));
-  `, { mode: 0o700 });
+const bytes = Buffer.from(process.env.HERDR_SOCKET_PATH).toString("base64");
+console.log(JSON.stringify({type:"terminal.frame",full:true,width:80,height:24,encoding:"ansi",bytes}));
+`, { mode: 0o700 });
     const path = "C:\\Users\\test\\herdr.sock";
     for (const socket of [path, `\\\\.\\pipe\\${path}`]) {
       const screen = Promise.withResolvers<string>();
