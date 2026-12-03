@@ -1,305 +1,212 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { act, createElement } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { stubProperties } from "../lib/test-helpers.ts";
 import { SettingsProvider, useSettings, type Settings } from "../lib/settings.ts";
 import { clearNewSessionDrafts, NewSessionDialog, type NewSessionDialogProps } from "./NewSessionDialog.tsx";
 
-// App keeps the dialog mounted and flips `open`: every hook runs whether it is open or not, or React
-// refuses the render where it opens ("Rendered more hooks than during the previous render").
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const mockFetch = (fn: (input: string | URL | Request, init?: RequestInit) => Promise<Response>) =>
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(fn, { preconnect: globalThis.fetch.preconnect }));
+const CLAUDE_CODEX = [{ kind: "claude", label: "Claude Code" }, { kind: "codex", label: "Codex" }];
+const CLAUDE_PREFILL = { cwd: null, name: null, agent: "claude" } as const;
+
 describe("NewSessionDialog", () => {
   let page: Page;
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
+
   beforeEach(() => {
     page = openPage("https://ovis.example/");
-    Object.defineProperty(page.window.navigator, "languages", { configurable: true, value: ["en"] });
-    Object.defineProperty(page.window, "innerWidth", { configurable: true, value: 1280 });
-    for (const [key, value] of Object.entries({ HTMLElement: page.window.HTMLElement, ResizeObserver: page.window.ResizeObserver })) {
-      descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-      Object.defineProperty(globalThis, key, { configurable: true, value });
-    }
+    stubProperties(page.window.navigator, { languages: ["en"] });
+    stubProperties(page.window, { innerWidth: 1280 });
+    page.mirrorGlobals(["Element", "HTMLElement", "ResizeObserver"]);
   });
+
   afterEach(async () => {
     clearNewSessionDrafts();
+    mock.restore();
     await page.close();
-    for (const [key, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    descriptors.clear();
   });
+
+  const renderDialog = (over: Partial<NewSessionDialogProps> = {}, extraChild?: ReturnType<typeof createElement>) => {
+    const dialog = createElement(NewSessionDialog, { key: "dialog", open: true, defaultCwd: "/home/u", onClose: () => undefined, onCreated: () => undefined, ...over });
+    return page.render(createElement(SettingsProvider, { children: extraChild ? [extraChild, dialog] : dialog }));
+  };
 
   const field = (id: string) => page.one<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(`#${id}`);
   const submit = () => act(async () => {
     page.one("form").dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
   });
-  const select = (field: HTMLSelectElement, value: string) => act(async () => {
-    field.value = value;
-    field.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  const select = (el: HTMLSelectElement, value: string) => act(async () => {
+    el.value = value;
+    el.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
   });
   const pick = async (label: string) => {
     await act(async () => page.one('[role="combobox"][aria-labelledby="new-session-agent"]').click());
-    const options = [...page.container.querySelectorAll<HTMLElement>('[role="option"]')];
-    const option = options.find((item) => item.querySelector(".menu-item-main")?.textContent === label);
+    const option = [...page.container.querySelectorAll<HTMLElement>('[role="option"]')].find((i) => i.querySelector(".menu-item-main")?.textContent === label);
     if (!option) throw new Error(`Missing agent option ${label}`);
     await act(async () => option.click());
   };
 
+  const mockCreate = (agents: unknown[] = CLAUDE_CODEX, extra: Record<string, unknown> = {}) => {
+    const bodies: unknown[] = [];
+    mockFetch(async (input, init) => {
+      if (String(input).includes("workspace/create")) { bodies.push(JSON.parse(String(init?.body))); return json({ workspace_id: "w9", pane_id: "w9:p1", ...extra }); }
+      return json({ agents });
+    });
+    return bodies;
+  };
+  const modelAndEffort = () => [field("new-session-model").value, field("new-session-effort").value];
+
   it("opens and closes while it stays mounted", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(JSON.stringify({ agents: [] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
-    const props = (open: boolean): NewSessionDialogProps => ({ open, defaultCwd: "/home/u", onClose: () => undefined, onCreated: () => undefined });
-    const view = (open: boolean) => createElement(SettingsProvider, { children: createElement(NewSessionDialog, props(open)) });
-    try {
-      await page.render(view(false));
-      await page.render(view(true));
-      expect(page.container.childNodes.length).toBeGreaterThan(0);
-      await page.render(view(false));
-      expect(page.container.childNodes).toHaveLength(0);
-    } finally {
-      fetch.mockRestore();
-    }
+    mockFetch(async () => json({ agents: [] }));
+    await renderDialog({ open: false });
+    await renderDialog({ open: true });
+    expect(page.container.childNodes.length).toBeGreaterThan(0);
+    await renderDialog({ open: false });
+    expect(page.container.childNodes).toHaveLength(0);
   });
 
   it("offers the named groups, starts on the folder's last one, and puts the new pane in the group picked (#2431)", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => new Response(JSON.stringify(String(input).includes("workspace/create") ? { workspace_id: "w9", pane_id: "w9:p1" } : { agents: [] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
+    mockCreate([]);
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ agentNamedGroups: true, agentGroupNames: ["Agents", "Tasks"] }));
     page.window.localStorage.setItem("ovis:agent-group-by-folder", JSON.stringify({ "local\n/home/u": "Tasks" }));
     const created: string[] = [];
-    const view = (open: boolean) => createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open, defaultCwd: "/home/u", onClose: () => undefined, onCreated: (paneId) => { created.push(paneId); } }) });
-    try {
-      await page.render(view(true));
-      const group = () => page.one<HTMLSelectElement>("#new-session-group");
-      expect(group().value).toBe("Tasks");
-      expect([...group().options].map((option) => option.value)).toEqual(["", "Agents", "Tasks"]);
-      await select(group(), "Agents");
-      await submit();
-      expect(created).toEqual(["w9:p1"]);
-      expect(JSON.parse(page.window.localStorage.getItem("ovis:settings")!).agentGroupOf).toEqual({ "local:w9:p1": "Agents" });
-      expect(JSON.parse(page.window.localStorage.getItem("ovis:agent-group-by-folder")!)).toEqual({ "local\n/home/u": "Agents" });
-    } finally {
-      fetch.mockRestore();
-    }
+    await renderDialog({ onCreated: (paneId) => { created.push(paneId); } });
+    const group = page.one<HTMLSelectElement>("#new-session-group");
+    expect([group.value, [...group.options].map((o) => o.value)]).toEqual(["Tasks", ["", "Agents", "Tasks"]]);
+    await select(group, "Agents");
+    await submit();
+    expect([created, JSON.parse(page.window.localStorage.getItem("ovis:settings")!).agentGroupOf, JSON.parse(page.window.localStorage.getItem("ovis:agent-group-by-folder")!)])
+      .toEqual([["w9:p1"], { "local:w9:p1": "Agents" }, { "local\n/home/u": "Agents" }]);
   });
 
-  it("clears a gone pane's group from a reused id on No group, and prunes the groups of gone panes (#2431)", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => new Response(JSON.stringify(String(input).includes("workspace/create") ? { workspace_id: "w9", pane_id: "w9:p1" } : { agents: [] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
+  it("clears a gone pane's group on No group, prunes gone panes, and hides group select when off (#2431)", async () => {
+    mockCreate([]);
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ agentNamedGroups: true, agentGroupNames: ["Tasks"], agentGroupOf: { "local:w9:p1": "Tasks", "local:gone": "Tasks", "local:live": "Tasks" } }));
-    const groupKept = () => new Set(["local:live"]);
-    try {
-      await page.render(createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/home/u", onClose: () => undefined, onCreated: () => undefined, groupKept }) }));
-      expect(field("new-session-group").value).toBe("");
-      await submit();
-      expect(JSON.parse(page.window.localStorage.getItem("ovis:settings")!).agentGroupOf).toEqual({ "local:live": "Tasks" });
-    } finally {
-      fetch.mockRestore();
-    }
-  });
+    await renderDialog({ groupKept: () => new Set(["local:live"]) });
+    expect(field("new-session-group").value).toBe("");
+    await submit();
+    expect(JSON.parse(page.window.localStorage.getItem("ovis:settings")!).agentGroupOf).toEqual({ "local:live": "Tasks" });
 
-  it("offers no group while Named agent groups is off (#2431)", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(JSON.stringify({ agents: [] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
+    await page.render(null);
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ agentNamedGroups: false, agentGroupNames: ["Agents"] }));
-    try {
-      await page.render(createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/home/u", onClose: () => undefined, onCreated: () => undefined }) }));
-      expect(page.container.querySelectorAll("#new-session-group")).toHaveLength(0);
-    } finally {
-      fetch.mockRestore();
-    }
+    await renderDialog();
+    expect(page.container.querySelectorAll("#new-session-group")).toHaveLength(0);
   });
 
-  it("fills the model and effort Settings > Agents sets for the agent picked, and starts it with them", async () => {
-    const bodies: unknown[] = [];
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
-      if (String(input).includes("workspace/create")) { bodies.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ workspace_id: "w9", pane_id: "w9:p1", agent_started: true }), { headers: { "content-type": "application/json" } }); }
-      return new Response(JSON.stringify({ agents: [{ kind: "claude", label: "Claude Code" }, { kind: "codex", label: "Codex" }, { kind: "omp", label: "OMP" }] }), { headers: { "content-type": "application/json" } });
-    }, { preconnect: globalThis.fetch.preconnect }));
+  it("fills model/effort from Settings > Agents, handles unset/live updates, and carries reader-picked levels", async () => {
+    const bodies = mockCreate([...CLAUDE_CODEX, { kind: "omp", label: "OMP" }], { agent_started: true });
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ claudeLaunchModel: "opus", claudeLaunchEffort: "high", codexLaunchEffort: "xhigh" }));
-    const view = createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/home/u", prefill: { cwd: null, name: null, agent: "claude" }, onClose: () => undefined, onCreated: () => undefined }) });
-    try {
-      await page.render(view);
-      const value = (id: string) => field(id).value;
-      expect([value("new-session-model"), value("new-session-effort")]).toEqual(["opus", "high"]);
-      await pick("Codex");
-      expect([value("new-session-model"), value("new-session-effort")]).toEqual(["", "xhigh"]);
-      await page.type(page.one<HTMLInputElement | HTMLTextAreaElement>("#new-session-model"), "gpt-5-codex");
-      await submit();
-      expect(bodies).toHaveLength(1);
-      expect((bodies[0] as { agent: unknown }).agent).toEqual({ kind: "codex", args: ["--model", "gpt-5-codex", "-c", "model_reasoning_effort=xhigh"] });
-    } finally {
-      fetch.mockRestore();
-    }
-  });
+    await renderDialog({ prefill: CLAUDE_PREFILL });
+    expect(modelAndEffort()).toEqual(["opus", "high"]);
+    await pick("Codex");
+    expect(modelAndEffort()).toEqual(["", "xhigh"]);
+    await page.type(page.one<HTMLInputElement>("#new-session-model"), "gpt-5-codex");
+    await submit();
+    expect(bodies).toHaveLength(1);
+    expect((bodies[0] as { agent: unknown }).agent).toEqual({ kind: "codex", args: ["--model", "gpt-5-codex", "-c", "model_reasoning_effort=xhigh"] });
 
-  it("starts each agent on its own model and effort while Settings > Agents sets none", async () => {
-    const bodies: unknown[] = [];
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
-      if (String(input).includes("workspace/create")) { bodies.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ workspace_id: "w9", pane_id: "w9:p1", agent_started: true }), { headers: { "content-type": "application/json" } }); }
-      return new Response(JSON.stringify({ agents: [{ kind: "claude", label: "Claude Code" }, { kind: "codex", label: "Codex" }] }), { headers: { "content-type": "application/json" } });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    const view = createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/home/u", prefill: { cwd: null, name: null, agent: "claude" }, onClose: () => undefined, onCreated: () => undefined }) });
-    try {
-      await page.render(view);
-      const effort = () => page.one<HTMLSelectElement>("#new-session-effort");
-      expect(field("new-session-model").value).toBe("");
-      expect(effort().value).toBe("");
-      await pick("Codex");
-      await select(effort(), "ultra");
-      expect(effort().value).toBe("ultra");
-      await pick("Claude Code");
-      expect(effort().value).toBe("");
-      expect(page.one<HTMLButtonElement>('button[type="submit"]').disabled).toBe(false);
-      await submit();
-      expect((bodies[0] as { agent: unknown }).agent).toEqual({ kind: "claude" });
-    } finally {
-      fetch.mockRestore();
-    }
-  });
+    // Unset settings: starts each agent on its own model/effort.
+    await page.render(null);
+    clearNewSessionDrafts();
+    page.window.localStorage.clear();
+    const unsetBodies = mockCreate(CLAUDE_CODEX, { agent_started: true });
+    await renderDialog({ prefill: CLAUDE_PREFILL });
+    const effort = () => page.one<HTMLSelectElement>("#new-session-effort");
+    expect(modelAndEffort()).toEqual(["", ""]);
+    await pick("Codex");
+    await select(effort(), "ultra");
+    expect(effort().value).toBe("ultra");
+    await pick("Claude Code");
+    expect([effort().value, page.one<HTMLButtonElement>('button[type="submit"]').disabled]).toEqual(["", false]);
+    await submit();
+    expect((unsetBodies[0] as { agent: unknown }).agent).toEqual({ kind: "claude" });
 
-  it("carries a level the reader picked to the next agent, even one equal to the last agent's setting, and never the setting itself", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(JSON.stringify({ agents: [{ kind: "claude", label: "Claude Code" }, { kind: "codex", label: "Codex" }] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
+    // Carries reader-picked effort across agents (even equal to setting), never the setting itself.
+    await page.render(null);
+    clearNewSessionDrafts();
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ claudeLaunchEffort: "high" }));
-    const view = createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/home/u", prefill: { cwd: null, name: null, agent: "claude" }, onClose: () => undefined, onCreated: () => undefined }) });
-    try {
-      await page.render(view);
-      const effort = () => page.one<HTMLSelectElement>("#new-session-effort");
-      await pick("Codex");
-      expect(effort().value).toBe("");
-      expect(page.one<HTMLButtonElement>('button[type="submit"]').disabled).toBe(false);
-      await pick("Claude Code");
-      expect(effort().value).toBe("high");
-      await select(effort(), "max");
-      await select(effort(), "high");
-      await pick("Codex");
-      expect(effort().value).toBe("high");
-    } finally {
-      fetch.mockRestore();
-    }
-  });
+    await renderDialog({ prefill: CLAUDE_PREFILL });
+    await pick("Codex");
+    expect([effort().value, page.one<HTMLButtonElement>('button[type="submit"]').disabled]).toEqual(["", false]);
+    await pick("Claude Code");
+    expect(effort().value).toBe("high");
+    await select(effort(), "max");
+    await select(effort(), "high");
+    await pick("Codex");
+    expect(effort().value).toBe("high");
 
-  it("fills a model and effort Settings > Agents sets after it opened, and leaves what the reader changed", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(JSON.stringify({ agents: [{ kind: "claude", label: "Claude Code" }] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
+    // Settings updated after open fill untouched fields and preserve reader edits.
+    await page.render(null);
+    clearNewSessionDrafts();
+    page.window.localStorage.clear();
     let update: (patch: Partial<Settings>) => void = () => undefined;
     const Grab = () => { update = useSettings().update; return null; };
-    const view = createElement(SettingsProvider, { children: [createElement(Grab, { key: "grab" }), createElement(NewSessionDialog, { key: "dialog", open: true, defaultCwd: "/home/u", prefill: { cwd: null, name: null, agent: "claude" }, onClose: () => undefined, onCreated: () => undefined })] });
-    try {
-      await page.render(view);
-      const value = (id: string) => field(id).value;
-      expect([value("new-session-model"), value("new-session-effort")]).toEqual(["", ""]);
-      await act(async () => { update({ claudeLaunchModel: "opus", claudeLaunchEffort: "high" }); });
-      expect([value("new-session-model"), value("new-session-effort")]).toEqual(["opus", "high"]);
-      await page.type(page.one<HTMLInputElement | HTMLTextAreaElement>("#new-session-model"), "sonnet");
-      await act(async () => { update({ claudeLaunchModel: "haiku", claudeLaunchEffort: "max" }); });
-      expect([value("new-session-model"), value("new-session-effort")]).toEqual(["sonnet", "max"]);
-    } finally {
-      fetch.mockRestore();
-    }
+    await renderDialog({ prefill: CLAUDE_PREFILL }, createElement(Grab, { key: "grab" }));
+    expect(modelAndEffort()).toEqual(["", ""]);
+    await act(async () => { update({ claudeLaunchModel: "opus", claudeLaunchEffort: "high" }); });
+    expect(modelAndEffort()).toEqual(["opus", "high"]);
+    await page.type(page.one<HTMLInputElement>("#new-session-model"), "sonnet");
+    await act(async () => { update({ claudeLaunchModel: "haiku", claudeLaunchEffort: "max" }); });
+    expect(modelAndEffort()).toEqual(["sonnet", "max"]);
   });
 
-  it("restores typed directory, name, and first message after an Escape/dismiss, and clears them on Cancel (G-005)", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(JSON.stringify({ agents: [{ kind: "claude", label: "Claude Code" }] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
-    const view = (open: boolean) => createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open, defaultCwd: "/home/u", prefill: { cwd: null, name: null, agent: "claude" }, onClose: () => undefined, onCreated: () => undefined }) });
-    try {
-      await page.render(view(true));
-      await page.type(page.one<HTMLInputElement | HTMLTextAreaElement>("#new-session-cwd"), "/home/u/custom-dir");
-      await page.type(page.one<HTMLInputElement>('[placeholder="custom-dir"]'), "AUDIT-UNSAVED-NAME");
-      await page.type(page.one<HTMLInputElement | HTMLTextAreaElement>("#new-session-prompt"), "First draft prompt");
-      await page.render(view(false));
-      await page.render(view(true));
-      expect(field("new-session-cwd").value).toBe("/home/u/custom-dir");
-      expect(page.one<HTMLInputElement>('[placeholder="custom-dir"]').value).toBe("AUDIT-UNSAVED-NAME");
-      expect(field("new-session-prompt").value).toBe("First draft prompt");
-      const cancelBtn = [...page.container.querySelectorAll("button")].find((btn) => btn.textContent === "Cancel");
-      if (!cancelBtn) throw new Error("Missing Cancel button");
-      await act(async () => { cancelBtn.click(); });
-      await page.render(view(false));
-      await page.render(view(true));
-      expect(field("new-session-cwd").value).toBe("/home/u");
-      expect(field("new-session-prompt").value).toBe("");
-    } finally {
-      fetch.mockRestore();
-    }
+  it("restores typed fields after dismiss, clears on Cancel, and scopes drafts per server (G-005)", async () => {
+    mockFetch(async () => json({ agents: [CLAUDE_CODEX[0]] }));
+    const reopen = async (serverId?: string) => {
+      await renderDialog({ open: false, prefill: CLAUDE_PREFILL });
+      if (serverId) page.window.history.replaceState(null, "", `/s/${serverId.repeat(32)}/`);
+      await renderDialog({ open: true, prefill: CLAUDE_PREFILL });
+    };
+    const cwdAndPrompt = () => [field("new-session-cwd").value, field("new-session-prompt").value];
+    await renderDialog({ prefill: CLAUDE_PREFILL });
+    await page.type(page.one<HTMLInputElement>("#new-session-cwd"), "/home/u/custom-dir");
+    await page.type(page.one<HTMLInputElement>('[placeholder="custom-dir"]'), "AUDIT-UNSAVED-NAME");
+    await page.type(page.one<HTMLTextAreaElement>("#new-session-prompt"), "First draft prompt");
+    await reopen();
+    expect([...cwdAndPrompt(), page.one<HTMLInputElement>('[placeholder="custom-dir"]').value]).toEqual(["/home/u/custom-dir", "First draft prompt", "AUDIT-UNSAVED-NAME"]);
+    const cancelBtn = [...page.container.querySelectorAll("button")].find((b) => b.textContent === "Cancel");
+    if (!cancelBtn) throw new Error("Missing Cancel button");
+    await act(async () => { cancelBtn.click(); });
+    await reopen();
+    expect(cwdAndPrompt()).toEqual(["/home/u", ""]);
+
+    await reopen("a");
+    await page.type(page.one<HTMLInputElement>("#new-session-cwd"), "/home/u/server-a-only");
+    await page.type(page.one<HTMLTextAreaElement>("#new-session-prompt"), "for server A");
+    await reopen("b");
+    expect(cwdAndPrompt()).toEqual(["/home/u", ""]);
+    await reopen("a");
+    expect(cwdAndPrompt()).toEqual(["/home/u/server-a-only", "for server A"]);
   });
 
-  it("keeps a dismissed draft to the server it was typed for: another server's dialog opens empty", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(JSON.stringify({ agents: [{ kind: "claude", label: "Claude Code" }] }), { headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect }));
-    const go = (id: string) => page.window.history.replaceState(null, "", `/s/${id.repeat(32)}/`);
-    const view = (open: boolean) => createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open, defaultCwd: "/home/u", prefill: { cwd: null, name: null, agent: "claude" }, onClose: () => undefined, onCreated: () => undefined }) });
-    try {
-      go("a");
-      await page.render(view(true));
-      await page.type(page.one<HTMLInputElement | HTMLTextAreaElement>("#new-session-cwd"), "/home/u/server-a-only");
-      await page.type(page.one<HTMLInputElement | HTMLTextAreaElement>("#new-session-prompt"), "for server A");
-      await page.render(view(false));
-      go("b");
-      await page.render(view(true));
-      expect(field("new-session-cwd").value).toBe("/home/u");
-      expect(field("new-session-prompt").value).toBe("");
-      await page.render(view(false));
-      go("a");
-      await page.render(view(true));
-      expect(field("new-session-cwd").value).toBe("/home/u/server-a-only");
-      expect(field("new-session-prompt").value).toBe("for server A");
-    } finally {
-      fetch.mockRestore();
-    }
-  });
+  it("reports invalid_cwd in tab mode alert and connects workspace invalid_cwd to the cwd input (G-122)", async () => {
+    mockFetch(async (input) =>
+      String(input).includes("tab/create") || String(input).includes("workspace/create")
+        ? json({ error: { code: "invalid_cwd", message: "no such directory" } }, 400)
+        : json({ agents: [] }),
+    );
+    await renderDialog({ defaultCwd: "/gone/checkout", tab: { workspaceId: "w1", workspaceLabel: "api", cwd: "/gone/checkout", number: 2 } });
+    await submit();
+    expect([...page.container.querySelectorAll('p[role="alert"]')].map((n) => [...n.childNodes].filter((c) => c.nodeType === 3).map((c) => c.textContent).join("")))
+      .toEqual(["Directory not found"]);
 
-  it("says a new tab's folder is gone: tab mode has no directory field, so the dialog's own alert tells it", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
-      if (String(input).includes("tab/create")) {
-        return new Response(JSON.stringify({ error: { code: "invalid_cwd", message: "no such directory" } }), { status: 400, headers: { "content-type": "application/json" } });
-      }
-      return new Response(JSON.stringify({ agents: [] }), { headers: { "content-type": "application/json" } });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    const tab = { workspaceId: "w1", workspaceLabel: "api", cwd: "/gone/checkout", number: 2 };
-    const view = createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/gone/checkout", tab, onClose: () => undefined, onCreated: () => undefined }) });
-    try {
-      await page.render(view);
-      await submit();
-      const alerts = [...page.container.querySelectorAll('p[role="alert"]')];
-      expect(alerts.map((node) => [...node.childNodes].filter((child) => child.nodeType === 3).map((child) => child.textContent).join(""))).toEqual(["Directory not found"]);
-    } finally {
-      fetch.mockRestore();
-    }
+    await page.render(null);
+    await renderDialog({ defaultCwd: "/missing/folder" });
+    await submit();
+    const cwdInput = page.one("#new-session-cwd"), cwdHint = page.one("#new-session-cwd-hint");
+    expect([cwdInput.getAttribute("aria-invalid"), cwdInput.getAttribute("aria-describedby"), cwdHint.getAttribute("role"), cwdHint.textContent])
+      .toEqual(["true", "new-session-cwd-hint", "alert", "Directory not found"]);
   });
 
   it("tells the shell while its create is in flight, so a phone's Back can leave it open, and once the create has failed", async () => {
     let answer: (response: Response) => void = () => undefined;
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
-      if (String(input).includes("workspace/create")) return await new Promise<Response>((resolve) => { answer = resolve; });
-      return new Response(JSON.stringify({ agents: [] }), { headers: { "content-type": "application/json" } });
-    }, { preconnect: globalThis.fetch.preconnect }));
+    mockFetch(async (input) => String(input).includes("workspace/create") ? await new Promise<Response>((r) => { answer = r; }) : json({ agents: [] }));
     const reported: boolean[] = [];
-    const view = createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/home/u", onClose: () => undefined, onCreated: () => undefined, onPending: (pending) => { reported.push(pending); } }) });
-    try {
-      await page.render(view);
-      await submit();
-      expect(reported.at(-1)).toBe(true);
-      await act(async () => { answer(new Response(JSON.stringify({ error: { code: "internal", message: "herdr went away" } }), { status: 500, headers: { "content-type": "application/json" } })); });
-      expect(reported.at(-1)).toBe(false);
-      expect([...page.container.querySelectorAll('p[role="alert"]')].length).toBe(1);
-    } finally {
-      fetch.mockRestore();
-    }
-  });
-
-  it("connects invalid_cwd error directly to the directory input via aria-invalid and aria-describedby (G-122)", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
-      if (String(input).includes("workspace/create")) {
-        return new Response(JSON.stringify({ error: { code: "invalid_cwd", message: "no such directory" } }), { status: 400, headers: { "content-type": "application/json" } });
-      }
-      return new Response(JSON.stringify({ agents: [] }), { headers: { "content-type": "application/json" } });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    const view = createElement(SettingsProvider, { children: createElement(NewSessionDialog, { open: true, defaultCwd: "/missing/folder", onClose: () => undefined, onCreated: () => undefined }) });
-    try {
-      await page.render(view);
-      await submit();
-      const cwdInput = page.one("#new-session-cwd");
-      const cwdHint = page.one("#new-session-cwd-hint");
-      expect(cwdInput.getAttribute("aria-invalid")).toBe("true");
-      expect(cwdInput.getAttribute("aria-describedby")).toBe("new-session-cwd-hint");
-      expect(cwdHint.getAttribute("role")).toBe("alert");
-      expect(cwdHint.textContent).toBe("Directory not found");
-    } finally {
-      fetch.mockRestore();
-    }
+    await renderDialog({ onPending: (pending) => { reported.push(pending); } });
+    await submit();
+    expect(reported.at(-1)).toBe(true);
+    await act(async () => { answer(json({ error: { code: "internal", message: "herdr went away" } }, 500)); });
+    expect([reported.at(-1), page.container.querySelectorAll('p[role="alert"]').length]).toEqual([false, 1]);
   });
 });

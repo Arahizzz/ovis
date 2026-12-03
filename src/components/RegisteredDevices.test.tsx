@@ -6,6 +6,7 @@ import { keepShellAccount } from "../lib/account/hostedSignIn.ts";
 import { indexedAccountStore, newKey } from "../lib/account/store.ts";
 import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { stubProperties } from "../lib/test-helpers.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { nativeTransport, setTransport } from "../lib/transport.ts";
 import { indexedDeviceStore } from "../lib/relay/device.ts";
@@ -13,49 +14,50 @@ import { AccountManageLists } from "./AccountManage.tsx";
 import { RegisteredDevices } from "./RegisteredDevices.tsx";
 
 const SERVICE = "https://account.example";
+const session = { account: "acct", sign_in_id: "phone", service: SERVICE, access_token: "access", refresh_token: "refresh", expires_at: Date.now() + 3_600_000, provider: "google" } as const;
 const pendingPc = () => ({ name: "Desk", serverId: "pc", account: session.account, until: Date.now() + 30 * 60_000, listedAt: Date.now() });
-const session = { account: "acct", sign_in_id: "phone", service: SERVICE, access_token: "access", refresh_token: "refresh",
-  expires_at: Date.now() + 3_600_000, provider: "google" } as const;
 const own = await newKey(), lost = await newKey();
 const phone = { key: own.public_spki, no: 7, label: "Phone", current: true, removed: false };
 const tablet = { key: lost.public_spki, no: 2, label: "Tablet", current: false, removed: false };
+
 let rows = [phone, tablet];
 let listReads = 0;
 let olderRemoval: boolean | undefined;
 let api: ((path: string, init?: RequestInit) => Promise<Response>) | undefined;
 const registrationCalls: string[] = [];
+const pulls: string[] = [];
+const signedOut = mock(() => {});
 let page: Page;
 let posted: ReturnType<typeof Promise.withResolvers<{ id: string; kind: string }>>;
 let answer: ReturnType<typeof Promise.withResolvers<Response>>;
 let opened: ReturnType<typeof Promise.withResolvers<URL>>;
-const signedOut = mock(() => {});
-const pulls: string[] = [];
-const globals = new Map<string, PropertyDescriptor | undefined>();
 
 beforeEach(async () => {
   page = openPage("https://pc.example/");
-  for (const key of ["indexedDB", "HTMLElement", "Event"]) {
-    globals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, value: key === "indexedDB" ? fakeIndexedDB().factory : key === "Event" ? page.window.Event : page.window.HTMLElement });
-  }
+  page.stubGlobals({ indexedDB: fakeIndexedDB().factory, HTMLElement: page.window.HTMLElement, Event: page.window.Event });
   opened = Promise.withResolvers();
-  Object.defineProperty(page.window, "ovisAccount", { configurable: true, value: { service: SERVICE, start: async () => "http://127.0.0.1:4321/callback", open: async (address: string) => {
-    const url = new URL(address);
-    opened.resolve(url);
-    return `?error=access_denied&state=${url.searchParams.get("state")}`;
-  } } });
+  stubProperties(page.window, {
+    ovisAccount: {
+      service: SERVICE,
+      start: async () => "http://127.0.0.1:4321/callback",
+      open: async (address: string) => {
+        const url = new URL(address);
+        opened.resolve(url);
+        return `?error=access_denied&state=${url.searchParams.get("state")}`;
+      },
+    },
+  });
   await indexedAccountStore.set("session", session);
   await indexedAccountStore.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id, key: own, no: phone.no });
   posted = Promise.withResolvers(); answer = Promise.withResolvers();
   signedOut.mockClear(); pulls.length = 0; rows = [phone, tablet];
-  listReads = 0; api = undefined; registrationCalls.length = 0;
-  olderRemoval = true;
+  listReads = 0; api = undefined; registrationCalls.length = 0; olderRemoval = true;
+
   const send = async (input: Request | string | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input, SERVICE);
     if (url.pathname === "/v1/devices/challenge" || (url.pathname === "/v1/devices" && init?.method === "POST")) {
       registrationCalls.push(url.pathname);
-      if (api) return api(url.pathname, init);
-      return Response.json({}, { status: 403 });
+      return api ? api(url.pathname, init) : Response.json({}, { status: 403 });
     }
     if (url.pathname === "/v1/devices") {
       listReads++;
@@ -66,8 +68,7 @@ beforeEach(async () => {
       return answer.promise;
     }
     if (url.searchParams.has("fresh")) pulls.push(url.pathname);
-    if (api) return api(url.pathname, init);
-    return Response.json({ machines: [] });
+    return api ? api(url.pathname, init) : Response.json({ machines: [] });
   };
   spyOn(globalThis, "fetch").mockImplementation(Object.assign(send, { preconnect: fetch.preconnect }));
   setTransport({ ...nativeTransport, fetch: send });
@@ -78,12 +79,14 @@ afterEach(async () => {
   keepShellAccount(null);
   answer.resolve(Response.json({}, { status: 500 }));
   await page.close();
-  setTransport(nativeTransport); mock.restore();
-  for (const [key, descriptor] of globals) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else Reflect.deleteProperty(globalThis, key);
-  }
+  setTransport(nativeTransport);
+  mock.restore();
 });
+
+const dialog = () => document.querySelector('[role="alertdialog"]');
+const dialogAlert = () => document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent;
+const buttonLabels = () => [...page.container.querySelectorAll("button")].map((el) => el.textContent);
+const findButton = (label: string) => [...page.container.querySelectorAll("button")].find((el) => el.textContent === label);
 
 async function ask(label: string) {
   const button = [...page.container.querySelectorAll("li")].find((row) => row.textContent?.includes(label))?.querySelector("button");
@@ -113,28 +116,12 @@ it.each([true, false])("signs the displayed target, contacts the PC only after a
     expect(await verifySafetyRecord(block)).toBe(true);
     expect(block).toMatchObject({ target: lost.public_spki, target_no: 2, signer: own.public_spki, signer_no: 7, account: session.account });
   }
-  expect(pulls).toEqual([]);
-  expect(signedOut).not.toHaveBeenCalled();
+  expect([pulls, signedOut.mock.calls.length]).toEqual([[], 0]);
   rows = self ? [tablet] : [phone];
   await act(async () => { answer.resolve(Response.json({ id: record.id })); });
-  expect(pulls).toEqual(["/api/account/status"]);
-  expect(signedOut).toHaveBeenCalledTimes(self ? 1 : 0);
-  expect(readAddPcWaiting()).toEqual(self ? null : waiting);
-  expect(await indexedAccountStore.get("session")).toEqual(self ? undefined : session);
-  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect([pulls, signedOut.mock.calls.length, readAddPcWaiting(), await indexedAccountStore.get("session"), dialog()])
+    .toEqual([["/api/account/status"], self ? 1 : 0, self ? null : waiting, self ? undefined : session, null]);
   if (!self) expect(page.container.textContent).not.toContain("Tablet");
-});
-
-it("keeps the current registration and its confirmation on an unrelated receipt", async () => {
-  const waiting = pendingPc();
-  keepAddPcWaiting(waiting);
-  await submit("Phone");
-  await act(async () => { answer.resolve(Response.json({ id: "another-receipt" })); });
-  expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toBe("Phone could not be removed. Try again.");
-  expect(await indexedAccountStore.get("session")).toEqual(session);
-  expect(readAddPcWaiting()).toEqual(waiting);
-  expect(signedOut).not.toHaveBeenCalled();
-  expect(pulls).toEqual([]);
 });
 
 it.each(["reauth_required", "session_not_fresh", "two_step_required"])("handles %s without telling a PC that removal succeeded", async (code) => {
@@ -142,59 +129,67 @@ it.each(["reauth_required", "session_not_fresh", "two_step_required"])("handles 
   await act(async () => { answer.resolve(Response.json({ error: { code } }, { status: 403 })); });
   expect(pulls).toEqual([]);
   if (code === "two_step_required") {
-    expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("two-step verification");
+    expect(dialogAlert()).toContain("two-step verification");
   } else {
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-    expect([...page.container.querySelectorAll("button")].map((el) => el.textContent)).toContain("Sign in again");
+    expect([dialog(), buttonLabels().includes("Sign in again")]).toEqual([null, true]);
     if (code === "reauth_required") {
-      const again = [...page.container.querySelectorAll("button")].find((el) => el.textContent === "Sign in again");
-      await act(async () => { again?.click(); await opened.promise; });
+      await act(async () => { findButton("Sign in again")?.click(); await opened.promise; });
       expect((await opened.promise).searchParams.get("reauth")).toBe("1");
     }
   }
 });
 
-it("reads the new registration instead of sending a removal when the key changed after confirmation opened", async () => {
-  const confirm = await ask("Phone");
+it("handles unrelated receipts, changed keys, missing keys, and vanished sign-in surface without registering or telling PCs", async () => {
+  const remount = async () => {
+    await page.render(null);
+    await page.render(<SettingsProvider><RegisteredDevices account="acct" pcHere settling={false} legacy={null} onSignedOut={signedOut} /></SettingsProvider>);
+  };
+  const waiting = pendingPc();
+  keepAddPcWaiting(waiting);
+  await submit("Phone");
+  await act(async () => { answer.resolve(Response.json({ id: "another-receipt" })); });
+  expect([dialogAlert(), await indexedAccountStore.get("session"), readAddPcWaiting(), signedOut.mock.calls.length, pulls])
+    .toEqual(["Phone could not be removed. Try again.", session, waiting, 0, []]);
+
+  // changed key after confirmation opened refreshes list instead of removing
+  await remount();
+  const confirmChanged = await ask("Phone");
   await indexedAccountStore.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id, key: lost, no: 2 });
   rows = [{ ...tablet, current: true }];
-  await act(async () => { confirm.click(); });
-  expect(page.container.textContent).not.toContain("Phone");
-  expect(page.container.textContent).toContain("Tablet · This device");
-  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-  expect(pulls).toEqual([]);
-});
+  await act(async () => { confirmChanged.click(); });
+  expect([page.container.textContent?.includes("Phone"), page.container.textContent?.includes("Tablet · This device"), dialog(), pulls]).toEqual([false, true, null, []]);
 
-it("does not offer a dead sign-in button if the sign-in surface is gone when the refusal arrives", async () => {
+  // skips malformed siblings and never registers a missing key
+  rows = [phone, tablet];
+  await indexedAccountStore.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id, key: own, no: phone.no });
+  await remount();
+  expect(page.container.querySelectorAll("li")).toHaveLength(2);
+  const confirmMissing = await ask("Tablet");
+  await indexedAccountStore.set("signin_key", undefined);
+  const before = listReads;
+  await act(async () => { confirmMissing.click(); });
+  expect(listReads).toBeGreaterThan(before);
+  expect([registrationCalls, await indexedAccountStore.get("signin_key"), dialog()]).toEqual([[], undefined, null]);
+
+  // vanished sign-in surface shows status without dead Sign in again button
+  await indexedAccountStore.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id, key: own, no: phone.no });
+  answer = Promise.withResolvers(); posted = Promise.withResolvers();
+  await remount();
   await submit("Tablet");
   Reflect.deleteProperty(page.window, "ovisAccount");
   await act(async () => { answer.resolve(Response.json({ error: { code: "reauth_required" } }, { status: 403 })); });
-  expect(page.container.querySelector('[role="status"]')?.textContent).toContain("two-step verification");
-  expect([...page.container.querySelectorAll("button")].map(button => button.textContent)).not.toContain("Sign in again");
-});
-
-it("skips malformed siblings and never registers a missing key to remove a device", async () => {
-  expect(page.container.querySelectorAll("li")).toHaveLength(2);
-  const confirm = await ask("Tablet");
-  await indexedAccountStore.set("signin_key", undefined);
-  const before = listReads;
-  await act(async () => { confirm.click(); });
-  expect(listReads).toBeGreaterThan(before);
-  expect(registrationCalls).toEqual([]);
-  expect(await indexedAccountStore.get("signin_key")).toBeUndefined();
-  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect([page.container.querySelector('[role="status"]')?.textContent?.includes("two-step verification"), buttonLabels().includes("Sign in again")]).toEqual([true, false]);
 });
 
 it.each([[true, false], [false, false], [true, true], [false, true]])("disconnects only matching keys or warns, including after a lost answer (matching: %s, retry: %s)", async (matching, retry) => {
-  const member = await indexedAccountStore.key();
-  const independent = await newKey();
+  const member = await indexedAccountStore.key(), independent = await newKey();
   const paired = new Set([independent.public_spki, ...(matching ? [lost.public_spki] : [])]);
   const applied = Promise.withResolvers<void>();
   spyOn(indexedDeviceStore, "list").mockResolvedValue([]);
   api = async (path, init) => {
     if (path === "/api/devices") return Response.json({ devices: [
       { id: "me", account: session.account, account_key: member.public_spki, current: true, role: "drive" },
-      ...[...paired].map(key => ({ id: key, account: session.account, account_key: key, current: false, label: "Tablet", role: "drive" })),
+      ...[...paired].map((key) => ({ id: key, account: session.account, account_key: key, current: false, label: "Tablet", role: "drive" })),
     ] });
     if (path === "/api/account/records") {
       const record = await readAccountRecord(JSON.parse(String(init?.body)).records[0]);
@@ -211,11 +206,9 @@ it.each([[true, false], [false, false], [true, true], [false, true]])("disconnec
   rows = [phone];
   if (retry) {
     await act(async () => { answer.reject(new TypeError("Connection lost")); });
-    expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toContain("Try again");
-    expect(paired.size).toBe(matching ? 2 : 1);
+    expect([dialogAlert()?.includes("Try again"), paired.size]).toEqual([true, matching ? 2 : 1]);
     answer = Promise.withResolvers(); posted = Promise.withResolvers();
-    const confirm = document.querySelector<HTMLButtonElement>('[role="alertdialog"] .btn-danger')!;
-    await act(async () => { confirm.click(); await posted.promise; });
+    await act(async () => { document.querySelector<HTMLButtonElement>('[role="alertdialog"] .btn-danger')!.click(); await posted.promise; });
   }
   await act(async () => {
     answer.resolve(retry ? Response.json({ error: { code: "target_removed" } }, { status: 409 }) : Response.json({ id: record.id }));
@@ -234,11 +227,8 @@ it("accepts the old sign-in's matching receipt without clearing the replacement 
   const waiting = pendingPc();
   keepAddPcWaiting(waiting);
   await act(async () => { answer.resolve(Response.json({ id: record.id })); });
-  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
-  expect(await indexedAccountStore.get("session")).toEqual(next);
-  expect(readAddPcWaiting()).toEqual(waiting);
-  expect(signedOut).toHaveBeenCalledTimes(1);
-  expect(pulls).toEqual(["/api/account/status"]);
+  expect([dialog(), await indexedAccountStore.get("session"), readAddPcWaiting(), signedOut.mock.calls.length, pulls])
+    .toEqual([null, next, waiting, 1, ["/api/account/status"]]);
 });
 
 it("after in-place sign-in, waits for the fresh key's registration before reading the list", async () => {
@@ -258,13 +248,12 @@ it("after in-place sign-in, waits for the fresh key's registration before readin
     return Response.json({ no: 8, key });
   };
   const before = listReads;
-  const again = [...page.container.querySelectorAll("button")].find(button => button.textContent === "Sign in again")!;
-  await act(async () => { again.click(); await arrived.promise; });
+  await act(async () => { findButton("Sign in again")!.click(); await arrived.promise; });
   expect(listReads).toBe(before);
   await act(async () => { done.resolve(); });
   expect(listReads).toBe(before + 1);
   expect(await indexedAccountStore.get("signin_key")).toMatchObject({ sign_in_id: "fresh", no: 8 });
-  expect([...page.container.querySelectorAll("li")].find(row => row.textContent?.includes("Tablet"))?.querySelector("button")?.textContent).toBe("Remove");
+  expect([...page.container.querySelectorAll("li")].find((r) => r.textContent?.includes("Tablet"))?.querySelector("button")?.textContent).toBe("Remove");
 });
 
 it("limits focus reads to every 30 seconds and offers older removal only on an explicit capability", async () => {
@@ -272,7 +261,7 @@ it("limits focus reads to every 30 seconds and offers older removal only on an e
   const clock = spyOn(Date, "now").mockReturnValue(now);
   const focus = () => act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
   rows.push({ ...tablet, key: (await newKey()).public_spki, no: 8, label: "New" });
-  const buttons = () => [...page.container.querySelectorAll("li")].filter(row => row.querySelector("button")).map(row => row.textContent?.split("Last use")[0]);
+  const buttons = () => [...page.container.querySelectorAll("li")].filter((r) => r.querySelector("button")).map((r) => r.textContent?.split("Last use")[0]);
   olderRemoval = undefined;
   await focus();
   expect(buttons()).toEqual(["Phone · This device", "New"]);
@@ -283,6 +272,5 @@ it("limits focus reads to every 30 seconds and offers older removal only on an e
   expect(listReads).toBe(reads);
   clock.mockReturnValue(now + 30_000);
   await focus();
-  expect(listReads).toBe(reads + 1);
-  expect(buttons()).toEqual(["Phone · This device", "Tablet", "New"]);
+  expect([listReads, buttons()]).toEqual([reads + 1, ["Phone · This device", "Tablet", "New"]]);
 });

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from "bun:test";
 import { act } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { stubProperties } from "../lib/test-helpers.ts";
 
 import { FakeAccountService } from "../../shared/account-service-fake.ts";
 import type { AccountMoveRequest, AccountMoveStatus, RelayStatus } from "../../shared/protocol.ts";
@@ -22,33 +23,24 @@ const relay: RelayState = { status: ONLINE, unsupported: false, readFailed: fals
 interface FakeTab { opener: unknown; closed: boolean; location: { href: string }; close(): void }
 
 let page: Page;
-const descriptors = new Map<string, PropertyDescriptor | undefined>();
 
 function openSignInPage(url: string, userAgent: string, advertiseService: boolean): Page {
   const view = openPage(url);
-  Object.defineProperty(view.window.navigator, "userAgent", { configurable: true, value: userAgent });
-  Object.defineProperty(view.window, "isSecureContext", { configurable: true, value: true });
+  stubProperties(view.window.navigator, { userAgent });
+  stubProperties(view.window, { isSecureContext: true });
   if (advertiseService) {
     const meta = view.window.document.createElement("meta");
     meta.name = "ovis-pc-account-service";
     meta.content = SERVICE;
     view.window.document.head.append(meta);
   }
-  for (const [key, value] of Object.entries({ indexedDB: fakeIndexedDB().factory, Event: view.window.Event })) {
-    descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, value });
-  }
+  view.stubGlobals({ indexedDB: fakeIndexedDB().factory, Event: view.window.Event });
   return view;
 }
 
 afterEach(async () => {
   await page.close();
   mock.restore();
-  for (const [key, descriptor] of descriptors) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else Reflect.deleteProperty(globalThis, key);
-  }
-  descriptors.clear();
 });
 
 const text = (node: { readonly textContent: string | null }): string => node.textContent ?? "";

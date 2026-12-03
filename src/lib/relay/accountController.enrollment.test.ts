@@ -1,69 +1,62 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { accountDeviceId, newRecordId, signAccountRecord, type AddRecord } from "../../../shared/account-records.ts";
 import { FakeAccountService } from "../../../shared/account-service-fake.ts";
-import { EnrollmentStatus } from "../../components/EnrollmentStatus.tsx";
-import { ACCOUNT_FEATURE, RELAY_PROTOCOL } from "../../../shared/relay-mux.ts";
 import { exportPublicKey, generateKeyPair, importPublicKey } from "../../../shared/relay-e2ee.ts";
-import { deriveServerId } from "../../../shared/relay-server-proof.ts";
-import { accountDeviceId, newRecordId, signAccountRecord } from "../../../shared/account-records.ts";
-import type { AddRecord } from "../../../shared/account-records.ts";
+import { ACCOUNT_FEATURE, RELAY_PROTOCOL } from "../../../shared/relay-mux.ts";
 import type { RelayOffer } from "../../../shared/relay-offer.ts";
-import type { PcFetch } from "../account/join.ts";
-import { enrollPc, planEnroll, rememberDevice } from "../account/join.ts";
-import { memoryAccountStore, memoryLock, newKey } from "../account/store.ts";
-import { refusalOf } from "./firstLink.ts";
-import { AccountService, AccountServiceUnreachableError } from "../account/service.ts";
-import { SettingsProvider } from "../settings.ts";
-import { setCurrentLanguage, translate } from "../i18n.ts";
-import { ConsentChangedError, createAccountController } from "./accountController.ts";
-import { ACCOUNT_SENDS, NETWORK_RETRY_MS, RETRY_AFTER_MAX_MS } from "./networkRetry.ts";
-import { offerOf } from "./shellState.ts";
+import { deriveServerId } from "../../../shared/relay-server-proof.ts";
+import { EnrollmentStatus } from "../../components/EnrollmentStatus.tsx";
+import { enrollPc, planEnroll, rememberDevice, type PcFetch } from "../account/join.ts";
 import { keepKnownPcs, knownPcs } from "../account/knownPcs.ts";
 import type { MyPc } from "../account/myPcs.ts";
+import { AccountService, AccountServiceUnreachableError } from "../account/service.ts";
+import { memoryAccountStore, memoryLock, newKey } from "../account/store.ts";
+import { setCurrentLanguage, translate } from "../i18n.ts";
+import { SettingsProvider } from "../settings.ts";
+import { stubGlobals } from "../test-helpers.ts";
+import { ConsentChangedError, createAccountController } from "./accountController.ts";
 import { enrollmentOf, type RelayDevice, type ShellDeviceStore } from "./device.ts";
+import { refusalOf } from "./firstLink.ts";
+import { ACCOUNT_SENDS, NETWORK_RETRY_MS, RETRY_AFTER_MAX_MS } from "./networkRetry.ts";
 import { createShellTestPage } from "./shell.test.tsx";
+import { offerOf } from "./shellState.ts";
 import { RelayTransport } from "./transport.ts";
 import { forgetSavedPc } from "./updateFlow.ts";
+
+const hexOf = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
 describe("account enrollment ownership", () => {
   let browser: ReturnType<typeof createShellTestPage>;
   const transports: RelayTransport[] = [];
-  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const restores: (() => void)[] = [];
   beforeEach(() => { browser = createShellTestPage(); browser.setVisibility("hidden"); });
   afterEach(() => {
     jest.useRealTimers();
+    for (const restore of restores.splice(0).reverse()) restore();
     for (const transport of transports.splice(0)) transport.close();
     browser.dispose();
-    if (savedNavigator) Object.defineProperty(globalThis, "navigator", savedNavigator);
-    else delete (globalThis as Record<string, unknown>)["navigator"];
     setCurrentLanguage("en");
   });
 
-  async function fixture(heldPath: string, options: { readonly linking?: boolean; readonly planned?: false; readonly addAtPc?: true; readonly admitted?: number; readonly listed?: boolean; readonly holdRenewal?: boolean; readonly peerFetch?: PcFetch; readonly heldAccount?: string;
+  async function fixture(heldPath: string, options: {
+    readonly linking?: boolean; readonly planned?: false; readonly addAtPc?: true; readonly admitted?: number; readonly listed?: boolean;
+    readonly holdRenewal?: boolean; readonly peerFetch?: PcFetch; readonly heldAccount?: string;
     readonly accountAnswer?: (route: string, sent: number, init?: RequestInit) => Response | Error | undefined | Promise<Response | Error | undefined>;
-    readonly viewActive?: boolean;
-    /** another tab saves a newer pairing of this PC just before this tab deletes the pairing it holds */
-    readonly replaceAtRemove?: true;
-    /** the PC lets its account's devices in by the account's signed list alone: it refuses a link */
-    readonly pinned?: true;
-    /** whether the PC is in the account, where that is not what `linking` says */
-    readonly inAccount?: boolean;
-    /** the PC's row of this device is no member's */
-    readonly unlinkedRow?: true;
-    /**
-     * an own sign-in made 30 days ago, on an account service with Step 2 on (both clocks agree), with the key it registered
-     * or none; `before`: the account service from before key proofs
-     */
-    readonly old?: { readonly key: boolean; readonly before?: boolean } } = {}) {
+    readonly viewActive?: boolean; readonly pinned?: true; readonly inAccount?: boolean; readonly unlinkedRow?: true;
+    readonly old?: { readonly key: boolean; readonly before?: boolean };
+  } = {}) {
     const identity = generateKeyPair();
     const offer = { v: 1 as const, server_id: deriveServerId(identity.publicKey), server_public_key: exportPublicKey(identity.publicKey), relay: "wss://relay.invalid", name: "Desk" };
     const accountStore = memoryAccountStore();
     let ahead = 0;
     const service = new FakeAccountService(() => Date.now() + ahead);
     const token = service.issueToken("account");
-    await accountStore.set("session", { service: "https://account.invalid", account: "account", provider: "github", access_token: token, refresh_token: "test", expires_at: Date.now() + 3_600_000,
-      ...(options.old === undefined ? {} : { sign_in_id: "this-sign-in", signed_in_at: Date.now() - 30 * 86_400_000 }) });
+    await accountStore.set("session", {
+      service: "https://account.invalid", account: "account", provider: "github", access_token: token, refresh_token: "test", expires_at: Date.now() + 3_600_000,
+      ...(options.old === undefined ? {} : { sign_in_id: "this-sign-in", signed_in_at: Date.now() - 30 * 86_400_000 }),
+    });
     if (options.old !== undefined) {
       service.opensAll = true;
       service.pcAddProofs = options.old.before !== true;
@@ -76,17 +69,14 @@ describe("account enrollment ownership", () => {
     const key = await accountStore.key();
     const original: RelayDevice = { ...offer, device_id: "12".repeat(8), private_key: key.private_key, public_spki: key.public_spki, label: "Phone", account: "account" };
     const devices = new Map([[offer.server_id, original]]);
-    // another tab's newer pairing of this PC, saved just before this tab's delete runs
-    const newer: RelayDevice = { ...original, device_id: "56".repeat(8) };
-    const replaced = (id: string): void => { if (options.replaceAtRemove && devices.get(id)?.device_id === original.device_id) devices.set(id, newer); };
     const store: ShellDeviceStore = {
       get: async (id) => devices.get(id), list: async () => [...devices.values()],
-      remove: async (id) => { replaced(id); devices.delete(id); },
-      removeRow: async (id, row) => { replaced(id); if (devices.get(id)?.device_id !== row) return false; devices.delete(id); return true; },
+      remove: async (id) => { devices.delete(id); },
+      removeRow: async (id, row) => { if (devices.get(id)?.device_id !== row) return false; devices.delete(id); return true; },
       update: async (id, change, source) => { source?.assert(devices.get(source.serverId)); const next = change(devices.get(id)); devices.set(id, next); return next; },
     };
     const records: AddRecord[] = [];
-    for (let index = 0; index < 2; index++) {
+    for (let i = 0; i < 2; i++) {
       const peerKey = await memoryAccountStore().key();
       const record = await signAccountRecord({ v: 1, kind: "add", account: "account", key: peerKey.public_spki, label: "Other device", role: "drive", issued_at: new Date().toISOString(), id: newRecordId(), signer: key.public_spki }, key.private_key);
       await rememberDevice(accountStore, record);
@@ -97,13 +87,12 @@ describe("account enrollment ownership", () => {
     const response = Promise.withResolvers<Response>();
     const renewalRequested = Promise.withResolvers<void>();
     const renewalResponse = Promise.withResolvers<void>();
-    const putPcs: string[] = [];
-    // every request to the account service, with the fake clock's time it went at
-    const sends: { readonly route: string; readonly at: number }[] = [];
     const accountRequested = Promise.withResolvers<void>();
     const accountRelease = Promise.withResolvers<void>();
     const signOutAsked = Promise.withResolvers<void>();
     const viewChanged = Promise.withResolvers<void>();
+    const putPcs: string[] = [];
+    const sends: { readonly route: string; readonly at: number }[] = [];
     let accountHeld = false;
     let linked = options.inAccount ?? !options.linking;
     let introductions = 0;
@@ -112,18 +101,14 @@ describe("account enrollment ownership", () => {
       switch (path) {
         case "/api/account/status": return Response.json({ account: linked ? "account" : null, unlinked: options.unlinkedRow ? [original.device_id] : [], removals: [], enrolling: options.planned !== false, ...(options.addAtPc ? { pc_add_required: true } : {}) });
         case "/api/account/link": links++; if (options.pinned) return Response.json({ error: { code: "list_followed" } }, { status: 409 }); linked = true; return Response.json({});
-        case "/api/account/enroll": return Response.json({ results: records.map((record, index) => ({ id: record.id, outcome: index < (options.admitted ?? 2) ? "applied" : "refused", code: "key_held" })) });
+        case "/api/account/enroll": return Response.json({ results: records.map((r, i) => ({ id: r.id, outcome: i < (options.admitted ?? 2) ? "applied" : "refused", code: "key_held" })) });
         case "/api/account/introduction": introductions++; return Response.json({ pcs: [] });
         default: throw new TypeError("Unexpected PC request: " + path);
       }
     };
     class Admitted extends RelayTransport {
       override get server() { return { version: "1.0.0", relayProtocol: RELAY_PROTOCOL, features: [ACCOUNT_FEATURE] }; }
-      override async renew() {
-        if (!options.holdRenewal) return;
-        renewalRequested.resolve();
-        await renewalResponse.promise;
-      }
+      override async renew() { if (!options.holdRenewal) return; renewalRequested.resolve(); await renewalResponse.promise; }
       override async fetch(path: string) { if (path === heldPath) { requested.resolve(); return response.promise; } return answer(path); }
     }
     class Peer extends RelayTransport {
@@ -133,13 +118,13 @@ describe("account enrollment ownership", () => {
       }
     }
     const open = async (target: RelayOffer = offer) => { const transport = target.server_id === offer.server_id ? new Admitted(offer) : new Peer(target); transports.push(transport); return transport; };
-    const controller = () => createAccountController({
+    const makeController = () => createAccountController({
       container: Object.create(null), entryUrl: "https://app.ovis.invalid", renderApp: () => { throw new TypeError("No app here"); },
       store, accountStore, accountService: "https://account.invalid", accountProviders: ["github"], open,
       accountFetch: async (input, init) => {
         const route = `${init?.method ?? "GET"} ${new URL(input instanceof Request ? input.url : String(input)).pathname}`;
         sends.push({ route, at: Date.now() });
-        const given = await options.accountAnswer?.(route, sends.filter((sent) => sent.route === route).length, init);
+        const given = await options.accountAnswer?.(route, sends.filter((s) => s.route === route).length, init);
         if (given instanceof Error) throw given;
         if (given !== undefined) return given;
         if (route === "POST /v1/signout") signOutAsked.resolve();
@@ -150,89 +135,85 @@ describe("account enrollment ownership", () => {
       },
     }, { active: () => options.viewActive === true, changed: async () => { viewChanged.resolve(); }, outdated: () => new Set() });
     return {
-      controller: controller(), otherController: controller(), store, original, requested, response, answer, open, records, putPcs, links: () => links, renewalRequested, renewalResponse, accountStore, key, service, linked: () => linked,
+      controller: makeController(), otherController: makeController(), store, original, requested, response, answer, open, records, putPcs, links: () => links, renewalRequested, renewalResponse, accountStore, key, service, linked: () => linked,
       accountRequested, accountRelease, signOutAsked, viewChanged: viewChanged.promise, introductions: () => introductions,
-      /** the times, from the first, that `route` went to the account service */
-      sent: (route: string) => sends.filter((sent) => sent.route === route).map((sent, _index, all) => sent.at - (all[0]?.at ?? 0)),
+      sent: (route: string) => sends.filter((s) => s.route === route).map((s, _i, all) => s.at - (all[0]?.at ?? 0)),
     };
   }
   type Run = Awaited<ReturnType<typeof fixture>>;
+
+  const enroll = async (run: Run, fresh = false, codeless = false, opts?: Parameters<Run["controller"]["enroll"]>[4], ctrl = run.controller) =>
+    ctrl.enroll(await run.open(), run.original.server_id, fresh, codeless, opts);
+  const rejectEnroll = (run: Run, fresh = false, codeless = false, opts?: Parameters<Run["controller"]["enroll"]>[4], ctrl = run.controller) =>
+    enroll(run, fresh, codeless, opts, ctrl).catch((e: unknown) => e);
+  const savedPc = (run: Run) => run.store.get(run.original.server_id);
+  const dirIds = async (run: Run) => (await new AccountService({ store: run.accountStore, fetch: run.service.fetch }).listPcs()).map((p) => p.server_id);
+  const cancelAndForget = async (run: Run, ctrl = run.controller) => { ctrl.cancelEnrollment(run.original.server_id); await forgetSavedPc(run.original.server_id, run.store); };
   const unlinked = async (run: Run): Promise<void> => {
     const own = await memoryAccountStore().key();
     const { account: _account, ...rest } = run.original;
     await run.store.update(run.original.server_id, () => ({ ...rest, private_key: own.private_key, public_spki: own.public_spki }));
   };
   const listInDirectory = (run: Run): Promise<void> => new AccountService({ store: run.accountStore, fetch: run.service.fetch }).putPc(run.original.server_id, {
-    label: "Desk", relay: run.original.relay, public_key: Array.from(importPublicKey(run.original.server_public_key), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    label: "Desk", relay: run.original.relay, public_key: hexOf(importPublicKey(run.original.server_public_key)),
   });
   const tokenStatus = async (run: Run, token: string): Promise<number> => (await run.service.fetch(new URL("/v1/pcs", "https://account.invalid"), { headers: { authorization: `Bearer ${token}` } })).status;
   const laterSignIn = async (run: Run) => {
-    const first = await run.accountStore.get("session");
-    if (first === undefined) throw new TypeError("Missing sign-in");
+    const first = (await run.accountStore.get("session"))!;
     return { first, later: { ...first, access_token: run.service.issueToken("account"), refresh_token: "later", sign_in_id: "later" } };
   };
 
   it("opening a saved pairing of a PC that is in the account writes nothing to the account's directory", async () => {
-    // the account may have removed the PC a moment ago, before the PC noticed: opening it must not put it back
     const run = await fixture("unused", { planned: false });
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, false)).toMatchObject({ state: "complete" });
+    expect(await enroll(run)).toMatchObject({ state: "complete" });
     expect({ puts: run.putPcs, links: run.links() }).toEqual({ puts: [], links: 0 });
   });
 
   it("a saved pairing of a PC that left its account and waits to be added at the PC sends it no link and lists nothing", async () => {
     const run = await fixture("unused", { linking: true, planned: false, addAtPc: true });
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, false)).toBe("local");
+    expect(await enroll(run)).toBe("local");
     expect({ puts: run.putPcs, links: run.links() }).toEqual({ puts: [], links: 0 });
-    // the pairing is this device's own again: nothing here says the PC is in the account
-    expect((await run.store.get(run.original.server_id))?.account).toBeUndefined();
-    expect(enrollmentOf((await run.store.get(run.original.server_id))!)).toBeUndefined();
+    const row = (await savedPc(run))!;
+    expect([row.account, enrollmentOf(row)]).toEqual([undefined, undefined]);
   });
 
   it("a new pairing with such a PC still sends its link: only the PC knows whether its own code was used", async () => {
     const run = await fixture("unused", { linking: true, addAtPc: true });
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, true)).toMatchObject({ state: "complete" });
-    expect(run.links()).toBe(1);
-    expect(run.putPcs).toEqual(["put"]);
+    expect(await enroll(run, true)).toMatchObject({ state: "complete" });
+    expect([run.links(), run.putPcs]).toEqual([1, ["put"]]);
   });
 
   describe("linking a saved pairing to the account", () => {
-    /** what the row of the PC then says, as My PCs draws it */
-    const rowSays = async (run: Run): Promise<string> => renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(EnrollmentStatus, { state: enrollmentOf((await run.store.get(run.original.server_id))!) }) }));
+    const rowSays = async (run: Run): Promise<string> => renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(EnrollmentStatus, { state: enrollmentOf((await savedPc(run))!) }) }));
+
     it("an account that follows no list lists and enrolls as before", async () => {
       const run = await fixture("unused", { linking: true });
       await unlinked(run);
-      expect(await run.controller.enroll(await run.open(), run.original.server_id, false)).toMatchObject({ state: "complete" });
+      expect(await enroll(run)).toMatchObject({ state: "complete" });
       expect({ puts: run.putPcs, links: run.links() }).toEqual({ puts: ["put"], links: 1 });
     });
 
-    for (const fresh of [false, true]) {
-      it(`a pairing made at a PC that lets devices in by the list alone is whole without a link (${fresh ? "new" : "saved"})`, async () => {
-        const run = await fixture("unused", { pinned: true, inAccount: true, unlinkedRow: true, planned: false });
-        await unlinked(run);
-        const before = await run.store.get(run.original.server_id);
-        expect(await run.controller.enroll(await run.open(), run.original.server_id, fresh)).toBe("local");
-        expect({ puts: run.putPcs, links: run.links() }).toEqual({ puts: [], links: 1 });
-        // neither a failed pairing nor a failed enrollment: the row says nothing, and the pairing opens the PC as before
-        expect(await rowSays(run)).toBe("");
-        expect(await run.store.get(run.original.server_id)).toMatchObject({ device_id: before!.device_id, public_spki: before!.public_spki, private_key: before!.private_key });
-        // the key the refused link kept as pending goes: a later revoked sign-in never puts it in place of the working one
-        expect((await run.store.get(run.original.server_id))?.pending_key).toBeUndefined();
-      });
-    }
+    it.each([false, true])("a pairing made at a PC that lets devices in by the list alone is whole without a link (fresh=%s)", async (fresh) => {
+      const run = await fixture("unused", { pinned: true, inAccount: true, unlinkedRow: true, planned: false });
+      await unlinked(run);
+      const before = (await savedPc(run))!;
+      expect([await enroll(run, fresh), run.putPcs, run.links(), await rowSays(run)]).toEqual(["local", [], 1, ""]);
+      expect(await savedPc(run)).toMatchObject({ device_id: before.device_id, public_spki: before.public_spki, private_key: before.private_key });
+      expect((await savedPc(run))?.pending_key).toBeUndefined();
+    });
   });
 
   it("reads the sign-in stored now when a leave was asked for another account", async () => {
     const run = await fixture("unused", { heldAccount: "GET /v1/pcs" });
     const said = await run.controller.leave({ account: "another" });
     expect(said.left).toBe(false);
-    // the page's read of the account that took the question's place goes out once the leave let go of it
     await run.accountRequested.promise;
     run.accountRelease.resolve();
   });
 
   it("does not list a pairing after Forget releases a held renewal", async () => {
     const run = await fixture("unused", { linking: true, holdRenewal: true });
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    const pending = rejectEnroll(run);
     await run.renewalRequested.promise;
     await forgetSavedPc(run.original.server_id, run.store);
     run.renewalResponse.resolve();
@@ -243,16 +224,14 @@ describe("account enrollment ownership", () => {
   it.each(["while that leave runs", "after that leave ends"] as const)("sends no link from another tab once this tab's leave has its snapshot, %s", async (moment) => {
     const run = await fixture("/api/account/status", { linking: true, heldAccount: "GET /v1/pcs" });
     await unlinked(run);
-    const linking = run.otherController.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    const linking = rejectEnroll(run, false, false, undefined, run.otherController);
     await run.requested.promise;
     run.controller.leave();
     await run.accountRequested.promise;
     if (moment === "after that leave ends") { run.accountRelease.resolve(); await run.viewChanged; }
     run.response.resolve(run.answer("/api/account/status"));
-    const outcome = await linking;
-    expect(run.linked()).toBe(false);
-    expect((await run.store.get(run.original.server_id))?.pending_key).toBeUndefined();
-    expect(outcome).toBeInstanceOf(DOMException);
+    expect(await linking).toBeInstanceOf(DOMException);
+    expect([run.linked(), (await savedPc(run))?.pending_key]).toEqual([false, undefined]);
     run.accountRelease.resolve();
     await run.viewChanged;
     expect(run.controller.state).toEqual({ kind: "signed-out", error: null });
@@ -261,8 +240,7 @@ describe("account enrollment ownership", () => {
   it.each(["account", "another"] as const)("drops the account's PCs kept on this device at a leave only when they are the leaving account's (%s)", async (owner) => {
     const run = await fixture("unused");
     keepKnownPcs(owner, [{ server_id: "a".repeat(32), name: "Desk", paired: false, join: { server_public_key: "k", relay: "wss://relay.invalid" } } as unknown as MyPc]);
-    const said = await run.controller.leave();
-    expect(said.left).toBe(true);
+    expect((await run.controller.leave()).left).toBe(true);
     expect(knownPcs(owner)).toEqual(owner === "account" ? [] : [{ server_id: "a".repeat(32), name: "Desk" }]);
   });
 
@@ -271,26 +249,20 @@ describe("account enrollment ownership", () => {
     await unlinked(run);
     if (held === "renewal") await listInDirectory(run);
     const { first } = await laterSignIn(run);
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    const pending = rejectEnroll(run);
     await (held === "renewal" ? run.renewalRequested.promise : run.requested.promise);
     const said = await run.controller.leave();
     await run.viewChanged;
-    // the leave answers what the page that asked shows: nothing once it left everywhere, else the PC that may keep the key
-    if (held === "renewal") expect(said).toEqual({ left: true, message: null });
-    else expect(said).toEqual({ left: true, message: expect.stringContaining("Desk") });
     if (held === "renewal") {
+      expect(said).toEqual({ left: true, message: null });
       expect(run.service.mailbox(run.original.server_id, "account")).toMatchObject([{ kind: "remove", account: "account", key: run.key.public_spki }]);
-      expect(await run.store.get(run.original.server_id)).toBeUndefined();
-      expect(run.controller.state).toEqual({ kind: "signed-out", error: null });
+      expect([await savedPc(run), run.controller.state]).toEqual([undefined, { kind: "signed-out", error: null }]);
     } else {
-      // the link went out, and its answer has not come: the PC may hold the key, so it is named
-      expect(run.service.requests).not.toContain("POST /v1/records");
-      expect((await run.store.get(run.original.server_id))?.pending_key?.public_spki).toBe(run.key.public_spki);
+      expect(said).toEqual({ left: true, message: expect.stringContaining("Desk") });
+      expect([run.service.requests.includes("POST /v1/records"), (await savedPc(run))?.pending_key?.public_spki]).toEqual([false, run.key.public_spki]);
       expect(run.controller.state).toMatchObject({ kind: "signed-out", error: expect.stringContaining("Desk") });
     }
-    expect(await run.accountStore.get("session")).toBeUndefined();
-    expect(await tokenStatus(run, first.access_token)).toBe(401);
-    expect((await run.accountStore.key()).public_spki).not.toBe(run.key.public_spki);
+    expect([await run.accountStore.get("session"), await tokenStatus(run, first.access_token), (await run.accountStore.key()).public_spki !== run.key.public_spki]).toEqual([undefined, 401, true]);
     if (held === "renewal") run.renewalResponse.resolve(); else run.response.resolve(run.answer("/api/account/link"));
     await pending;
   });
@@ -304,19 +276,21 @@ describe("account enrollment ownership", () => {
     await run.accountStore.set("session", later);
     run.accountRelease.resolve();
     await run.viewChanged;
-    expect(run.service.requests.filter((request) => request === "POST /v1/records" || request === "POST /v1/signout")).toEqual([]);
-    expect(run.service.mailbox(run.original.server_id, "account")).toEqual([]);
-    expect(await run.accountStore.get("session")).toEqual(later);
-    expect(await tokenStatus(run, later.access_token)).toBe(200);
-    expect((await run.accountStore.key()).public_spki).toBe(run.key.public_spki);
-    expect(await run.accountStore.get("leaving")).toBeUndefined();
-    expect(await run.store.get(run.original.server_id)).toEqual(run.original);
+    expect([
+      run.service.requests.filter((r) => r === "POST /v1/records" || r === "POST /v1/signout"),
+      run.service.mailbox(run.original.server_id, "account"),
+      await run.accountStore.get("session"),
+      await tokenStatus(run, later.access_token),
+      (await run.accountStore.key()).public_spki,
+      await run.accountStore.get("leaving"),
+      await savedPc(run),
+    ]).toEqual([[], [], later, 200, run.key.public_spki, undefined, run.original]);
   });
 
   it("signs out only the sign-in it was asked to when a new one lands while it waits on the lock", async () => {
     const run = await fixture("unused");
     const lock = memoryLock();
-    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { ...navigator, locks: { request: (_name: string, work: () => Promise<unknown>) => lock(work) } } });
+    restores.push(stubGlobals({ navigator: { ...navigator, locks: { request: (_n: string, work: () => Promise<unknown>) => lock(work) } } }));
     const holding = Promise.withResolvers<void>();
     const held = lock(() => holding.promise);
     const { first, later } = await laterSignIn(run);
@@ -326,37 +300,28 @@ describe("account enrollment ownership", () => {
     await held;
     await run.signOutAsked.promise;
     await lock(async () => undefined);
-    expect(await run.accountStore.get("session")).toEqual(later);
-    expect(await tokenStatus(run, later.access_token)).toBe(200);
-    expect(await tokenStatus(run, first.access_token)).toBe(401);
+    expect([await run.accountStore.get("session"), await tokenStatus(run, later.access_token), await tokenStatus(run, first.access_token)]).toEqual([later, 200, 401]);
   });
 
   it.each(["same", "other"] as const)("does not save an introduced pairing after the %s controller forgets its source during a held update", async (canceller) => {
     const run = await fixture("/api/account/introduction");
-    const identity = generateKeyPair();
-    const introduced = { server_id: deriveServerId(identity.publicKey), server_public_key: exportPublicKey(identity.publicKey), relay: run.original.relay, name: "Introduced" };
-    const updating = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    const id = generateKeyPair();
+    const introduced = { server_id: deriveServerId(id.publicKey), server_public_key: exportPublicKey(id.publicKey), relay: run.original.relay, name: "Introduced" };
+    const [updating, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const update = run.store.update;
-    run.store.update = async (id, change, source) => {
-      if (id === introduced.server_id) { updating.resolve(); await release.promise; }
-      return update(id, change, source);
-    };
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    run.store.update = async (serverId, change, source) => { if (serverId === introduced.server_id) { updating.resolve(); await release.promise; } return update(serverId, change, source); };
+    const pending = rejectEnroll(run);
     await run.requested.promise;
     run.response.resolve(Response.json({ pcs: [introduced] }));
     await updating.promise;
-    const controller = canceller === "same" ? run.controller : run.otherController;
-    controller.cancelEnrollment(run.original.server_id);
-    await forgetSavedPc(run.original.server_id, run.store);
+    await cancelAndForget(run, canceller === "same" ? run.controller : run.otherController);
     release.resolve();
     await pending;
     expect(await run.store.get(introduced.server_id)).toBeUndefined();
   });
 
   it.each(["cancel", "forget", "forget-body"] as const)("stops multi-key peer introductions after source %s during the first request", async (action) => {
-    const requested = Promise.withResolvers<void>();
-    const response = Promise.withResolvers<Response>();
+    const [requested, response] = [Promise.withResolvers<void>(), Promise.withResolvers<Response>()];
     const delivered: unknown[] = [];
     const run = await fixture("unused", { peerFetch: async (path, init) => {
       if (path === "/api/account/status?fresh=1") return Response.json({ account: "account", fresh: true, removals: [], adds: [], blocked: [] });
@@ -364,104 +329,81 @@ describe("account enrollment ownership", () => {
       delivered.push(JSON.parse(String(init?.body)));
       if (delivered.length === 1) {
         if (action === "forget-body") {
-          class HeldRefusal extends Response {
-            override async json() { requested.resolve(); return (await response.promise).json(); }
-          }
-          return new HeldRefusal(null, { status: 404 });
+          return new class extends Response { override async json() { requested.resolve(); return (await response.promise).json(); } }(null, { status: 404 });
         }
-        requested.resolve(); return response.promise;
+        requested.resolve();
+        return response.promise;
       }
       return Response.json({});
     } });
-    const identity = generateKeyPair();
-    const peer = { ...run.original, server_id: deriveServerId(identity.publicKey), server_public_key: exportPublicKey(identity.publicKey) };
+    const id = generateKeyPair();
+    const peer = { ...run.original, server_id: deriveServerId(id.publicKey), server_public_key: exportPublicKey(id.publicKey) };
     await run.store.update(peer.server_id, () => peer);
-    const firstRecord = run.records[0];
-    if (firstRecord === undefined) throw new TypeError("Missing enrollment record");
-    if (action === "forget-body") await run.accountStore.set("enrolls", { [run.original.server_id]: {
-      account: "account", done: [], introduce: { keys: [firstRecord.key], pc: {
-        server_id: run.original.server_id, server_public_key: run.original.server_public_key, relay: run.original.relay, name: "Desk",
-      }, to: [peer.server_id] },
-    } });
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    if (action === "forget-body") {
+      await run.accountStore.set("enrolls", { [run.original.server_id]: {
+        account: "account", done: [], introduce: { keys: [run.records[0]!.key], pc: { server_id: run.original.server_id, server_public_key: run.original.server_public_key, relay: run.original.relay, name: "Desk" }, to: [peer.server_id] },
+      } });
+    }
+    const pending = rejectEnroll(run);
     await requested.promise;
     if (action === "cancel") run.controller.cancelEnrollment(run.original.server_id);
-    else { run.otherController.cancelEnrollment(run.original.server_id); await forgetSavedPc(run.original.server_id, run.store); }
+    else await cancelAndForget(run, run.otherController);
     response.resolve(Response.json(action === "forget-body" ? { error: { code: "introduction_unknown_key" } } : {}));
     expect(await pending).toBeInstanceOf(DOMException);
-    expect(delivered).toEqual([{ key: run.records[0]?.key, pcs: [{ server_id: run.original.server_id, server_public_key: run.original.server_public_key, relay: run.original.relay, name: "Desk" }] }]);
+    expect(delivered).toEqual([{ key: run.records[0]!.key, pcs: [{ server_id: run.original.server_id, server_public_key: run.original.server_public_key, relay: run.original.relay, name: "Desk" }] }]);
     expect((await run.accountStore.get("enrolls"))?.[run.original.server_id]?.introduce?.to).toEqual([peer.server_id]);
   });
 
   it.each(["en", "ja", "ko", "zh"] as const)("keeps all enrollment surfaces truthful after listing succeeds and setup fails in %s", async (language) => {
     const run = await fixture("/api/account/enroll");
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    const pending = rejectEnroll(run);
     await run.requested.promise;
     run.response.resolve(Response.json({ error: { code: "account_unavailable" } }, { status: 503 }));
     await pending;
-    const directory = await new AccountService({ store: run.accountStore, fetch: run.service.fetch }).listPcs();
-    expect(directory.map((pc) => pc.server_id)).toEqual([run.original.server_id]);
-    const devices = await run.store.list();
-    const pc = devices[0];
-    if (pc === undefined) throw new TypeError("Missing paired PC");
-    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { languages: [language] } });
-    const surfaces = [
-      { element: createElement(EnrollmentStatus, { state: enrollmentOf(pc) }), text: "Account setup is incomplete." },
-    ];
-    for (const surface of surfaces) {
-      const markup = renderToStaticMarkup(createElement(SettingsProvider, { children: surface.element }));
-      expect(markup).toContain(translate(language, surface.text));
-      expect(markup).not.toContain(translate(language, "Ready · not in the account yet"));
-    }
+    expect(await dirIds(run)).toEqual([run.original.server_id]);
+    const pc = (await run.store.list())[0]!;
+    restores.push(stubGlobals({ navigator: { languages: [language] } }));
+    const markup = renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(EnrollmentStatus, { state: enrollmentOf(pc) }) }));
+    expect(markup).toContain(translate(language, "Account setup is incomplete."));
+    expect(markup).not.toContain(translate(language, "Ready · not in the account yet"));
   });
 
   it("retains confirmed admissions when an introduction-only retry adds none", async () => {
     const run = await fixture("unused");
-    const introducing = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<Response>();
+    const [introducing, release] = [Promise.withResolvers<void>(), Promise.withResolvers<Response>()];
     let introductions = 0;
     let enrollments = 0;
     const options = {
-      store: run.accountStore, account: "account", serverId: run.original.server_id,
-      pc: { ...run.original, name: "Desk" },
+      store: run.accountStore, account: "account", serverId: run.original.server_id, pc: { ...run.original, name: "Desk" },
       fetch: async (path: string) => { enrollments++; return run.answer(path); },
       others: [{ serverId: "peer", fetch: async (path: string) => {
-        switch (path) {
-          case "/api/account/status?fresh=1": return Response.json({ account: "account", fresh: true, removals: [], adds: [], blocked: [] });
-          case "/api/account/introduce":
-            if (++introductions === 1) { introducing.resolve(); return release.promise; }
-            return Response.json({});
-          default: throw new TypeError("Unexpected peer request: " + path);
-        }
+        if (path === "/api/account/status?fresh=1") return Response.json({ account: "account", fresh: true, removals: [], adds: [], blocked: [] });
+        if (path === "/api/account/introduce") return ++introductions === 1 ? (introducing.resolve(), release.promise) : Response.json({});
+        throw new TypeError("Unexpected peer request: " + path);
       } }],
     };
     const first = enrollPc(options);
     await introducing.promise;
     release.resolve(Response.json({ error: { code: "unavailable" } }, { status: 503 }));
-    expect(await first).toMatchObject({ finished: false, admitted: run.records.map((record) => record.key) });
+    expect(await first).toMatchObject({ finished: false, admitted: run.records.map((r) => r.key) });
     const admittedBeforeRetry = enrollments;
     const again = await enrollPc(options);
-    expect(again.finished).toBe(true);
-    expect(enrollments).toBe(admittedBeforeRetry);
-    expect(again.admitted).toEqual(run.records.map((record) => record.key));
+    expect([again.finished, enrollments, again.admitted]).toEqual([true, admittedBeforeRetry, run.records.map((r) => r.key)]);
   });
 
-  it.each([
-    ["/api/account/status", false], ["/api/account/link", true], ["/api/account/enroll", false], ["/api/account/introduction", false],
-  ] as const)("does not restore a forgotten pairing after %s returns", async (path, linking) => {
+  it.each([["/api/account/status", false], ["/api/account/link", true], ["/api/account/enroll", false], ["/api/account/introduction", false]] as const)("does not restore a forgotten pairing after %s returns", async (path, linking) => {
     const run = await fixture(path, { linking });
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    const pending = rejectEnroll(run);
     await run.requested.promise;
     await forgetSavedPc(run.original.server_id, run.store);
     run.response.resolve(run.answer(path));
     await pending;
-    expect(await run.store.get(run.original.server_id)).toBeUndefined();
-    expect((await run.store.list()).map((device) => device.private_key)).toEqual([]);
+    expect([await savedPc(run), (await run.store.list()).map((d) => d.private_key)]).toEqual([undefined, []]);
   });
 
   it.each([false, true])("does not recreate or alter a forgotten pairing after failure (replacement: %s)", async (replace) => {
     const run = await fixture("/api/account/enroll");
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+    const pending = rejectEnroll(run);
     await run.requested.promise;
     await forgetSavedPc(run.original.server_id, run.store);
     const key = await memoryAccountStore().key();
@@ -473,17 +415,13 @@ describe("account enrollment ownership", () => {
   });
 
   it.each([0, 1, 2])("reports the actual %s admitted devices instead of universal access", async (admitted) => {
-    const run = await fixture("unused", { admitted });
-    const outcome = await run.controller.enroll(await run.open(), run.original.server_id, false);
-    expect(outcome).toEqual({ state: "complete", admitted });
+    expect(await enroll(await fixture("unused", { admitted }))).toEqual({ state: "complete", admitted });
   });
 
   it("finishes a code pairing after one look for an introduction, with no wait", async () => {
     jest.useFakeTimers();
     const run = await fixture("unused");
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, true)).toEqual({ state: "complete", admitted: 2 });
-    expect(run.introductions()).toBe(1);
-    expect(enrollmentOf((await run.store.get(run.original.server_id))!)).toBe("complete");
+    expect([await enroll(run, true), run.introductions(), enrollmentOf((await savedPc(run))!)]).toEqual([{ state: "complete", admitted: 2 }, 1, "complete"]);
   });
 
   it("waits a minute for an introduction after a pairing made without a code, which a member may have approved", async () => {
@@ -491,15 +429,13 @@ describe("account enrollment ownership", () => {
     const run = await fixture("unused");
     const began = Date.now();
     let outcome: unknown;
-    const pending = run.controller.enroll(await run.open(), run.original.server_id, true, true).then((value) => { outcome = value; });
+    const pending = enroll(run, true, true).then((v) => { outcome = v; });
     for (let turn = 0; outcome === undefined && turn < 5_000; turn++) {
       if (jest.getTimerCount() > 0) jest.advanceTimersByTime(3_000);
       await crypto.subtle.digest("SHA-256", new Uint8Array(1));
     }
     await pending;
-    expect(outcome).toEqual({ state: "complete", admitted: 2 });
-    expect(Date.now() - began).toBe(60_000);
-    expect(run.introductions()).toBe(21);
+    expect([outcome, Date.now() - began, run.introductions()]).toEqual([{ state: "complete", admitted: 2 }, 60_000, 21]);
   });
 
   it("adds nothing to the account of a sign-in other than the one the pairing was confirmed for", async () => {
@@ -508,16 +444,12 @@ describe("account enrollment ownership", () => {
     await run.accountStore.set("session", later);
     const signal = new AbortController().signal;
     const { name: _name, ...offer } = offerOf(run.original);
-    // the confirm named the first sign-in's account: no account key goes to the PC under the one stored now
     await expect(run.controller.prepare({ ...offer, code: "123456" }, signal, first)).rejects.toBeInstanceOf(ConsentChangedError);
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, true, false, { consent: first })).toBe("local");
-    // and a confirm that said "a key of its own" joins no account at all
-    expect(await run.controller.prepare({ ...offer, code: "123456" }, signal, null)).toEqual({});
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, true, false, { consent: null })).toBe("local");
-    expect(run.putPcs).toEqual([]);
-    expect(enrollmentOf((await run.store.get(run.original.server_id))!)).toBeUndefined();
+    expect(await enroll(run, true, false, { consent: first })).toBe("local");
+    expect([await run.controller.prepare({ ...offer, code: "123456" }, signal, null), await enroll(run, true, false, { consent: null }), run.putPcs, enrollmentOf((await savedPc(run))!)])
+      .toEqual([{}, "local", [], undefined]);
     expect((await run.controller.prepare({ ...offer, code: "123456" }, signal, later)).accountKey).toBeDefined();
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, true, false, { consent: later })).toEqual({ state: "complete", admitted: 2 });
+    expect(await enroll(run, true, false, { consent: later })).toEqual({ state: "complete", admitted: 2 });
   });
 
   describe("Add and pair, and its enrollment, from an own sign-in made 30 days ago", () => {
@@ -527,214 +459,183 @@ describe("account enrollment ownership", () => {
     it("with the key that sign-in registered, the listing carries its proof and the pairing goes on, with no sign-in again", async () => {
       const run = await fixture("unused", { old: { key: true } });
       expect((await run.controller.prepare(marked(run), new AbortController().signal, await consent(run))).accountKey).toBeDefined();
-      expect(run.sent("POST /v1/pcs/challenge")).toHaveLength(1);
-      expect(run.service.pcs("account").map((pc) => [pc.server_id, pc.listed_by_device])).toEqual([[run.original.server_id, false]]);
+      expect([run.sent("POST /v1/pcs/challenge").length, run.service.pcs("account").map((p) => [p.server_id, p.listed_by_device])]).toEqual([1, [[run.original.server_id, false]]]);
     });
 
     it("sends the link as before to a PC of an Add and pair", async () => {
       const run = await fixture("unused", { linking: true, planned: false });
       await unlinked(run);
       await run.controller.prepare(marked(run), new AbortController().signal, await consent(run));
-      expect(await run.controller.enroll(await run.open(), run.original.server_id, true, false, { consent: await consent(run) })).toMatchObject({ state: "complete" });
-      expect([run.links(), (await run.store.get(run.original.server_id))?.device_id]).toEqual([1, run.original.device_id]);
+      expect(await enroll(run, true, false, { consent: await consent(run) })).toMatchObject({ state: "complete" });
+      expect([run.links(), (await savedPc(run))?.device_id]).toEqual([1, run.original.device_id]);
     });
 
     it("with no key to prove, the account service refuses the listing, and the failure screen signs in again in place", async () => {
       const run = await fixture("unused", { old: { key: false } });
-      const refused = await run.controller.prepare(marked(run), new AbortController().signal, await consent(run)).catch((error: unknown) => error);
-      expect(refusalOf(refused)).toBe("sign-in-first");
-      expect(run.sent("POST /v1/pcs/challenge")).toEqual([]);
-      expect(run.service.pcs("account")).toEqual([]);
+      const refused = await run.controller.prepare(marked(run), new AbortController().signal, await consent(run)).catch((e: unknown) => e);
+      expect([refusalOf(refused), run.sent("POST /v1/pcs/challenge"), run.service.pcs("account")]).toEqual(["sign-in-first", [], []]);
     });
 
     it("an account service from before key proofs gives no challenge and lists the PC as before", async () => {
       const run = await fixture("unused", { old: { key: true, before: true } });
       expect((await run.controller.prepare(marked(run), new AbortController().signal, await consent(run))).accountKey).toBeDefined();
-      expect(run.sent("POST /v1/pcs/challenge")).toHaveLength(1);
-      expect(run.service.pcs("account").map((pc) => pc.server_id)).toEqual([run.original.server_id]);
+      expect([run.sent("POST /v1/pcs/challenge").length, run.service.pcs("account").map((p) => p.server_id)]).toEqual([1, [run.original.server_id]]);
     });
 
     it("the enrollment of a pairing just made from that confirm lists the PC with the key's proof, and completes", async () => {
       jest.useFakeTimers();
       const run = await fixture("unused", { old: { key: true } });
-      expect(await run.controller.enroll(await run.open(), run.original.server_id, true, false, { consent: await consent(run) })).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent("POST /v1/pcs/challenge")).toHaveLength(1);
-      expect(run.service.pcs("account").map((pc) => pc.server_id)).toEqual([run.original.server_id]);
+      expect([await enroll(run, true, false, { consent: await consent(run) }), run.sent("POST /v1/pcs/challenge").length, run.service.pcs("account").map((p) => p.server_id)])
+        .toEqual([{ state: "complete", admitted: 2 }, 1, [run.original.server_id]]);
     });
 
     it("opening a saved pairing signs nothing: its enrollment lists the PC with no proof, as before while the service's list rule is off", async () => {
       jest.useFakeTimers();
       const run = await fixture("unused", { old: { key: true } });
       run.service.listProofRequired = false;
-      expect(await run.controller.enroll(await run.open(), run.original.server_id, false)).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent("POST /v1/pcs/challenge")).toEqual([]);
-      expect(run.service.pcs("account").map((pc) => pc.server_id)).toEqual([run.original.server_id]);
+      expect([await enroll(run), run.sent("POST /v1/pcs/challenge"), run.service.pcs("account").map((p) => p.server_id)])
+        .toEqual([{ state: "complete", admitted: 2 }, [], [run.original.server_id]]);
     });
   });
 
   it("says its session is settled only once the link and the renewal are done, and before the rest of the enrollment", async () => {
     const run = await fixture("/api/account/enroll", { linking: true, holdRenewal: true });
     let settled = 0;
-    const enrolling = run.controller.enroll(await run.open(), run.original.server_id, true, false, { settled: () => { settled++; } });
+    const enrolling = enroll(run, true, false, { settled: () => { settled++; } });
     await run.renewalRequested.promise;
-    expect(run.linked()).toBe(true);
-    expect(settled).toBe(0);
+    expect([run.linked(), settled]).toEqual([true, 0]);
     run.renewalResponse.resolve();
     await run.requested.promise;
     expect(settled).toBe(1);
     run.response.resolve(run.answer("/api/account/enroll"));
-    expect(await enrolling).toEqual({ state: "complete", admitted: 2 });
-    expect(settled).toBe(1);
+    expect([await enrolling, settled]).toEqual([{ state: "complete", admitted: 2 }, 1]);
   });
 
   it("says its session is settled when the enrollment ends before any link, as one that joins no account does", async () => {
     const run = await fixture("unused");
     let settled = 0;
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, true, false, { consent: null, settled: () => { settled++; } })).toBe("local");
+    expect(await enroll(run, true, false, { consent: null, settled: () => { settled++; } })).toBe("local");
     await Promise.resolve();
     expect(settled).toBe(1);
   });
 
   it("reports no admitted devices when directory peers cannot be read", async () => {
-    const run = await fixture("unused", { listed: true });
-    expect(await run.controller.enroll(await run.open(), run.original.server_id, false)).toEqual({ state: "complete", admitted: 0 });
+    expect(await enroll(await fixture("unused", { listed: true }))).toEqual({ state: "complete", admitted: 0 });
   });
 
   describe("a request to the account service the connection dropped under", () => {
-    const dropped = (): TypeError => new TypeError("Failed to fetch");
-    /** lets the enrollment run on without moving the fake clock, until `done` holds */
-    const settle = async (done: () => boolean): Promise<void> => {
-      for (let turn = 0; !done() && turn < 5_000; turn++) await crypto.subtle.digest("SHA-256", new Uint8Array(1));
-      expect(done()).toBe(true);
-    };
-    /** `pending` to its end, the fake clock moved to each timer it sets meanwhile */
+    const dropped = () => new TypeError("Failed to fetch");
+    const spinTurns = async (n = 200) => { for (let t = 0; t < n; t++) await crypto.subtle.digest("SHA-256", new Uint8Array(1)); };
+    const settle = async (done: () => boolean) => { for (let t = 0; !done() && t < 5_000; t++) await crypto.subtle.digest("SHA-256", new Uint8Array(1)); expect(done()).toBe(true); };
     const onFakeClock = async <T>(pending: Promise<T>): Promise<T> => {
       let over = false;
       void pending.then(() => { over = true; }, () => { over = true; });
-      for (let turn = 0; !over && turn < 5_000; turn++) {
-        if (jest.getTimerCount() > 0) jest.advanceTimersToNextTimer();
-        await crypto.subtle.digest("SHA-256", new Uint8Array(1));
-      }
+      for (let t = 0; !over && t < 5_000; t++) { if (jest.getTimerCount() > 0) jest.advanceTimersToNextTimer(); await crypto.subtle.digest("SHA-256", new Uint8Array(1)); }
       return pending;
     };
-    const putRoute = (run: Run): string => `PUT /v1/pcs/${run.original.server_id}`;
-    const savedState = async (run: Run) => enrollmentOf((await run.store.get(run.original.server_id))!);
+    const putRoute = (run: Run) => `PUT /v1/pcs/${run.original.server_id}`;
+    const savedState = async (run: Run) => enrollmentOf((await savedPc(run))!);
+    const dropFirstPut = (route: string, sent: number) => (route.startsWith("PUT ") && sent === 1 ? dropped() : undefined);
+    const waitFirstPut = (run: Run) => settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
+    const setVis = (v: "visible" | "hidden") => { browser.setVisibility(v); document.dispatchEvent(new Event("visibilitychange")); };
+    const grant = (run: Run) => Response.json({ access_token: run.service.issueToken("account"), refresh_token: crypto.randomUUID(), expires_in: 3600, account: "account", provider: "github" });
+    const expiring = (run: Run, inMs: number) => run.accountStore.update("session", (s) => (s === undefined ? undefined : { ...s, expires_at: Date.now() + inMs }));
+    const loseFirstRefresh = (run: Run, route: string, sent: number) =>
+      route !== "POST /v1/token" ? undefined : sent === 1 ? (grant(run), dropped()) : Response.json({ error: { code: "invalid_grant" } }, { status: 400 });
+
     beforeEach(() => { jest.useFakeTimers(); browser.setVisibility("visible"); });
 
+    const runHiddenDrop = async (duringHidden: () => Promise<void>, expectedSecondAt: number) => {
+      browser.setVisibility("hidden");
+      const run = await fixture("unused", { accountAnswer: dropFirstPut });
+      let over = false;
+      const pending = enroll(run).finally(() => { over = true; });
+      await waitFirstPut(run);
+      await duringHidden();
+      expect([run.sent(putRoute(run)), over]).toEqual([[0], false]);
+      setVis("visible");
+      expect([await pending, run.sent(putRoute(run))]).toEqual([{ state: "complete", admitted: 2 }, [0, expectedSecondAt]]);
+    };
+
+    const refreshHeldAfterFirstPut = async () => {
+      const refresh = Promise.withResolvers<Response>();
+      const run = await fixture("unused", { accountAnswer: (route, sent) => route === "POST /v1/token" ? refresh.promise : dropFirstPut(route, sent) });
+      await expiring(run, 60_000 + NETWORK_RETRY_MS[0] / 2);
+      return { refresh, run };
+    };
+
     it("lists the PC once the connection is back, after a pause", async () => {
-      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? dropped() : undefined });
-      expect(await onFakeClock(run.controller.enroll(await run.open(), run.original.server_id, false))).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent(putRoute(run))).toEqual([0, NETWORK_RETRY_MS[0]]);
-      expect((await new AccountService({ store: run.accountStore, fetch: run.service.fetch }).listPcs()).map((pc) => pc.server_id)).toEqual([run.original.server_id]);
-      expect(await savedState(run)).toBe("complete");
+      const run = await fixture("unused", { accountAnswer: dropFirstPut });
+      expect(await onFakeClock(enroll(run))).toEqual({ state: "complete", admitted: 2 });
+      expect([run.sent(putRoute(run)), await dirIds(run), await savedState(run)]).toEqual([[0, NETWORK_RETRY_MS[0]], [run.original.server_id], "complete"]);
     });
 
     it("sends it again as soon as the browser is online again", async () => {
-      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? dropped() : undefined });
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false);
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
+      const run = await fixture("unused", { accountAnswer: dropFirstPut });
+      const pending = enroll(run);
+      await waitFirstPut(run);
       window.dispatchEvent(new Event("online"));
-      expect(await pending).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent(putRoute(run))).toEqual([0, 0]);
+      expect([await pending, run.sent(putRoute(run))]).toEqual([{ state: "complete", admitted: 2 }, [0, 0]]);
     });
 
     it("sends nothing while the page is hidden, and sends it again once the page is shown", async () => {
-      browser.setVisibility("hidden");
-      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? dropped() : undefined });
-      let over = false;
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).finally(() => { over = true; });
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
-      // past the backoff, and past it again: a page that sent now would send, and finish, within these turns
-      for (const step of [NETWORK_RETRY_MS[0], 10 * 60_000]) {
-        jest.advanceTimersByTime(step);
-        for (let turn = 0; turn < 200; turn++) await crypto.subtle.digest("SHA-256", new Uint8Array(1));
-        expect([run.sent(putRoute(run)), over]).toEqual([[0], false]);
-      }
-      browser.setVisibility("visible");
-      document.dispatchEvent(new Event("visibilitychange"));
-      expect(await pending).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent(putRoute(run))).toEqual([0, NETWORK_RETRY_MS[0] + 10 * 60_000]);
+      await runHiddenDrop(async () => {
+        for (const step of [NETWORK_RETRY_MS[0], 10 * 60_000]) { jest.advanceTimersByTime(step); await spinTurns(); }
+      }, NETWORK_RETRY_MS[0] + 10 * 60_000);
     });
 
     it("reads the account's PCs again rather than count an unanswered read as a PC it cannot check", async () => {
       const run = await fixture("unused", { accountAnswer: (route, sent) => route === "GET /v1/pcs" && sent === 1 ? dropped() : undefined });
-      expect(await onFakeClock(run.controller.enroll(await run.open(), run.original.server_id, false))).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent("GET /v1/pcs")).toEqual([0, NETWORK_RETRY_MS[0]]);
+      expect([await onFakeClock(enroll(run)), run.sent("GET /v1/pcs")]).toEqual([{ state: "complete", admitted: 2 }, [0, NETWORK_RETRY_MS[0]]]);
     });
 
     it("waits as long as a busy service's retry-after asks, and the browser being online does not cut it short", async () => {
-      const busy = () => Response.json({ error: { code: "rate_limited" } }, { status: 429, headers: { "retry-after": "30" } });
-      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? busy() : undefined });
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false);
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
+      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? Response.json({ error: { code: "rate_limited" } }, { status: 429, headers: { "retry-after": "30" } }) : undefined });
+      const pending = enroll(run);
+      await waitFirstPut(run);
       window.dispatchEvent(new Event("online"));
       await settle(() => jest.getTimerCount() > 0);
       expect(run.sent(putRoute(run))).toEqual([0]);
-      expect(await onFakeClock(pending)).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent(putRoute(run))).toEqual([0, 30_000]);
+      expect([await onFakeClock(pending), run.sent(putRoute(run))]).toEqual([{ state: "complete", admitted: 2 }, [0, 30_000]]);
     });
 
     it("does not send it again when a busy service asks for a longer wait than it is given, and the setup fails as before", async () => {
       const run = await fixture("unused", { accountAnswer: (route) => route.startsWith("PUT ") ? Response.json({ error: { code: "rate_limited" } }, { status: 429, headers: { "retry-after": String(RETRY_AFTER_MAX_MS / 1000 + 1) } }) : undefined });
-      await expect(run.controller.enroll(await run.open(), run.original.server_id, false)).rejects.toMatchObject({ status: 429, retryAfterMs: RETRY_AFTER_MAX_MS + 1_000 });
+      await expect(enroll(run)).rejects.toMatchObject({ status: 429, retryAfterMs: RETRY_AFTER_MAX_MS + 1_000 });
       expect([run.sent(putRoute(run)), jest.getTimerCount(), await savedState(run)]).toEqual([[0], 0, "failed"]);
     });
 
     it("sends it no more than its bound when the connection stays down, then leaves the setup failed with nothing left to send", async () => {
       const run = await fixture("unused", { accountAnswer: (route) => route.startsWith("PUT ") ? dropped() : undefined });
-      await expect(onFakeClock(run.controller.enroll(await run.open(), run.original.server_id, false))).rejects.toBeInstanceOf(AccountServiceUnreachableError);
-      expect(run.sent(putRoute(run))).toEqual([0, NETWORK_RETRY_MS[0], NETWORK_RETRY_MS[0] + NETWORK_RETRY_MS[1]]);
-      expect(run.sent(putRoute(run))).toHaveLength(ACCOUNT_SENDS);
-      expect(jest.getTimerCount()).toBe(0);
+      await expect(onFakeClock(enroll(run))).rejects.toBeInstanceOf(AccountServiceUnreachableError);
+      expect([run.sent(putRoute(run)), run.sent(putRoute(run)).length, jest.getTimerCount()]).toEqual([[0, NETWORK_RETRY_MS[0], NETWORK_RETRY_MS[0] + NETWORK_RETRY_MS[1]], ACCOUNT_SENDS, 0]);
       jest.advanceTimersByTime(60 * 60_000);
       window.dispatchEvent(new Event("online"));
       await settle(() => true);
       expect([run.sent(putRoute(run)).length, await savedState(run)]).toEqual([ACCOUNT_SENDS, "failed"]);
     });
 
-    /** a token refresh as the service answers it: a refresh token is good once, and seen again ends the sign-in */
-    const grant = (run: Run): Response => Response.json({ access_token: run.service.issueToken("account"), refresh_token: crypto.randomUUID(), expires_in: 3600, account: "account", provider: "github" });
-    const expiring = async (run: Run, inMs: number): Promise<void> => {
-      await run.accountStore.update("session", (session) => session === undefined ? undefined : { ...session, expires_at: Date.now() + inMs });
-    };
-
     it("does not send a token refresh again whose answer was lost, so the sign-in it rotated is not ended", async () => {
-      const run = await fixture("unused", { accountAnswer: (route, sent) => {
-        if (route !== "POST /v1/token") return undefined;
-        // the service rotated the token, and the answer was lost on the way
-        if (sent === 1) { grant(run); return dropped(); }
-        return Response.json({ error: { code: "invalid_grant" } }, { status: 400 });
-      } });
+      const run = await fixture("unused", { accountAnswer: (route, sent) => loseFirstRefresh(run, route, sent) });
       await expiring(run, 0);
-      await expect(onFakeClock(run.controller.enroll(await run.open(), run.original.server_id, false))).rejects.toBeInstanceOf(AccountServiceUnreachableError);
+      await expect(onFakeClock(enroll(run))).rejects.toBeInstanceOf(AccountServiceUnreachableError);
       expect([run.sent("POST /v1/token"), run.sent(putRoute(run)), await run.accountStore.get("session") === undefined]).toEqual([[0], [], false]);
     });
 
     it("counts every HTTP send of the listing against its bound, the one after a refused token too", async () => {
-      const run = await fixture("unused", { accountAnswer: (route, sent) => {
-        if (route === "POST /v1/token") return grant(run);
-        if (!route.startsWith("PUT ")) return undefined;
-        return sent % 2 === 1 ? dropped() : Response.json({ error: { code: "unauthorized" } }, { status: 401 });
-      } });
-      await expect(onFakeClock(run.controller.enroll(await run.open(), run.original.server_id, false))).rejects.toBeInstanceOf(AccountServiceUnreachableError);
-      expect(run.sent(putRoute(run))).toHaveLength(ACCOUNT_SENDS);
-      expect(run.sent("POST /v1/token")).toHaveLength(1);
+      const run = await fixture("unused", { accountAnswer: (route, sent) =>
+        route === "POST /v1/token" ? grant(run) : !route.startsWith("PUT ") ? undefined : sent % 2 === 1 ? dropped() : Response.json({ error: { code: "unauthorized" } }, { status: 401 }) });
+      await expect(onFakeClock(enroll(run))).rejects.toBeInstanceOf(AccountServiceUnreachableError);
+      expect([run.sent(putRoute(run)).length, run.sent("POST /v1/token").length]).toEqual([ACCOUNT_SENDS, 1]);
     });
 
     it("sends nothing for a pairing forgotten while the token refresh before a send again was out", async () => {
-      const refresh = Promise.withResolvers<Response>();
-      const run = await fixture("unused", { accountAnswer: (route, sent) => {
-        if (route === "POST /v1/token") return refresh.promise;
-        return route.startsWith("PUT ") && sent === 1 ? dropped() : undefined;
-      } });
-      // fresh for the first send, due for a refresh by the second
-      await expiring(run, 60_000 + NETWORK_RETRY_MS[0] / 2);
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
+      const { refresh, run } = await refreshHeldAfterFirstPut();
+      const pending = rejectEnroll(run);
+      await waitFirstPut(run);
       jest.advanceTimersByTime(NETWORK_RETRY_MS[0]);
       await settle(() => run.sent("POST /v1/token").length === 1);
-      run.controller.cancelEnrollment(run.original.server_id);
-      await forgetSavedPc(run.original.server_id, run.store);
+      await cancelAndForget(run);
       refresh.resolve(grant(run));
       expect(await onFakeClock(pending)).toBeInstanceOf(DOMException);
       expect(run.sent(putRoute(run))).toEqual([0]);
@@ -743,39 +644,21 @@ describe("account enrollment ownership", () => {
     it("waits for a busy service's retry-after given as a date", async () => {
       const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1
         ? Response.json({ error: { code: "rate_limited" } }, { status: 429, headers: { "retry-after": new Date(Date.now() + 30_000).toUTCString() } }) : undefined });
-      expect(await onFakeClock(run.controller.enroll(await run.open(), run.original.server_id, false))).toEqual({ state: "complete", admitted: 2 });
+      expect(await onFakeClock(enroll(run))).toEqual({ state: "complete", admitted: 2 });
       const [, again] = run.sent(putRoute(run));
-      // an HTTP date is to the second
       expect(again).toBeGreaterThan(29_000);
       expect(again).toBeLessThanOrEqual(30_000);
     });
 
-    it("sends nothing when the browser is online again while the page is hidden, and sends once it is shown", async () => {
-      browser.setVisibility("hidden");
-      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? dropped() : undefined });
-      let over = false;
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).finally(() => { over = true; });
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
-      window.dispatchEvent(new Event("online"));
-      for (let turn = 0; turn < 200; turn++) await crypto.subtle.digest("SHA-256", new Uint8Array(1));
-      expect([run.sent(putRoute(run)), over]).toEqual([[0], false]);
-      browser.setVisibility("visible");
-      document.dispatchEvent(new Event("visibilitychange"));
-      expect(await pending).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent(putRoute(run))).toEqual([0, 0]);
-    });
+    it("sends nothing when the browser is online again while the page is hidden, and sends once it is shown", () =>
+      runHiddenDrop(async () => { window.dispatchEvent(new Event("online")); await spinTurns(); }, 0));
 
-    // the failure's own read of the account's PCs sent the refresh token again, which the lost refresh had spent
     it("reads nothing more after a token refresh whose answer was lost, so the sign-in shown stays", async () => {
-      const run = await fixture("unused", { viewActive: true, accountAnswer: (route, sent) => {
-        if (route !== "POST /v1/token") return undefined;
-        if (sent === 1) { grant(run); return dropped(); }
-        return Response.json({ error: { code: "invalid_grant" } }, { status: 400 });
-      } });
+      const run = await fixture("unused", { viewActive: true, accountAnswer: (route, sent) => loseFirstRefresh(run, route, sent) });
       await run.controller.load(null);
       expect(run.controller.state?.kind).toBe("signed-in");
       await expiring(run, 0);
-      await expect(run.controller.enroll(await run.open(), run.original.server_id, false)).rejects.toBeInstanceOf(AccountServiceUnreachableError);
+      await expect(enroll(run)).rejects.toBeInstanceOf(AccountServiceUnreachableError);
       expect([run.sent("POST /v1/token"), await run.accountStore.get("session") === undefined, run.controller.state?.kind, await savedState(run)]).toEqual([[0], false, "signed-in", "failed"]);
     });
 
@@ -784,17 +667,15 @@ describe("account enrollment ownership", () => {
       let ended = false;
       const run = await fixture("unused", { accountAnswer: async (route, _sent, init) => {
         if (!route.startsWith("PUT ")) return undefined;
-        // fetch ends a request whose signal aborts: it does not reach the service
         await new Promise<void>((resolve) => { init?.signal?.addEventListener("abort", () => { ended = true; resolve(); }, { once: true }); void held.promise.then(() => resolve()); });
         return ended ? new DOMException("The operation was aborted", "AbortError") : undefined;
       } });
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
+      const pending = rejectEnroll(run);
       await settle(() => run.sent(putRoute(run)).length === 1);
-      run.controller.cancelEnrollment(run.original.server_id);
-      await forgetSavedPc(run.original.server_id, run.store);
+      await cancelAndForget(run);
       held.resolve();
       expect(await pending).toBeInstanceOf(DOMException);
-      expect([ended, await new AccountService({ store: run.accountStore, fetch: run.service.fetch }).listPcs()]).toEqual([true, []]);
+      expect([ended, await dirIds(run)]).toEqual([true, []]);
     });
 
     it("ends at once when its pairing is forgotten while the token refresh before a send is out", async () => {
@@ -802,7 +683,7 @@ describe("account enrollment ownership", () => {
       const run = await fixture("unused", { accountAnswer: (route) => route === "POST /v1/token" ? refresh.promise : undefined });
       await expiring(run, 0);
       let ended = false;
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error).finally(() => { ended = true; });
+      const pending = rejectEnroll(run).finally(() => { ended = true; });
       await settle(() => run.sent("POST /v1/token").length === 1);
       run.controller.cancelEnrollment(run.original.server_id);
       await settle(() => ended);
@@ -811,81 +692,57 @@ describe("account enrollment ownership", () => {
       expect(run.sent(putRoute(run))).toEqual([]);
     });
 
-    it("sends nothing again once the sign-in changed while it waited", async () => {
-      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? dropped() : undefined });
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
+    it.each([
+      ["while it waited", false],
+      ["while its pairing was read before a send again", true],
+    ] as const)("sends nothing again once the sign-in changed %s", async (_when, duringRead) => {
+      const run = await fixture("unused", { accountAnswer: dropFirstPut });
+      const pending = rejectEnroll(run);
+      await waitFirstPut(run);
       const { later } = await laterSignIn(run);
-      await run.accountStore.set("session", later);
+      if (!duringRead) await run.accountStore.set("session", later);
+      else {
+        const get = run.store.get;
+        let armed = true;
+        run.store.get = async (id) => { if (armed) { armed = false; await run.accountStore.set("session", later); } return get(id); };
+      }
       expect(await onFakeClock(pending)).toMatchObject({ name: "SignedOutError" });
       expect(run.sent(putRoute(run))).toEqual([0]);
     });
 
-    it("sends nothing once the sign-in changed while its pairing was read before a send again", async () => {
-      const run = await fixture("unused", { accountAnswer: (route, sent) => route.startsWith("PUT ") && sent === 1 ? dropped() : undefined });
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
-      // the next read of the pairing is the check before the send again: the sign-in changes while it is out
-      const { later } = await laterSignIn(run);
-      const get = run.store.get;
-      let armed = true;
-      run.store.get = async (id) => {
-        if (armed) { armed = false; await run.accountStore.set("session", later); }
-        return get(id);
-      };
-      expect(await onFakeClock(pending)).toMatchObject({ name: "SignedOutError" });
-      expect(run.sent(putRoute(run))).toEqual([0]);
-    });
-
-    // a read of the account's PCs that got no answer counted as one PC not read, and the enrollment's own read at its end
-    // then sent the spent refresh token again
     it("reads nothing more once a token refresh before the directory read lost its answer, so the sign-in shown stays", async () => {
       const run = await fixture("unused", { viewActive: true, accountAnswer: async (route, sent) => {
-        // the listing goes through, and the token is due before the read that follows it
         if (route.startsWith("PUT ")) { await expiring(run, 0); return undefined; }
-        if (route !== "POST /v1/token") return undefined;
-        if (sent === 1) { grant(run); return dropped(); }
-        return Response.json({ error: { code: "invalid_grant" } }, { status: 400 });
+        return loseFirstRefresh(run, route, sent);
       } });
       await run.controller.load(null);
       expect(run.controller.state?.kind).toBe("signed-in");
-      await run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
-      expect([run.sent("POST /v1/token"), run.sent("GET /v1/pcs").length, await run.accountStore.get("session") === undefined, run.controller.state?.kind])
-        .toEqual([[0], 1, false, "signed-in"]);
+      await rejectEnroll(run);
+      expect([run.sent("POST /v1/token"), run.sent("GET /v1/pcs").length, await run.accountStore.get("session") === undefined, run.controller.state?.kind]).toEqual([[0], 1, false, "signed-in"]);
     });
 
     it("sends nothing again from a page hidden while the token refresh before it was out, and sends once it is shown", async () => {
-      const refresh = Promise.withResolvers<Response>();
-      const run = await fixture("unused", { accountAnswer: (route, sent) => {
-        if (route === "POST /v1/token") return refresh.promise;
-        return route.startsWith("PUT ") && sent === 1 ? dropped() : undefined;
-      } });
-      // fresh for the first send, due for a refresh by the second
-      await expiring(run, 60_000 + NETWORK_RETRY_MS[0] / 2);
+      const { refresh, run } = await refreshHeldAfterFirstPut();
       let over = false;
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).finally(() => { over = true; });
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
+      const pending = enroll(run).finally(() => { over = true; });
+      await waitFirstPut(run);
       jest.advanceTimersByTime(NETWORK_RETRY_MS[0]);
       await settle(() => run.sent("POST /v1/token").length === 1);
-      browser.setVisibility("hidden");
-      document.dispatchEvent(new Event("visibilitychange"));
+      setVis("hidden");
       refresh.resolve(grant(run));
-      for (let turn = 0; turn < 200; turn++) await crypto.subtle.digest("SHA-256", new Uint8Array(1));
+      await spinTurns();
       expect([run.sent(putRoute(run)), over]).toEqual([[0], false]);
-      browser.setVisibility("visible");
-      document.dispatchEvent(new Event("visibilitychange"));
-      expect(await pending).toEqual({ state: "complete", admitted: 2 });
-      expect(run.sent(putRoute(run))).toEqual([0, NETWORK_RETRY_MS[0]]);
+      setVis("visible");
+      expect([await pending, run.sent(putRoute(run))]).toEqual([{ state: "complete", admitted: 2 }, [0, NETWORK_RETRY_MS[0]]]);
     });
 
     it("sends nothing again for a pairing forgotten while it waited", async () => {
       const run = await fixture("unused", { accountAnswer: (route) => route.startsWith("PUT ") ? dropped() : undefined });
-      const pending = run.controller.enroll(await run.open(), run.original.server_id, false).catch((error: unknown) => error);
-      await settle(() => run.sent(putRoute(run)).length === 1 && jest.getTimerCount() > 0);
-      run.controller.cancelEnrollment(run.original.server_id);
-      await forgetSavedPc(run.original.server_id, run.store);
+      const pending = rejectEnroll(run);
+      await waitFirstPut(run);
+      await cancelAndForget(run);
       expect(await onFakeClock(pending)).toBeInstanceOf(DOMException);
-      expect([run.sent(putRoute(run)), await run.store.get(run.original.server_id)]).toEqual([[0], undefined]);
+      expect([run.sent(putRoute(run)), await savedPc(run)]).toEqual([[0], undefined]);
     });
   });
 });

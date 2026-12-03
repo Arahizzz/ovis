@@ -2,9 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { HeadlessHost } from "../testing/headless-host.ts";
 import { LEAVE as EXPORTED_LEAVE } from "./guard.ts";
 
-// The host's rules, run on the headless twin: it drives the same guard as the real host, with an
-// in-memory terminal, a manual clock and signals delivered by the test. The byte strings are the
-// contract and are written out here on purpose.
+// The host's rules on the headless twin: the byte strings are the wire contract.
 const ESC = "\x1b";
 const ST = `${ESC}\\`;
 const ENTER = `${ESC}[?1049h${ESC}[?25l${ESC}[?1004h${ESC}[?2004h${ESC}[?1002h${ESC}[?1003h${ESC}[?1006h${ESC}[>1u`;
@@ -14,12 +12,19 @@ const PROBE = `${ESC}[?u${ESC}[?2026$p${ESC}]10;?${ST}${ESC}]11;?${ST}${ESC}]12;
 const ANSWER = `${ESC}[?1u${ESC}[?2026;2$y${ESC}]10;rgb:1111/2222/3333${ST}${ESC}]11;rgb:0000/0000/0000${ST}${ESC}]12;rgb:ffff/ffff/ffff${ST}${ESC}[6;18;9t${ESC}[?62;22c`;
 
 const count = (haystack: string, needle: string) => haystack.split(needle).length - 1;
+const rawOffs = (host: HeadlessHost) => host.log().filter((entry) => entry === "raw off");
 const text = (data: Uint8Array) => new TextDecoder().decode(data);
+const latin = (data: string) => Buffer.from(data, "utf8").toString("latin1");
+const fromLatin = (data: string) => Buffer.from(data, "latin1");
 
-function inputs(host: HeadlessHost): string[] {
+function entered(options?: ConstructorParameters<typeof HeadlessHost>[0]) {
+  const host = new HeadlessHost(options);
   const seen: string[] = [];
+  const ends: unknown[] = [];
   host.onInput((bytes) => seen.push(text(bytes)));
-  return seen;
+  host.onEnd((end) => { ends.push(end); });
+  host.enter();
+  return { host, seen, ends };
 }
 
 describe("enter and leave", () => {
@@ -54,45 +59,35 @@ describe("enter and leave", () => {
   });
 
   it("leaves once however often it is asked, and on the process's exit after a leave does nothing more", () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     host.leave();
     host.leave();
     host.processExit();
-    expect(count(host.output(), LEAVE)).toBe(1);
-    expect(host.log().filter((entry) => entry === "raw off")).toHaveLength(1);
+    expect([count(host.output(), LEAVE), rawOffs(host).length]).toEqual([1, 1]);
   });
 
   it("leaves on the process's exit (a thrown error or process.exit) when nobody called leave", () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     host.processExit();
-    expect(host.output()).toBe(ENTER + LEAVE);
-    expect(host.log().at(-1)).toBe("raw off");
+    expect([host.output(), host.log().at(-1)]).toEqual([ENTER + LEAVE, "raw off"]);
   });
 
   it("a second enter changes nothing; enter after leave is refused; leave without enter writes nothing", () => {
     const host = new HeadlessHost();
     host.leave();
     expect(host.log()).toEqual([]);
-    expect(host.enter()).toBe(true);
-    expect(host.enter()).toBe(true);
-    expect(count(host.output(), ENTER)).toBe(1);
+    expect([host.enter(), host.enter(), count(host.output(), ENTER)]).toEqual([true, true, 1]);
     host.leave();
-    expect(host.enter()).toBe(false);
-    expect(host.output()).toBe(ENTER + LEAVE);
+    expect([host.enter(), host.output()]).toEqual([false, ENTER + LEAVE]);
   });
 
   it("nothing is entered when stdin or stdout is not a terminal", async () => {
     const host = new HeadlessHost({ terminal: false });
-    expect(host.enter()).toBe(false);
-    expect(host.write("frame")).toBe(false);
+    expect([host.enter(), host.write("frame")]).toEqual([false, false]);
     expect(await host.probe()).toMatchObject({ answered: false });
     host.leave();
     host.processExit();
-    expect(host.log()).toEqual([]);
-    expect(host.hooked()).toBe(false);
-    expect(host.timers()).toBe(0);
+    expect([host.log(), host.hooked(), host.timers()]).toEqual([[], false, 0]);
   });
 
   it("writes only while entered", () => {
@@ -101,25 +96,16 @@ describe("enter and leave", () => {
     host.enter();
     expect(host.write("frame")).toBe(true);
     host.leave();
-    expect(host.write("late")).toBe(false);
-    expect(host.output()).toBe(`${ENTER}frame${LEAVE}`);
+    expect([host.write("late"), host.output()]).toEqual([false, `${ENTER}frame${LEAVE}`]);
   });
 });
 
 describe("signals", () => {
-  for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
-    it(`gives the terminal back on ${signal}, reports it, and ends the process with ${code}`, () => {
-      const host = new HeadlessHost();
-      const ends: unknown[] = [];
-      host.onEnd((end) => { ends.push(end); });
-      host.enter();
-      host.signal(signal);
-      expect(host.output()).toBe(ENTER + LEAVE);
-      expect(host.log().at(-1)).toBe("raw off");
-      expect(ends).toEqual([{ kind: "signal", signal }]);
-      expect(host.exitCode).toBe(code);
-    });
-  }
+  it.each([["SIGTERM", 143], ["SIGINT", 130]] as const)("gives the terminal back on %s, reports it, and ends the process with %i", (signal, code) => {
+    const { host, ends } = entered();
+    host.signal(signal);
+    expect([host.output(), host.log().at(-1), ends, host.exitCode]).toEqual([ENTER + LEAVE, "raw off", [{ kind: "signal", signal }], code]);
+  });
 
   it("a second signal during the end neither repeats nor cuts the restore, and the first decides the exit code", async () => {
     const host = new HeadlessHost();
@@ -127,16 +113,11 @@ describe("signals", () => {
     let told = 0;
     host.onEnd(() => { told++; return new Promise<void>((resolve) => { finish = resolve; }); });
     host.enter();
-    host.signal("SIGTERM");
-    host.signal("SIGINT");
-    host.signal("SIGHUP");
+    for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) host.signal(sig);
     expect(host.exitCode).toBeNull();
     finish();
     await host.settled();
-    expect(host.exitCode).toBe(143);
-    expect(told).toBe(1);
-    expect(count(host.output(), LEAVE)).toBe(1);
-    expect(host.log().filter((entry) => entry === "raw off")).toHaveLength(1);
+    expect([host.exitCode, told, count(host.output(), LEAVE), rawOffs(host).length]).toEqual([143, 1, 1, 1]);
   });
 
   it("ends the process after SIGNAL_END_WAIT_MS when an end listener never settles", () => {
@@ -165,18 +146,14 @@ describe("signals", () => {
   it("a signal that lands while enter is writing is handled after it: everything is undone once", () => {
     const host = new HeadlessHost();
     host.duringNextWrite(() => host.signal("SIGTERM"));
-    expect(host.enter()).toBe(true);
-    expect(host.output()).toBe(ENTER + LEAVE);
-    expect(host.exitCode).toBe(143);
+    expect([host.enter(), host.output(), host.exitCode]).toEqual([true, ENTER + LEAVE, 143]);
   });
 
   it("a signal that lands while leave is writing does not write the leave sequence again", () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     host.duringNextWrite(() => host.signal("SIGINT"));
     host.leave();
-    expect(host.output()).toBe(ENTER + LEAVE);
-    expect(host.log().filter((entry) => entry === "raw off")).toHaveLength(1);
+    expect([host.output(), rawOffs(host).length]).toEqual([ENTER + LEAVE, 1]);
   });
 
   it("a signal before enter or after leave is the process's own business: the host has no hook then", () => {
@@ -191,34 +168,21 @@ describe("signals", () => {
 
 describe("gone after hang-up", () => {
   it("on SIGHUP gives the terminal back once, reports gone once, writes nothing after it and ends with 129", () => {
-    const host = new HeadlessHost();
-    const ends: unknown[] = [];
-    host.onEnd((end) => { ends.push(end); });
-    host.enter();
+    const { host, ends } = entered();
     host.hangUp();
     expect(host.write("frame")).toBe(false);
     host.resize(100, 30);
     host.feed(`${ESC}[I`);
     host.hangUp();
-    expect(host.output()).toBe(ENTER + LEAVE);
-    expect(ends).toEqual([{ kind: "gone", why: "hangup" }]);
-    expect(host.exitCode).toBe(129);
+    expect([host.output(), ends, host.exitCode]).toEqual([ENTER + LEAVE, [{ kind: "gone", why: "hangup" }], 129]);
   });
 
   it("a write that fails with EIO reports gone once, and nothing is written again, the leave sequence included", () => {
-    const host = new HeadlessHost();
-    const ends: unknown[] = [];
-    host.onEnd((end) => { ends.push(end); });
-    host.enter();
+    const { host, ends } = entered();
     host.failWrites("EIO");
-    expect(host.write("frame")).toBe(false);
-    expect(host.write("frame")).toBe(false);
+    expect([host.write("frame"), host.write("frame")]).toEqual([false, false]);
     host.leave();
-    expect(ends).toEqual([{ kind: "gone", why: "write-failed" }]);
-    expect(host.output()).toBe(ENTER);
-    expect(host.writeAttempts()).toBe(2);
-    expect(host.log().at(-1)).toBe("raw off");
-    expect(host.exitCode).toBeNull();
+    expect([ends, host.output(), host.writeAttempts(), host.log().at(-1), host.exitCode]).toEqual([[{ kind: "gone", why: "write-failed" }], ENTER, 2, "raw off", null]);
   });
 
   it("an ENTER that finds the terminal gone reads nothing once an end listener gave the terminal back", () => {
@@ -242,39 +206,29 @@ describe("gone after hang-up", () => {
   });
 
   it("a hang-up after a failed write ends the process without reporting gone a second time", () => {
-    const host = new HeadlessHost();
-    const ends: unknown[] = [];
-    host.onEnd((end) => { ends.push(end); });
-    host.enter();
+    const { host, ends } = entered();
     host.failWrites("EIO");
     host.write("frame");
     host.hangUp();
-    expect(ends).toEqual([{ kind: "gone", why: "write-failed" }]);
-    expect(host.exitCode).toBe(129);
-    expect(host.log().at(-1)).toBe("raw off");
+    expect([ends, host.exitCode, host.log().at(-1)]).toEqual([[{ kind: "gone", why: "write-failed" }], 129, "raw off"]);
   });
 
   it("EPIPE is gone too; any other write error is thrown to the caller", () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     host.failWrites("EPIPE");
     expect(host.write("frame")).toBe(false);
-    const other = new HeadlessHost();
-    other.enter();
+    const { host: other } = entered();
     other.failWrites("EBADF");
     expect(() => other.write("frame")).toThrow("EBADF");
   });
 });
 
-// Write errors that are not gone: three system codes, an error with no code, and the write function's
-// own throw. `inject` makes the next write fail with it (a code keeps failing every write after it).
 const WRITE_ERRORS: [what: string, inject: (host: HeadlessHost) => void, error: string | Error][] = [
   ...(["EBADF", "ENOSPC", "EINVAL"] as const).map((code): [string, (host: HeadlessHost) => void, string] => [code, (host) => host.failWrites(code), `${code}: write failed`]),
   ...([["an error with no code", new Error("write failed")], ["a throw from the write function itself", new TypeError("write is not a function")]] as const)
     .map(([what, error]): [string, (host: HeadlessHost) => void, Error] => [what, (host) => host.duringNextWrite(() => { throw error; }), error]),
 ];
 
-/** What `run` threw (which must be something), with the host's log as it was when it surfaced. */
 function thrownBy(host: HeadlessHost, run: () => void): { error: unknown; log: string[] } {
   try {
     run();
@@ -287,106 +241,75 @@ function thrownBy(host: HeadlessHost, run: () => void): { error: unknown; log: s
 const sameError = (thrown: unknown, error: string | Error) => (typeof error === "string" ? (thrown as Error).message === error : thrown === error);
 
 describe("a write error that is not gone", () => {
-  for (const [what, inject, error] of WRITE_ERRORS) {
-    it(`${what} during leave: raw mode off and the hooks released first, LEAVE tried once, then the error`, () => {
-      const host = new HeadlessHost({ answer: null });
-      host.enter();
-      inject(host);
-      const { error: thrown, log } = thrownBy(host, () => host.leave());
-      expect(sameError(thrown, error)).toBe(true);
-      expect(log).toEqual(["raw on", `write ${ENTER}`, "raw off"]);
-      expect(host.writeAttempts()).toBe(2);
-      expect(host.hooked()).toBe(false);
-      // given back once: a second leave, the process's exit and a signal change nothing, and enter is refused
-      host.leave();
-      host.processExit();
-      host.signal("SIGTERM");
-      expect(host.enter()).toBe(false);
-      expect(host.log()).toEqual(log);
-      expect(host.writeAttempts()).toBe(2);
-    });
+  it.each(WRITE_ERRORS)("%s during leave: raw mode off and the hooks released first, LEAVE tried once, then the error", (_what, inject, error) => {
+    const { host } = entered({ answer: null });
+    inject(host);
+    const { error: thrown, log } = thrownBy(host, () => host.leave());
+    expect([sameError(thrown, error), log, host.writeAttempts(), host.hooked()]).toEqual([true, ["raw on", `write ${ENTER}`, "raw off"], 2, false]);
+    host.leave();
+    host.processExit();
+    host.signal("SIGTERM");
+    expect([host.enter(), host.log(), host.writeAttempts()]).toEqual([false, log, 2]);
+  });
 
-    it(`${what} during enter: enter throws it, and the terminal is given back`, () => {
-      const host = new HeadlessHost();
-      inject(host);
-      const { error: thrown, log } = thrownBy(host, () => host.enter());
-      expect(sameError(thrown, error)).toBe(true);
-      expect(log).toEqual(error instanceof Error ? ["raw on", `write ${LEAVE}`, "raw off"] : ["raw on", "raw off"]);
-      expect(host.writeAttempts()).toBe(2);
-      expect(host.hooked()).toBe(false);
-      expect(host.enter()).toBe(false);
-    });
+  it.each(WRITE_ERRORS)("%s during enter: enter throws it, and the terminal is given back", (_what, inject, error) => {
+    const host = new HeadlessHost();
+    inject(host);
+    const { error: thrown, log } = thrownBy(host, () => host.enter());
+    expect([sameError(thrown, error), log, host.writeAttempts(), host.hooked(), host.enter()])
+      .toEqual([true, error instanceof Error ? ["raw on", `write ${LEAVE}`, "raw off"] : ["raw on", "raw off"], 2, false, false]);
+  });
 
-    it(`${what} while entered: write throws it and changes nothing else`, () => {
-      const host = new HeadlessHost();
-      const ends: unknown[] = [];
-      host.onEnd((end) => { ends.push(end); });
-      host.enter();
-      inject(host);
-      expect(sameError(thrownBy(host, () => host.write("frame")).error, error)).toBe(true);
-      expect(host.log()).toEqual(["raw on", `write ${ENTER}`]);
-      expect(host.hooked()).toBe(true);
-      expect(ends).toEqual([]);
-    });
-  }
+  it.each(WRITE_ERRORS)("%s while entered: write throws it and changes nothing else", (_what, inject, error) => {
+    const { host, ends } = entered();
+    inject(host);
+    expect(sameError(thrownBy(host, () => host.write("frame")).error, error)).toBe(true);
+    expect([host.log(), host.hooked(), ends]).toEqual([["raw on", `write ${ENTER}`], true, []]);
+  });
 
   it("a second error while enter gives the terminal back does not replace the first", () => {
     const host = new HeadlessHost();
     const first = new Error("the enter write failed");
     host.duringNextWrite(() => { host.failWrites("EBADF"); throw first; });
     expect(thrownBy(host, () => host.enter()).error).toBe(first);
-    expect(host.log()).toEqual(["raw on", "raw off"]);
-    expect(host.hooked()).toBe(false);
+    expect([host.log(), host.hooked()]).toEqual([["raw on", "raw off"], false]);
   });
 
   it("on a signal the restore runs to its end and the signal decides the exit, though the leave write fails", () => {
-    const host = new HeadlessHost();
-    const ends: unknown[] = [];
-    host.onEnd((end) => { ends.push(end); });
-    host.enter();
+    const { host, ends } = entered();
     host.failWrites("EBADF");
     host.signal("SIGTERM");
-    expect(host.log()).toEqual(["raw on", `write ${ENTER}`, "raw off"]);
-    expect(ends).toEqual([{ kind: "signal", signal: "SIGTERM" }]);
-    expect(host.exitCode).toBe(143);
+    expect([host.log(), ends, host.exitCode]).toEqual([["raw on", `write ${ENTER}`, "raw off"], [{ kind: "signal", signal: "SIGTERM" }], 143]);
   });
 
   it("a signal that lands while a failing leave writes: restored once, the signal's exit, and leave still throws", () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     host.failWrites("EBADF");
     host.duringNextWrite(() => host.signal("SIGTERM"));
     expect((thrownBy(host, () => host.leave()).error as Error).message).toBe("EBADF: write failed");
-    expect(host.log()).toEqual(["raw on", `write ${ENTER}`, "raw off"]);
-    expect(host.exitCode).toBe(143);
+    expect([host.log(), host.exitCode]).toEqual([["raw on", `write ${ENTER}`, "raw off"], 143]);
   });
 });
 
 describe("modes again after resize and focus-in", () => {
   it("sends its own modes again after a host resize, then reports the size", () => {
-    const host = new HeadlessHost();
+    const { host } = entered();
     const sizes: unknown[] = [];
     host.onResize((size) => sizes.push({ size, output: host.output() }));
-    host.enter();
     host.resize(100, 30);
-    expect(sizes).toEqual([{ size: { cols: 100, rows: 30 }, output: ENTER + AGAIN }]);
-    expect(host.size()).toEqual({ cols: 100, rows: 30 });
+    expect([sizes, host.size()]).toEqual([[{ size: { cols: 100, rows: 30 }, output: ENTER + AGAIN }], { cols: 100, rows: 30 }]);
   });
 
   it("sends its own modes again when the host reports focus-in, and still hands the report on as input", () => {
-    const host = new HeadlessHost({ answer: ANSWER });
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered({ answer: ANSWER });
     host.feed(`${ESC}[I`);
-    expect(host.output()).toBe(ENTER + AGAIN);
-    expect(seen).toEqual([`${ESC}[I`]);
+    expect([host.output(), seen]).toEqual([ENTER + AGAIN, [`${ESC}[I`]]);
     host.feed(`x${ESC}[O`);
     expect(count(host.output(), AGAIN)).toBe(1);
   });
 
   it("finds a focus-in split across two reads", () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     host.feed(`${ESC}[`);
     host.feed("I");
     expect(count(host.output(), AGAIN)).toBe(1);
@@ -404,8 +327,7 @@ describe("modes again after resize and focus-in", () => {
 
 describe("the start probe", () => {
   it("the probe ends at 500 ms with no reply", async () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     let result: unknown = null;
     void host.probe().then((value) => { result = value; });
     expect(host.output()).toBe(ENTER + PROBE);
@@ -422,30 +344,23 @@ describe("the start probe", () => {
   });
 
   it("the probe ends at DA1 with replies, and none of them is input", async () => {
-    const host = new HeadlessHost({ answer: ANSWER });
-    const seen = inputs(host);
-    host.enter();
-    const result = await host.probe();
-    expect(result).toEqual({
+    const { host, seen } = entered({ answer: ANSWER });
+    expect(await host.probe()).toEqual({
       answered: true, kittyFlags: 1, syncOutput: true, foreground: [17, 34, 51], background: [0, 0, 0], cursorColor: [255, 255, 255],
       cellPixels: { width: 9, height: 18 }, deviceAttributes: [62, 22], theme: "dark",
     });
-    expect(host.timers()).toBe(0);
-    expect(seen).toEqual([]);
+    expect([host.timers(), seen]).toEqual([0, []]);
     host.feed("typed");
     expect(seen).toEqual(["typed"]);
   });
 
   it("a light background is light", async () => {
-    const host = new HeadlessHost({ answer: `${ESC}]11;rgb:ffff/ffff/f0f0\x07${ESC}[?62c` });
-    host.enter();
+    const { host } = entered({ answer: `${ESC}]11;rgb:ffff/ffff/f0f0\x07${ESC}[?62c` });
     expect((await host.probe()).theme).toBe("light");
   });
 
   it("swallows replies that come after the limit, and lets typing through", async () => {
-    const host = new HeadlessHost();
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered();
     const probed = host.probe();
     host.advance(500);
     expect((await probed).answered).toBe(false);
@@ -457,9 +372,7 @@ describe("the start probe", () => {
   });
 
   it("garbage is input, a whole reply inside it is not, and a broken reply is delivered whole at SEQUENCE_DROP_MS; the probe still ends at its limit", async () => {
-    const host = new HeadlessHost();
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered();
     const probed = host.probe();
     host.feed(`garbage${ESC}[?1u${ESC}]11;rgb:ff`);
     expect(seen).toEqual(["garbage"]);
@@ -473,41 +386,32 @@ describe("the start probe", () => {
   });
 
   it("1 MiB of text during the probe is input, all of it, in order; the probe still ends at its limit", async () => {
-    const host = new HeadlessHost();
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered();
     const probed = host.probe();
-    const text = "A".repeat(1024 * 1024);
-    for (let at = 0; at < text.length; at += 65536) host.feed(text.slice(at, at + 65536));
+    const payload = "A".repeat(1024 * 1024);
+    for (let at = 0; at < payload.length; at += 65536) host.feed(payload.slice(at, at + 65536));
     host.advance(500);
-    expect((await probed).answered).toBe(false);
-    expect(seen.join("")).toBe(text);
+    expect([(await probed).answered, seen.join("")]).toEqual([false, payload]);
   });
 
   it("typing that arrives in the same read after the DA1 reply is input", async () => {
-    const host = new HeadlessHost({ answer: `${ESC}[?62c` + "ab" });
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered({ answer: `${ESC}[?62c` + "ab" });
     await host.probe();
     expect(seen).toEqual(["ab"]);
   });
 
   it("ends when its query's write throws: the caller gets the error, and a second call the settled answer", async () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     host.duringNextWrite(() => { throw Object.assign(new Error("EBADF: write failed"), { code: "EBADF" }); });
     expect(() => host.probe()).toThrow("EBADF");
     const second: { answered?: boolean } = {};
     void host.probe().then((result) => { second.answered = result.answered; });
-    // one turn of the event loop: every reaction of a settled promise has run by then
     await new Promise((resolve) => setImmediate(resolve));
-    expect(second).toEqual({ answered: false });
-    expect(host.timers()).toBe(0);
+    expect([second, host.timers()]).toEqual([{ answered: false }, 0]);
   });
 
   it("is asked once: a second call gets the same answer and writes nothing", async () => {
-    const host = new HeadlessHost({ answer: ANSWER });
-    host.enter();
+    const { host } = entered({ answer: ANSWER });
     const first = host.probe();
     expect(host.probe()).toBe(first);
     await first;
@@ -515,9 +419,7 @@ describe("the start probe", () => {
   });
 
   it("restores display notifications and passes late palette updates, but not late DA1, to the input decoder", async () => {
-    const host = new HeadlessHost();
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered();
     const probed = host.probe();
     host.advance(500);
     await probed;
@@ -530,29 +432,19 @@ describe("the start probe", () => {
   });
 
   it("ends at leave and keeps its replies out of the input to the last", async () => {
-    const host = new HeadlessHost();
-    host.enter();
+    const { host } = entered();
     const probed = host.probe();
     host.leave();
-    expect((await probed).answered).toBe(false);
-    expect(host.timers()).toBe(0);
-    expect(host.output()).toBe(ENTER + PROBE + LEAVE);
+    expect([(await probed).answered, host.timers(), host.output()]).toEqual([false, 0, ENTER + PROBE + LEAVE]);
   });
 });
 
-// The filter works on whole sequences, the same way during the probe and after its limit: bytes that
-// cannot start a reply pass at once, an unfinished sequence is held across reads, a finished one of a
-// probe reply's shape stays in the module, any other is delivered whole, and a held one whose wait ends
-// is delivered whole. Time only passes where a case says so.
 const REPLIES = [
   `${ESC}[?1u`, `${ESC}[?2026;2$y`, `${ESC}]10;rgb:1111/2222/3333${ST}`, `${ESC}]11;rgb:ffff/ffff/ffff\x07`,
   `${ESC}]12;rgb:0000/0000/0000${ST}`, `${ESC}[6;18;9t`, `${ESC}[?62;22c`,
 ];
 const KEYS = ["x", `${ESC}[A`, "\ud55c", `${ESC}[6;5~`];
-const latin = (data: string) => Buffer.from(data, "utf8").toString("latin1");
-const fromLatin = (data: string) => Buffer.from(data, "latin1");
 
-/** A host whose probe is waiting (`probing`) or gave up (`late`), and what reached onInput, byte for byte. */
 async function filtering(phase: "probing" | "late") {
   const host = new HeadlessHost();
   const seen: string[] = [];
@@ -564,7 +456,6 @@ async function filtering(phase: "probing" | "late") {
   return { host, seen, feed, probed };
 }
 
-/** Every way to cut `data` into two and three reads, and byte by byte. */
 function cuts(data: string): string[][] {
   const out: string[][] = [[...data]];
   for (let i = 1; i < data.length; i++) {
@@ -575,18 +466,16 @@ function cuts(data: string): string[][] {
 }
 
 describe("probe replies never reach the input, whatever the read boundaries", () => {
-  for (const phase of ["probing", "late"] as const) {
-    it(`${phase}: every reply, cut in two at every offset, in three reads and byte by byte, is never input`, async () => {
-      for (const reply of REPLIES) {
-        for (const reads of cuts(latin(reply))) {
-          const { seen, feed } = await filtering(phase);
-          feed(reads);
-          feed(["k"]);
-          expect([reply, reads, seen]).toEqual([reply, reads, ["k"]]);
-        }
+  it.each(["probing", "late"] as const)("%s: every reply, cut in two at every offset, in three reads and byte by byte, is never input", async (phase) => {
+    for (const reply of REPLIES) {
+      for (const reads of cuts(latin(reply))) {
+        const { seen, feed } = await filtering(phase);
+        feed(reads);
+        feed(["k"]);
+        expect([reply, reads, seen]).toEqual([reply, reads, ["k"]]);
       }
-    });
-  }
+    }
+  });
 
   it("while probing, a reply cut across reads still counts for the result", async () => {
     const { feed, probed } = await filtering("probing");
@@ -664,9 +553,7 @@ describe("after the probe's limit", () => {
     const { seen, feed } = await filtering("late");
     const body = "1".repeat(1024 * 1024);
     feed([`${ESC}[`]);
-    for (let at = 0; at < body.length; at += 65536) {
-      feed([body.slice(at, at + 65536)]);
-    }
+    for (let at = 0; at < body.length; at += 65536) feed([body.slice(at, at + 65536)]);
     feed(["m"]);
     expect(seen.join("")).toBe(`${ESC}[${body}m`);
   });
@@ -678,7 +565,7 @@ describe("the filter loses and reorders nothing that is not a reply", () => {
     const replies = REPLIES.slice(0, 6).map(latin);
     for (let seed = 1; seed <= 200; seed++) {
       let state = seed;
-      const random = () => { state = (state * 1103515245 + 12345) % 2147483648; return state / 2147483648; };
+      const random = () => ((state = (state * 1103515245 + 12345) % 2147483648) / 2147483648);
       const pick = <T,>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
       const parts: string[] = [];
       let keys = "";
@@ -686,9 +573,8 @@ describe("the filter loses and reorders nothing that is not a reply", () => {
         if (random() < 0.4) parts.push(pick(replies));
         else { const key = pick(tokens); parts.push(key); keys += key; }
       }
-      parts.push(latin(REPLIES[6]!));
       const tail = pick(tokens);
-      parts.push(tail);
+      parts.push(latin(REPLIES[6]!), tail);
       keys += tail;
       const stream = parts.join("");
       const reads: string[] = [];
@@ -703,18 +589,15 @@ describe("the filter loses and reorders nothing that is not a reply", () => {
 
 describe("colour depth", () => {
   it("is truecolor for COLORTERM truecolor or 24bit, else 256 colours", () => {
-    expect(new HeadlessHost({ colorTerm: "truecolor" }).colorDepth).toBe("truecolor");
-    expect(new HeadlessHost({ colorTerm: "24bit" }).colorDepth).toBe("truecolor");
-    expect(new HeadlessHost({ colorTerm: "yes" }).colorDepth).toBe("256");
-    expect(new HeadlessHost({}).colorDepth).toBe("256");
+    for (const [opts, expected] of [[{ colorTerm: "truecolor" }, "truecolor"], [{ colorTerm: "24bit" }, "truecolor"], [{ colorTerm: "yes" }, "256"], [{}, "256"]] as const) {
+      expect(new HeadlessHost(opts).colorDepth).toBe(expected);
+    }
   });
 });
 
 describe("drain", () => {
   it("reads what waits and hands it to onInput as it comes, then settles once nothing arrives for DRAIN_WAIT_MS", async () => {
-    const host = new HeadlessHost({ answer: ANSWER });
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered({ answer: ANSWER });
     await host.probe();
     host.queue("typed ahead");
     let drained = false;
@@ -734,9 +617,7 @@ describe("drain", () => {
   });
 
   it("keeps probe replies out of onInput while it runs", async () => {
-    const host = new HeadlessHost();
-    const seen = inputs(host);
-    host.enter();
+    const { host, seen } = entered();
     void host.probe();
     const drained = host.drain();
     host.feed(`${ESC}[?1u`);
@@ -746,8 +627,7 @@ describe("drain", () => {
   });
 
   it("answers its promise when what it reads makes a listener leave at once", async () => {
-    const host = new HeadlessHost({ answer: ANSWER });
-    host.enter();
+    const { host } = entered({ answer: ANSWER });
     await host.probe();
     host.onInput(() => { host.leave(); });
     host.queue("typed ahead");

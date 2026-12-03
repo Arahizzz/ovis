@@ -1,51 +1,45 @@
 import { describe, expect, test } from "bun:test";
-import { KEYBOARD_QUIET_MS, KEYBOARD_SETTLE_MS, type KeyboardClock, type KeyboardControlState, KeyboardControlStore, keyboardControlStep, keyboardControlView } from "./keyboardControl.ts";
+import {
+  KEYBOARD_QUIET_MS, KEYBOARD_SETTLE_MS, KeyboardControlStore, keyboardControlStep,
+  keyboardControlView, type KeyboardClock, type KeyboardControlState,
+} from "./keyboardControl.ts";
 
-const clockRig = (): { clock: KeyboardClock; goto: (at: number) => void; fire: () => void; due: () => void; live: () => number[] } => {
-  let at = 0;
-  let next = 0;
+const PANE = "pane-a", SIBLING = "pane-b";
+const tap = (owner = PANE, extra = {}) => ({ refused: false, hideTarget: true, showTarget: true, owner, ...extra });
+const atRest = (measured: boolean): KeyboardControlState => ({ measured, observed: measured, intent: null, owner: null, stale: false, agreedAt: null });
+const pressing = (state: KeyboardControlState, action: "show" | "hide", at = 0): KeyboardControlState =>
+  keyboardControlStep(state, { type: "press", action, owner: PANE, at });
+
+function rig() {
+  let at = 0, next = 0;
   const timers = new Map<number, { run: () => void; ms: number; deadline: number }>();
-  const fake: KeyboardClock = {
+  const clock: KeyboardClock = {
     now: () => at,
     set: (run, ms) => { const id = ++next; timers.set(id, { run, ms, deadline: at + ms }); return id; },
     clear: (id) => { timers.delete(id); },
   };
+  const store = new KeyboardControlStore(clock);
   return {
-    clock: fake,
-    goto: (value) => { at = value; },
-    fire: () => { for (const [id, timer] of [...timers]) { if (!timers.delete(id)) continue; timer.run(); } },
-    due: () => { for (const [id, timer] of [...timers]) { if (timer.deadline > at || !timers.delete(id)) continue; timer.run(); } },
-    live: () => [...timers.values()].map((timer) => timer.ms),
+    store,
+    goto: (v: number) => { at = v; },
+    fire: () => { for (const [id, t] of [...timers]) { if (!timers.delete(id)) continue; t.run(); } },
+    due: () => { for (const [id, t] of [...timers]) { if (t.deadline > at || !timers.delete(id)) continue; t.run(); } },
+    live: () => [...timers.values()].map((t) => t.ms),
+    says: (owner = PANE): [string, boolean] => [store.view(owner).direction, store.view(owner).pending],
   };
-};
-
-const PANE = "pane-a";
-const SIBLING = "pane-b";
-const tap = (owner: string) => ({ refused: false, hideTarget: true, showTarget: true, owner });
-const atRest = (measured: boolean): KeyboardControlState => ({ measured, observed: measured, intent: null, owner: null, stale: false, agreedAt: null });
-const pressing = (state: KeyboardControlState, action: "show" | "hide", at = 0): KeyboardControlState =>
-  keyboardControlStep(state, { type: "press", action, owner: PANE, at });
-const says = (store: KeyboardControlStore, owner = PANE): [string, boolean] => [store.view(owner).direction, store.view(owner).pending];
+}
 
 describe("keyboardControlStep", () => {
-  test("the measurement decides at rest: up is a hide, down is a show", () => {
-    expect(keyboardControlView(atRest(false))).toEqual({ direction: "show", pending: false });
-    expect(keyboardControlView(atRest(true))).toEqual({ direction: "hide", pending: false });
-  });
+  test("computes view at rest, on tap, on settle, and preserves disagreeing intent", () => {
+    expect([keyboardControlView(atRest(false)), keyboardControlView(atRest(true))])
+      .toEqual([{ direction: "show", pending: false }, { direction: "hide", pending: false }]);
+    expect([keyboardControlView(pressing(atRest(false), "show")), keyboardControlView(pressing(atRest(true), "hide"))])
+      .toEqual([{ direction: "hide", pending: true }, { direction: "show", pending: true }]);
 
-  test("a tap is the wanted truth at once, whichever way the measurement points", () => {
-    expect(keyboardControlView(pressing(atRest(false), "show"))).toEqual({ direction: "hide", pending: true });
-    expect(keyboardControlView(pressing(atRest(true), "hide"))).toEqual({ direction: "show", pending: true });
-  });
-
-  test("the last tap wins, and the settle window hands the decision back to the measurement", () => {
     const swapped = pressing(pressing(atRest(true), "show", 10), "hide", 5_000);
     expect(keyboardControlView(swapped)).toEqual({ direction: "show", pending: true });
-    expect(keyboardControlView(keyboardControlStep(swapped, { type: "settle", at: 5_600 })))
-      .toEqual({ direction: "hide", pending: false });
-  });
+    expect(keyboardControlView(keyboardControlStep(swapped, { type: "settle", at: 5_600 }))).toEqual({ direction: "hide", pending: false });
 
-  test("a measurement the intent disagrees with leaves it alone, however much it stumbles", () => {
     let state = keyboardControlStep({ ...atRest(true), intent: "hide" }, { type: "measure", up: true, at: 1_000 });
     expect(state.intent).toBe("hide");
     state = keyboardControlStep({ ...atRest(true), intent: "hide" }, { type: "measure", up: false, at: 1_100 });
@@ -57,271 +51,130 @@ describe("keyboardControlStep", () => {
 });
 
 describe("keyboardControlStore", () => {
-  test("a show sits pending until the measurement answers, and expires if it never does", () => {
-    const { clock, goto, fire, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    expect(store.press(tap(PANE))).toBe("show");
-    expect(says(store)).toEqual(["hide", true]);
-    expect(live()).toEqual([KEYBOARD_SETTLE_MS]);
-    goto(KEYBOARD_SETTLE_MS + 1);
-    fire();
-    expect(says(store)).toEqual(["show", false]);
-    expect(live()).toEqual([]);
+  test("expires unanswered show/hide/onFocus intents, respects quiet confirmation, and handles refused/no-target taps", () => {
+    const r1 = rig();
+    expect([r1.store.press(tap()), r1.says(), r1.live()]).toEqual(["show", ["hide", true], [KEYBOARD_SETTLE_MS]]);
+    r1.goto(KEYBOARD_SETTLE_MS + 1); r1.fire();
+    expect([r1.says(), r1.live()]).toEqual([["show", false], []]);
+
+    const r2 = rig();
+    r2.store.measure(true); r2.store.press(tap()); r2.store.settled("hide", true);
+    r2.goto(KEYBOARD_SETTLE_MS); r2.store.measure(true);
+    expect(r2.says()).toEqual(["show", true]);
+    r2.goto(KEYBOARD_SETTLE_MS + 1); r2.fire();
+    expect([r2.says(), r2.live()]).toEqual([["hide", false], []]);
+
+    const r3 = rig();
+    r3.store.measure(true); r3.store.press(tap()); r3.store.settled("hide", false);
+    expect(r3.says()).toEqual(["show", true]);
+    r3.goto(KEYBOARD_QUIET_MS * 2); r3.store.measure(false); expect(r3.says()).toEqual(["show", true]);
+    r3.goto(KEYBOARD_QUIET_MS * 4); r3.store.measure(false); expect(r3.says()).toEqual(["show", false]);
+
+    const r4 = rig();
+    r4.store.press(tap()); r4.store.settled("show", false);
+    expect(r4.says()).toEqual(["hide", true]);
+    r4.goto(KEYBOARD_SETTLE_MS + 1); r4.fire();
+    expect([r4.says(), r4.live()]).toEqual([["show", false], []]);
+
+    const r5 = rig();
+    r5.store.measure(true);
+    expect([r5.store.press(tap(PANE, { refused: true })), r5.says(), r5.live()]).toEqual(["refuse", ["hide", false], []]);
+    expect([r5.store.press(tap(PANE, { hideTarget: false })), r5.says(), r5.live()]).toEqual(["none", ["hide", false], []]);
+    const r6 = rig();
+    expect([r6.store.press(tap(PANE, { showTarget: false })), r6.says()]).toEqual(["none", ["show", false]]);
   });
 
-  test("a locally confirmed hide stands through a mid-animation measurement, and the window ends it when the measurement never agrees", () => {
-    const { clock, goto, fire, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    store.press(tap(PANE));
-    store.settled("hide", true);
-    goto(KEYBOARD_SETTLE_MS);
-    store.measure(true);
-    expect(says(store)).toEqual(["show", true]);
-    goto(KEYBOARD_SETTLE_MS + 1);
-    fire();
-    expect(says(store)).toEqual(["hide", false]);
-    expect(live()).toEqual([]);
+  test("confirms show/hide only after the quiet window rides out bounce and settles on due timer", () => {
+    const r1 = rig();
+    r1.store.press(tap()); r1.goto(10); r1.store.measure(true); expect(r1.says()).toEqual(["hide", true]);
+    r1.goto(10 + KEYBOARD_QUIET_MS); r1.store.measure(true); expect(r1.says()).toEqual(["hide", false]);
+
+    const r2 = rig();
+    r2.goto(1); r2.store.measure(true); r2.store.press(tap());
+    expect(r2.says()).toEqual(["show", true]);
+    for (const [t, up] of [[50, true], [60, false], [120, true], [130, false]] as const) {
+      r2.goto(t); r2.store.measure(up); expect(r2.says()).toEqual(["show", true]);
+    }
+    r2.goto(130 + KEYBOARD_QUIET_MS); r2.store.measure(false);
+    expect(r2.says()).toEqual(["show", false]);
+
+    const r3 = rig();
+    expect(r3.store.press(tap())).toBe("show");
+    r3.goto(20); r3.store.measure(true);
+    expect(r3.live().sort()).toEqual([KEYBOARD_QUIET_MS, KEYBOARD_SETTLE_MS]);
+    r3.goto(20 + KEYBOARD_QUIET_MS); r3.due();
+    expect([r3.says(), r3.live()]).toEqual([["hide", false], []]);
+    r3.goto(300); r3.store.measure(false);
+    expect(r3.says()).toEqual(["show", false]);
   });
 
-  test("a settled hide with a field still focused records nothing: the word stands for the measurement", () => {
-    const { clock, goto } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    store.press(tap(PANE));
-    store.settled("hide", false);
-    expect(says(store)).toEqual(["show", true]);
-    goto(KEYBOARD_QUIET_MS * 2);
-    store.measure(false);
-    expect(says(store)).toEqual(["show", true]);
-    goto(KEYBOARD_QUIET_MS * 4);
-    store.measure(false);
-    expect(says(store)).toEqual(["show", false]);
+  test("handles reversals: ignores stale animation values and waits for post-tap geometry", () => {
+    const r1 = rig();
+    r1.store.measure(true); r1.goto(1_000);
+    expect(r1.store.press(tap())).toBe("hide");
+    r1.store.settled("hide", true); r1.store.measure(true);
+    r1.goto(1_150); expect(r1.store.press(tap())).toBe("show");
+    r1.store.measure(true); expect(r1.says()).toEqual(["hide", true]);
+    r1.goto(1_160); r1.store.measure(false); expect(r1.says()).toEqual(["hide", true]);
+    r1.goto(1_300); r1.store.measure(true); expect(r1.says()).toEqual(["hide", true]);
+    r1.goto(1_300 + KEYBOARD_QUIET_MS); r1.store.measure(true); expect(r1.says()).toEqual(["hide", false]);
+
+    const r2 = rig();
+    r2.store.measure(false); r2.goto(1_000); expect(r2.store.press(tap())).toBe("show");
+    r2.goto(1_050); expect(r2.store.press(tap())).toBe("hide");
+    r2.store.measure(false); expect(r2.says()).toEqual(["show", true]);
+    r2.goto(1_080); r2.store.measure(true); expect(r2.says()).toEqual(["show", true]);
+
+    const r3 = rig();
+    r3.store.measure(true); r3.goto(1_000); expect(r3.store.press(tap())).toBe("hide");
+    r3.store.settled("hide", true); r3.store.measure(true);
+    r3.goto(1_020); expect(r3.store.press(tap())).toBe("show");
+    r3.store.measure(true); r3.goto(1_140); r3.store.measure(true);
+    r3.goto(1_180); r3.store.measure(false);
+    expect([r3.says(), r3.store.press(tap()), r3.store.press(tap())]).toEqual([["hide", true], "hide", "show"]);
+    r3.goto(1_300); r3.store.measure(true); r3.goto(1_300 + KEYBOARD_QUIET_MS); r3.due();
+    expect([r3.says(), r3.live()]).toEqual([["hide", false], []]);
+
+    const r4 = rig();
+    r4.store.measure(true); r4.goto(1_000); expect(r4.store.press(tap())).toBe("hide");
+    r4.store.settled("hide", true); expect(r4.store.press(tap())).toBe("show");
+    r4.store.measure(true); r4.goto(1_000 + KEYBOARD_QUIET_MS); r4.due();
+    r4.goto(1_180); r4.store.measure(false);
+    expect([r4.says(), r4.store.press(tap())]).toEqual([["hide", true], "hide"]);
   });
 
-  test("a show's onFocus is never evidence (a hardware keyboard leaves a field focused too)", () => {
-    const { clock, goto, fire, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.press(tap(PANE));
-    store.settled("show", false);
-    expect(says(store)).toEqual(["hide", true]);
-    goto(KEYBOARD_SETTLE_MS + 1);
-    fire();
-    expect(says(store)).toEqual(["show", false]);
-    expect(live()).toEqual([]);
-  });
+  test("isolates per-pane ownership, releases hidden panes, memoizes views and keeps one timer per tap", () => {
+    const r1 = rig();
+    expect([r1.store.press(tap()), r1.says(PANE), r1.says(SIBLING)]).toEqual(["show", ["hide", true], ["show", false]]);
+    expect([r1.store.press(tap(SIBLING, { hideTarget: false })), r1.says(SIBLING), r1.says(PANE), r1.live()])
+      .toEqual(["show", ["hide", true], ["show", false], [KEYBOARD_SETTLE_MS]]);
 
-  test("a composition, a pending commit or a paste refuses the tap, recording nothing and arming nothing", () => {
-    const { clock, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    expect(store.press({ ...tap(PANE), refused: true })).toBe("refuse");
-    expect(says(store)).toEqual(["hide", false]);
-    expect(live()).toEqual([]);
-  });
+    const r2 = rig();
+    expect(r2.store.press(tap())).toBe("show");
+    r2.store.release(SIBLING); expect(r2.says()).toEqual(["hide", true]);
+    r2.store.release(PANE);
+    expect([r2.says(), r2.live(), r2.store.press(tap(PANE, { hideTarget: false }))]).toEqual([["show", false], [], "show"]);
 
-  test("no target for the tap says so and records nothing (a Hide while another pane owns the keyboard)", () => {
-    const { clock, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    expect(store.press({ ...tap(PANE), hideTarget: false })).toBe("none");
-    expect(says(store)).toEqual(["hide", false]);
-    const { clock: downClock } = clockRig();
-    const downStore = new KeyboardControlStore(downClock);
-    expect(downStore.press({ ...tap(PANE), showTarget: false })).toBe("none");
-    expect(says(downStore)).toEqual(["show", false]);
-    expect(live()).toEqual([]);
-  });
-
-  test("a show confirms only once the measured up has held still for the quiet window", () => {
-    const { clock, goto } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.press(tap(PANE));
-    goto(10);
-    store.measure(true);
-    expect(says(store)).toEqual(["hide", true]);
-    goto(10 + KEYBOARD_QUIET_MS);
-    store.measure(true);
-    expect(says(store)).toEqual(["hide", false]);
-  });
-
-  test("the overshoot inside a hide does not flap the control: the quiet window rides it out", () => {
-    const { clock, goto } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    goto(1);
-    store.measure(true);
-    store.press(tap(PANE));
-    expect(says(store)).toEqual(["show", true]);
-    goto(50);
-    store.measure(true);
-    expect(says(store)).toEqual(["show", true]);
-    goto(60);
-    store.measure(false);
-    expect(says(store)).toEqual(["show", true]);
-    goto(120);
-    store.measure(true);
-    expect(says(store)).toEqual(["show", true]);
-    goto(130);
-    store.measure(false);
-    expect(says(store)).toEqual(["show", true]);
-    goto(130 + KEYBOARD_QUIET_MS);
-    store.measure(false);
-    expect(says(store)).toEqual(["show", false]);
-  });
-
-  test("a reversal tap is confirmed only by geometry measured after it, never by the last animation's value", () => {
-    const { clock, goto } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    goto(1_000);
-    expect(store.press(tap(PANE))).toBe("hide");
-    store.settled("hide", true);
-    store.measure(true);
-    goto(1_150);
-    expect(store.press(tap(PANE))).toBe("show");
-    store.measure(true);
-    expect(says(store)).toEqual(["hide", true]);
-    goto(1_160);
-    store.measure(false);
-    expect(says(store)).toEqual(["hide", true]);
-    goto(1_300);
-    store.measure(true);
-    expect(says(store)).toEqual(["hide", true]);
-    goto(1_300 + KEYBOARD_QUIET_MS);
-    store.measure(true);
-    expect(says(store)).toEqual(["hide", false]);
-  });
-
-  test("a quick Hide after Show is not confirmed by the down measured before either tap", () => {
-    const { clock, goto } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(false);
-    goto(1_000);
-    expect(store.press(tap(PANE))).toBe("show");
-    goto(1_050);
-    expect(store.press(tap(PANE))).toBe("hide");
-    store.measure(false);
-    expect(says(store)).toEqual(["show", true]);
-    goto(1_080);
-    store.measure(true);
-    expect(says(store)).toEqual(["show", true]);
-  });
-
-  test("a tap in flight is its own pane's word: another pane reads the measurement, and its Show acts", () => {
-    const { clock, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    expect(store.press(tap(PANE))).toBe("show");
-    expect(says(store, PANE)).toEqual(["hide", true]);
-    expect(says(store, SIBLING)).toEqual(["show", false]);
-    expect(store.press({ refused: false, hideTarget: false, showTarget: true, owner: SIBLING })).toBe("show");
-    expect(says(store, SIBLING)).toEqual(["hide", true]);
-    expect(says(store, PANE)).toEqual(["show", false]);
-    expect(live()).toEqual([KEYBOARD_SETTLE_MS]);
-  });
-
-  test("a reversal whose value already agreed at the tap waits for the measurement to move, however long it holds", () => {
-    const { clock, goto, due, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    goto(1_000);
-    expect(store.press(tap(PANE))).toBe("hide");
-    store.settled("hide", true);
-    store.measure(true);
-    goto(1_020);
-    expect(store.press(tap(PANE))).toBe("show");
-    store.measure(true);
-    goto(1_140);
-    store.measure(true);
-    goto(1_180);
-    store.measure(false);
-    expect(says(store)).toEqual(["hide", true]);
-    expect(store.press(tap(PANE))).toBe("hide");
-    expect(store.press(tap(PANE))).toBe("show");
-    goto(1_300);
-    store.measure(true);
-    goto(1_300 + KEYBOARD_QUIET_MS);
-    due();
-    expect(says(store)).toEqual(["hide", false]);
-    expect(live()).toEqual([]);
-  });
-
-  test("a reversal tapped before the blur's deferred measurement is judged by the viewport, not by the blur's word", () => {
-    const { clock, goto, due } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    goto(1_000);
-    expect(store.press(tap(PANE))).toBe("hide");
-    store.settled("hide", true);
-    expect(store.press(tap(PANE))).toBe("show");
-    store.measure(true);
-    goto(1_000 + KEYBOARD_QUIET_MS);
-    due();
-    goto(1_180);
-    store.measure(false);
-    expect(says(store)).toEqual(["hide", true]);
-    expect(store.press(tap(PANE))).toBe("hide");
-  });
-
-  test("a hold ends at its quiet window without a further measurement, so a later dismissal reads down", () => {
-    const { clock, goto, due, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    expect(store.press(tap(PANE))).toBe("show");
-    goto(20);
-    store.measure(true);
-    expect(live().sort()).toEqual([KEYBOARD_QUIET_MS, KEYBOARD_SETTLE_MS]);
-    goto(20 + KEYBOARD_QUIET_MS);
-    due();
-    expect(says(store)).toEqual(["hide", false]);
-    expect(live()).toEqual([]);
-    goto(300);
-    store.measure(false);
-    expect(says(store)).toEqual(["show", false]);
-  });
-
-  test("a pane that stops being shown gives up its tap in flight, and comes back reading the measurement", () => {
-    const { clock, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    expect(store.press(tap(PANE))).toBe("show");
-    store.release(SIBLING);
-    expect(says(store)).toEqual(["hide", true]);
-    store.release(PANE);
-    expect(says(store)).toEqual(["show", false]);
-    expect(live()).toEqual([]);
-    expect(store.press({ ...tap(PANE), hideTarget: false })).toBe("show");
-  });
-
-  test("view() returns the same object until what it derives changes, and the stop leaves nothing notified", () => {
-    const { clock } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    const first = store.view(PANE);
+    const r3 = rig();
+    const first = r3.store.view(PANE);
     expect(first).toEqual({ direction: "show", pending: false });
     let notifications = 0;
-    const stop = store.subscribe(() => { notifications++; });
-    store.measure(true);
-    const second = store.view(PANE);
+    const stop = r3.store.subscribe(() => { notifications++; });
+    r3.store.measure(true);
+    const second = r3.store.view(PANE);
     expect(second).not.toBe(first);
-    expect(store.view(PANE)).toBe(second);
-    store.measure(true);
-    expect(store.view(PANE)).toBe(second);
-    expect(notifications).toBe(1); // no change, no notice: useSyncExternalStore would loop
-    stop();
-    store.measure(false);
-    expect(store.view(PANE)).toEqual({ direction: "show", pending: false });
-    expect(notifications).toBe(1);
-  });
+    expect(r3.store.view(PANE)).toBe(second);
+    r3.store.measure(true);
+    expect([r3.store.view(PANE), notifications]).toEqual([second, 1]);
+    stop(); r3.store.measure(false);
+    expect([r3.store.view(PANE), notifications]).toEqual([{ direction: "show", pending: false }, 1]);
 
-  test("one armed timer a tap: the last tap replaces the armed one, and a blur leaves the window armed", () => {
-    const { clock, goto, fire, live } = clockRig();
-    const store = new KeyboardControlStore(clock);
-    store.measure(true);
-    store.press(tap(PANE));
-    store.press(tap(PANE));
-    expect(live()).toEqual([KEYBOARD_SETTLE_MS]);
-    store.settled("hide", true);
-    expect(live()).toEqual([KEYBOARD_SETTLE_MS]);
-    goto(KEYBOARD_SETTLE_MS);
-    fire();
-    expect(live()).toEqual([]);
-    expect(says(store)).toEqual(["show", false]);
+    const r4 = rig();
+    r4.store.measure(true); r4.store.press(tap()); r4.store.press(tap());
+    expect(r4.live()).toEqual([KEYBOARD_SETTLE_MS]);
+    r4.store.settled("hide", true);
+    expect(r4.live()).toEqual([KEYBOARD_SETTLE_MS]);
+    r4.goto(KEYBOARD_SETTLE_MS); r4.fire();
+    expect([r4.live(), r4.says()]).toEqual([[], ["show", false]]);
   });
 });

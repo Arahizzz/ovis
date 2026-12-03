@@ -1,20 +1,19 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import { act, createElement } from "react";
+import { FILE_PREVIEW_KEY, sheetStep } from "./historyKeys.ts";
 import { openPage, type Page } from "./page.fixture.ts";
 import { DEFAULT_SETTINGS } from "./settings.ts";
-import { FILE_PREVIEW_KEY, sheetStep } from "./historyKeys.ts";
+import { withProperties } from "./test-helpers.ts";
 import { useFilePanels } from "./useFilePanels.ts";
 
 let page: Page;
-let savedHTMLElement: PropertyDescriptor | undefined;
 let panels: ReturnType<typeof useFilePanels>;
 let entries: (object | null)[];
 let index: number;
 
 beforeEach(() => {
   page = openPage("http://localhost:7317/");
-  savedHTMLElement = Object.getOwnPropertyDescriptor(globalThis, "HTMLElement");
-  Object.defineProperty(globalThis, "HTMLElement", { configurable: true, value: page.window.HTMLElement });
+  page.mirrorGlobals(["HTMLElement"]);
   entries = [{ "ovis:nav": true }];
   index = 0;
   const go = (steps: number): void => {
@@ -29,18 +28,11 @@ beforeEach(() => {
   }));
 });
 
-afterEach(async () => {
-  await page.close();
-  if (savedHTMLElement) Object.defineProperty(globalThis, "HTMLElement", savedHTMLElement);
-  else Reflect.deleteProperty(globalThis, "HTMLElement");
-});
+afterEach(async () => { await page.close(); });
 
 async function mount(reopenFileOnReturn: boolean, filePanelAvailable = true): Promise<void> {
   function Probe() {
-    panels = useFilePanels({
-      settings: { ...DEFAULT_SETTINGS, reopenFileOnReturn },
-      filePanelAvailable, selectedPaneId: "p1", selectedMachineId: "local",
-    });
+    panels = useFilePanels({ settings: { ...DEFAULT_SETTINGS, reopenFileOnReturn }, filePanelAvailable, selectedPaneId: "p1", selectedMachineId: "local" });
     return null;
   }
   await page.render(createElement(Probe));
@@ -48,237 +40,139 @@ async function mount(reopenFileOnReturn: boolean, filePanelAvailable = true): Pr
 
 const fileOn = (pane: string, path = `/r/${pane}.md`) => ({ path, paneId: pane, machineId: "local" });
 const fileOf = (state: unknown): unknown => (state as Record<string, unknown> | undefined)?.[FILE_PREVIEW_KEY];
-async function moveTo(pane: string, kept: boolean): Promise<void> {
-  await act(async () => {
-    if (kept) window.history.pushState({ "ovis:nav": true }, "");
-    else window.history.replaceState({ "ovis:nav": true }, "");
-    panels.restoreFile("local", pane);
-  });
-}
+const go = (steps: number) => act(async () => { window.history.go(steps); });
+const moveTo = (pane: string, kept: boolean) => act(async () => {
+  if (kept) window.history.pushState({ "ovis:nav": true }, "");
+  else window.history.replaceState({ "ovis:nav": true }, "");
+  panels.restoreFile("local", pane);
+});
+const openAndLeave = async (pane: string, keep?: (machine: string, p: string) => boolean) => {
+  await act(async () => { panels.openFile(fileOn(pane)); });
+  let kept = false;
+  await act(async () => { kept = panels.leaveFile(keep); });
+  return kept;
+};
 
 it("off: a tab switch releases the file from its entry and the file never comes back", async () => {
   await mount(false);
-  await act(async () => { panels.openFile(fileOn("p1")); });
-
-  let kept = true;
-  await act(async () => { kept = panels.leaveFile(); });
+  const kept = await openAndLeave("p1");
   await moveTo("p2", kept);
   await moveTo("p1", false);
-
-  expect(kept).toBe(false);
-  expect(panels.viewing).toBeNull();
-  expect(entries.some((entry) => fileOf(entry) !== undefined)).toBe(false);
+  expect([kept, panels.viewing, entries.some((e) => fileOf(e) !== undefined)]).toEqual([false, null, false]);
 });
 
 it("on: the file's entry keeps it for Back, and a switch back opens it over the move's entry", async () => {
   await mount(true);
-  await act(async () => { panels.openFile(fileOn("p1")); });
-
-  let kept = false;
-  await act(async () => { kept = panels.leaveFile(); });
+  const kept = await openAndLeave("p1");
   await moveTo("p2", kept);
-
-  expect(kept).toBe(true);
-  expect(panels.viewing).toBeNull();
-  expect(fileOf(entries[1])).toEqual(fileOn("p1"));
+  expect([kept, panels.viewing, fileOf(entries[1])]).toEqual([true, null, fileOn("p1")]);
 
   await moveTo("p1", true);
-
-  expect(panels.viewing).toEqual(fileOn("p1"));
-  expect(fileOf(entries[index])).toEqual(fileOn("p1"));
-  expect(fileOf(entries[index - 1])).toBeUndefined();
+  expect([panels.viewing, fileOf(entries[index]), fileOf(entries[index - 1])]).toEqual([fileOn("p1"), fileOn("p1"), undefined]);
 
   await act(async () => { panels.closeFile(); });
-
-  expect(panels.viewing).toBeNull();
-  expect(fileOf(entries[index])).toBeUndefined();
+  expect([panels.viewing, fileOf(entries[index])]).toEqual([null, undefined]);
   await moveTo("p1", true);
   expect(panels.viewing).toBeNull();
 });
 
 it("on: a file shown again by Back and closed there is not reopened by a later switch", async () => {
   await mount(true);
-  await act(async () => { panels.openFile(fileOn("p1")); });
-  await act(async () => { panels.leaveFile(); });
+  await openAndLeave("p1");
   await moveTo("p2", true);
-
-  await act(async () => { window.history.go(-1); });
+  await go(-1);
   expect(panels.viewing).toEqual(fileOn("p1"));
   await act(async () => { panels.closeFile(); });
-
   await moveTo("p1", true);
   expect(panels.viewing).toBeNull();
 });
 
 it("on: a closed tab's file gives its place up before the oldest live one is forgotten", async () => {
   await mount(true);
-  for (let pane = 0; pane < 10; pane++) {
-    await act(async () => { panels.openFile(fileOn(`p${pane}`)); });
-    await act(async () => { panels.leaveFile(); });
-    await moveTo("elsewhere", true);
-  }
-
-  await act(async () => { panels.openFile(fileOn("p10")); });
-  await act(async () => { panels.leaveFile((_machine, pane) => pane !== "p5"); });
+  for (let pane = 0; pane < 10; pane++) { await openAndLeave(`p${pane}`); await moveTo("elsewhere", true); }
+  await openAndLeave("p10", (_m, pane) => pane !== "p5");
   await moveTo("elsewhere", true);
-
   await moveTo("p0", true);
   expect(panels.viewing).toEqual(fileOn("p0"));
 });
 
 it("on: the file of a tab that just closed, or one opened for another pane than the one shown, is released", async () => {
   await mount(true);
-  await act(async () => { panels.openFile(fileOn("p1")); });
-
-  let kept = true;
-  await act(async () => { kept = panels.leaveFile((_machine, pane) => pane !== "p1"); });
-
-  expect(kept).toBe(false);
-  expect(fileOf(entries[index])).toBeUndefined();
+  const kept1 = await openAndLeave("p1", (_m, pane) => pane !== "p1");
+  expect([kept1, fileOf(entries[index])]).toEqual([false, undefined]);
   await moveTo("p1", true);
   expect(panels.viewing).toBeNull();
 
   await act(async () => { panels.openFile(fileOn("p2")); });
-  await act(async () => { kept = panels.leaveFile(undefined, false); });
-
-  expect(kept).toBe(false);
-  expect(fileOf(entries[index])).toBeUndefined();
+  let kept2 = true;
+  await act(async () => { kept2 = panels.leaveFile(undefined, false); });
+  expect([kept2, fileOf(entries[index])]).toEqual([false, undefined]);
   await moveTo("p2", true);
   expect(panels.viewing).toBeNull();
 });
 
 it("on: a remembered tab that closes is forgotten, so a later pane with its id opens no file", async () => {
   await mount(true);
-  await act(async () => { panels.openFile(fileOn("p1")); });
-  await act(async () => { panels.leaveFile(); });
+  await openAndLeave("p1");
   await moveTo("p2", true);
-
-  await act(async () => { panels.forgetLeftFiles((_machine, pane) => pane !== "p1"); });
+  await act(async () => { panels.forgetLeftFiles((_m, pane) => pane !== "p1"); });
   await moveTo("p1", true);
-
   expect(panels.viewing).toBeNull();
 });
 
 it("on: keeps the files of the ten panes left last", async () => {
   await mount(true);
-  for (let pane = 0; pane <= 10; pane++) {
-    await act(async () => { panels.openFile(fileOn(`p${pane}`)); });
-    await act(async () => { panels.leaveFile(); });
-    await moveTo("elsewhere", true);
-  }
-
+  for (let pane = 0; pane <= 10; pane++) { await openAndLeave(`p${pane}`); await moveTo("elsewhere", true); }
   await moveTo("p0", true);
   expect(panels.viewing).toBeNull();
   await moveTo("p10", true);
   expect(panels.viewing).toEqual(fileOn("p10"));
 });
 
-it("does not show again a file whose entry the file list goes onto to take for its own", async () => {
-  await mount(false);
-  await act(async () => { panels.openFile(fileOn("p1")); });
-  await act(async () => { window.history.go(-1); });
-  expect(panels.viewing).toBeNull();
-  expect(fileOf(entries[1])).toEqual(fileOn("p1"));
+const DIFF = { machineId: "local", paneId: "p1", directory: "/r", path: "b.md", oldPath: null, scope: "workspace" as const, base: null, head: null, comparison: null };
 
-  const answering = sheetStep.taking;
-  sheetStep.taking = () => true;
-  try { await act(async () => { window.history.go(1); }); } finally { sheetStep.taking = answering; }
+async function openKind(kind: "file" | "diff" | "web") {
+  await mount(false, kind !== "web");
+  await act(async () => {
+    if (kind === "file") panels.openFile(fileOn("p1"));
+    else if (kind === "diff") panels.openDiff(DIFF);
+    else expect(panels.openWebPage("http://localhost:3000/report", DEFAULT_SETTINGS.webLinks !== "panel", "local")).toBe(true);
+  });
+  return () => kind === "file" ? panels.viewing : kind === "diff" ? panels.diffViewing : panels.webPage;
+}
 
-  expect(panels.viewing).toBeNull();
-  await act(async () => { window.history.go(-1); });
-  await act(async () => { window.history.go(1); });
-  expect(panels.viewing).toEqual(fileOn("p1"));
+it.each(["file", "diff", "web"] as const)("does not show again a %s whose entry a sheet goes onto to take for its own", async (kind) => {
+  const current = await openKind(kind);
+  expect(current()).not.toBeNull();
+  await go(-1);
+  expect(current()).toBeNull();
+  if (kind === "file") expect(fileOf(entries[1])).toEqual(fileOn("p1"));
+
+  await withProperties(sheetStep, { taking: () => true }, () => go(1));
+  expect(current()).toBeNull();
+  if (kind !== "diff") {
+    await go(-1);
+    await go(1);
+    expect(current()).toEqual(kind === "file" ? fileOn("p1") : expect.anything());
+    expect(current()).not.toBeNull();
+  }
 });
 
-it("does not show again a diff whose entry the file list goes onto to take for its own", async () => {
-  await mount(false);
-  const diff = { machineId: "local", paneId: "p1", directory: "/r", path: "b.md", oldPath: null, scope: "workspace" as const, base: null, head: null, comparison: null };
-  await act(async () => { panels.openDiff(diff); });
-  expect(panels.diffViewing).toEqual(diff);
-  await act(async () => { window.history.go(-1); });
-  expect(panels.diffViewing).toBeNull();
-
-  const answering = sheetStep.taking;
-  sheetStep.taking = () => true;
-  try { await act(async () => { window.history.go(1); }); } finally { sheetStep.taking = answering; }
-
-  expect(panels.diffViewing).toBeNull();
-});
-
-it("keeps a file as it is while a Back that a sheet with no entry refused goes and comes back", async () => {
-  await mount(false);
-  await act(async () => { panels.openFile(fileOn("p1")); });
-  const shown = panels.viewing;
-  expect(shown).toEqual(fileOn("p1"));
-
-  const answering = sheetStep.holds;
-  sheetStep.holds = () => true;
-  try {
-    await act(async () => { window.history.go(-1); });
-    expect(panels.viewing).toBe(shown);
-    await act(async () => { window.history.go(1); });
-  } finally { sheetStep.holds = answering; }
-  expect(panels.viewing).toBe(shown);
-  expect(panels.fileFromPop()).toBe(0);
-
-  await act(async () => { window.history.go(-1); });
-  expect(panels.viewing).toBeNull();
-});
-
-it("keeps a diff as it is while a Back that a sheet with no entry refused goes and comes back", async () => {
-  await mount(false);
-  const diff = { machineId: "local", paneId: "p1", directory: "/r", path: "b.md", oldPath: null, scope: "workspace" as const, base: null, head: null, comparison: null };
-  await act(async () => { panels.openDiff(diff); });
-  const shown = panels.diffViewing;
-  expect(shown).toEqual(diff);
-
-  const answering = sheetStep.holds;
-  sheetStep.holds = () => true;
-  try {
-    await act(async () => { window.history.go(-1); });
-    expect(panels.diffViewing).toBe(shown);
-    await act(async () => { window.history.go(1); });
-  } finally { sheetStep.holds = answering; }
-  expect(panels.diffViewing).toBe(shown);
-
-  await act(async () => { window.history.go(-1); });
-  expect(panels.diffViewing).toBeNull();
-});
-
-it("keeps a web page as it is, and writes no entry for it, while a Back that a sheet with no entry refused goes and comes back", async () => {
-  await mount(false, false);
-  await act(async () => { expect(panels.openWebPage("http://localhost:3000/report", DEFAULT_SETTINGS.webLinks !== "panel", "local")).toBe(true); });
-  const shown = panels.webPage;
+it.each(["file", "diff", "web"] as const)("keeps a %s as it is while a Back that a sheet refused goes and comes back", async (kind) => {
+  const current = await openKind(kind);
+  const shown = current();
   expect(shown).not.toBeNull();
   const held = [...entries];
-  expect(held.length).toBe(2);
 
-  const answering = sheetStep.holds;
-  sheetStep.holds = () => true;
-  try {
-    await act(async () => { window.history.go(-1); });
-    expect(panels.webPage).toBe(shown);
-    await act(async () => { window.history.go(1); });
-  } finally { sheetStep.holds = answering; }
-  expect(panels.webPage).toBe(shown);
-  expect(entries).toEqual(held);
+  await withProperties(sheetStep, { holds: () => true }, async () => {
+    await go(-1);
+    expect(current()).toBe(shown);
+    await go(1);
+  });
+  expect(current()).toBe(shown);
+  if (kind === "file") expect(panels.fileFromPop()).toBe(0);
+  if (kind === "web") expect([held.length, entries]).toEqual([2, held]);
 
-  await act(async () => { window.history.go(-1); });
-  expect(panels.webPage).toBeNull();
-});
-
-it("does not show again a web page whose entry a sheet goes onto to take for its own", async () => {
-  await mount(false, false);
-  await act(async () => { expect(panels.openWebPage("http://localhost:3000/report", DEFAULT_SETTINGS.webLinks !== "panel", "local")).toBe(true); });
-  await act(async () => { window.history.go(-1); });
-  expect(panels.webPage).toBeNull();
-
-  const answering = sheetStep.taking;
-  sheetStep.taking = () => true;
-  try { await act(async () => { window.history.go(1); }); } finally { sheetStep.taking = answering; }
-
-  expect(panels.webPage).toBeNull();
-  await act(async () => { window.history.go(-1); });
-  await act(async () => { window.history.go(1); });
-  expect(panels.webPage).not.toBeNull();
+  await go(-1);
+  expect(current()).toBeNull();
 });

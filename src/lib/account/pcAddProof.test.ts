@@ -16,19 +16,14 @@ const DAY = 24 * 60 * MINUTE;
 let now = Date.now();
 let fake: FakeAccountService;
 let store: AccountStore;
-/** what this device sent to the account service, and what the challenge route answered */
 let sent: { method: string; path: string; body: Record<string, unknown> | null }[];
 let challenges: { challenge_id: string; challenge: string }[];
 let service: AccountService;
 
 const hex = (key: Uint8Array): string => Array.from(key, (byte) => byte.toString(16).padStart(2, "0")).join("");
+const newPc = () => { const key = generateKeyPair().publicKey; return { serverId: deriveServerId(key), publicKey: hex(key) }; };
+const pcMeta = (pc: { publicKey: string }, label = "Desk") => ({ label, public_key: pc.publicKey, relay: "wss://relay.ovis.sh" });
 
-function newPc(): { serverId: string; publicKey: string } {
-  const key = generateKeyPair().publicKey;
-  return { serverId: deriveServerId(key), publicKey: hex(key) };
-}
-
-/** the account service as this device calls it: every call recorded with its body, and every challenge kept */
 function recordingFetch(through: (request: Request) => Promise<Response> = (request) => fake.fetch(request)) {
   return async (input: Request | string | URL, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init);
@@ -41,6 +36,10 @@ function recordingFetch(through: (request: Request) => Promise<Response> = (requ
   };
 }
 
+const useFetch = (through?: (request: Request) => Promise<Response>) => {
+  service = new AccountService({ store, fetch: recordingFetch(through), lock: memoryLock(), now: () => now });
+};
+
 async function signIn(): Promise<AccountSession> {
   fake.signInAs("github", ACCOUNT);
   const start = await beginSignIn("github", { store, service: ORIGIN, redirectUri: WEB_REDIRECT, now: () => now });
@@ -49,7 +48,6 @@ async function signIn(): Promise<AccountSession> {
   return finishSignIn(returned, { store, fetch: fake.fetch, now: () => now });
 }
 
-/** the key this sign-in registered with the account service (signInKey.ts does it after a sign-in), kept as signInKey keeps it */
 async function registerKey(session: AccountSession): Promise<AccountKey> {
   const key = await newKey();
   const no = fake.registerSessionKey(session.access_token, key.public_spki, "Phone");
@@ -57,22 +55,26 @@ async function registerKey(session: AccountSession): Promise<AccountKey> {
   return key;
 }
 
-/** a PC that typed its device code into the account and listed itself: unconfirmed, asking to join */
-async function listedByDeviceCode(pc = newPc()): Promise<{ serverId: string; publicKey: string; listing: string }> {
+async function agedSignIn(opts: { key?: boolean; ageMs?: number } = {}) {
+  const session = await signIn();
+  const key = opts.key === false ? undefined : await registerKey(session);
+  now += opts.ageMs ?? 30 * DAY;
+  return { session, key };
+}
+
+async function listedByDeviceCode(pc = newPc()) {
   const token = fake.issueToken(ACCOUNT, { device: true });
   const response = await fake.fetch(`${ORIGIN}/v1/pcs/${pc.serverId}`, {
-    method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ label: "Desk", public_key: pc.publicKey, relay: "wss://relay.ovis.sh" }),
+    method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(pcMeta(pc)),
   });
   expect(response.ok).toBe(true);
   return { ...pc, listing: fake.pcs(ACCOUNT).find((row) => row.server_id === pc.serverId)!.listing_id! };
 }
 
-/** checks the proof a call sent: by `key`, over the layout the service checks, for this purpose, PC and listing */
 async function provedBy(key: AccountKey, proof: unknown, purpose: PcAddPurpose, serverId: string, listingId: string): Promise<boolean> {
   const { challenge_id, signature } = proof as { challenge_id: string; signature: string };
   const issued = challenges.find((each) => each.challenge_id === challenge_id);
-  if (issued === undefined) return false;
+  if (!issued) return false;
   const publicKey = await crypto.subtle.importKey("spki", new Uint8Array(fromBase64Url(key.public_spki)), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
   return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, publicKey, new Uint8Array(fromBase64Url(signature)), pcAddSigningBytes(purpose, ACCOUNT, serverId, listingId, challenge_id, issued.challenge));
 }
@@ -87,7 +89,7 @@ beforeEach(() => {
   store = memoryAccountStore();
   sent = [];
   challenges = [];
-  service = new AccountService({ store, fetch: recordingFetch(), lock: memoryLock(), now: () => now });
+  useFetch();
 });
 
 describe("a sign-in's key proof for adding a PC", () => {
@@ -101,147 +103,105 @@ describe("a sign-in's key proof for adding a PC", () => {
     expect(refreshed.signed_in_at).toBe(session.signed_in_at!);
   });
 
-  it("a fresh sign-in admits with no proof: no challenge is asked, and the admit's body is {}", async () => {
-    const session = await signIn();
-    await registerKey(session);
+  it.each([
+    ["fresh (at limit)", PC_ADD_FRESH_MS, 0, [{}]],
+    ["past nine minutes", PC_ADD_FRESH_MS + 1, 1, null],
+  ] as const)("admit proof threshold (%s)", async (_label, ageMs, expectedChallenges, expectedBodies) => {
+    await agedSignIn({ ageMs: 0 });
     const pc = await listedByDeviceCode();
-    now += PC_ADD_FRESH_MS;
+    now += ageMs;
     await service.admitPc(pc.serverId);
-    expect(asked("/v1/pcs/challenge")).toBe(0);
-    expect(admitBodies(pc.serverId)).toEqual([{}]);
+    expect(asked("/v1/pcs/challenge")).toBe(expectedChallenges);
+    if (expectedBodies) expect(admitBodies(pc.serverId)).toEqual([...expectedBodies]);
   });
 
   it("an old sign-in admits with a proof by its registered key, over the PC's current listing", async () => {
-    const session = await signIn();
-    const key = await registerKey(session);
-    now += 30 * DAY;
+    const { key } = await agedSignIn();
     const pc = await listedByDeviceCode();
     const admitted = await service.admitPc(pc.serverId);
-    expect(admitted.account).toBe(ACCOUNT);
-    expect(asked("/v1/pcs/challenge")).toBe(1);
+    expect([admitted.account, asked("/v1/pcs/challenge"), fake.pcs(ACCOUNT)[0]?.listed_by_device]).toEqual([ACCOUNT, 1, false]);
     const [body] = admitBodies(pc.serverId);
     expect(Object.keys(body ?? {})).toEqual(["key_proof"]);
-    expect(await provedBy(key, body!.key_proof, "admit", pc.serverId, pc.listing)).toBe(true);
-    expect(fake.pcs(ACCOUNT)[0]?.listed_by_device).toBe(false);
-  });
-
-  it("one older than nine minutes proves too, so a press near the ten never crosses them on its way", async () => {
-    const session = await signIn();
-    await registerKey(session);
-    const pc = await listedByDeviceCode();
-    now += PC_ADD_FRESH_MS + 1;
-    await service.admitPc(pc.serverId);
-    expect(asked("/v1/pcs/challenge")).toBe(1);
+    expect(await provedBy(key!, body!.key_proof, "admit", pc.serverId, pc.listing)).toBe(true);
   });
 
   it("a sign-in saved before its time was kept is of unknown age: it proves", async () => {
-    const session = await signIn();
-    const key = await registerKey(session);
+    const { session, key } = await agedSignIn({ ageMs: 0 });
     const { signed_in_at: _at, ...saved } = session;
     await store.set("session", saved);
     const pc = await listedByDeviceCode();
     await service.admitPc(pc.serverId, undefined, pc.listing);
-    const [body] = admitBodies(pc.serverId);
-    expect(await provedBy(key, body!.key_proof, "admit", pc.serverId, pc.listing)).toBe(true);
+    expect(await provedBy(key!, admitBodies(pc.serverId)[0]!.key_proof, "admit", pc.serverId, pc.listing)).toBe(true);
   });
 
-  it("a sign-in that registered no key sends no proof and asks no challenge: the service refuses it as before", async () => {
-    await signIn();
-    now += 30 * DAY;
+  it.each(["no key", "another sign-in's key"] as const)("sends no proof and asks no challenge when %s", async (mode) => {
+    if (mode === "another sign-in's key") await registerKey(await signIn());
+    await agedSignIn({ key: false });
     const pc = await listedByDeviceCode();
     await expect(service.admitPc(pc.serverId)).rejects.toMatchObject({ status: 403, code: "session_not_fresh" });
-    expect(asked("/v1/pcs/challenge")).toBe(0);
-    expect(admitBodies(pc.serverId)).toEqual([{}]);
-  });
-
-  it("another sign-in's key is not this one's: no proof is made with it", async () => {
-    const earlier = await signIn();
-    await registerKey(earlier);
-    await signIn();
-    now += 30 * DAY;
-    const pc = await listedByDeviceCode();
-    await expect(service.admitPc(pc.serverId)).rejects.toMatchObject({ code: "session_not_fresh" });
-    expect(asked("/v1/pcs/challenge")).toBe(0);
+    expect([asked("/v1/pcs/challenge"), admitBodies(pc.serverId)]).toEqual([0, [{}]]);
   });
 
   it("a device code's sign-in gets no challenge: its admit goes with no proof, and is refused as before", async () => {
-    const session = await signIn();
-    await registerKey(session);
-    now += 30 * DAY;
+    const { session } = await agedSignIn();
     const pc = await listedByDeviceCode();
     await store.set("session", { ...session, access_token: fake.issueToken(ACCOUNT, { device: true }), expires_at: now + DAY });
     await expect(service.admitPc(pc.serverId)).rejects.toMatchObject({ status: 403, code: "own_sign_in_required" });
-    expect(asked("/v1/pcs/challenge")).toBe(1);
-    expect(admitBodies(pc.serverId)).toEqual([{}]);
+    expect([asked("/v1/pcs/challenge"), admitBodies(pc.serverId)]).toEqual([1, [{}]]);
   });
 
-  it("a pressed add lists a PC the account does not list yet with a proof for the listing, over no listing; upkeep of a listed PC proves nothing", async () => {
-    const session = await signIn();
-    const key = await registerKey(session);
-    now += 30 * DAY;
+  it("a pressed add lists a PC with a proof; upkeep of a listed PC proves nothing", async () => {
+    const { key } = await agedSignIn();
     const pc = newPc();
-    await service.putPc(pc.serverId, { label: "Desk", public_key: pc.publicKey, relay: "wss://relay.ovis.sh" }, undefined, undefined, { prove: true });
+    await service.putPc(pc.serverId, pcMeta(pc), undefined, undefined, { prove: true });
     const [listed] = sent.filter((each) => each.method === "PUT");
-    expect(await provedBy(key, listed!.body!.key_proof, "list", pc.serverId, "")).toBe(true);
-    expect((await service.listPcs()).map((row) => row.server_id)).toEqual([pc.serverId]);
+    expect(await provedBy(key!, listed!.body!.key_proof, "list", pc.serverId, "")).toBe(true);
+    expect((await service.listPcs()).map((r) => r.server_id)).toEqual([pc.serverId]);
     sent = [];
-    await service.putPc(pc.serverId, { label: "Desk 2", public_key: pc.publicKey, relay: "wss://relay.ovis.sh" }, undefined, undefined, { prove: true });
-    expect(asked("/v1/pcs/challenge")).toBe(0);
-    expect(sent.filter((each) => each.method === "PUT").map((each) => each.body?.key_proof)).toEqual([undefined]);
+    await service.putPc(pc.serverId, pcMeta(pc, "Desk 2"), undefined, undefined, { prove: true });
+    expect([asked("/v1/pcs/challenge"), sent.filter((e) => e.method === "PUT").map((e) => e.body?.key_proof)]).toEqual([0, [undefined]]);
   });
 
-  it("an old sign-in's listing of a new PC without a key is refused as the service refuses it, and nothing is listed", async () => {
-    await signIn();
-    now += 30 * DAY;
+  it("an old sign-in's listing of a new PC without a key is refused, and nothing is listed", async () => {
+    await agedSignIn({ key: false });
     const pc = newPc();
-    await expect(service.putPc(pc.serverId, { label: "Desk", public_key: pc.publicKey, relay: "wss://relay.ovis.sh" }, undefined, undefined, { prove: true })).rejects.toMatchObject({ code: "session_not_fresh" });
+    await expect(service.putPc(pc.serverId, pcMeta(pc), undefined, undefined, { prove: true })).rejects.toMatchObject({ code: "session_not_fresh" });
     expect(fake.pcs(ACCOUNT)).toEqual([]);
   });
 
   it("a listing that is no person's press (a saved pairing's enrollment) signs nothing, whatever key the sign-in holds", async () => {
-    const session = await signIn();
-    await registerKey(session);
-    now += 30 * DAY;
+    await agedSignIn();
     const pc = newPc();
     fake.listProofRequired = false;
-    await service.putPc(pc.serverId, { label: "Desk", public_key: pc.publicKey, relay: "wss://relay.ovis.sh" });
-    expect(asked("/v1/pcs/challenge")).toBe(0);
-    expect(asked("/v1/pcs?include=unconfirmed")).toBe(0);
-    expect((await service.listPcs()).map((row) => row.server_id)).toEqual([pc.serverId]);
+    await service.putPc(pc.serverId, pcMeta(pc));
+    expect([asked("/v1/pcs/challenge"), asked("/v1/pcs?include=unconfirmed"), (await service.listPcs()).map((r) => r.server_id)])
+      .toEqual([0, 0, [pc.serverId]]);
   });
 
   it("a listing sent again with a challenge spent on the way makes its proof anew, once", async () => {
-    const session = await signIn();
-    const key = await registerKey(session);
-    now += 30 * DAY;
+    const { key } = await agedSignIn();
     const pc = newPc();
     let spent = 1;
-    service = new AccountService({ store, lock: memoryLock(), now: () => now, fetch: recordingFetch(async (request) => {
-      if (request.method === "PUT" && spent-- > 0) return Response.json({ error: { code: "challenge_invalid", message: "x" } }, { status: 400 });
-      return fake.fetch(request);
-    }) });
-    await service.putPc(pc.serverId, { label: "Desk", public_key: pc.publicKey, relay: "wss://relay.ovis.sh" }, undefined, undefined, { prove: true });
+    useFetch(async (request) => request.method === "PUT" && spent-- > 0
+      ? Response.json({ error: { code: "challenge_invalid", message: "x" } }, { status: 400 })
+      : fake.fetch(request));
+    await service.putPc(pc.serverId, pcMeta(pc), undefined, undefined, { prove: true });
     const puts = sent.filter((each) => each.method === "PUT");
-    expect(puts).toHaveLength(2);
-    expect(asked("/v1/pcs/challenge")).toBe(2);
-    expect(await provedBy(key, puts[1]!.body!.key_proof, "list", pc.serverId, "")).toBe(true);
+    expect([puts.length, asked("/v1/pcs/challenge")]).toEqual([2, 2]);
+    expect(await provedBy(key!, puts[1]!.body!.key_proof, "list", pc.serverId, "")).toBe(true);
     // a second refusal of the new one is the answer
     spent = 2;
     sent = [];
     const other = newPc();
-    await expect(service.putPc(other.serverId, { label: "Desk", public_key: other.publicKey, relay: "wss://relay.ovis.sh" }, undefined, undefined, { prove: true })).rejects.toMatchObject({ code: "challenge_invalid" });
+    await expect(service.putPc(other.serverId, pcMeta(other), undefined, undefined, { prove: true })).rejects.toMatchObject({ code: "challenge_invalid" });
     expect(sent.filter((each) => each.method === "PUT")).toHaveLength(2);
   });
 
   it("a listing sent again when the network is back reads its listing and asks its challenge through that same wait", async () => {
-    const session = await signIn();
-    await registerKey(session);
-    now += 30 * DAY;
+    await agedSignIn();
     const pc = newPc();
     const before: number[] = [];
-    await service.putPc(pc.serverId, { label: "Desk", public_key: pc.publicKey, relay: "wss://relay.ovis.sh" }, undefined,
-      { sends: 2, before: async (send) => { before.push(send); }, wait: async () => false }, { prove: true });
-    // the directory read, the challenge and the listing each went through it
+    await service.putPc(pc.serverId, pcMeta(pc), undefined, { sends: 2, before: async (send) => { before.push(send); }, wait: async () => false }, { prove: true });
     expect(before).toEqual([1, 1, 1]);
   });
 });
@@ -249,49 +209,33 @@ describe("a sign-in's key proof for adding a PC", () => {
 describe("the fallbacks to Sign in again, one proof attempt per press", () => {
   it("a service from before key proofs has no challenge route: the admit goes bare and is refused session_not_fresh", async () => {
     fake.pcAddProofs = false;
-    const session = await signIn();
-    await registerKey(session);
-    now += 30 * DAY;
+    await agedSignIn();
     const pc = await listedByDeviceCode();
     await expect(service.admitPc(pc.serverId)).rejects.toMatchObject({ status: 403, code: "session_not_fresh" });
-    expect(asked("/v1/pcs/challenge")).toBe(1);
-    expect(admitBodies(pc.serverId)).toEqual([{}]);
+    expect([asked("/v1/pcs/challenge"), admitBodies(pc.serverId)]).toEqual([1, [{}]]);
   });
 
-  it("an admit that refuses the proof's field (400 invalid_request) is told as session_not_fresh, and sent once", async () => {
-    const session = await signIn();
-    await registerKey(session);
-    now += 30 * DAY;
+  it.each([
+    { aged: true, status: 403, code: "session_not_fresh", challenges: 1 },
+    { aged: false, status: 400, code: "invalid_request", challenges: 0 },
+  ])("maps 400 invalid_request on admit (aged=$aged) -> $status/$code", async ({ aged, status, code, challenges: wantChallenges }) => {
+    if (aged) await agedSignIn(); else await signIn();
     const pc = await listedByDeviceCode();
-    service = new AccountService({ store, lock: memoryLock(), now: () => now, fetch: recordingFetch(async (request) => {
-      if (new URL(request.url).pathname.endsWith("/admit")) return Response.json({ error: { code: "invalid_request", message: "Send {}" } }, { status: 400 });
-      return fake.fetch(request);
-    }) });
+    useFetch(async (request) => new URL(request.url).pathname.endsWith("/admit")
+      ? Response.json({ error: { code: "invalid_request", message: "Send {}" } }, { status: 400 })
+      : fake.fetch(request));
     const refused = await service.admitPc(pc.serverId).catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(AccountServiceError);
-    expect(refused).toMatchObject({ status: 403, code: "session_not_fresh" });
-    expect(admitBodies(pc.serverId)).toHaveLength(1);
-    expect(asked("/v1/pcs/challenge")).toBe(1);
-  });
-
-  it("a 400 invalid_request to an admit that sent no proof stays what it is", async () => {
-    await signIn();
-    const pc = await listedByDeviceCode();
-    service = new AccountService({ store, lock: memoryLock(), now: () => now, fetch: recordingFetch(async (request) => {
-      if (new URL(request.url).pathname.endsWith("/admit")) return Response.json({ error: { code: "invalid_request", message: "x" } }, { status: 400 });
-      return fake.fetch(request);
-    }) });
-    await expect(service.admitPc(pc.serverId)).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+    expect(refused).toMatchObject({ status, code });
+    expect([admitBodies(pc.serverId).length, asked("/v1/pcs/challenge")]).toEqual([1, wantChallenges]);
   });
 
   it("a proof that does not hold (the service knows no key for this sign-in) is judged by age alone", async () => {
     const session = await signIn();
-    const key = await newKey();
-    await store.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id!, key, no: 1 });
+    await store.set("signin_key", { account: session.account, sign_in_id: session.sign_in_id!, key: await newKey(), no: 1 });
     now += 30 * DAY;
     const pc = await listedByDeviceCode();
     await expect(service.admitPc(pc.serverId)).rejects.toMatchObject({ code: "session_not_fresh" });
-    expect(asked("/v1/pcs/challenge")).toBe(1);
-    expect(admitBodies(pc.serverId)).toHaveLength(1);
+    expect([asked("/v1/pcs/challenge"), admitBodies(pc.serverId).length]).toEqual([1, 1]);
   });
 });

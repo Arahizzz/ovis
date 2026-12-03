@@ -1,18 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock, setSystemTime, spyOn } from "bun:test";
 import { act, type ReactElement, type ReactNode } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
-
 import type { Machine } from "../../shared/machines.ts";
 import type { AgentStatus, HerdrPane, InteractivePrompt, PaneSummaries, PaneSummary } from "../../shared/protocol.ts";
 import machinesFixture from "../../site/demo/fixtures/machines.json";
 import { inboxKey, inboxOrder, type InboxFilter } from "../lib/agentInbox.ts";
 import * as api from "../lib/api.ts";
 import type { HeaderConnection } from "../lib/headerConnection.ts";
+import { openPage, type Page } from "../lib/page.fixture.ts";
 import { PanePressContext } from "../lib/paneSubmitContext.ts";
 import { SettingsProvider } from "../lib/settings.ts";
+import type { SidebarActivity } from "../lib/sidebarActivity.tsx";
 import { forgetTabLabelsForTests, setTabLabels, tabLabelKey } from "../lib/tabLabels.ts";
 import { usageCounters } from "../lib/usageCounters.ts";
-import type { SidebarActivity } from "../lib/sidebarActivity.tsx";
 
 let answerPrompt: (prompt: InteractivePrompt | null) => void = () => {};
 let promptReads = 0;
@@ -41,11 +40,7 @@ const ago = (minutes: number): string => new Date(Date.now() - minutes * 60_000)
 const said = (text: string, at: string | null, more: Partial<PaneSummary> = {}): PaneSummary => ({ role: "assistant", text, at, asked_at: null, ...more });
 
 const fixture: Machine[] = JSON.parse(JSON.stringify(machinesFixture.machines));
-const activity: SidebarActivity = {
-  seqs: () => new Map(),
-  status: (_machineId, pane) => pane.agent_status as AgentStatus | undefined,
-};
-
+const activity: SidebarActivity = { seqs: () => new Map(), status: (_machineId, pane) => pane.agent_status as AgentStatus | undefined };
 const statusOf = (moved: Record<string, AgentStatus>): SidebarActivity => ({
   seqs: () => new Map(),
   status: (_machineId, pane) => moved[pane.pane_id] ?? pane.agent_status as AgentStatus | undefined,
@@ -57,13 +52,15 @@ function roster(edit: (pane: HerdrPane) => HerdrPane = (pane) => pane, state: Ma
     snapshot: machine.snapshot === null ? null : { ...machine.snapshot, panes: machine.snapshot.panes.map(edit) },
   }));
 }
+const emptyRoster = (): Machine[] => roster().map((machine) => ({ ...machine, snapshot: machine.snapshot && { ...machine.snapshot, panes: [] } }));
 
 const text = (node: Element): string => node.textContent ?? "";
 const byClass = (root: Element, name: string) => [...root.querySelectorAll<HTMLElement>(`.${name}`)];
+const firstByClass = (root: Element, name: string) => byClass(root, name)[0]!;
+const hasClass = (node: Element, name: string) => String(node.getAttribute("class")).split(" ").includes(name);
+const inboxClassOf = (node: Element) => String(node.getAttribute("class")).split(" ").find((name) => name.startsWith("inbox-") && name !== "inbox-round");
 
 describe("InboxList", () => {
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
-  const prototypeDescriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let questionReads: ReturnType<typeof newQuestionReads>;
   let summaryReads: InstanceType<typeof SummaryReads>;
@@ -81,60 +78,45 @@ describe("InboxList", () => {
     summaryReads = new SummaryReads((machineId, paneIds) => new Promise((resolve) => { summaryCalls.push({ machineId, paneIds, resolve }); }), never);
     presses = [];
     page = openPage();
-    Object.defineProperty(page.window, "matchMedia", { configurable: true, value: () => ({ matches: phone, addEventListener() {}, removeEventListener() {} }) });
-    Object.defineProperty(page.window, "requestAnimationFrame", { configurable: true, value: (run: FrameRequestCallback) => frames.push(run) });
-    Object.defineProperty(page.window, "cancelAnimationFrame", { configurable: true, value: () => {} });
-    for (const [key, value] of Object.entries({ localStorage: page.window.localStorage, HTMLElement: page.window.HTMLElement, Node: page.window.Node })) {
-      descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-      Object.defineProperty(globalThis, key, { configurable: true, value });
-    }
+    page.mirrorGlobals(["localStorage", "HTMLElement", "Node"]);
+    Object.defineProperties(page.window, {
+      matchMedia: { configurable: true, value: () => ({ matches: phone, addEventListener() {}, removeEventListener() {} }) },
+      requestAnimationFrame: { configurable: true, value: (run: FrameRequestCallback) => frames.push(run) },
+      cancelAnimationFrame: { configurable: true, value: () => {} },
+    });
     const prototype = page.window.HTMLElement.prototype;
-    for (const key of ["focus", "scrollTop", "getClientRects"]) prototypeDescriptors.set(key, Object.getOwnPropertyDescriptor(prototype, key));
-    const focus = prototype.focus;
-    Object.defineProperty(prototype, "focus", { configurable: true, value(this: HTMLElement, options?: FocusOptions) {
-      const classes = [...this.classList];
-      const name = this.tagName === "SECTION" ? "section" : this.tagName === "INPUT" ? "input" : classes[0] === "icon-button" ? classes.find((part) => part.startsWith("inbox-") && part !== "inbox-round") ?? classes[0] : classes[0];
-      if (name) {
-        const label = this.getAttribute("aria-label");
-        focused.push({ node: name, options, ...(name === "inbox-row" && label !== null ? { label } : {}) });
-      }
-      Reflect.apply(focus, this, [options]);
-    } });
+    const nativeFocus = prototype.focus;
+    const nativeRects = prototype.getClientRects;
     const positions = new WeakMap<HTMLElement, number>();
-    Object.defineProperty(prototype, "scrollTop", { configurable: true, get(this: HTMLElement) { return positions.get(this) ?? 0; }, set(this: HTMLElement, value: number) { positions.set(this, Math.min(value, scrollMax)); } });
-    const rects = prototype.getClientRects;
-    Object.defineProperty(prototype, "getClientRects", { configurable: true, value(this: HTMLElement) {
-      return this.classList.contains("inbox-search-toggle") ? drawn.options.searchToggleHidden ? [] : [{}] : Reflect.apply(rects, this, []);
-    } });
+    Object.defineProperties(prototype, {
+      focus: { configurable: true, value(this: HTMLElement, options?: FocusOptions) {
+        const classes = [...this.classList];
+        const name = this.tagName === "SECTION" ? "section" : this.tagName === "INPUT" ? "input" : classes[0] === "icon-button" ? classes.find((part) => part.startsWith("inbox-") && part !== "inbox-round") ?? classes[0] : classes[0];
+        if (name) {
+          const ariaLabel = this.getAttribute("aria-label");
+          focused.push({ node: name, options, ...(name === "inbox-row" && ariaLabel !== null ? { label: ariaLabel } : {}) });
+        }
+        Reflect.apply(nativeFocus, this, [options]);
+      } },
+      scrollTop: { configurable: true, get(this: HTMLElement) { return positions.get(this) ?? 0; }, set(this: HTMLElement, value: number) { positions.set(this, Math.min(value, scrollMax)); } },
+      getClientRects: { configurable: true, value(this: HTMLElement) {
+        return this.classList.contains("inbox-search-toggle") ? drawn.options.searchToggleHidden ? [] : [{}] : Reflect.apply(nativeRects, this, []);
+      } },
+    });
   });
 
   afterEach(async () => {
     jest.useRealTimers();
+    setSystemTime();
     await page.close();
-    const prototype = page.window.HTMLElement.prototype;
-    for (const [key, descriptor] of prototypeDescriptors) {
-      if (descriptor) Object.defineProperty(prototype, key, descriptor);
-      else Reflect.deleteProperty(prototype, key);
-    }
-    prototypeDescriptors.clear();
-    for (const [key, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    descriptors.clear();
   });
 
   interface DrawOptions {
     wide?: boolean; current?: string | null; filter?: InboxFilter; query?: string; watching?: boolean; activity?: SidebarActivity; scrollTop?: number;
     connection?: HeaderConnection;
     failure?: { error: string; retry(): Promise<void> | void } | null;
-    opening?: number; focusTaken?: number;
-    returnTo?: string | null;
-    /** how far the scroller can scroll at first: a scrollTop past it is clamped, as a browser does */
-    scrollMax?: number;
-    searchToggleHidden?: boolean;
-    more?: Parameters<typeof InboxList>[0]["more"]; note?: ReactNode;
-    handle?: { current: InboxListHandle | null };
+    opening?: number; focusTaken?: number; returnTo?: string | null; scrollMax?: number; searchToggleHidden?: boolean;
+    more?: Parameters<typeof InboxList>[0]["more"]; note?: ReactNode; handle?: { current: InboxListHandle | null };
     onFilter?: (filter: InboxFilter) => void; onQuery?: (query: string) => void;
     onOpen?: (machineId: string, paneId: string) => void; onNew?: (machineId: string) => void;
   }
@@ -168,30 +150,45 @@ describe("InboxList", () => {
     const [local] = roster();
     return [local!, { ...structuredClone(local!), id: "laptop", name: "Laptop", state: second }];
   };
-  const item = (root: HTMLElement, paneId: string, machineId = "local") => byClass(root, "inbox-item").find((node) => node.getAttribute("data-pane") === paneId && node.getAttribute("data-machine") === machineId)!;
+  const item = (root: HTMLElement, paneId: string, machineId = "local") =>
+    byClass(root, "inbox-item").find((node) => node.getAttribute("data-pane") === paneId && node.getAttribute("data-machine") === machineId)!;
   const words = (root: HTMLElement, paneId: string, machineId = "local") => byClass(item(root, paneId, machineId), "inbox-words").map(text);
+  const times = (root: HTMLElement, paneId: string) => [...item(root, paneId).querySelectorAll("time")];
+  const age = (root: HTMLElement, paneId: string) => times(root, paneId).map(text);
+  const rowLabel = (root: HTMLElement, paneId: string) => firstByClass(item(root, paneId), "inbox-row").getAttribute("aria-label");
   const mark = (root: HTMLElement, paneId: string) => {
-    const [slot] = byClass(item(root, paneId), "inbox-state");
-    const [badge] = byClass(slot!, "sidebar-status");
-    const label = badge!.getAttribute("aria-label");
-    if (label === null) throw new Error("The state badge has no name");
-    expect(badge!.getAttribute("title")).toBe(label);
-    expect(byClass(badge!, "visually-hidden").map(text)).toEqual([label]);
-    return { state: badge!.getAttribute("data-status"), label, drawn: String(slot!.getAttribute("class")).split(" ").includes("is-drawn") };
+    const slot = firstByClass(item(root, paneId), "inbox-state");
+    const badge = firstByClass(slot, "sidebar-status");
+    const aria = badge.getAttribute("aria-label");
+    if (aria === null) throw new Error("The state badge has no name");
+    expect(badge.getAttribute("title")).toBe(aria);
+    expect(byClass(badge, "visually-hidden").map(text)).toEqual([aria]);
+    return { state: badge.getAttribute("data-status"), label: aria, drawn: hasClass(slot, "is-drawn") };
   };
-  const question = (asked: string, body: string | null = null) => ({
-    id: "p", agent: "codex", kind: "approval", title: "Approve", question: asked, body,
-    options: [], multi_select: false, custom_option_index: null,
-  }) as InteractivePrompt;
+  const question = (asked: string, body: string | null = null) =>
+    ({ id: "p", agent: "codex", kind: "approval", title: "Approve", question: asked, body, options: [], multi_select: false, custom_option_index: null }) as InteractivePrompt;
   const menus = () => [...page.container.ownerDocument.querySelectorAll<HTMLElement>(".row-sheet, .row-menu")];
   const menuItems = (menu: HTMLElement) => [...menu.querySelectorAll<HTMLButtonElement>("button[data-item]")];
-  const menuLabel = (item: Element) => item.querySelector(".row-sheet-label, .menu-item-main")?.textContent;
+  const menuLabel = (node: Element) => node.querySelector(".row-sheet-label, .menu-item-main")?.textContent;
   const pointerDown = (element: HTMLElement) => element.dispatchEvent(new page.window.PointerEvent("pointerdown", { bubbles: true, button: 0 }) as unknown as Event);
   const scroller = () => page.one(".inbox-scroll");
   const fire = (element: HTMLElement, type: string, bubbles = false) => element.dispatchEvent(new page.window.Event(type, { bubbles }) as unknown as Event);
   const escape = (element: HTMLElement, isComposing = false, keyCode = 27) => act(async () => {
     element.dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "Escape", code: "Escape", isComposing, keyCode, bubbles: true, cancelable: true }) as unknown as Event);
   });
+  const answerSummaries = async (summaries: Record<string, PaneSummary>) => {
+    const call = summaryCalls.at(-1)!;
+    await act(async () => { call.resolve({ server_time: new Date().toISOString(), summaries: Object.fromEntries(call.paneIds.map((id) => [id, summaries[id] ?? null])) }); });
+  };
+  const isSearchOpen = (root: HTMLElement) => hasClass(firstByClass(root, "inbox-top"), "is-search-open");
+
+  const NOW = 1_800_000_000_000;
+  const atClock = async (minutesAgo: number, run: () => Promise<void>): Promise<void> => { jest.setSystemTime(new Date(NOW - minutesAgo * 60_000)); await run(); };
+  const tick = (): Promise<void> => atClock(0.5, () => act(async () => { jest.advanceTimersByTime(30_000); }));
+  const withClock = async (run: () => Promise<void>): Promise<void> => {
+    jest.useFakeTimers();
+    try { await run(); } finally { await page.render(null); jest.useRealTimers(); setSystemTime(); }
+  };
 
   it("draws one row per agent, in the inbox's order", async () => {
     const machines = roster();
@@ -208,22 +205,18 @@ describe("InboxList", () => {
       (run) => { retries.push(run); return () => {}; },
     );
     const root = await draw(roster(), { wide: true, opening: 1 });
-    const paneId = order(root)[0];
-    if (!paneId) throw new Error("Missing inbox row");
+    const paneId = order(root)[0]!;
     const server_time = new Date().toISOString();
     for (let attempt = 0; attempt <= SUMMARY_RETRIES; attempt++) {
       await act(async () => {
-        const call = summaryCalls.shift();
-        if (!call) throw new Error("Missing summary request");
+        const call = summaryCalls.shift()!;
         call.resolve({ server_time, summaries: Object.fromEntries(call.paneIds.filter((id) => id !== paneId).map((id) => [id, null])) });
       });
       await act(async () => { retries.shift()?.(); });
     }
     await redraw({ opening: 2 });
     expect(summaryCalls.map((call) => call.paneIds)).toEqual([[paneId]]);
-    await act(async () => {
-      summaryCalls.shift()?.resolve({ server_time, summaries: { [paneId]: said("Read on reopening", null) } });
-    });
+    await act(async () => { summaryCalls.shift()?.resolve({ server_time, summaries: { [paneId]: said("Read on reopening", null) } }); });
     expect(words(root, paneId)).toEqual(["Read on reopening"]);
   });
 
@@ -244,12 +237,12 @@ describe("InboxList", () => {
 
   it("ends a row with its state's mark, named in the words the chip and the filters use, and draws none for an agent at rest", async () => {
     const machines = roster((pane) => pane.pane_id === "w1F:p1" ? { ...pane, background_wait: true } as HerdrPane : pane);
-    const waiting: SidebarActivity = { seqs: () => new Map(), status: (_machineId, pane) => pane.pane_id === "w1E:p1" ? "done" : pane.pane_id === "w1F:p1" ? "waiting" : pane.agent_status as AgentStatus | undefined };
+    const waiting = statusOf({ "w1E:p1": "done", "w1F:p1": "waiting" });
     const root = await draw(machines, { activity: waiting });
     expect(mark(root, "w1D:p1")).toEqual({ state: "blocked", label: "Needs you", drawn: true });
     expect(mark(root, "w1C:p1")).toEqual({ state: "working", label: "Working", drawn: true });
     expect(mark(root, "w1F:p1")).toEqual({ state: "waiting", label: "Working, waiting on background work", drawn: true });
-    expect(String(byClass(item(root, "w1F:p1"), "inbox-row")[0]!.getAttribute("aria-label")).split(", ").at(-1)).toBe("Working");
+    expect(String(rowLabel(root, "w1F:p1")).split(", ").at(-1)).toBe("Working");
     expect(mark(root, "w1E:p1")).toEqual({ state: "done", label: "Done", drawn: true });
     await redraw({ activity });
     expect(mark(root, "w1E:p1")).toEqual({ state: "idle", label: "Ready", drawn: false });
@@ -257,16 +250,12 @@ describe("InboxList", () => {
 
   it("draws a mark for every state when the device asks for herdr's indicators", async () => {
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ statusIndicators: "dots" }));
-    const root = await draw(roster());
-    expect(mark(root, "w1E:p1").drawn).toBe(true);
+    expect(mark(await draw(roster()), "w1E:p1").drawn).toBe(true);
   });
 
   it("says a state's word where the agent has no words of its own, and where a resting agent runs", async () => {
     const root = await draw(roster(), { activity: statusOf({ "w1E:p1": "done" }) });
-    expect(words(root, "w1D:p1")).toEqual(["Needs you"]);
-    expect(words(root, "w1C:p1")).toEqual(["Working"]);
-    expect(words(root, "w1E:p1")).toEqual(["Done"]);
-    expect(words(root, "w1F:p1")).toEqual(["docs-site"]);
+    expect([words(root, "w1D:p1"), words(root, "w1C:p1"), words(root, "w1E:p1"), words(root, "w1F:p1")]).toEqual([["Needs you"], ["Working"], ["Done"], ["docs-site"]]);
   });
 
   it("says Ready for a resting agent whose name already says where it runs", async () => {
@@ -293,16 +282,11 @@ describe("InboxList", () => {
       const root = await draw(machines);
       const said = (paneId: string, kind: string) => byClass(item(root, paneId), kind).map(text);
       expect(said("w1C:p1", "inbox-name")).toEqual(["checkout-api"]);
-      // beside the name, so the row keeps its two lines
       expect(byClass(item(root, "w1C:p1"), "inbox-line").map((line) => byClass(line, "inbox-topic").map(text))).toEqual([["Agent Inbox Feature Check"]]);
-      expect(said("w1D:p1", "inbox-name")).toEqual(["Guard the export button"]);
-      expect(said("w1D:p1", "inbox-topic")).toEqual(["Export Button Guard"]);
-      expect(said("w1E:p1", "inbox-topic")).toEqual(["Investigate backup failure"]);
-      // a bare command ("agy") or the folder names nothing the row's name does not
-      expect(said("w1F:p1", "inbox-topic")).toEqual([]);
-      // and a row with no title of its own keeps the name it has without one
-      expect(said("w1F:p1", "inbox-name")).toEqual(["jimmy@herdr: ~/projects/docs-site"]);
-      // a search finds a row by the title it draws, a learned one included
+      expect([said("w1D:p1", "inbox-name"), said("w1D:p1", "inbox-topic"), said("w1E:p1", "inbox-topic")]).toEqual([
+        ["Guard the export button"], ["Export Button Guard"], ["Investigate backup failure"],
+      ]);
+      expect([said("w1F:p1", "inbox-topic"), said("w1F:p1", "inbox-name")]).toEqual([[], ["jimmy@herdr: ~/projects/docs-site"]]);
       await redraw({ query: "backup failure" });
       expect(byClass(root, "inbox-item").map((row) => row.dataset["pane"])).toEqual(["w1E:p1"]);
     } finally {
@@ -321,19 +305,19 @@ describe("InboxList", () => {
     expect(promptReads).toBe(1);
     await act(async () => { answerPrompt(question("Run the export tests?", "bun test ./src/export.test.ts")); });
     expect(words(root, "w1D:p1")).toEqual(["Run the export tests?\nbun test ./src/export.test.ts"]);
-    expect(byClass(item(root, "w1D:p1"), "inbox-words")[0]!.getAttribute("dir")).toBe("auto");
+    expect(firstByClass(item(root, "w1D:p1"), "inbox-words").getAttribute("dir")).toBe("auto");
   });
 
   it("draws the rows that ask for a look one step stronger: needs you and done, never working or resting", async () => {
     const root = await draw(roster(), { activity: statusOf({ "w1E:p1": "done" }) });
-    const asking = (paneId: string) => String(item(root, paneId).getAttribute("class")).split(" ").includes("is-asking");
+    const asking = (paneId: string) => hasClass(item(root, paneId), "is-asking");
     expect([asking("w1D:p1"), asking("w1E:p1"), asking("w1C:p1"), asking("w1F:p1")]).toEqual([true, true, false, false]);
   });
 
   it("groups the rows under one short header line per PC, in the PCs' order, when more than one PC is shown, and draws no header for one", async () => {
-    const one = await draw(roster());
-    expect(byClass(one, "machine-header")).toEqual([]);
-    expect(words(one, "w1C:p1")).toEqual(["Working"]);
+    const single = await draw(roster());
+    expect(byClass(single, "machine-header")).toEqual([]);
+    expect(words(single, "w1C:p1")).toEqual(["Working"]);
     await page.render(null);
     const root = await draw(twoPcs());
     const groups = byClass(root, "machine-group");
@@ -345,25 +329,23 @@ describe("InboxList", () => {
       expect(ids.length).toBeGreaterThan(0);
       expect(new Set(ids)).toEqual(new Set([id]));
     }
-    expect(words(root, "w1C:p1", "local")).toEqual(["Working"]);
-    expect(words(root, "w1C:p1", "laptop")).toEqual(["Working"]);
+    expect([words(root, "w1C:p1", "local"), words(root, "w1C:p1", "laptop")]).toEqual([["Working"], ["Working"]]);
   });
 
   it("folds a PC's group from its header as the sidebar folds that PC, the same fold kept for both, and opens it again", async () => {
     const root = await draw(twoPcs());
-    const laptop = () => byClass(root, "machine-group").find((group) => group.getAttribute("aria-label") === "PC Laptop")!;
-    const title = () => byClass(laptop(), "machine-title")[0]!;
+    const laptop = (r = root) => byClass(r, "machine-group").find((group) => group.getAttribute("aria-label") === "PC Laptop")!;
+    const title = () => firstByClass(laptop(), "machine-title");
     expect([title().tagName.toLowerCase(), title().getAttribute("aria-expanded"), title().getAttribute("aria-label")]).toEqual(["button", "true", "Collapse Laptop"]);
     await act(async () => { title().click(); });
-    expect([title().getAttribute("aria-expanded"), title().getAttribute("aria-label"), String(laptop().getAttribute("class")).split(" ").includes("is-folded")]).toEqual(["false", "Expand Laptop", true]);
+    expect([title().getAttribute("aria-expanded"), title().getAttribute("aria-label"), hasClass(laptop(), "is-folded")]).toEqual(["false", "Expand Laptop", true]);
     expect(byClass(laptop(), "inbox-item")).toEqual([]);
     expect(byClass(root, "inbox-item").every((node) => node.getAttribute("data-machine") === "local")).toBe(true);
     expect(page.window.localStorage.getItem("ovis:pc-collapsed:laptop")).toBe("1");
     await page.render(null);
     const again = await draw(twoPcs());
     expect(byClass(again, "inbox-item").some((node) => node.getAttribute("data-machine") === "laptop")).toBe(false);
-    const reopen = byClass(byClass(again, "machine-group").find((group) => group.getAttribute("aria-label") === "PC Laptop")!, "machine-title")[0]!;
-    await act(async () => { reopen.click(); });
+    await act(async () => { firstByClass(laptop(again), "machine-title").click(); });
     expect(byClass(again, "inbox-item").some((node) => node.getAttribute("data-machine") === "laptop")).toBe(true);
     expect(page.window.localStorage.getItem("ovis:pc-collapsed:laptop")).toBe("0");
   });
@@ -379,49 +361,45 @@ describe("InboxList", () => {
     const items = byClass(root, "inbox-item");
     expect(items.length).toBeGreaterThan(0);
     for (const node of items) {
-      const row = byClass(node, "inbox-row")[0]!;
+      const row = firstByClass(node, "inbox-row");
       expect(row.matches(":disabled")).toBe(true);
-      expect(String(node.getAttribute("class")).split(" ")).toContain("is-offline");
+      expect(hasClass(node, "is-offline")).toBe(true);
       expect(byClass(node, "inbox-words").map(text)).toEqual(["Offline"]);
-      expect(String(byClass(node, "inbox-state")[0]!.getAttribute("class")).split(" ")).not.toContain("is-drawn");
+      expect(hasClass(firstByClass(node, "inbox-state"), "is-drawn")).toBe(false);
       await act(async () => { pointerDown(row); });
     }
-    expect(presses).toEqual([]);
-    expect(opened).toEqual([]);
-    expect(byClass(root, "inbox-add").length).toBe(0);
+    expect([presses, opened, byClass(root, "inbox-add").length]).toEqual([[], [], 0]);
   });
 
   it("says Offline on the rows of a PC that is away when several PCs are shown, its header faded with its dot", async () => {
     const root = await draw(twoPcs("disconnected"));
     expect(words(root, "w1D:p1", "laptop")).toEqual(["Offline"]);
     const laptop = byClass(root, "machine-group").find((group) => group.getAttribute("aria-label") === "PC Laptop")!;
-    expect(String(laptop.getAttribute("class")).split(" ")).toContain("is-offline");
+    expect(hasClass(laptop, "is-offline")).toBe(true);
     expect(byClass(laptop, "machine-dot").map((node) => [node.getAttribute("class"), node.getAttribute("title")])).toEqual([["machine-dot is-disconnected", "Disconnected"]]);
   });
 
   it("names a row for a screen reader: the agent's kind, its name, its state, then its words", async () => {
     const plan = { current: "Write the export guard test", done: 1, total: 3 };
     const root = await draw(roster((pane) => pane.pane_id === "w1C:p1" ? { ...pane, plan } as HerdrPane : pane));
-    const label = (paneId: string) => byClass(item(root, paneId), "inbox-row")[0]!.getAttribute("aria-label");
-    expect(label("w1C:p1")).toBe("Claude Code, Idempotent payments, Working, Write the export guard test");
-    expect(label("w1D:p1")).toBe("Codex, Guard the export button, Needs you");
+    expect(rowLabel(root, "w1C:p1")).toBe("Claude Code, Idempotent payments, Working, Write the export guard test");
+    expect(rowLabel(root, "w1D:p1")).toBe("Codex, Guard the export button, Needs you");
   });
 
   it("opens a row's agent on its PC when pressed", async () => {
     const opened: string[] = [];
     const root = await draw(roster(), { onOpen: (machineId, paneId) => opened.push(`${machineId}/${paneId}`) });
-    const row = byClass(item(root, "w1C:p1"), "inbox-row")[0]!;
+    const row = firstByClass(item(root, "w1C:p1"), "inbox-row");
     await act(async () => { pointerDown(row); row.click(); });
-    expect(presses).toEqual(["local/w1C:p1"]);
-    expect(opened).toEqual(["local/w1C:p1"]);
+    expect([presses, opened]).toEqual([["local/w1C:p1"], ["local/w1C:p1"]]);
   });
 
   it("offers the four state filters as one choice behind its round button, and tells the chosen one", async () => {
     const asked: InboxFilter[] = [];
     const root = await draw(roster(), { onFilter: (filter) => asked.push(filter) });
-    const button = () => byClass(root, "inbox-filter-toggle")[0]!;
+    const button = () => firstByClass(root, "inbox-filter-toggle");
     expect(button().getAttribute("aria-label")).toBe("Filter by state");
-    expect(String(button().getAttribute("class")).split(" ")).not.toContain("is-on");
+    expect(hasClass(button(), "is-on")).toBe(false);
     expect(menus().length).toBe(0);
 
     await act(async () => { button().click(); });
@@ -434,17 +412,17 @@ describe("InboxList", () => {
 
     await redraw({ filter: "working" });
     expect(button().getAttribute("aria-label")).toBe("Filter by state: Working");
-    expect(String(button().getAttribute("class")).split(" ")).toContain("is-on");
+    expect(hasClass(button(), "is-on")).toBe(true);
     expect(byClass(root, "inbox-item").map((node) => node.getAttribute("data-state"))).toEqual(["working"]);
   });
 
   it("says its menus are sheets at a phone's width and popovers beyond it", async () => {
     const root = await draw(twoPcs());
-    expect([byClass(root, "inbox-filter-toggle")[0]!.getAttribute("aria-haspopup"), byClass(root, "inbox-add")[0]!.getAttribute("aria-haspopup")]).toEqual(["dialog", "dialog"]);
+    expect([firstByClass(root, "inbox-filter-toggle").getAttribute("aria-haspopup"), firstByClass(root, "inbox-add").getAttribute("aria-haspopup")]).toEqual(["dialog", "dialog"]);
     await page.render(null);
     phone = false;
     const wide = await draw(twoPcs(), { wide: true });
-    expect([byClass(wide, "inbox-filter-toggle")[0]!.getAttribute("aria-haspopup"), byClass(wide, "inbox-add")[0]!.getAttribute("aria-haspopup")]).toEqual(["menu", "menu"]);
+    expect([firstByClass(wide, "inbox-filter-toggle").getAttribute("aria-haspopup"), firstByClass(wide, "inbox-add").getAttribute("aria-haspopup")]).toEqual(["menu", "menu"]);
   });
 
   it("narrows the list to the rows a query matches, by name and by the words a row shows", async () => {
@@ -461,43 +439,34 @@ describe("InboxList", () => {
     const root = await draw(roster(), { onQuery: (query) => queries.push(query) });
     expect(byClass(root, "inbox-search-clear").length).toBe(0);
     await redraw({ query: "export" });
-    await act(async () => { byClass(root, "inbox-search-clear")[0]!.click(); });
+    await act(async () => { firstByClass(root, "inbox-search-clear").click(); });
     expect(queries).toEqual([""]);
   });
 
   it("says why it draws no row, and what to do next where there is something to do", async () => {
-    const empty = (): Machine[] => roster().map((machine) => ({ ...machine, snapshot: machine.snapshot && { ...machine.snapshot, panes: [] } }));
-    const loading = await draw([]);
-    expect(byClass(loading, "inbox-empty").map(text)).toEqual(["Loading…"]);
+    expect(byClass(await draw([]), "inbox-empty").map(text)).toEqual(["Loading…"]);
     await page.render(null);
 
-    const none = await draw(empty());
+    const none = await draw(emptyRoster());
     expect(byClass(none, "inbox-add").length).toBe(1);
-    const lines = (root: HTMLElement) => [...byClass(root, "inbox-empty")[0]!.querySelectorAll("span")].map(text);
-    expect(lines(none)).toEqual(["Nothing is running yet", "Use + to start a workspace"]);
+    expect([...firstByClass(none, "inbox-empty").querySelectorAll("span")].map(text)).toEqual(["Nothing is running yet", "Use + to start a workspace"]);
     expect(byClass(none, "inbox-empty").map(text)).toEqual(["Nothing is running yet Use + to start a workspace"]);
     await page.render(null);
 
-    // no plus is offered to a watching device, nor with no PC connected: the line names none
-    const watching = await draw(empty(), { watching: true });
-    expect(byClass(watching, "inbox-add").length).toBe(0);
-    expect(byClass(watching, "inbox-empty").map(text)).toEqual(["Nothing is running yet"]);
-    await page.render(null);
-    const away = await draw(empty().map((machine) => ({ ...machine, state: "disconnected" as const })));
-    expect(byClass(away, "inbox-add").length).toBe(0);
-    expect(byClass(away, "inbox-empty").map(text)).toEqual(["Nothing is running yet"]);
-    await page.render(null);
+    for (const [machines, opts] of [[emptyRoster(), { watching: true }], [emptyRoster().map((m) => ({ ...m, state: "disconnected" as const })), {}]] as const) {
+      const r = await draw(machines, opts);
+      expect([byClass(r, "inbox-add").length, byClass(r, "inbox-empty").map(text)]).toEqual([0, ["Nothing is running yet"]]);
+      await page.render(null);
+    }
 
     const unmatched = await draw(roster(), { query: "nothing is called this" });
-    expect(byClass(unmatched, "inbox-empty").map(text)).toEqual(["No results"]);
-    expect(byClass(unmatched, "inbox-rows").length).toBe(0);
+    expect([byClass(unmatched, "inbox-empty").map(text), byClass(unmatched, "inbox-rows").length]).toEqual([["No results"], 0]);
   });
 
   it("says a failed load with its cause and a Retry that loads again, where a load in flight says it is loading", async () => {
     const retries: string[] = [];
     const failure = { error: "Failed to fetch", retry: () => { retries.push("retry"); } };
     const alerts = (root: HTMLElement) => [...root.querySelectorAll('[role="alert"]')];
-    const buttons = (node: HTMLElement) => [...node.querySelectorAll("button")];
 
     const loading = await draw([]);
     expect([alerts(loading).length, byClass(loading, "inbox-empty").map((node) => node.getAttribute("role"))]).toEqual([0, ["status"]]);
@@ -509,7 +478,7 @@ describe("InboxList", () => {
       const [alert, ...others] = alerts(failed);
       expect([others.length, byClass(failed, "inbox-empty").length, byClass(failed, "inbox-rows").length]).toEqual([0, 0, 0]);
       expect([byClass(alert!, "inbox-failed-line").map(text), byClass(alert!, "inbox-failed-cause").map(text)]).toEqual([["Couldn't load the list."], ["Failed to fetch"]]);
-      const [retry, ...more] = buttons(byClass(failed, "inbox-failed")[0]!);
+      const [retry, ...more] = [...firstByClass(failed, "inbox-failed").querySelectorAll("button")];
       expect([more.length, retry!.getAttribute("type"), retry!.getAttribute("class")]).toEqual([0, "button", "btn inbox-retry"]);
       await act(async () => { retry!.click(); });
       expect(retries).toEqual(wide ? ["retry", "retry"] : ["retry"]);
@@ -520,8 +489,7 @@ describe("InboxList", () => {
     expect([byClass(silent, "inbox-failed-line").length, byClass(silent, "inbox-failed-cause").length]).toEqual([1, 0]);
     await page.render(null);
 
-    const empty = roster().map((machine) => ({ ...machine, snapshot: machine.snapshot && { ...machine.snapshot, panes: [] } }));
-    const none = await draw(empty, { failure });
+    const none = await draw(emptyRoster(), { failure });
     expect([alerts(none).length, byClass(none, "inbox-empty").length]).toEqual([1, 0]);
     await page.render(null);
 
@@ -531,24 +499,22 @@ describe("InboxList", () => {
 
   it("holds Retry in its box while its read is on its way: it says so and takes no press, and the loading words stand in for the failure", async () => {
     let release = (): void => undefined;
-    const presses: string[] = [];
-    const failure = { error: "Failed to fetch", retry: () => { presses.push("retry"); return new Promise<void>((resolve) => { release = resolve; }); } };
-    const said = (button: HTMLElement) => [...button.querySelectorAll("span:not([aria-hidden])")].filter((node) => node.firstChild?.nodeType === 3).map(text);
+    const retryPresses: string[] = [];
+    const failure = { error: "Failed to fetch", retry: () => { retryPresses.push("retry"); return new Promise<void>((resolve) => { release = resolve; }); } };
+    const saidLabel = (button: HTMLElement) => [...button.querySelectorAll("span:not([aria-hidden])")].filter((node) => node.firstChild?.nodeType === 3).map(text);
     const live = (root: HTMLElement) => byClass(root, "inbox-failed-words").map((node) => [node.getAttribute("role"), byClass(node, "inbox-failed-line").map(text)[0], byClass(node, "inbox-failed-cause").map((cause) => cause.getAttribute("aria-hidden") ?? null)]);
     for (const wide of [false, true]) {
       phone = !wide;
       const failed = await draw([], { wide, failure });
-      const retry = () => byClass(failed, "inbox-retry")[0]!;
-      expect([live(failed), retry().getAttribute("aria-disabled"), retry().getAttribute("aria-busy"), said(retry())]).toEqual([[["alert", "Couldn't load the list.", [null]]], null, null, ["Retry"]]);
-
+      const retry = () => firstByClass(failed, "inbox-retry");
+      const snapshot = () => [live(failed), retry().getAttribute("aria-disabled"), retry().getAttribute("aria-busy"), saidLabel(retry())];
+      expect(snapshot()).toEqual([[["alert", "Couldn't load the list.", [null]]], null, null, ["Retry"]]);
       await act(async () => { retry().click(); });
       await act(async () => { retry().click(); });
-
-      expect(presses.length).toBe(wide ? 2 : 1);
-      expect([live(failed), retry().getAttribute("aria-disabled"), retry().getAttribute("aria-busy"), said(retry())]).toEqual([[["status", "Loading…", ["true"]]], "true", "true", ["Retrying…"]]);
-
+      expect(retryPresses.length).toBe(wide ? 2 : 1);
+      expect(snapshot()).toEqual([[["status", "Loading…", ["true"]]], "true", "true", ["Retrying…"]]);
       await act(async () => { release(); });
-      expect([live(failed), retry().getAttribute("aria-disabled"), retry().getAttribute("aria-busy"), said(retry())]).toEqual([[["alert", "Couldn't load the list.", [null]]], null, null, ["Retry"]]);
+      expect(snapshot()).toEqual([[["alert", "Couldn't load the list.", [null]]], null, null, ["Retry"]]);
       await page.render(null);
     }
   });
@@ -561,9 +527,7 @@ describe("InboxList", () => {
       expect(byClass(page.container, "inbox-retry")).toHaveLength(1);
       await act(async () => page.one("section").blur());
       focused.length = 0;
-
       await redraw({ machines: roster() });
-
       expect([byClass(page.container, "inbox-retry").length, byClass(page.container, "inbox-item").length > 0]).toEqual([0, true]);
       expect(focused).toEqual([{ node: "section", options: { preventScroll: true } }]);
       await page.render(null);
@@ -573,7 +537,6 @@ describe("InboxList", () => {
       await draw([], { wide, failure });
       await act(async () => elsewhere.focus());
       focused.length = 0;
-
       await redraw({ machines: roster() });
       expect(focused).toEqual([]);
       elsewhere.remove();
@@ -587,15 +550,11 @@ describe("InboxList", () => {
     const root = await draw(roster());
     await runFrames();
     expect(line(root).map((node) => [node.getAttribute("class"), text(node)])).toEqual([["visually-hidden", ""]]);
-
     await redraw({ connection: "reconnecting" });
-
     expect(line(root).map((node) => [node.getAttribute("class"), text(node)])).toEqual([["inbox-connection", "Reconnecting…"]]);
-    const top = byClass(root, "inbox-top")[0]!;
-    expect(top.querySelectorAll('[class="inbox-connection"]').length).toBe(1);
-
+    expect(firstByClass(root, "inbox-top").querySelectorAll('[class="inbox-connection"]').length).toBe(1);
     await redraw({ connection: "connected" });
-    expect(line(root).map((node) => text(node))).toEqual(["Connected"]);
+    expect(line(root).map(text)).toEqual(["Connected"]);
     await redraw({ connection: null });
     expect(line(root).map((node) => [node.getAttribute("class"), text(node)])).toEqual([["visually-hidden", ""]]);
   });
@@ -604,9 +563,9 @@ describe("InboxList", () => {
     phone = false;
     const root = await draw(roster(), { wide: true, connection: "reconnecting" });
     await runFrames();
-    const lines = () => byClass(root, "inbox-top")[0]!.querySelectorAll('[role="status"]').length + byClass(root, "inbox-connection").length;
+    const lines = () => firstByClass(root, "inbox-top").querySelectorAll('[role="status"]').length + byClass(root, "inbox-connection").length;
     expect(lines()).toBe(0);
-    await act(async () => { byClass(root, "inbox-search-toggle")[0]!.click(); });
+    await act(async () => { firstByClass(root, "inbox-search-toggle").click(); });
     expect(byClass(root, "inbox-search-input").length).toBe(1);
     expect(lines()).toBe(0);
   });
@@ -614,9 +573,8 @@ describe("InboxList", () => {
   it("offers New workspace on the one connected PC, and none to a watching device", async () => {
     const asked: string[] = [];
     const root = await draw(roster(), { onNew: (machineId) => asked.push(machineId) });
-    await act(async () => { byClass(root, "inbox-add")[0]!.click(); });
-    expect(asked).toEqual(["local"]);
-    expect(menus().length).toBe(0);
+    await act(async () => { firstByClass(root, "inbox-add").click(); });
+    expect([asked, menus().length]).toEqual([["local"], 0]);
     await page.render(null);
     expect(byClass(await draw(roster(), { watching: true }), "inbox-add").length).toBe(0);
   });
@@ -624,13 +582,12 @@ describe("InboxList", () => {
   it("asks which PC first when two are connected, starts on the one picked, and closes the sheet when the choice goes", async () => {
     const asked: string[] = [];
     const root = await draw(twoPcs(), { onNew: (machineId) => asked.push(machineId) });
-    await act(async () => { byClass(root, "inbox-add")[0]!.click(); });
+    await act(async () => { firstByClass(root, "inbox-add").click(); });
     const [menu] = menus();
     expect(menuItems(menu!).map((entry) => `${entry.getAttribute("data-item")}:${menuLabel(entry)}`)).toEqual(["local:workstation", "laptop:Laptop"]);
     expect(asked).toEqual([]);
     await act(async () => { menuItems(menu!)[1]!.click(); });
     expect(asked).toEqual(["laptop"]);
-
     await redraw({ machines: twoPcs("disconnected") });
     expect(menus().length).toBe(0);
     await redraw({ machines: twoPcs() });
@@ -643,7 +600,7 @@ describe("InboxList", () => {
     const paneUses = spyOn(usageCounters, "paneUse").mockImplementation((name, machineId) => { told.push(`${name}@${machineId}`); });
     try {
       const root = await draw(twoPcs(), { wide: true });
-      await act(async () => { byClass(root, "inbox-search-toggle")[0]!.click(); });
+      await act(async () => { firstByClass(root, "inbox-search-toggle").click(); });
       const type = (value: string) => page.type(page.one<HTMLInputElement>(".inbox-search-input"), value);
       await type("a");
       await redraw({ query: "a" });
@@ -651,14 +608,14 @@ describe("InboxList", () => {
       expect(told).toEqual(["inbox_search"]);
       await redraw({ query: "" });
       told.length = 0;
-      await act(async () => { byClass(root, "inbox-add")[0]!.click(); });
+      await act(async () => { firstByClass(root, "inbox-add").click(); });
       expect(told).toEqual([]);
       await act(async () => { menuItems(menus()[0]!)[1]!.click(); });
       expect(told).toEqual(["new_workspace_by_button"]);
       told.length = 0;
-      const items = byClass(root, "inbox-item").filter((node) => !String(node.getAttribute("class")).includes("is-offline"));
-      for (const item of items) await act(async () => { byClass(item, "inbox-row")[0]!.click(); });
-      expect(told).toEqual(items.map((item) => `inbox_open@${item.getAttribute("data-machine")}`));
+      const items = byClass(root, "inbox-item").filter((node) => !hasClass(node, "is-offline"));
+      for (const node of items) await act(async () => { firstByClass(node, "inbox-row").click(); });
+      expect(told).toEqual(items.map((node) => `inbox_open@${node.getAttribute("data-machine")}`));
       expect(new Set(told).size).toBeGreaterThan(1);
     } finally { counting.mockRestore(); paneUses.mockRestore(); }
   });
@@ -667,10 +624,11 @@ describe("InboxList", () => {
     const root = await draw(roster());
     const before = order(root);
     const moved = statusOf({ "w1E:p1": "blocked" });
-    expect(inboxOrder(roster(), moved).map((row) => row.entry.pane.pane_id)).not.toEqual(before);
-    const list = () => byClass(root, "inbox-groups")[0]!;
+    const movedOrder = inboxOrder(roster(), moved).map((row) => row.entry.pane.pane_id);
+    expect(movedOrder).not.toEqual(before);
+    const list = () => firstByClass(root, "inbox-groups");
     const focusOn = (ring: boolean) => {
-      const row = byClass(list(), "inbox-row")[0]!;
+      const row = firstByClass(list(), "inbox-row");
       const matches = row.matches.bind(row);
       Object.defineProperty(row, "matches", { configurable: true, value: (selector: string) => selector === ":focus-visible" ? ring : matches(selector) });
       fire(row, "focusin", true);
@@ -679,12 +637,12 @@ describe("InboxList", () => {
     await redraw({ activity: moved });
     expect(order(root)).toEqual(before);
     await act(async () => { fire(list(), "focusout", true); });
-    expect(order(root)).toEqual(inboxOrder(roster(), moved).map((row) => row.entry.pane.pane_id));
+    expect(order(root)).toEqual(movedOrder);
 
     await redraw({ activity });
     await act(async () => { focusOn(false); });
     await redraw({ activity: moved });
-    expect(order(root)).toEqual(inboxOrder(roster(), moved).map((row) => row.entry.pane.pane_id));
+    expect(order(root)).toEqual(movedOrder);
     await act(async () => { fire(list(), "focusout", true); });
 
     await redraw({ activity });
@@ -705,12 +663,9 @@ describe("InboxList", () => {
     const handle: { current: InboxListHandle | null } = { current: null };
     await draw(roster(), { wide: true, scrollTop: 240, scrollMax: 200, focusTaken: 1, handle });
     expect([scroller().scrollTop, focused]).toEqual([200, []]);
-
     await act(async () => { handle.current!.toTop(); });
-
     expect([scroller().scrollTop, scroll.current]).toEqual([0, 0]);
     expect(focused).toEqual([{ node: "section", options: { preventScroll: true } }]);
-
     scrollMax = Number.POSITIVE_INFINITY;
     await answerSummaries({ "w1E:p1": said("All six export tests pass.", ago(6.5)) });
     expect(scroller().scrollTop).toBe(0);
@@ -718,29 +673,20 @@ describe("InboxList", () => {
 
   it("gives the focus to the row whose thread a Back just left, and to its own section when that row is not drawn", async () => {
     const root = await draw(roster(), { opening: 2, focusTaken: 1, returnTo: "local:w1C:p1" });
-
-    const spoken = item(root, "w1C:p1").querySelector("button")?.getAttribute("aria-label");
-    if (spoken == null) throw new Error("The return row has no name");
+    const spoken = item(root, "w1C:p1").querySelector("button")?.getAttribute("aria-label")!;
     expect(focused).toEqual([{ node: "inbox-row", options: { preventScroll: true }, label: spoken }]);
     await page.render(null);
-
     await draw(roster(), { opening: 2, focusTaken: 1, returnTo: "local:w1C:p1", filter: "blocked" });
-
     expect(focused).toEqual([{ node: "section", options: { preventScroll: true } }]);
   });
 
   it("takes the focus once for each time it opens, and none when it is only drawn again for another width", async () => {
     await draw(roster());
-    expect(focused.map((call) => call.node)).toEqual(["section"]);
-    expect(taken.current).toBe(1);
-
+    expect([focused.map((call) => call.node), taken.current]).toEqual([["section"], 1]);
     await page.render(null);
     await draw(roster(), { wide: true, current: "local:w1C:p1", focusTaken: 1 });
-
     expect(focused).toEqual([]);
-
     await redraw({ current: null, opening: 2 });
-
     expect(focused.map((call) => call.node)).toEqual(["section"]);
     await redraw({ query: "export" });
     expect(focused.map((call) => call.node)).toEqual(["section"]);
@@ -751,44 +697,27 @@ describe("InboxList", () => {
     expect(scroller().scrollTop).toBe(127);
     scrollMax = 400;
     await act(async () => { answerPrompt(question("Run the export tests?")); });
-    expect(scroller().scrollTop).toBe(167);
-    expect(scroll.current).toBe(167);
+    expect([scroller().scrollTop, scroll.current]).toEqual([167, 167]);
     await page.render(null);
 
     await draw(roster(), { scrollTop: 167, scrollMax: 127 });
     const scrollNode = scroller();
-    await act(async () => {
-      fire(page.one("section"), "touchstart", true);
-      scrollNode.scrollTop = 40;
-      fire(scrollNode, "scroll");
-    });
+    await act(async () => { fire(page.one("section"), "touchstart", true); scrollNode.scrollTop = 40; fire(scrollNode, "scroll"); });
     scrollMax = 400;
     await redraw({ activity: { ...activity, seqs: () => new Map([["w1D:p1", 5]]) } });
-    expect(scrollNode.scrollTop).toBe(40);
-    expect(scroll.current).toBe(40);
+    expect([scrollNode.scrollTop, scroll.current]).toEqual([40, 40]);
   });
-
-
-  const answerSummaries = async (summaries: Record<string, PaneSummary>) => {
-    const call = summaryCalls.at(-1)!;
-    await act(async () => { call.resolve({ server_time: new Date().toISOString(), summaries: Object.fromEntries(call.paneIds.map((id) => [id, summaries[id] ?? null])) }); });
-  };
-  const times = (root: HTMLElement, paneId: string) => [...item(root, paneId).querySelectorAll("time")];
-  const age = (root: HTMLElement, paneId: string) => times(root, paneId).map(text);
-  const label = (root: HTMLElement, paneId: string) => byClass(item(root, paneId), "inbox-row")[0]!.getAttribute("aria-label");
 
   it("shows a done agent's last words in place of Done, and how long it has been done at the end of its name", async () => {
     const at = ago(6.5);
     const root = await draw(roster(), { activity: statusOf({ "w1E:p1": "done" }) });
     expect(words(root, "w1E:p1")).toEqual(["Done"]);
     await answerSummaries({ "w1E:p1": said("All six export tests pass.", at) });
-    expect(words(root, "w1E:p1")).toEqual(["All six export tests pass."]);
-    expect(age(root, "w1E:p1")).toEqual(["6m"]);
+    expect([words(root, "w1E:p1"), age(root, "w1E:p1")]).toEqual([["All six export tests pass."], ["6m"]]);
     const [time] = times(root, "w1E:p1");
-    expect(time!.getAttribute("class")).toBe("inbox-time");
-    expect(time!.parentElement!.getAttribute("class")).toBe("inbox-line");
+    expect([time!.getAttribute("class"), time!.parentElement!.getAttribute("class")]).toEqual(["inbox-time", "inbox-line"]);
     expect(Math.abs(Date.parse(time!.getAttribute("datetime") ?? "") - Date.parse(at))).toBeLessThan(1000);
-    expect(label(root, "w1E:p1")).toBe("Gajae Code, Why did the backup fail?, Done, All six export tests pass., 6m");
+    expect(rowLabel(root, "w1E:p1")).toBe("Gajae Code, Why did the backup fail?, Done, All six export tests pass., 6m");
   });
 
   it("shows a resting agent's last words in place of where it runs, the user's own message marked as theirs", async () => {
@@ -797,18 +726,6 @@ describe("InboxList", () => {
     await answerSummaries({ "w1F:p1": said("Run the export tests again", ago(2.5), { role: "user" }) });
     expect(words(root, "w1F:p1")).toEqual(["You: Run the export tests again"]);
   });
-
-  const NOW = 1_800_000_000_000;
-  const atClock = async (minutesAgo: number, run: () => Promise<void>): Promise<void> => { jest.setSystemTime(new Date(NOW - minutesAgo * 60_000)); await run(); };
-  const tick = (): Promise<void> => atClock(0.5, () => act(async () => { jest.advanceTimersByTime(30_000); }));
-  const withClock = async (run: () => Promise<void>): Promise<void> => {
-    jest.useFakeTimers();
-    try { await run(); } finally {
-      await page.render(null);
-      jest.useRealTimers();
-      setSystemTime();
-    }
-  };
 
   it("keeps a waiting agent's question as its words and says how long it has waited since this device saw the wait begin", () => withClock(async () => {
     let root!: HTMLElement;
@@ -819,8 +736,7 @@ describe("InboxList", () => {
       await answerSummaries({ "w1D:p1": said("I will run the export tests next.", ago(39.5)) });
     });
     await tick();
-    expect(words(root, "w1D:p1")).toEqual(["Run the export tests?"]);
-    expect(age(root, "w1D:p1")).toEqual(["3m"]);
+    expect([words(root, "w1D:p1"), age(root, "w1D:p1")]).toEqual([["Run the export tests?"], ["3m"]]);
   }));
 
   it("times a waiting row from the wait this device saw begin, else from the agent's last message, and draws none with neither", () => withClock(async () => {
@@ -828,9 +744,7 @@ describe("InboxList", () => {
     let root!: HTMLElement;
     await atClock(3.5, async () => { root = await draw(roster(), { activity: both }); });
     await atClock(0, () => answerSummaries({ "w1D:p1": said("I will run the export tests next.", ago(40.5)) }));
-
     expect([age(root, "w1D:p1"), times(root, "w1E:p1")]).toEqual([["40m"], []]);
-
     await atClock(10, () => redraw({ activity: statusOf({ "w1D:p1": "working", "w1E:p1": "blocked" }) }));
     await atClock(2.5, () => redraw({ activity: both }));
     await tick();
@@ -840,26 +754,24 @@ describe("InboxList", () => {
   it("marks a done row whose last words are a failed request with the failed mark and says Turn failed, never Done", async () => {
     const root = await draw(roster(), { activity: statusOf({ "w1E:p1": "done", "w1F:p1": "done" }) });
     await answerSummaries({ "w1E:p1": said("Error: rate limited", ago(1.5), { failed: true }), "w1F:p1": said("All good.", ago(1.5)) });
-    const failed = byClass(item(root, "w1E:p1"), "sidebar-status")[0]!;
+    const failed = firstByClass(item(root, "w1E:p1"), "sidebar-status");
     expect([failed.getAttribute("data-status"), failed.getAttribute("aria-label"), failed.getAttribute("class")]).toEqual(["failed", "Turn failed", "badge badge-blocked sidebar-status"]);
-    expect(label(root, "w1E:p1")).toBe("Gajae Code, Why did the backup fail?, Turn failed, Error: rate limited, 1m");
+    expect(rowLabel(root, "w1E:p1")).toBe("Gajae Code, Why did the backup fail?, Turn failed, Error: rate limited, 1m");
     expect(mark(root, "w1F:p1")).toEqual({ state: "done", label: "Done", drawn: true });
-    expect(String(item(root, "w1E:p1").getAttribute("class")).split(" ")).toContain("is-asking");
+    expect(hasClass(item(root, "w1E:p1"), "is-asking")).toBe(true);
   });
 
   it("draws nothing, and throws nothing, for a summary whose text is not text", async () => {
     const root = await draw(roster(), { activity: statusOf({ "w1E:p1": "done" }) });
     await answerSummaries({ "w1E:p1": { text: 5 } as unknown as PaneSummary });
-    expect(words(root, "w1E:p1")).toEqual(["Done"]);
-    expect(times(root, "w1E:p1")).toEqual([]);
+    expect([words(root, "w1E:p1"), times(root, "w1E:p1")]).toEqual([["Done"], []]);
   });
 
   it("keeps a working agent's plan step as its words and times it from the user's last ask", async () => {
     const plan = { current: "Write the export guard test", done: 1, total: 3 };
     const root = await draw(roster((pane) => pane.pane_id === "w1C:p1" ? { ...pane, plan } as HerdrPane : pane));
     await answerSummaries({ "w1C:p1": said("Reading the export module.", ago(30.5), { asked_at: ago(2.5) }) });
-    expect(words(root, "w1C:p1")).toEqual(["Write the export guard test"]);
-    expect(age(root, "w1C:p1")).toEqual(["2m"]);
+    expect([words(root, "w1C:p1"), age(root, "w1C:p1")]).toEqual([["Write the export guard test"], ["2m"]]);
   });
 
   it("draws the last words without Markdown's marks", async () => {
@@ -876,8 +788,7 @@ describe("InboxList", () => {
     await page.render(null);
     const root = await draw(machines);
     expect(summaryCalls).toHaveLength(1);
-    expect(words(root, "w1E:p1")).toEqual(["Ready when you are."]);
-    expect(age(root, "w1E:p1")).toEqual(["4m"]);
+    expect([words(root, "w1E:p1"), age(root, "w1E:p1")]).toEqual([["Ready when you are."], ["4m"]]);
     await redraw({ filter: "working" });
     await redraw({ filter: "all", query: "export" });
     await redraw({ query: "" });
@@ -887,11 +798,9 @@ describe("InboxList", () => {
   it("draws a timed row a filter brings back from the clock as it is now, and a time in the future as under a minute", async () => {
     const root = await draw(roster(), { activity: statusOf({ "w1E:p1": "done", "w1F:p1": "done" }) });
     await answerSummaries({ "w1E:p1": said("Done.", ago(6.5)), "w1F:p1": said("Done too.", ago(-10)) });
-    expect(age(root, "w1E:p1")).toEqual(["6m"]);
-    expect(age(root, "w1F:p1")).toEqual(["<1m"]);
+    expect([age(root, "w1E:p1"), age(root, "w1F:p1")]).toEqual([["6m"], ["<1m"]]);
     await redraw({ filter: "working" });
-    const later = Date.now() + 60 * 60_000;
-    const clock = spyOn(Date, "now").mockReturnValue(later);
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 60 * 60_000);
     try {
       await redraw({ filter: "all" });
       expect(age(root, "w1E:p1")).toEqual(["1h"]);
@@ -927,11 +836,10 @@ describe("InboxList", () => {
   it("on a phone draws More and New workspace at its top with the shell's note between them, and the filter and the search at its foot", async () => {
     const pressed: unknown[] = [];
     const root = await draw(roster(), { more: { label: "More", expanded: false, popup: "dialog", onPress: (node) => pressed.push(node) }, note: <span className="test-note">Link copied</span> });
-    const top = byClass(root, "inbox-top")[0]!;
-    const classes = (node: HTMLElement) => [...node.children].map((inner) => String(inner.getAttribute("class")).split(" ").find((name) => name.startsWith("inbox-") && name !== "inbox-round") ?? String(inner.getAttribute("class")));
-    expect(classes(top)).toEqual(["inbox-more", "test-note", "visually-hidden", "inbox-add"]);
-    expect(classes(byClass(root, "inbox-foot")[0]!)).toEqual(["inbox-filter-toggle", "inbox-search"]);
-    const more = byClass(root, "inbox-more")[0]!;
+    const classes = (node: HTMLElement) => [...node.children].map((inner) => inboxClassOf(inner) ?? String(inner.getAttribute("class")));
+    expect(classes(firstByClass(root, "inbox-top"))).toEqual(["inbox-more", "test-note", "visually-hidden", "inbox-add"]);
+    expect(classes(firstByClass(root, "inbox-foot"))).toEqual(["inbox-filter-toggle", "inbox-search"]);
+    const more = firstByClass(root, "inbox-more");
     expect([more.getAttribute("aria-label"), more.getAttribute("aria-haspopup"), more.getAttribute("aria-expanded")]).toEqual(["More", "dialog", "false"]);
     await act(async () => { more.click(); });
     expect(pressed).toEqual([more]);
@@ -944,8 +852,7 @@ describe("InboxList", () => {
 
     it("marks the open thread's row as current, and no row while none is open", async () => {
       const root = await draw(roster(), { wide: true, current: "local:w1D:p1" });
-      const current = byClass(root, "inbox-row").filter((row) => row.getAttribute("aria-current") === "true");
-      expect(current.map((row) => row.parentElement!.getAttribute("data-pane"))).toEqual(["w1D:p1"]);
+      expect(byClass(root, "inbox-row").filter((row) => row.getAttribute("aria-current") === "true").map((row) => row.parentElement!.getAttribute("data-pane"))).toEqual(["w1D:p1"]);
       expect(byClass(root, "is-current").map((node) => node.getAttribute("data-pane"))).toEqual(["w1D:p1"]);
       await redraw({ current: null });
       expect(byClass(root, "inbox-row").filter((row) => row.hasAttribute("aria-current"))).toEqual([]);
@@ -953,29 +860,26 @@ describe("InboxList", () => {
     });
 
     it("never marks a row as current where the list is the screen", async () => {
-      const root = await draw(roster(), { wide: false, current: "local:w1D:p1" });
-      expect(byClass(root, "is-current")).toEqual([]);
+      expect(byClass(await draw(roster(), { wide: false, current: "local:w1D:p1" }), "is-current")).toEqual([]);
     });
 
     it("draws Search, the state filter and New workspace in its top row and no foot, the state's mark at each row's end", async () => {
       const root = await draw(roster(), { wide: true });
-      const buttons = (zone: string) => [...byClass(root, zone)[0]!.querySelectorAll("button")].map((node) => String(node.getAttribute("class")).split(" ").find((name) => name.startsWith("inbox-") && name !== "inbox-round"));
-      expect(buttons("inbox-top")).toEqual(["inbox-search-toggle", "inbox-filter-toggle", "inbox-add"]);
-      const filter = byClass(root, "inbox-filter-toggle")[0]!;
+      expect([...firstByClass(root, "inbox-top").querySelectorAll("button")].map(inboxClassOf)).toEqual(["inbox-search-toggle", "inbox-filter-toggle", "inbox-add"]);
+      const filter = firstByClass(root, "inbox-filter-toggle");
       expect([filter.getAttribute("aria-label"), filter.getAttribute("aria-haspopup"), filter.getAttribute("aria-expanded")]).toEqual(["Filter by state", "menu", "false"]);
       expect(byClass(root, "inbox-foot").length).toBe(0);
-      const row = byClass(item(root, "w1D:p1"), "inbox-row")[0]!;
+      const row = firstByClass(item(root, "w1D:p1"), "inbox-row");
       expect(byClass(row, "inbox-sub").length).toBe(0);
-      expect(String(row.lastElementChild?.getAttribute("class")).split(" ")).toContain("inbox-state");
+      expect(hasClass(row.lastElementChild!, "inbox-state")).toBe(true);
       expect(row.getAttribute("title")).toBe("Guard the export button\nNeeds you");
     });
 
     it("draws the time at the end of a row's name, as a narrow row does, and says it in the row's name and its tooltip", async () => {
       const root = await draw(roster(), { wide: true, activity: statusOf({ "w1E:p1": "done" }) });
       await answerSummaries({ "w1E:p1": said("All six export tests pass.", ago(6.5)) });
-      expect(age(root, "w1E:p1")).toEqual(["6m"]);
-      expect(times(root, "w1E:p1")[0]!.parentElement!.getAttribute("class")).toBe("inbox-line");
-      const row = byClass(item(root, "w1E:p1"), "inbox-row")[0]!;
+      expect([age(root, "w1E:p1"), times(root, "w1E:p1")[0]!.parentElement!.getAttribute("class")]).toEqual([["6m"], "inbox-line"]);
+      const row = firstByClass(item(root, "w1E:p1"), "inbox-row");
       expect(row.getAttribute("aria-label")).toBe("Gajae Code, Why did the backup fail?, Done, All six export tests pass., 6m");
       const lines = String(row.getAttribute("title")).split("\n");
       expect(lines.slice(0, 2)).toEqual(["Why did the backup fail?", "All six export tests pass."]);
@@ -984,7 +888,6 @@ describe("InboxList", () => {
 
     it("draws no More and no way out of its own: the mode's rail beside it holds them, whatever the shell hands the list", async () => {
       const root = await draw(roster(), { wide: true, more: { label: "More", expanded: false, popup: "menu", onPress() {} } });
-
       const drawn = [...root.querySelectorAll("button")].map((node) => String(node.getAttribute("aria-label") ?? text(node)));
       expect(drawn.filter((name) => /Back to Ovis|More/.test(name))).toEqual([]);
       expect([byClass(root, "inbox-more").length, byClass(root, "inbox-exit").length, root.querySelectorAll("img").length]).toEqual([0, 0, 0]);
@@ -993,59 +896,52 @@ describe("InboxList", () => {
     it("draws its search field, Search, the filter and New workspace; in a column too narrow for the field Search opens it, focused, and Escape puts it away once it is empty", async () => {
       const queries: string[] = [];
       const root = await draw(roster(), { wide: true, onQuery: (query) => queries.push(query) });
-      const toggle = () => byClass(root, "inbox-search-toggle")[0]!;
-      const opened = () => String(byClass(root, "inbox-top")[0]!.getAttribute("class")).split(" ").includes("is-search-open");
-      const head = () => [...byClass(root, "inbox-top")[0]!.querySelectorAll("button, input")].map((node) => String(node.getAttribute("class")).split(" ").find((name) => name.startsWith("inbox-") && name !== "inbox-round"));
-      expect(head()).toEqual(["inbox-search-input", "inbox-search-toggle", "inbox-filter-toggle", "inbox-add"]);
-      expect([toggle().getAttribute("aria-expanded"), opened()]).toEqual(["false", false]);
+      const toggle = () => firstByClass(root, "inbox-search-toggle");
+      expect([...firstByClass(root, "inbox-top").querySelectorAll("button, input")].map(inboxClassOf)).toEqual(["inbox-search-input", "inbox-search-toggle", "inbox-filter-toggle", "inbox-add"]);
+      expect([toggle().getAttribute("aria-expanded"), isSearchOpen(root)]).toEqual(["false", false]);
       expect([toggle().getAttribute("aria-label"), toggle().getAttribute("title")]).toEqual(["Search agents", "Search agents"]);
 
       await act(async () => { toggle().click(); });
-      expect([toggle().getAttribute("aria-expanded"), opened()]).toEqual(["true", true]);
+      expect([toggle().getAttribute("aria-expanded"), isSearchOpen(root)]).toEqual(["true", true]);
       expect(focused.map((call) => call.node)).toContain("input");
-      const scoped = page.one('input[type="search"]');
-      expect([scoped.getAttribute("placeholder"), scoped.getAttribute("aria-label")]).toEqual(["Search agents", "Search agents"]);
+      const field = () => page.one('input[type="search"]');
+      expect([field().getAttribute("placeholder"), field().getAttribute("aria-label")]).toEqual(["Search agents", "Search agents"]);
 
       await redraw({ query: "export" });
-      const field = () => page.one('input[type="search"]');
-      // an Escape that ends an IME's composition is the composition's: the words and the field stay
       await escape(field(), true);
       expect(queries).toEqual([]);
-      // Safari reports a composition's Escape by its keyCode alone
       await escape(field(), false, 229);
       expect(queries).toEqual([]);
       await escape(field());
       expect(queries).toEqual([""]);
       await redraw({ query: "" });
-      expect(opened()).toBe(true);
+      expect(isSearchOpen(root)).toBe(true);
       await escape(field(), true);
-      expect(opened()).toBe(true);
+      expect(isSearchOpen(root)).toBe(true);
       await escape(field());
-      expect([toggle().getAttribute("aria-expanded"), opened()]).toEqual(["false", false]);
+      expect([toggle().getAttribute("aria-expanded"), isSearchOpen(root)]).toEqual(["false", false]);
       expect(focused.at(-1)?.node).toBe("inbox-search-toggle");
     });
 
     it("keeps a folded field open when Escape takes words typed before the column narrowed, and folds it on the next Escape", async () => {
       const queries: string[] = [];
       const root = await draw(roster(), { wide: true, query: "export", onQuery: (query) => queries.push(query) });
-      const opened = () => String(byClass(root, "inbox-top")[0]!.getAttribute("class")).split(" ").includes("is-search-open");
       const field = () => page.one('input[type="search"]');
-      expect(opened()).toBe(true);
+      expect(isSearchOpen(root)).toBe(true);
       await escape(field());
       expect(queries).toEqual([""]);
       await redraw({ query: "" });
-      expect(opened()).toBe(true);
+      expect(isSearchOpen(root)).toBe(true);
       expect(focused.map((call) => call.node)).not.toContain("inbox-search-toggle");
       await escape(field());
-      expect(opened()).toBe(false);
+      expect(isSearchOpen(root)).toBe(false);
       expect(focused.at(-1)?.node).toBe("inbox-search-toggle");
     });
 
     it("keeps its always-shown search field and the focus in it on an Escape where the column has the room for it", async () => {
       const queries: string[] = [];
       const root = await draw(roster(), { wide: true, searchToggleHidden: true, onQuery: (query) => queries.push(query) });
-      const field = () => page.one('input[type="search"]');
-      await escape(field());
+      await escape(page.one('input[type="search"]'));
       expect(queries).toEqual([]);
       expect(focused.map((call) => call.node)).not.toContain("inbox-search-toggle");
       expect(byClass(root, "inbox-search").length).toBe(1);
@@ -1053,10 +949,9 @@ describe("InboxList", () => {
 
     it("keeps its search field open while a query narrows the list, whatever its button is asked", async () => {
       const root = await draw(roster(), { wide: true, query: "export" });
-      const opened = () => String(byClass(root, "inbox-top")[0]!.getAttribute("class")).split(" ").includes("is-search-open");
-      expect(opened()).toBe(true);
-      await act(async () => { byClass(root, "inbox-search-toggle")[0]!.click(); });
-      expect(opened()).toBe(true);
+      expect(isSearchOpen(root)).toBe(true);
+      await act(async () => { firstByClass(root, "inbox-search-toggle").click(); });
+      expect(isSearchOpen(root)).toBe(true);
     });
   });
 });

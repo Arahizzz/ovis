@@ -14,7 +14,6 @@ import { usePreferencesSync } from "./preferencesSync.ts";
 import type { UserError } from "./userError.ts";
 
 describe("preferences sync real send path", () => {
-  let savedStorage: PropertyDescriptor | undefined;
   let dir: string;
   let store: PreferenceStore;
 
@@ -62,8 +61,7 @@ describe("preferences sync real send path", () => {
     waits = new Map();
     syncEnabled = true;
     keepalives = [];
-    savedStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: page.window.localStorage });
+    page.mirrorGlobals(["localStorage"]);
     Object.defineProperty(page.window.navigator, "languages", { configurable: true, value: ["en-US"] });
     Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
     page.window.document.documentElement.style.setProperty("--bg", "#12100e");
@@ -135,10 +133,46 @@ describe("preferences sync real send path", () => {
     jest.useRealTimers();
     await page.close();
     jest.restoreAllMocks();
-    if (savedStorage) Object.defineProperty(globalThis, "localStorage", savedStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
     rmSync(dir, { recursive: true, force: true });
   });
+
+  const doAct = (fn: () => unknown) => act(async () => { await fn(); });
+  const tick = (ms: number) => act(async () => { jest.advanceTimersByTime(ms); });
+  const setVisibility = (value: "visible" | "hidden"): void => { Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value }); };
+  const detach = (client: Client): void => { const i = clients.indexOf(client); if (i >= 0) clients.splice(i, 1); };
+  const reconnect = (client: Client) => doAct(() => { client.resubscribed(); client.receive(store.get()); });
+  const resetStore = (init?: () => void): void => {
+    rmSync(dir, { recursive: true, force: true });
+    dir = mkdtempSync(join(tmpdir(), "herdr-sync-hook-"));
+    store = new PreferenceStore(dir);
+    init?.();
+    store.subscribe((doc) => { for (const client of clients) client.receive(oldServer ? dropNewKeys(doc) : doc); });
+  };
+  const holdAnswer = () => {
+    const gate = Promise.withResolvers<void>();
+    releaseAnswer = () => gate.promise;
+    return {
+      answer: async () => { const done = nextAnswer(); await doAct(async () => { gate.resolve(); await done; }); releaseAnswer = undefined; },
+      absorb: async (before?: () => void) => { const done = nextAbsorbed(); await doAct(async () => { before?.(); gate.resolve(); await done; }); releaseAnswer = undefined; },
+      resolve: async () => { await doAct(() => gate.resolve()); releaseAnswer = undefined; },
+    };
+  };
+  const holdGet = () => {
+    const gate = Promise.withResolvers<void>();
+    releaseGet = () => gate.promise;
+    return {
+      absorb: async (before?: () => void) => { const done = nextAbsorbed(); await doAct(async () => { before?.(); gate.resolve(); await done; }); releaseGet = undefined; },
+      raw: async () => { const done = nextAbsorbed(); gate.resolve(); await done; releaseGet = undefined; },
+    };
+  };
+  const failPagehideReload = async (): Promise<void> => {
+    refusing = () => Promise.reject(new TypeError("Failed to fetch"));
+    await doAct(() => leavePage("pagehide"));
+    await unmountLast();
+    clients.length = 0;
+    refusing = null;
+  };
+  const reopenStored = (): Promise<Client> => open(JSON.parse(page.window.localStorage.getItem("ovis:settings")!), true);
 
   const draw = () => page.render([...mounted.values()]);
   const unmountLast = () => {
@@ -347,111 +381,84 @@ describe("preferences sync real send path", () => {
 
   it("says the server's settings are known only once they were read, so a stale copy here is not taken for them", async () => {
     store.set({ settings: { showUsage: false } });
-    const gate = Promise.withResolvers<void>();
-    releaseGet = () => gate.promise;
+    const get = holdGet();
     const client = await open({ ...DEFAULT_SETTINGS, showUsage: true });
-    expect(client.known).toBe(false);
-    expect(client.settings.showUsage).toBe(true);
-    const absorbed = nextAbsorbed();
-    await act(async () => { gate.resolve(); await absorbed; });
-    releaseGet = undefined;
-    expect(client.known).toBe(true);
-    expect(client.settings.showUsage).toBe(false);
+    expect([client.known, client.settings.showUsage]).toEqual([false, true]);
+    await get.absorb();
+    expect([client.known, client.settings.showUsage]).toEqual([true, false]);
   });
 
   it("keeps a migrated device-local System pair on upgrade without a correcting PUT (h3)", async () => {
     store.set({ settings: { theme: "system", palette: "amber" } });
     const client = await open({ theme: "system", palette: "amber", paletteDark: "charcoal", paletteLight: "catppuccin" });
     await windows(3);
-    expect(client.settings.darkTheme).toBe("charcoal");
-    expect(client.settings.lightTheme).toBe("catppuccin");
-    expect(revisions).toEqual([1]);
+    expect([client.settings.darkTheme, client.settings.lightTheme, revisions]).toEqual(["charcoal", "catppuccin", [1]]);
   });
 
   it("keeps a raw catppuccin-latte id stable across two new clients (h5)", async () => {
     store.set({ settings: { theme: "light", darkTheme: "tokyo-night", lightTheme: "catppuccin-latte" } });
-    const a = await open();
-    const b = await open();
+    const [a, b] = [await open(), await open()];
     await windows(3);
-    expect([a.settings.palette, b.settings.palette]).toEqual(["catppuccin-latte", "catppuccin-latte"]);
-    expect(revisions).toEqual([1]);
-    expect(answers).toBe(0);
+    expect([a.settings.palette, b.settings.palette, revisions, answers]).toEqual(["catppuccin-latte", "catppuccin-latte", [1], 0]);
   });
 
   it("takes one old palette write in three new clients without extra PUTs (h, h6)", async () => {
     store.set({ settings: seed });
     const group = [await open(), await open(), await open()];
-    await act(async () => { store.set({ settings: { palette: "catppuccin" } }); });
+    await doAct(() => { store.set({ settings: { palette: "catppuccin" } }); });
     await windows(3);
-    expect(group.map((client) => client.settings.darkTheme)).toEqual(["catppuccin", "catppuccin", "catppuccin"]);
-    expect(group.map((client) => client.settings.palette)).toEqual(["catppuccin", "catppuccin", "catppuccin"]);
-    expect(revisions).toEqual([1, 2]);
-    expect(answers).toBe(0);
+    expect(group.map((client) => [client.settings.darkTheme, client.settings.palette])).toEqual([["catppuccin", "catppuccin"], ["catppuccin", "catppuccin"], ["catppuccin", "catppuccin"]]);
+    expect([revisions, answers]).toEqual([[1, 2], 0]);
   });
 
   it.each(["charcoal", "amber"] as const)("persists an explicit old-tab %s choice arriving through a new server (f2, f3)", async (palette) => {
     store.set({ settings: seed });
     const client = await open(seed);
-    await act(async () => { store.set({ settings: { palette } }); });
+    await doAct(() => { store.set({ settings: { palette } }); });
     await windows(3);
-    expect(client.settings.darkTheme).toBe(palette);
-    expect(JSON.parse(page.window.localStorage.getItem("ovis:themes") ?? "{}").darkTheme).toBe(palette);
-    expect(revisions).toEqual([1, 2]);
+    expect([client.settings.darkTheme, JSON.parse(page.window.localStorage.getItem("ovis:themes") ?? "{}").darkTheme, revisions]).toEqual([palette, palette, [1, 2]]);
   });
 
   it.each(["pagehide", "visibilitychange"])("sends a change at once, to outlive the page, on %s", async (type) => {
     const client = await open();
-    await act(async () => { client.update({ showUsage: !DEFAULT_SETTINGS.showUsage }); });
-
+    await doAct(() => client.update({ showUsage: !DEFAULT_SETTINGS.showUsage }));
     // When the page closes, or is hidden (a phone may kill it then).
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "hidden" });
-    await act(async () => { leavePage(type); });
-
-    expect(keepalives).toEqual([true]);
-    expect(store.get().settings.showUsage).toBe(!DEFAULT_SETTINGS.showUsage);
+    setVisibility("hidden");
+    await doAct(() => leavePage(type));
+    expect([keepalives, store.get().settings.showUsage]).toEqual([[true], !DEFAULT_SETTINGS.showUsage]);
     await windows(3);
     expect(bodies).toHaveLength(1);
   });
 
   it("saves a list edit when the page goes while another save's answer is pending", async () => {
     store.set({ settings: {}, pins: [] });
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
+    const ans = holdAnswer();
     const client = await open();
-    await act(async () => { client.update({ showUsage: !DEFAULT_SETTINGS.showUsage }); });
+    await doAct(() => client.update({ showUsage: !DEFAULT_SETTINGS.showUsage }));
     await windows();
     expect(store.get().revision).toBe(2);
     beforeConditionalPut = () => undefined;
-    await act(async () => { client.update({ showThinking: !DEFAULT_SETTINGS.showThinking }); });
-    await act(async () => { setSidebarPins(["local:w1:p1"]); });
-
-    await act(async () => { leavePage("pagehide"); });
-
+    await doAct(() => client.update({ showThinking: !DEFAULT_SETTINGS.showThinking }));
+    await doAct(() => setSidebarPins(["local:w1:p1"]));
+    await doAct(() => leavePage("pagehide"));
     expect(keepalives).toEqual([false, true]);
     expect(bodies[1]).not.toHaveProperty("expected_revision");
     expect(bodies[1]?.settings).toMatchObject({ showUsage: !DEFAULT_SETTINGS.showUsage, showThinking: !DEFAULT_SETTINGS.showThinking });
     expect(store.get().pins).toEqual(["local:w1:p1"]);
-    await act(async () => { gate.resolve(); });
-    releaseAnswer = undefined;
+    await ans.resolve();
   });
 
   it("sends a change once when the page is hidden and then goes, and nothing when it shows again", async () => {
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
+    const ans = holdAnswer();
     const client = await open();
-    await act(async () => { client.update({ showUsage: !DEFAULT_SETTINGS.showUsage }); });
-
+    await doAct(() => client.update({ showUsage: !DEFAULT_SETTINGS.showUsage }));
     // When the page is hidden, then goes, before the answer (a reload fires both).
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "hidden" });
-    await act(async () => { leavePage("visibilitychange"); leavePage("pagehide"); });
-
+    setVisibility("hidden");
+    await doAct(() => { leavePage("visibilitychange"); leavePage("pagehide"); });
     expect(keepalives).toEqual([true]);
-    const answered = nextAnswer();
-    await act(async () => { gate.resolve(); await answered; });
-    releaseAnswer = undefined;
-
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-    await act(async () => { leavePage("visibilitychange"); });
+    await ans.answer();
+    setVisibility("visible");
+    await doAct(() => leavePage("visibilitychange"));
     await windows(3);
     expect(keepalives).toEqual([true]);
   });
@@ -462,28 +469,21 @@ describe("preferences sync real send path", () => {
   ] as const)("when the request on the way out of a reload is lost, the reloaded page %s", async (_name, savedElsewhere) => {
     const on = !DEFAULT_SETTINGS.showUsage;
     const client = await open();
-    await act(async () => { client.update({ showUsage: on }); });
+    await doAct(() => client.update({ showUsage: on }));
     await send();
-    await act(async () => { client.update({ showUsage: !on }); });
-    refusing = () => Promise.reject(new TypeError("Failed to fetch"));
-    await act(async () => { leavePage("pagehide"); });
-    await unmountLast();
-    clients.length = 0;
-    refusing = null;
+    await doAct(() => client.update({ showUsage: !on }));
+    await failPagehideReload();
     expect(store.get().settings.showUsage).toBe(on);
     if (savedElsewhere) store.set({ settings: { showUsage: on } });
-
-    const reloaded = await open(JSON.parse(page.window.localStorage.getItem("ovis:settings")!), true);
+    const reloaded = await reopenStored();
     await windows(3);
-
-    expect(store.get().settings.showUsage).toBe(savedElsewhere ? on : !on);
-    expect(reloaded.settings.showUsage).toBe(savedElsewhere ? on : !on);
+    expect([store.get().settings.showUsage, reloaded.settings.showUsage]).toEqual(savedElsewhere ? [on, on] : [!on, !on]);
   });
 
   it("sends nothing on its way out when nothing changed", async () => {
     await open();
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "hidden" });
-    await act(async () => { leavePage("pagehide"); leavePage("visibilitychange"); });
+    setVisibility("hidden");
+    await doAct(() => { leavePage("pagehide"); leavePage("visibilitychange"); });
     await windows(3);
     expect(bodies).toEqual([]);
   });
@@ -491,14 +491,9 @@ describe("preferences sync real send path", () => {
   it.each([["drawn", true], ["not drawn yet", false]] as const)("sends and carries an edit made just before the page goes, %s", async (_name, drawn) => {
     const on = !DEFAULT_SETTINGS.showUsage;
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "gruvbox" }); });
-    if (drawn) await act(async () => { client.update({ showUsage: on }); });
-
-    await act(async () => {
-      if (!drawn) client.update({ showUsage: on });
-      leavePage("pagehide");
-    });
-
+    await doAct(() => client.update({ darkTheme: "gruvbox" }));
+    if (drawn) await doAct(() => client.update({ showUsage: on }));
+    await doAct(() => { if (!drawn) client.update({ showUsage: on }); leavePage("pagehide"); });
     expect(bodies.map((body) => [body.settings.darkTheme, body.settings.showUsage])).toEqual([["gruvbox", on]]);
     expect(JSON.parse(window.sessionStorage.getItem("ovis:preferences-unsent")!).settings).toMatchObject({ darkTheme: "gruvbox", showUsage: on });
   });
@@ -506,26 +501,18 @@ describe("preferences sync real send path", () => {
   it.each([["drawn", true], ["not drawn yet", false]] as const)("a pick taken back as its send wait ends, %s, is not sent", async (_name, drawn) => {
     store.set({ settings: { darkTheme: "tokyo-night" } });
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "gruvbox" }); });
-    if (drawn) await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
-
-    await act(async () => {
-      if (!drawn) client.update({ darkTheme: "tokyo-night" });
-      jest.advanceTimersByTime(600);
-    });
-
+    await doAct(() => client.update({ darkTheme: "gruvbox" }));
+    if (drawn) await doAct(() => client.update({ darkTheme: "tokyo-night" }));
+    await doAct(() => { if (!drawn) client.update({ darkTheme: "tokyo-night" }); jest.advanceTimersByTime(600); });
     await windows(3);
-    expect(bodies).toEqual([]);
-    expect(store.get().revision).toBe(1);
+    expect([bodies, store.get().revision]).toEqual([[], 1]);
   });
 
   it("sends a new dark choice once and another client takes it (i)", async () => {
-    const a = await open();
-    const b = await open();
-    await act(async () => { a.update({ darkTheme: "tokyo-night" }); });
+    const [a, b] = [await open(), await open()];
+    await doAct(() => a.update({ darkTheme: "tokyo-night" }));
     await send();
-    expect(answers).toBe(1);
-    expect(b.settings.darkTheme).toBe("tokyo-night");
+    expect([answers, b.settings.darkTheme]).toEqual([1, "tokyo-night"]);
     await windows(3);
     expect(revisions).toEqual([1]);
   });
@@ -533,15 +520,13 @@ describe("preferences sync real send path", () => {
   it("acknowledges keys an old server dropped and resumes after upgrade without loops (j)", async () => {
     oldServer = true;
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
     await send();
-    expect(answers).toBe(1);
-    expect(client.settings.darkTheme).toBe("tokyo-night");
-    expect(store.get().settings.palette).toBe("tokyo-night");
+    expect([answers, client.settings.darkTheme, store.get().settings.palette]).toEqual([1, "tokyo-night", "tokyo-night"]);
     await windows(3);
     expect(revisions).toEqual([1]);
     oldServer = false;
-    await act(async () => { client.update({ darkTheme: "gruvbox" }); });
+    await doAct(() => client.update({ darkTheme: "gruvbox" }));
     await send();
     expect(store.get().settings.darkTheme).toBe("gruvbox");
     await windows(3);
@@ -550,183 +535,122 @@ describe("preferences sync real send path", () => {
 
   it("acknowledges the sent dropped value without swallowing a later in-flight edit", async () => {
     oldServer = true;
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
+    const ans = holdAnswer();
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
     await windows();
     expect(revisions).toEqual([1]);
-    await act(async () => { client.update({ darkTheme: "gruvbox" }); });
-    const answered = nextAnswer();
-    await act(async () => { gate.resolve(); await answered; });
-    releaseAnswer = undefined;
+    await doAct(() => client.update({ darkTheme: "gruvbox" }));
+    await ans.answer();
     await send();
-    expect(client.settings.darkTheme).toBe("gruvbox");
-    expect(store.get().settings.palette).toBe("gruvbox");
+    expect([client.settings.darkTheme, store.get().settings.palette]).toEqual(["gruvbox", "gruvbox"]);
     await windows(3);
     expect(revisions).toEqual([1, 2]);
   });
 
   it("keeps an edit whose page has not drawn it yet when the answer to the save on its way lands", async () => {
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
+    const ans = holdAnswer();
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
     await windows();
-    const absorbed = nextAbsorbed();
-    await act(async () => {
-      client.update({ darkTheme: "gruvbox" });
-      gate.resolve();
-      await absorbed;
-    });
-    releaseAnswer = undefined;
+    await ans.absorb(() => client.update({ darkTheme: "gruvbox" }));
     expect(client.settings.darkTheme).toBe("gruvbox");
     await send();
     expect(store.get().settings.darkTheme).toBe("gruvbox");
   });
 
   it.each([["drawn", true], ["not drawn yet", false]] as const)("a pick %s that the save's answer already holds gives way to a newer save held behind it", async (_name, drawn) => {
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
+    const ans = holdAnswer();
     const client = await open();
     // this tab first hears about gruvbox in the answer to its unrelated PUT
     clients.pop();
     store.set({ settings: { darkTheme: "gruvbox" } });
     clients.push(client);
-    await act(async () => { client.update({ showThinking: true }); });
+    await doAct(() => client.update({ showThinking: true }));
     await windows();
-    await act(async () => { store.set({ settings: { darkTheme: "tokyo-night" } }); });
-
-    if (drawn) await act(async () => { client.update({ darkTheme: "gruvbox" }); });
-    const absorbed = nextAbsorbed();
-    await act(async () => {
-      if (!drawn) client.update({ darkTheme: "gruvbox" });
-      gate.resolve();
-      await absorbed;
-    });
-    releaseAnswer = undefined;
+    await doAct(() => { store.set({ settings: { darkTheme: "tokyo-night" } }); });
+    if (drawn) await doAct(() => client.update({ darkTheme: "gruvbox" }));
+    await ans.absorb(() => { if (!drawn) client.update({ darkTheme: "gruvbox" }); });
     expect(client.settings.darkTheme).toBe("tokyo-night");
     await windows(3);
-    expect(sent.map((body) => body.settings.darkTheme)).toEqual([undefined]);
-    expect(store.get().settings.darkTheme).toBe("tokyo-night");
+    expect([sent.map((body) => body.settings.darkTheme), store.get().settings.darkTheme]).toEqual([[undefined], "tokyo-night"]);
   });
 
   it("a tab takes a save's value from the server while the tab that sent it has already stored a newer pick", async () => {
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
-    const a = await open();
-    const b = await open();
+    const ans = holdAnswer();
+    const [a, b] = [await open(), await open()];
     // a's event stream brings the save after b's next pick, as a real one does
-    clients.splice(clients.indexOf(a), 1);
-    await act(async () => { b.update({ darkTheme: "catppuccin" }); });
+    detach(a);
+    await doAct(() => b.update({ darkTheme: "catppuccin" }));
     await windows();
-    await act(async () => { b.update({ darkTheme: "gruvbox" }); });
-    const answered = nextAnswer();
-    await act(async () => { gate.resolve(); await answered; });
-    releaseAnswer = undefined;
+    await doAct(() => b.update({ darkTheme: "gruvbox" }));
+    await ans.answer();
     clients.push(a);
-
-    await act(async () => { a.receive(store.get()); });
+    await doAct(() => a.receive(store.get()));
     expect([a.settings.darkTheme, b.settings.darkTheme]).toEqual(["catppuccin", "gruvbox"]);
     await windows(3);
-
-    expect(store.get().settings.darkTheme).toBe("gruvbox");
-    expect(sent.map((body) => body.settings.darkTheme)).toEqual(["catppuccin", "gruvbox"]);
-    expect([a.settings.darkTheme, b.settings.darkTheme]).toEqual(["gruvbox", "gruvbox"]);
+    expect([store.get().settings.darkTheme, sent.map((body) => body.settings.darkTheme), a.settings.darkTheme, b.settings.darkTheme])
+      .toEqual(["gruvbox", ["catppuccin", "gruvbox"], "gruvbox", "gruvbox"]);
   });
 
   it("a tab that missed a Chat Markdown pick does not send it back over a newer one when it hears from the server again", async () => {
-    const a = await open();
-    const b = await open();
+    const [a, b] = [await open(), await open()];
     // b's event stream is down: it hears of a's pick only through the browser's storage
-    clients.splice(clients.indexOf(b), 1);
-    await act(async () => { a.update({ markdownStyle: "tinted" }); });
+    detach(b);
+    await doAct(() => a.update({ markdownStyle: "tinted" }));
     await send();
-    await act(async () => { page.window.dispatchEvent(new page.window.StorageEvent("storage", { key: "ovis:markdown-style", storageArea: page.window.localStorage })); });
-    clients.splice(clients.indexOf(a), 1);
+    await doAct(() => page.window.dispatchEvent(new page.window.StorageEvent("storage", { key: "ovis:markdown-style", storageArea: page.window.localStorage })));
+    detach(a);
     store.set({ settings: { markdownStyle: "colorful" } });
     clients.push(b);
-    await act(async () => { b.receive(store.get()); });
+    await doAct(() => b.receive(store.get()));
     await windows(3);
-
-    expect(b.settings.markdownStyle).toBe("colorful");
-    expect(store.get().settings.markdownStyle).toBe("colorful");
-    expect(sent.map((body) => body.settings.markdownStyle)).toEqual(["tinted"]);
+    expect([b.settings.markdownStyle, store.get().settings.markdownStyle, sent.map((body) => body.settings.markdownStyle)]).toEqual(["colorful", "colorful", ["tinted"]]);
   });
 
   it("a save answered after its page's settings tree is gone leaves what another tab stored since", async () => {
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
+    const ans = holdAnswer();
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
     await windows();
-    await act(async () => { store.set({ settings: { darkTheme: "catppuccin" } }); });
+    await doAct(() => { store.set({ settings: { darkTheme: "catppuccin" } }); });
     await unmountLast();
     clients.length = 0;
-
     let pick: (patch: Partial<Settings>) => void = () => { throw new Error("not mounted"); };
-    function OtherTab() {
-      pick = useSettings().update;
-      return null;
-    }
+    function OtherTab() { pick = useSettings().update; return null; }
     const key = nextMount++;
     mounted.set(key, createElement(SettingsProvider, { key, children: createElement(OtherTab) }));
     await draw();
-    await act(async () => { pick({ darkTheme: "gruvbox" }); });
+    await doAct(() => pick({ darkTheme: "gruvbox" }));
     const storedTheme = (): unknown => JSON.parse(page.window.localStorage.getItem("ovis:settings")!).darkTheme;
     expect(storedTheme()).toBe("gruvbox");
-
-    const absorbed = nextAbsorbed();
-    await act(async () => { gate.resolve(); await absorbed; });
-    releaseAnswer = undefined;
+    await ans.absorb();
     expect(storedTheme()).toBe("gruvbox");
   });
 
   it("a return to the value on its way, not drawn yet, gives way to a newer save held behind the answer, as it does once drawn", async () => {
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
+    const ans = holdAnswer();
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
     await windows();
-    await act(async () => { client.update({ darkTheme: "gruvbox" }); });
-    await act(async () => { store.set({ settings: { darkTheme: "catppuccin" } }); });
-
-    const absorbed = nextAbsorbed();
-    await act(async () => {
-      client.update({ darkTheme: "tokyo-night" });
-      gate.resolve();
-      await absorbed;
-    });
-    releaseAnswer = undefined;
-
+    await doAct(() => client.update({ darkTheme: "gruvbox" }));
+    await doAct(() => { store.set({ settings: { darkTheme: "catppuccin" } }); });
+    await ans.absorb(() => client.update({ darkTheme: "tokyo-night" }));
     expect(client.settings.darkTheme).toBe("catppuccin");
     await windows(3);
-    expect(sent.map((body) => body.settings.darkTheme)).toEqual(["tokyo-night"]);
-    expect(store.get().settings.darkTheme).toBe("catppuccin");
+    expect([sent.map((body) => body.settings.darkTheme), store.get().settings.darkTheme]).toEqual([["tokyo-night"], "catppuccin"]);
   });
 
   it("a reloaded page keeps an edit it has not drawn yet when the answer to the change it sent again lands", async () => {
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
-    refusing = () => Promise.reject(new TypeError("Failed to fetch"));
-    await act(async () => { leavePage("pagehide"); });
-    await unmountLast();
-    clients.length = 0;
-    refusing = null;
-    const gate = Promise.withResolvers<void>();
-    releaseAnswer = () => gate.promise;
-    const reloaded = await open(JSON.parse(page.window.localStorage.getItem("ovis:settings")!), true);
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
+    await failPagehideReload();
+    const ans = holdAnswer();
+    const reloaded = await reopenStored();
     await windows();
     expect(keepalives).toEqual([true, false]);
     expect(bodies[1]?.settings).toMatchObject({ darkTheme: "tokyo-night" });
-
-    const absorbed = nextAbsorbed();
-    await act(async () => {
-      reloaded.update({ darkTheme: "gruvbox" });
-      gate.resolve();
-      await absorbed;
-    });
-    releaseAnswer = undefined;
+    await ans.absorb(() => reloaded.update({ darkTheme: "gruvbox" }));
     expect(reloaded.settings.darkTheme).toBe("gruvbox");
     await send();
     expect(store.get().settings.darkTheme).toBe("gruvbox");
@@ -740,48 +664,25 @@ describe("preferences sync real send path", () => {
   ] as const)("a reloaded page whose first document %s sends its carried change again after a return to it, %s", async (_doc, _name, held, drawn) => {
     store.set({ settings: held ? { darkTheme: "catppuccin" } : { showThinking: true } });
     const client = await open();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
-    refusing = () => Promise.reject(new TypeError("Failed to fetch"));
-    await act(async () => { leavePage("pagehide"); });
-    await unmountLast();
-    clients.length = 0;
-    refusing = null;
-    const gate = Promise.withResolvers<void>();
-    releaseGet = () => gate.promise;
-    const reloaded = await open(JSON.parse(page.window.localStorage.getItem("ovis:settings")!), true);
-    await act(async () => { reloaded.update({ darkTheme: "gruvbox" }); });
-    if (drawn) await act(async () => { reloaded.update({ darkTheme: "tokyo-night" }); });
-
-    const absorbed = nextAbsorbed();
-    await act(async () => {
-      if (!drawn) reloaded.update({ darkTheme: "tokyo-night" });
-      gate.resolve();
-      await absorbed;
-    });
-    releaseGet = undefined;
-
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
+    await failPagehideReload();
+    const get = holdGet();
+    const reloaded = await reopenStored();
+    await doAct(() => reloaded.update({ darkTheme: "gruvbox" }));
+    if (drawn) await doAct(() => reloaded.update({ darkTheme: "tokyo-night" }));
+    await get.absorb(() => { if (!drawn) reloaded.update({ darkTheme: "tokyo-night" }); });
     expect(reloaded.settings.darkTheme).toBe("tokyo-night");
     await windows(3);
-    expect(sent.map((body) => body.settings.darkTheme)).toEqual(["tokyo-night"]);
-    expect(store.get().settings.darkTheme).toBe("tokyo-night");
+    expect([sent.map((body) => body.settings.darkTheme), store.get().settings.darkTheme]).toEqual([["tokyo-night"], "tokyo-night"]);
   });
 
   it.each([["drawn", true], ["not drawn yet", false]] as const)("a first page that returns to its own value before the first document, %s, takes the server's value and sends nothing", async (_name, drawn) => {
     store.set({ settings: { darkTheme: "catppuccin" } });
-    const gate = Promise.withResolvers<void>();
-    releaseGet = () => gate.promise;
+    const get = holdGet();
     const client = await open({ ...DEFAULT_SETTINGS, darkTheme: "tokyo-night" });
-    await act(async () => { client.update({ darkTheme: "gruvbox" }); });
-    if (drawn) await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
-
-    const absorbed = nextAbsorbed();
-    await act(async () => {
-      if (!drawn) client.update({ darkTheme: "tokyo-night" });
-      gate.resolve();
-      await absorbed;
-    });
-    releaseGet = undefined;
-
+    await doAct(() => client.update({ darkTheme: "gruvbox" }));
+    if (drawn) await doAct(() => client.update({ darkTheme: "tokyo-night" }));
+    await get.absorb(() => { if (!drawn) client.update({ darkTheme: "tokyo-night" }); });
     expect(client.settings.darkTheme).toBe("catppuccin");
     await windows(3);
     expect(sent).toEqual([]);
@@ -790,22 +691,10 @@ describe("preferences sync real send path", () => {
   /** A page that goes with `edit` unsent, its request on the way out lost, and comes back in the same tab: the reloaded page's first document waits for `first`. */
   async function reloadCarrying(edit: Partial<Settings>, boot: object = DEFAULT_SETTINGS): Promise<{ reloaded: Client; first: () => Promise<void> }> {
     const client = await open(boot);
-    await act(async () => { client.update(edit); });
-    refusing = () => Promise.reject(new TypeError("Failed to fetch"));
-    await act(async () => { leavePage("pagehide"); });
-    await unmountLast();
-    clients.length = 0;
-    refusing = null;
-    const gate = Promise.withResolvers<void>();
-    releaseGet = () => gate.promise;
-    const reloaded = await open(JSON.parse(page.window.localStorage.getItem("ovis:settings")!), true);
-    const first = async (): Promise<void> => {
-      const absorbed = nextAbsorbed();
-      gate.resolve();
-      await absorbed;
-      releaseGet = undefined;
-    };
-    return { reloaded, first };
+    await doAct(() => client.update(edit));
+    await failPagehideReload();
+    const get = holdGet();
+    return { reloaded: await reopenStored(), first: get.raw };
   }
   /** each step drawn before the next, or all of them before React draws once: the two must end the same */
   async function inOrder(drawn: boolean, steps: (() => void | Promise<void>)[]): Promise<void> {
@@ -998,82 +887,44 @@ describe("preferences sync real send path", () => {
     expect(sent.slice(before)).toEqual([]);
   });
 
-  it("a page opened again on a server that holds no pins any more shares its own with its next change", async () => {
+  it.each([
+    ["holds no pins any more shares its own with its next change", 0, ["local:t1"]],
+    ["started over that already holds other pins keeps its own too", 1, ["local:t2", "local:t1"]],
+    ["started over whose saves reached revision 2 keeps its own pins too", 2, ["local:t2", "local:t1"]],
+    ["started over whose saves reached revision 3 keeps its own pins too", 3, ["local:t2", "local:t1"]],
+  ] as const)("a page opened again on a server that %s", async (_name, saves, expectedPins) => {
     store.set({ settings: {}, pins: [] });
     await open();
     await windows();
-    await act(async () => { setSidebarPins(["local:t1"]); });
+    await doAct(() => setSidebarPins(["local:t1"]));
     await send();
+    if (saves >= 2) expect(store.get().revision).toBe(2);
     await unmountClients();
     clients.length = 0;
-    rmSync(dir, { recursive: true, force: true });
-    dir = mkdtempSync(join(tmpdir(), "herdr-sync-hook-"));
-    store = new PreferenceStore(dir);
-    store.subscribe((doc) => { for (const client of clients) client.receive(doc); });
+    resetStore(() => {
+      for (let index = 0; index < saves; index += 1) store.set({ settings: {}, pins: ["local:t2"] });
+      if (saves >= 2) expect(store.get().revision).toBe(saves);
+    });
     const client = await open(DEFAULT_SETTINGS, true);
     await windows();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
     await send();
-    expect(store.get().pins).toEqual(["local:t1"]);
-  });
-
-  it("a page opened again on a server started over that already holds other pins keeps its own too", async () => {
-    store.set({ settings: {}, pins: [] });
-    await open();
-    await windows();
-    await act(async () => { setSidebarPins(["local:t1"]); });
-    await send();
-    await unmountClients();
-    clients.length = 0;
-    rmSync(dir, { recursive: true, force: true });
-    dir = mkdtempSync(join(tmpdir(), "herdr-sync-hook-"));
-    store = new PreferenceStore(dir);
-    store.set({ settings: {}, pins: ["local:t2"] });
-    store.subscribe((doc) => { for (const client of clients) client.receive(doc); });
-    const client = await open(DEFAULT_SETTINGS, true);
-    await windows();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
-    await send();
-    expect(store.get().pins).toEqual(["local:t2", "local:t1"]);
-  });
-
-  for (const saves of [2, 3]) it(`a page opened again on a server started over whose saves reached revision ${saves} keeps its own pins too`, async () => {
-    store.set({ settings: {}, pins: [] });
-    await open();
-    await windows();
-    await act(async () => { setSidebarPins(["local:t1"]); });
-    await send();
-    expect(store.get().revision).toBe(2);
-    await unmountClients();
-    clients.length = 0;
-    rmSync(dir, { recursive: true, force: true });
-    dir = mkdtempSync(join(tmpdir(), "herdr-sync-hook-"));
-    store = new PreferenceStore(dir);
-    for (let index = 0; index < saves; index += 1) store.set({ settings: {}, pins: ["local:t2"] });
-    expect(store.get().revision).toBe(saves);
-    store.subscribe((doc) => { for (const client of clients) client.receive(doc); });
-    const client = await open(DEFAULT_SETTINGS, true);
-    await windows();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
-    await send();
-    expect(store.get().pins).toEqual(["local:t2", "local:t1"]);
+    expect(store.get().pins).toEqual([...expectedPins]);
   });
 
   it("a page that took a baseline from a release naming no folder does not bring back a pin removed after the upgrade", async () => {
     store.set({ settings: {}, pins: [] });
     await open();
     await windows();
-    await act(async () => { setSidebarPins(["local:t1"]); });
+    await doAct(() => setSidebarPins(["local:t1"]));
     await send();
     await unmountClients();
     clients.length = 0;
-    rmSync(dir, { recursive: true, force: true });
-    dir = mkdtempSync(join(tmpdir(), "herdr-sync-hook-"));
-    store = new PreferenceStore(dir);
-    for (let index = 0; index < 3; index += 1) store.set({ settings: {}, pins: ["local:t1"] });
-    rmSync(join(dir, "preferences-id.json"));
-    store = new PreferenceStore(dir);
-    store.subscribe((doc) => { for (const client of clients) client.receive(doc); });
+    resetStore(() => {
+      for (let index = 0; index < 3; index += 1) store.set({ settings: {}, pins: ["local:t1"] });
+      rmSync(join(dir, "preferences-id.json"));
+      store = new PreferenceStore(dir);
+    });
     oldServer = true;
     await open(DEFAULT_SETTINGS, true);
     await windows();
@@ -1083,7 +934,7 @@ describe("preferences sync real send path", () => {
     store.set({ settings: {}, pins: [] });
     const client = await open(DEFAULT_SETTINGS, true);
     await windows();
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
     await send();
     expect(store.get().pins).toEqual([]);
   });
@@ -1510,23 +1361,16 @@ describe("preferences sync real send path", () => {
   });
 
   it("Retry never bypasses a watching device or an older server", async () => {
-    const watching = await open();
-    refuse = Response.json({ error: { code: "forbidden" } }, { status: 403 });
-    await act(async () => { watching.update({ darkTheme: "tokyo-night" }); });
-    await send();
-    await act(async () => { watching.retry(); watching.resubscribed(); });
-    await longWait();
-    expect([bodies.length, watching.saveError, watching.retrying]).toEqual([1, null, false]);
-
-    await unmountClients();
-    clients.length = 0;
-    const older = await open();
-    refuse = Response.json({ error: { code: "not_found" } }, { status: 404 });
-    await act(async () => { older.update({ darkTheme: "gruvbox" }); });
-    await send();
-    await act(async () => { older.retry(); older.resubscribed(); });
-    await longWait();
-    expect([bodies.length, older.saveError, older.retrying]).toEqual([2, null, false]);
+    for (const [index, [status, code, darkTheme]] of ([[403, "forbidden", "tokyo-night"], [404, "not_found", "gruvbox"]] as const).entries()) {
+      if (index > 0) { await unmountClients(); clients.length = 0; }
+      const client = await open();
+      refuse = Response.json({ error: { code } }, { status });
+      await doAct(() => client.update({ darkTheme }));
+      await send();
+      await doAct(() => { client.retry(); client.resubscribed(); });
+      await longWait();
+      expect([bodies.length, client.saveError, client.retrying]).toEqual([index + 1, null, false]);
+    }
   });
 
   function heldRefusal(): ReturnType<typeof Promise.withResolvers<void>> {
@@ -1759,31 +1603,33 @@ describe("preferences sync real send path", () => {
   });
 
   async function pausedWithPin(): Promise<Client> {
-    await act(async () => { setSidebarPins(["pc:w2:p3"]); });
+    await doAct(() => setSidebarPins(["pc:w2:p3"]));
     store.set({ settings: {}, pins: ["pc:w2:p3"] });
     const client = await open();
     refusing = unwritable;
-    await act(async () => { client.update({ darkTheme: "tokyo-night", lightTheme: "catppuccin" }); setSidebarPins(["pc:w2:p3", "local:w1:p1"]); });
+    await doAct(() => { client.update({ darkTheme: "tokyo-night", lightTheme: "catppuccin" }); setSidebarPins(["pc:w2:p3", "local:w1:p1"]); });
     await failSaves(3);
     expect(client.paused).toBe(true);
     return client;
   }
 
-  it("a newer value another browser saves while a refused change is paused wins here, and the change sent later leaves it", async () => {
-    const client = await pausedWithPin();
-    await act(async () => { store.set({ settings: { darkTheme: "gruvbox" }, pins: ["pc:w2:p3", "pc:w2:p4"] }); });
-    expect(client.settings.darkTheme).toBe("gruvbox");
-    expect(client.saveError).not.toBeNull();
-    refusing = null;
-    await act(async () => { jest.advanceTimersByTime(30_000); });
-    await act(async () => { client.resubscribed(); client.receive(store.get()); });
+  async function resumeAndVerifyMerged(client: Client): Promise<void> {
+    await reconnect(client);
     await send();
     expect(bodies.at(-1)).toEqual({ settings: { lightTheme: "catppuccin" } });
     expect(store.get()).toMatchObject({ settings: { darkTheme: "gruvbox", lightTheme: "catppuccin" }, pins: ["pc:w2:p3", "pc:w2:p4"] });
-    expect([client.saveError, client.paused]).toEqual([null, false]);
+    expect([client.settings.darkTheme, client.saveError, client.paused]).toEqual(["gruvbox", null, false]);
+  }
 
-    await act(async () => { client.update({ darkTheme: "tokyo-night" }); });
-    await act(async () => { store.set({ settings: { darkTheme: "kanagawa" } }); });
+  it("a newer value another browser saves while a refused change is paused wins here, and the change sent later leaves it", async () => {
+    const client = await pausedWithPin();
+    await doAct(() => { store.set({ settings: { darkTheme: "gruvbox" }, pins: ["pc:w2:p3", "pc:w2:p4"] }); });
+    expect([client.settings.darkTheme, client.saveError !== null]).toEqual(["gruvbox", true]);
+    refusing = null;
+    await tick(30_000);
+    await resumeAndVerifyMerged(client);
+    await doAct(() => client.update({ darkTheme: "tokyo-night" }));
+    await doAct(() => { store.set({ settings: { darkTheme: "kanagawa" } }); });
     expect(client.settings.darkTheme).toBe("tokyo-night");
     await send();
     expect(store.get().settings.darkTheme).toBe("tokyo-night");
@@ -1791,36 +1637,27 @@ describe("preferences sync real send path", () => {
 
   it("a refused change resent when the event stream reopens never overwrites what another browser saved while it was lost", async () => {
     const client = await pausedWithPin();
-    await act(async () => { client.disconnected(); });
-    clients.splice(clients.indexOf(client), 1);
+    await doAct(() => client.disconnected());
+    detach(client);
     store.set({ settings: { darkTheme: "gruvbox" }, pins: ["pc:w2:p3", "pc:w2:p4"] });
     expect(client.settings.darkTheme).toBe("tokyo-night");
     refusing = null;
     clients.push(client);
-    await act(async () => { client.resubscribed(); client.receive(store.get()); });
-    await send();
-    expect(bodies.at(-1)).toEqual({ settings: { lightTheme: "catppuccin" } });
-    expect(store.get()).toMatchObject({ settings: { darkTheme: "gruvbox", lightTheme: "catppuccin" }, pins: ["pc:w2:p3", "pc:w2:p4"] });
-    expect(client.settings.darkTheme).toBe("gruvbox");
-    expect([client.saveError, client.paused]).toEqual([null, false]);
+    await resumeAndVerifyMerged(client);
   });
 
   it("a paused change whose longer wait ends while the stream is closed waits for the new stream's opening document, and gives way to what another browser saved meanwhile", async () => {
     const client = await pausedWithPin();
-    await act(async () => { client.disconnected(); client.closed(); });
-    clients.splice(clients.indexOf(client), 1);
+    await doAct(() => { client.disconnected(); client.closed(); });
+    detach(client);
     refusing = null;
     store.set({ settings: { darkTheme: "gruvbox" }, pins: ["pc:w2:p3", "pc:w2:p4"] });
-    await act(async () => { jest.advanceTimersByTime(60_000); });
+    await tick(60_000);
     await longWait();
     expect(bodies.length).toBe(3);
     expect(store.get()).toMatchObject({ settings: { darkTheme: "gruvbox" }, pins: ["pc:w2:p3", "pc:w2:p4"] });
     clients.push(client);
-    await act(async () => { client.resubscribed(); client.receive(store.get()); });
-    await send();
-    expect(bodies.at(-1)).toEqual({ settings: { lightTheme: "catppuccin" } });
-    expect(store.get()).toMatchObject({ settings: { darkTheme: "gruvbox", lightTheme: "catppuccin" }, pins: ["pc:w2:p3", "pc:w2:p4"] });
-    expect([client.saveError, client.paused]).toEqual([null, false]);
+    await resumeAndVerifyMerged(client);
   });
 
   it("a pick made here after a refusal goes over what another browser saved while the stream was lost", async () => {

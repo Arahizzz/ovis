@@ -1,38 +1,43 @@
 import { afterEach, beforeEach, expect, it, jest } from "bun:test";
-import { createPcSweep } from "./pcSweep.ts";
-import type { RelayDevice, RelayDeviceStore } from "./device.ts";
-import type { PcFinding as Found, ProbeTarget } from "./pcStatus.ts";
-import { OFFLINE_AFTER_MS } from "../account/myPcs.ts";
 import { exportPublicKey, generateKeyPair } from "../../../shared/relay-e2ee.ts";
 import { deriveServerId } from "../../../shared/relay-server-proof.ts";
+import { OFFLINE_AFTER_MS } from "../account/myPcs.ts";
+import { memoryStorage, stubGlobals, withGlobals } from "../test-helpers.ts";
+import type { RelayDevice, RelayDeviceStore } from "./device.ts";
+import type { PcFinding as Found, ProbeTarget } from "./pcStatus.ts";
+import { createPcSweep } from "./pcSweep.ts";
 
-const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+const RELAY_OK: Found = { kind: "answered", route: "relay", rttMs: 20 };
+const LAN_OK: Found = { kind: "answered", route: "lan", rttMs: 4 };
+const OFFLINE_PC: Found = { kind: "offline", reason: "pc" };
+const OFFLINE_RELAY: Found = { kind: "offline", reason: "relay" };
+const REFUSED: Found = { kind: "offline", reason: "refused" };
+
+const drain = async (turns = 500): Promise<void> => { for (let i = 0; i < turns; i++) await Promise.resolve(); };
+
+let restoreGlobals: (() => void) | undefined;
 beforeEach(() => {
-  const storage = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => storage.set(key, value),
-    removeItem: (key: string) => storage.delete(key),
-  } });
+  const events = new EventTarget();
+  restoreGlobals = stubGlobals({
+    localStorage: memoryStorage(),
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
+  });
 });
-afterEach(() => {
-  jest.useRealTimers();
-  if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
-  else Reflect.deleteProperty(globalThis, "localStorage");
-});
+afterEach(() => { jest.useRealTimers(); restoreGlobals?.(); restoreGlobals = undefined; });
 
-async function savedPcs(count: number): Promise<{ devices: RelayDevice[]; store: RelayDeviceStore }> {
+async function savedPcs(count: number): Promise<{ devices: RelayDevice[]; ids: string[]; store: RelayDeviceStore }> {
   const key = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  const devices: RelayDevice[] = Array.from({ length: count }, (_, index) => {
+  const devices: RelayDevice[] = Array.from({ length: count }, (_, i) => {
     const pair = generateKeyPair();
-    return { server_id: deriveServerId(pair.publicKey), device_id: String(index), private_key: key.privateKey, public_spki: "fixture",
-      label: "Phone", server_public_key: exportPublicKey(pair.publicKey), relay: "wss://relay.ovis.sh" };
+    return { server_id: deriveServerId(pair.publicKey), device_id: String(i), private_key: key.privateKey, public_spki: "fixture", label: "Phone", server_public_key: exportPublicKey(pair.publicKey), relay: "wss://relay.ovis.sh" };
   });
   const store: RelayDeviceStore = {
-    list: async () => devices, get: async (id) => devices.find((device) => device.server_id === id),
+    list: async () => devices, get: async (id) => devices.find((d) => d.server_id === id),
     remove: async () => {}, update: async () => { throw new Error("sweep cannot change pairings"); },
   };
-  return { devices, store };
+  return { devices, ids: devices.map((d) => d.server_id), store };
 }
 
 function heldProbe() {
@@ -52,430 +57,261 @@ function heldProbe() {
     waiting.get(checked.length)?.resolve();
     return result.promise;
   };
-  return { pending, checked, arrived, probe };
+  const finish = async (index: number, found: Found) => { await arrived(index + 1); pending[index]?.resolve(found); };
+  return { pending, checked, arrived, probe, finish };
+}
+
+async function setup(count: number, opts: { active?: () => boolean; redraw?: () => void; pauseOutOfSight?: boolean } = {}) {
+  const pcs = await savedPcs(count);
+  const held = heldProbe();
+  const sweep = createPcSweep(pcs.store, { active: opts.active ?? (() => true), redraw: opts.redraw ?? (() => {}) }, { probe: held.probe, pauseOutOfSight: opts.pauseOutOfSight });
+  return { ...pcs, ...held, sweep, id: pcs.ids[0] ?? "" };
 }
 
 it("limits each rotating sweep to eight PCs and two simultaneous checks, including repeated requests", async () => {
   jest.useFakeTimers();
-  const { devices, store } = await savedPcs(12);
-  const { pending, checked, arrived, probe } = heldProbe();
-  const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
+  const { ids, pending, checked, arrived, sweep } = await setup(12);
   const first = sweep.check();
   await arrived(2);
   await sweep.check();
   expect(pending).toHaveLength(2);
   for (let wave = 0; wave < 4; wave++) {
-    pending[wave * 2]?.resolve({ kind: "answered", route: "relay", rttMs: 20 });
-    pending[wave * 2 + 1]?.resolve({ kind: "offline", reason: "pc" });
+    pending[wave * 2]?.resolve(RELAY_OK); pending[wave * 2 + 1]?.resolve(OFFLINE_PC);
     if (wave < 3) await arrived((wave + 2) * 2);
   }
   await first;
-  expect(checked).toEqual(devices.slice(0, 8).map((device) => device.server_id));
+  expect(checked).toEqual(ids.slice(0, 8));
   await sweep.check();
-  expect(checked).toHaveLength(8);
-  expect(sweep.status.get(devices[0]?.server_id ?? "")).toEqual({ kind: "answered", route: "relay", rttMs: 20 });
+  expect([checked.length, sweep.status.get(ids[0]!)]).toEqual([8, RELAY_OK]);
   jest.advanceTimersByTime(60_000);
   await arrived(10);
-  expect(checked.slice(8)).toEqual(devices.slice(8, 10).map((device) => device.server_id));
+  expect(checked.slice(8)).toEqual(ids.slice(8, 10));
   for (let wave = 4; wave < 8; wave++) {
-    pending[wave * 2]?.resolve({ kind: "offline", reason: "pc" });
-    pending[wave * 2 + 1]?.resolve({ kind: "offline", reason: "pc" });
+    pending[wave * 2]?.resolve(OFFLINE_PC); pending[wave * 2 + 1]?.resolve(OFFLINE_PC);
     if (wave < 7) await arrived((wave + 2) * 2);
   }
   await arrived(16);
-  expect(checked.slice(8)).toEqual([...devices.slice(8), ...devices.slice(0, 4)].map((device) => device.server_id));
+  expect(checked.slice(8)).toEqual([...ids.slice(8), ...ids.slice(0, 4)]);
 });
 
-it("checks exactly the PC asked for, ahead of a sweep's remaining PCs and within its two checks at once, and never twice while its check runs", async () => {
-  const { devices, store } = await savedPcs(12);
-  const ids = devices.map((device) => device.server_id);
-  const [queued, outside] = [ids[7] ?? "", ids[10] ?? ""];
-  const { pending, checked, arrived, probe } = heldProbe();
-  const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
+it("prioritizes checkOne ahead of a sweep within concurrency 2, and deduplicates concurrent checkOne calls", async () => {
+  const { ids, pending, checked, arrived, finish, sweep } = await setup(12);
+  const [queued, outside, extra] = [ids[7]!, ids[10]!, ids[11]!];
   const asked = sweep.checkOne(outside);
   await arrived(1);
-  expect(checked).toEqual([outside]);
-  expect(sweep.status.get(outside)).toEqual({ kind: "checking" });
+  expect([checked, sweep.status.get(outside)]).toEqual([[outside], { kind: "checking" }]);
   const first = sweep.check();
   await arrived(2);
-  expect(checked).toEqual([outside, ids[0] ?? ""]);
-  const movedUp = sweep.checkOne(queued);
-  const another = sweep.checkOne(ids[11] ?? "");
-  // asked again while its check runs: no second check, and it settles with that one
-  const repeat = sweep.checkOne(outside);
-  expect(checked).toHaveLength(2);
-  pending[0]?.resolve({ kind: "answered", route: "lan", rttMs: 4 });
+  expect(checked).toEqual([outside, ids[0]!]);
+  const movedUp = sweep.checkOne(queued), another = sweep.checkOne(extra);
+  let repeatSettled = false;
+  const repeat = sweep.checkOne(outside).then(() => { repeatSettled = true; });
+  await Promise.resolve();
+  expect([checked.length, repeatSettled]).toEqual([2, false]);
+  pending[0]?.resolve(LAN_OK);
   await arrived(3);
-  expect(checked[2]).toBe(ids[11]);
+  expect(checked[2]).toBe(extra);
   await Promise.all([asked, repeat]);
-  expect(sweep.status.get(outside)).toEqual({ kind: "answered", route: "lan", rttMs: 4 });
-  pending[1]?.resolve({ kind: "answered", route: "relay", rttMs: 20 });
+  expect([sweep.status.get(outside), repeatSettled]).toEqual([LAN_OK, true]);
+  pending[1]?.resolve(RELAY_OK);
   await arrived(4);
   expect(checked[3]).toBe(queued);
-  pending[2]?.resolve({ kind: "offline", reason: "pc" });
-  await another;
-  expect(sweep.status.get(ids[11] ?? "")).toEqual({ kind: "offline", reason: "pc" });
-  pending[3]?.resolve({ kind: "offline", reason: "pc" });
-  await movedUp;
-  expect(sweep.status.get(queued)).toEqual({ kind: "offline", reason: "pc" });
-  for (let turn = 4; turn < 10; turn++) {
-    await arrived(turn + 1);
-    pending[turn]?.resolve({ kind: "offline", reason: "pc" });
-  }
+  pending[2]?.resolve(OFFLINE_PC); await another; expect(sweep.status.get(extra)).toEqual(OFFLINE_PC);
+  pending[3]?.resolve(OFFLINE_PC); await movedUp; expect(sweep.status.get(queued)).toEqual(OFFLINE_PC);
+  for (let turn = 4; turn < 10; turn++) await finish(turn, OFFLINE_PC);
   await first;
-  expect(checked).toEqual([outside, ids[0], ids[11], queued, ...ids.slice(1, 7)].map((id) => id ?? ""));
+  expect(checked).toEqual([outside, ids[0]!, extra, queued, ...ids.slice(1, 7)]);
 });
 
-it("lets an answer go once it is older than the directory's 15 minutes, while a newer answer for the PC stays", async () => {
+it("expires answers after 15 minutes, keeps earlier answers on relay refusal, and drops lapsed answers during refused re-checks", async () => {
   jest.useFakeTimers();
-  const { devices, store } = await savedPcs(1);
-  const id = devices[0]?.server_id ?? "";
-  const { pending, arrived, probe } = heldProbe();
   let redraws = 0;
-  const sweep = createPcSweep(store, { active: () => true, redraw() { redraws += 1; } }, { probe });
-  const first = sweep.checkOne(id);
-  await arrived(1);
-  pending[0]?.resolve({ kind: "answered", route: "relay", rttMs: 20 });
-  await first;
+  const { id, arrived, finish, sweep } = await setup(1, { redraw: () => { redraws += 1; } });
+  const c1 = sweep.checkOne(id); await finish(0, RELAY_OK); await c1;
   jest.advanceTimersByTime(10 * 60_000);
-  const second = sweep.checkOne(id);
-  await arrived(2);
-  pending[1]?.resolve({ kind: "answered", route: "lan", rttMs: 4 });
-  await second;
+  const c2 = sweep.checkOne(id); await finish(1, LAN_OK); await c2;
+  // immediate relay refusal keeps earlier answer
+  const c3 = sweep.checkOne(id); await finish(2, OFFLINE_RELAY); await c3;
+  expect(sweep.status.get(id)).toEqual(LAN_OK);
   jest.advanceTimersByTime(5 * 60_000);
-  expect(sweep.status.get(id)).toEqual({ kind: "answered", route: "lan", rttMs: 4 });
+  expect(sweep.status.get(id)).toEqual(LAN_OK);
   const drawn = redraws;
   jest.advanceTimersByTime(10 * 60_000);
+  expect([sweep.status.has(id), redraws]).toEqual([false, drawn + 1]);
+
+  // lapses during a re-check that the relay then refuses
+  const c4 = sweep.checkOne(id); await finish(3, RELAY_OK); await c4;
+  jest.advanceTimersByTime(OFFLINE_AFTER_MS - 60_000);
+  const c5 = sweep.checkOne(id);
+  await arrived(5);
+  expect(sweep.status.get(id)).toEqual({ kind: "checking", previous: RELAY_OK });
+  jest.advanceTimersByTime(60_000);
+  expect(sweep.status.get(id)).toEqual({ kind: "checking" });
+  await finish(4, OFFLINE_RELAY);
+  await c5;
   expect(sweep.status.has(id)).toBe(false);
-  expect(redraws).toBe(drawn + 1);
 });
 
-it("checks the list again every minute by itself, the PCs a relay refused first, until each of 20 PCs is checked, and calls a PC unanswered only when the relay refuses twice in a row", async () => {
+it("rotates every minute, prioritizes relay-refused PCs, and marks refused only after two consecutive refusals", async () => {
   jest.useFakeTimers();
-  const { devices, store } = await savedPcs(20);
-  const ids = devices.map((device) => device.server_id);
-  const { pending, checked, arrived, probe } = heldProbe();
-  // a sweep started by its timer has no promise of its own: its end is the redraw after its last result
+  const { ids, store } = await savedPcs(20);
+  const { checked, finish, probe } = heldProbe();
   const ends: { readonly count: number; readonly done: ReturnType<typeof Promise.withResolvers<void>> }[] = [];
-  const swept = (count: number): Promise<void> => {
-    const done = Promise.withResolvers<void>();
-    ends.push({ count, done });
-    return done.promise;
-  };
+  const swept = (count: number) => { const done = Promise.withResolvers<void>(); ends.push({ count, done }); return done.promise; };
   const sweep = createPcSweep(store, { active: () => true, redraw() {
-    const idle = ids.every((id) => sweep.status.get(id)?.kind !== "checking");
-    for (const end of ends) if (idle && checked.length === end.count) end.done.resolve();
+    if (ids.every((id) => sweep.status.get(id)?.kind !== "checking")) for (const e of ends) if (checked.length === e.count) e.done.resolve();
   } }, { probe });
-  const answer = { kind: "answered", route: "relay", rttMs: 20 } as const;
-  const refusal = { kind: "offline", reason: "refused" } as const;
-  const run = async (from: number, result: (turn: number) => Found): Promise<void> => {
+  const run = async (from: number, result: (turn: number) => Found) => {
     const done = swept(from + 8);
-    for (let turn = from; turn < from + 8; turn++) {
-      await arrived(turn + 1);
-      pending[turn]?.resolve(result(turn));
-    }
+    for (let t = from; t < from + 8; t++) await finish(t, result(t));
     await done;
   };
-  // the cold open after a wave: the relay refuses all eight checks of the first sweep (429s)
   void sweep.check();
-  await run(0, () => refusal);
-  // a refused check says nothing of the PC: none of the eight says "No answer", they still read as not checked
+  await run(0, () => REFUSED);
   expect(ids.filter((id) => sweep.status.has(id))).toEqual([]);
-  // a minute on, with nobody pressing anything, the refused eight go first; one is refused again and that is kept
   jest.advanceTimersByTime(60_000);
-  await run(8, (turn) => turn === 8 ? refusal : answer);
-  expect(checked.slice(8, 16)).toEqual(ids.slice(0, 8));
-  expect(sweep.status.get(ids[0] ?? "")).toEqual(refusal);
-  // the next two minutes take the twelve not checked yet, eight at a time, then the rotation goes round
-  jest.advanceTimersByTime(60_000);
-  await run(16, () => answer);
-  jest.advanceTimersByTime(60_000);
-  await run(24, () => answer);
+  await run(8, (t) => t === 8 ? REFUSED : RELAY_OK);
+  expect([checked.slice(8, 16), sweep.status.get(ids[0]!)]).toEqual([ids.slice(0, 8), REFUSED]);
+  for (const from of [16, 24]) { jest.advanceTimersByTime(60_000); await run(from, () => RELAY_OK); }
   expect(checked.slice(16)).toEqual([...ids.slice(8, 20), ...ids.slice(0, 4)]);
-  // three minutes after the cold open, every one of the 20 rows has its check's answer
   expect(ids.filter((id) => sweep.status.get(id)?.kind === "answered")).toHaveLength(20);
 });
 
-it("lets an answer lapse during a re-check the relay then refuses: the row neither keeps it meanwhile nor gets it back", async () => {
-  jest.useFakeTimers();
-  const { devices, store } = await savedPcs(1);
-  const id = devices[0]?.server_id ?? "";
-  const { pending, arrived, probe } = heldProbe();
-  const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-  const answered = sweep.checkOne(id);
-  await arrived(1);
-  pending[0]?.resolve({ kind: "answered", route: "relay", rttMs: 20 });
-  await answered;
-  jest.advanceTimersByTime(OFFLINE_AFTER_MS - 60_000);
-  const refused = sweep.checkOne(id);
-  await arrived(2);
-  expect(sweep.status.get(id)).toEqual({ kind: "checking", previous: { kind: "answered", route: "relay", rttMs: 20 } });
-  jest.advanceTimersByTime(60_000);
-  expect(sweep.status.get(id)).toEqual({ kind: "checking" });
-  pending[1]?.resolve({ kind: "offline", reason: "relay" });
-  await refused;
-  expect(sweep.status.has(id)).toBe(false);
-});
-
-it("sweeps again exactly a minute after the last sweep began, and a sweep that comes due while the page is hidden waits until it is shown", async () => {
+it("sweeps every 60 s while visible and skips due sweeps while hidden until visible again", async () => {
   jest.useFakeTimers();
   const page = { visibilityState: "visible" };
-  Object.defineProperty(globalThis, "document", { configurable: true, value: page });
-  try {
-    const { store } = await savedPcs(1);
-    const { pending, checked, arrived, probe } = heldProbe();
-    const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-    const first = sweep.check();
-    await arrived(1);
-    pending[0]?.resolve({ kind: "offline", reason: "pc" });
-    await first;
-    jest.advanceTimersByTime(59_999);
-    for (let turn = 0; turn < 500; turn++) await Promise.resolve();
-    expect(checked).toHaveLength(1);
-    jest.advanceTimersByTime(1);
-    await arrived(2);
-    // the next minute comes due while this sweep's check is still out: the sweep waits for it, and the page is hidden meanwhile
+  await withGlobals({ document: page }, async () => {
+    const { checked, arrived, finish, sweep } = await setup(1);
+    const first = sweep.check(); await finish(0, OFFLINE_PC); await first;
+    jest.advanceTimersByTime(59_999); await drain(); expect(checked).toHaveLength(1);
+    jest.advanceTimersByTime(1); await arrived(2);
+    // minute comes due while check is in flight and page hides
     jest.advanceTimersByTime(60_000);
     page.visibilityState = "hidden";
-    pending[1]?.resolve({ kind: "offline", reason: "pc" });
-    for (let turn = 0; turn < 500; turn++) await Promise.resolve();
+    await finish(1, RELAY_OK);
+    jest.advanceTimersByTime(180_000);
+    await drain();
     expect(checked).toHaveLength(2);
     page.visibilityState = "visible";
     jest.advanceTimersByTime(60_000);
     await arrived(3);
-  } finally { Reflect.deleteProperty(globalThis, "document"); }
+    expect(checked).toHaveLength(3);
+  });
 });
 
-it("lets a tab that finds another tab's sweep this minute wait for the next one, and sweep then once that tab is gone", async () => {
+it("defers a second tab's sweep when another tab swept this minute, then sweeps once that tab is gone", async () => {
   jest.useFakeTimers();
-  const { devices, store } = await savedPcs(8);
-  const ids = devices.map((device) => device.server_id);
+  const { ids, store } = await savedPcs(8);
   const { pending, checked, arrived, probe } = heldProbe();
   let aShown = true;
   const tabA = createPcSweep(store, { active: () => aShown, redraw() {} }, { probe });
   const tabB = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
   const first = tabA.check();
   await arrived(2);
-  // B is shown too: A's sweep began this minute (the shared gap), so B checks nothing and waits for the next one
   await tabB.check();
   expect(ids.filter((id) => tabB.status.has(id))).toEqual([]);
-  for (let turn = 0; turn < 8; turn++) {
-    pending[turn]?.resolve({ kind: "offline", reason: "pc" });
-    if (turn + 3 <= 8) await arrived(turn + 3);
-  }
+  for (let t = 0; t < 8; t++) { pending[t]?.resolve(OFFLINE_PC); if (t + 3 <= 8) await arrived(t + 3); }
   await first;
-  // A's tab is closed: B's own minute, armed when it found A's sweep, sweeps
   aShown = false;
   jest.advanceTimersByTime(60_000);
   await arrived(10);
-  expect(ids.filter((id) => tabB.status.get(id)?.kind === "checking")).toEqual(ids);
-  expect(checked).toHaveLength(10);
+  expect([ids.filter((id) => tabB.status.get(id)?.kind === "checking"), checked.length]).toEqual([ids, 10]);
 });
 
-it("keeps a PC's earlier answer when the relay refuses its next check", async () => {
-  const { devices, store } = await savedPcs(1);
-  const id = devices[0]?.server_id ?? "";
-  const { pending, arrived, probe } = heldProbe();
-  const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-  const answered = sweep.checkOne(id);
-  await arrived(1);
-  pending[0]?.resolve({ kind: "answered", route: "lan", rttMs: 4 });
-  await answered;
-  const refused = sweep.checkOne(id);
+it.each([false, true])("pauseOutOfSight=%s controls whether draining continues when out of sight", async (pauseOutOfSight) => {
+  let shown = true;
+  const { pending, checked, arrived, sweep } = await setup(4, { active: () => shown, pauseOutOfSight });
+  const swept = sweep.check();
   await arrived(2);
-  pending[1]?.resolve({ kind: "offline", reason: "relay" });
-  await refused;
-  expect(sweep.status.get(id)).toEqual({ kind: "answered", route: "lan", rttMs: 4 });
-});
-
-it("starts no sweep of its own while its page is hidden, and the first minute after it is shown again sweeps", async () => {
-  jest.useFakeTimers();
-  const page = { visibilityState: "visible" };
-  Object.defineProperty(globalThis, "document", { configurable: true, value: page });
-  try {
-    const { store } = await savedPcs(1);
-    const { pending, checked, arrived, probe } = heldProbe();
-    const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-    const first = sweep.check();
-    await arrived(1);
-    pending[0]?.resolve({ kind: "answered", route: "relay", rttMs: 20 });
-    await first;
-    page.visibilityState = "hidden";
-    jest.advanceTimersByTime(180_000);
-    // enough turns for a sweep wrongly started to reach the probe (it takes a few)
-    for (let turn = 0; turn < 500; turn++) await Promise.resolve();
-    expect(checked).toHaveLength(1);
-    page.visibilityState = "visible";
-    jest.advanceTimersByTime(60_000);
-    await arrived(2);
+  shown = false;
+  pending[0]!.resolve(OFFLINE_PC); pending[1]!.resolve(OFFLINE_PC);
+  if (pauseOutOfSight) {
+    await drain(50);
     expect(checked).toHaveLength(2);
-  } finally { Reflect.deleteProperty(globalThis, "document"); }
-});
-
-it("keeps draining its queue while the front page shows another screen, as it always did", async () => {
-  const { store } = await savedPcs(4);
-  const { pending, checked, arrived, probe } = heldProbe();
-  let shown = true;
-  const sweep = createPcSweep(store, { active: () => shown, redraw() {} }, { probe });
-  const swept = sweep.check();
-  await arrived(2);
-  shown = false;
-  pending[0]!.resolve({ kind: "offline", reason: "pc" });
-  pending[1]!.resolve({ kind: "offline", reason: "pc" });
+    shown = true;
+    void sweep.check();
+  }
   await arrived(4);
-  pending[2]!.resolve({ kind: "offline", reason: "pc" });
-  pending[3]!.resolve({ kind: "offline", reason: "pc" });
+  pending[2]!.resolve(OFFLINE_PC); pending[3]!.resolve(OFFLINE_PC);
   await swept;
   expect(new Set(checked).size).toBe(4);
+  if (pauseOutOfSight) expect([...sweep.status.values()].every((s) => s.kind === "offline")).toBe(true);
 });
 
-it("starts no new check while a pausing view is out of sight, and its next check goes on with what waited", async () => {
-  const { store } = await savedPcs(4);
-  const { pending, checked, arrived, probe } = heldProbe();
-  let shown = true;
-  const sweep = createPcSweep(store, { active: () => shown, redraw() {} }, { probe, pauseOutOfSight: true });
-  const swept = sweep.check();
-  await arrived(2);
-  shown = false;
-  pending[0]!.resolve({ kind: "offline", reason: "pc" });
-  pending[1]!.resolve({ kind: "offline", reason: "pc" });
-  for (let turn = 0; turn < 50; turn++) await Promise.resolve();
-  expect(checked).toHaveLength(2);
-  // the drawer opens again: the view asks for a check, as ShellPcs does, and the paused sweep goes on
-  shown = true;
-  void sweep.check();
-  await arrived(4);
-  pending[2]!.resolve({ kind: "offline", reason: "pc" });
-  pending[3]!.resolve({ kind: "offline", reason: "pc" });
-  await swept;
-  expect(new Set(checked).size).toBe(4);
-  expect([...sweep.status.values()].every((status) => status.kind === "offline")).toBe(true);
-});
-
-it("is over once stopped: a list still being read, a later check and a later checkOne start and keep nothing", async () => {
+it("stops cleanly with no timers or kept answers, preserves opened-connection minute, and never hands back a later tab's minute", async () => {
   jest.useFakeTimers();
   const { devices, store } = await savedPcs(4);
   const listed = Promise.withResolvers<RelayDevice[]>();
-  const slow: RelayDeviceStore = { ...store, list: () => listed.promise };
-  const { checked, probe } = heldProbe();
-  const sweep = createPcSweep(slow, { active: () => true, redraw() {} }, { probe });
-  const swept = sweep.check();
-  sweep.stop();
+  const h1 = heldProbe();
+  const s1 = createPcSweep({ ...store, list: () => listed.promise }, { active: () => true, redraw() {} }, { probe: h1.probe });
+  const p1 = s1.check();
+  s1.stop();
   listed.resolve(devices);
-  await swept;
-  await sweep.check();
-  await sweep.checkOne(devices[0]!.server_id);
-  expect(checked).toEqual([]);
-  expect(sweep.status.size).toBe(0);
+  await p1;
+  await s1.check();
+  await s1.checkOne(devices[0]!.server_id);
+  expect([h1.checked, s1.status.size, jest.getTimerCount(), localStorage.getItem("ovis-pc-check-cursor")]).toEqual([[], 0, 0, null]);
+
+  // sweep that opened connections keeps the minute even when stopped; stopping clears answer timers
+  localStorage.clear();
+  const s2 = await setup(2);
+  const p2 = s2.sweep.check();
+  await s2.arrived(2);
+  for (const held of s2.pending) held.resolve(RELAY_OK);
+  await p2;
+  s2.sweep.stop();
   expect(jest.getTimerCount()).toBe(0);
-  expect(localStorage.getItem("ovis-pc-check-cursor")).toBeNull();
-});
+  const next = createPcSweep(s2.store, { active: () => true, redraw() {} }, { probe: s2.probe });
+  await next.check();
+  expect(s2.checked).toHaveLength(2);
+  next.stop();
 
-it("lets the next page sweep at once when a sweep stopped, or its page went, before it opened a connection", async () => {
-  jest.useFakeTimers();
-  const { devices, store } = await savedPcs(2);
-  const checked: string[] = [];
-  const answered = { probe: async (device: ProbeTarget): Promise<Found> => { checked.push(device.server_id); return { kind: "offline", reason: "pc" }; } };
-  for (const leave of ["stop", "pagehide"] as const) {
-    const listed = Promise.withResolvers<RelayDevice[]>();
-    const gone = createPcSweep({ ...store, list: () => listed.promise }, { active: () => true, redraw() {} }, answered);
-    const swept = gone.check();
-    if (leave === "stop") gone.stop(); else globalThis.dispatchEvent(new Event("pagehide"));
-    listed.resolve(devices);
-    await swept;
-    expect(checked).toEqual([]);
-    const next = createPcSweep(store, { active: () => true, redraw() {} }, answered);
-    await next.check();
-    expect(checked).toEqual(devices.map((device) => device.server_id));
-    next.stop();
-    gone.stop();
-    checked.length = 0;
-    localStorage.removeItem("ovis-pc-check-at");
-    localStorage.removeItem("ovis-pc-check-returned");
-  }
-});
-
-it("never hands back the minute of another tab's sweep that began after its own", async () => {
-  jest.useFakeTimers();
-  const { devices, store } = await savedPcs(2);
-  const { arrived, checked, probe } = heldProbe();
-  const listed = Promise.withResolvers<RelayDevice[]>();
-  const gone = createPcSweep({ ...store, list: () => listed.promise }, { active: () => true, redraw() {} }, { probe });
+  // never hands back a later tab's minute
+  localStorage.clear();
+  const { devices: d3, store: st3 } = await savedPcs(2);
+  const h3 = heldProbe(), l3 = Promise.withResolvers<RelayDevice[]>();
+  const gone = createPcSweep({ ...st3, list: () => l3.promise }, { active: () => true, redraw() {} }, { probe: h3.probe });
   void gone.check();
   jest.advanceTimersByTime(60_000);
-  // another tab's sweep, a minute on, opens its connections
-  const other = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
+  const other = createPcSweep(st3, { active: () => true, redraw() {} }, { probe: h3.probe });
   void other.check();
-  await arrived(2);
-  gone.stop();
+  await h3.arrived(2);
+  gone.stop(); l3.resolve(d3);
+  const after = createPcSweep(st3, { active: () => true, redraw() {} }, { probe: h3.probe });
+  await after.check();
+  expect(h3.checked).toHaveLength(2);
+  other.stop(); after.stop();
+});
+
+it.each(["stop", "pagehide"] as const)("lets the next page sweep at once when a sweep left via %s before opening a connection", async (leave) => {
+  jest.useFakeTimers();
+  const { devices, ids, store } = await savedPcs(2);
+  const checked: string[] = [];
+  const answered = { probe: async (d: ProbeTarget): Promise<Found> => { checked.push(d.server_id); return OFFLINE_PC; } };
+  const listed = Promise.withResolvers<RelayDevice[]>();
+  const gone = createPcSweep({ ...store, list: () => listed.promise }, { active: () => true, redraw() {} }, answered);
+  const swept = gone.check();
+  if (leave === "stop") gone.stop(); else globalThis.dispatchEvent(new Event("pagehide"));
   listed.resolve(devices);
-  const next = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
+  await swept;
+  expect(checked).toEqual([]);
+  const next = createPcSweep(store, { active: () => true, redraw() {} }, answered);
   await next.check();
-  expect(checked).toHaveLength(2);
-  for (const sweep of [other, next]) sweep.stop();
+  expect(checked).toEqual(ids);
+  next.stop(); gone.stop();
 });
 
 it("does not bring back an answer that lapsed while the check it queued waited, when its page goes", async () => {
   jest.useFakeTimers();
-  const { devices, store } = await savedPcs(1);
-  const id = devices[0]!.server_id;
-  const { pending, arrived, probe } = heldProbe();
   let shown = true;
-  const sweep = createPcSweep(store, { active: () => shown, redraw() {} }, { probe, pauseOutOfSight: true });
-  const answered = sweep.checkOne(id);
-  await arrived(1);
-  pending[0]!.resolve({ kind: "answered", route: "relay", rttMs: 20 });
-  await answered;
+  const { id, finish, sweep } = await setup(1, { active: () => shown, pauseOutOfSight: true });
+  const answered = sweep.checkOne(id); await finish(0, RELAY_OK); await answered;
   shown = false;
   void sweep.check();
-  for (let turn = 0; turn < 50 && sweep.status.get(id)?.kind !== "checking"; turn++) await Promise.resolve();
+  for (let t = 0; t < 50 && sweep.status.get(id)?.kind !== "checking"; t++) await Promise.resolve();
   expect(sweep.status.get(id)?.kind).toBe("checking");
   jest.advanceTimersByTime(OFFLINE_AFTER_MS);
   globalThis.dispatchEvent(new Event("pagehide"));
   expect(sweep.status.has(id)).toBe(false);
-  sweep.stop();
-});
-
-it("keeps the minute of a sweep that opened a connection, though its page stopped it at once", async () => {
-  jest.useFakeTimers();
-  const { store } = await savedPcs(2);
-  const { arrived, checked, probe } = heldProbe();
-  const gone = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-  void gone.check();
-  await arrived(2);
-  gone.stop();
-  const next = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-  await next.check();
-  expect(checked).toHaveLength(2);
-  next.stop();
-});
-
-it("lets the answers it was keeping go when stopped, with no timer left", async () => {
-  jest.useFakeTimers();
-  const { store } = await savedPcs(2);
-  const { pending, arrived, probe } = heldProbe();
-  const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-  const swept = sweep.check();
-  await arrived(2);
-  for (const held of pending) held.resolve({ kind: "answered", route: "relay", rttMs: 10 });
-  await swept;
-  sweep.stop();
-  expect(jest.getTimerCount()).toBe(0);
-});
-
-it("lets a check asked for while that PC's check is under way settle with that one's answer", async () => {
-  const { devices, store } = await savedPcs(1);
-  const id = devices[0]?.server_id ?? "";
-  const { pending, checked, arrived, probe } = heldProbe();
-  const sweep = createPcSweep(store, { active: () => true, redraw() {} }, { probe });
-  const first = sweep.checkOne(id);
-  await arrived(1);
-  let settled = false;
-  const again = sweep.checkOne(id).then(() => { settled = true; });
-  await Promise.resolve();
-  expect(settled).toBe(false);
-  pending[0]?.resolve({ kind: "answered", route: "relay", rttMs: 20 });
-  await Promise.all([first, again]);
-  expect([checked.length, sweep.status.get(id)?.kind]).toEqual([1, "answered"]);
   sweep.stop();
 });

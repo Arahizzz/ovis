@@ -1,13 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from "bun:test";
-import { act } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
-
+import { act, type ComponentProps } from "react";
 import type { Machine } from "../../shared/machines.ts";
-import type { AccountPcEntry } from "../lib/api.ts";
-import { ACCOUNT_SESSION_EVENT } from "../lib/account/store.ts";
 import { SignedOutError } from "../lib/account/service.ts";
-import { SettingsProvider } from "../lib/settings.ts";
+import { ACCOUNT_SESSION_EVENT } from "../lib/account/store.ts";
 import type { AccountPcsSource } from "../lib/account/useAccountPcs.ts";
+import type { AccountPcEntry } from "../lib/api.ts";
+import { openPage, type Page } from "../lib/page.fixture.ts";
+import { SettingsProvider } from "../lib/settings.ts";
 import { SidebarAccountPcs } from "./SidebarAccountPcs.tsx";
 
 const pc = (id: string, name: string): AccountPcEntry => ({ server_id: id.repeat(32).slice(0, 32), server_public_key: "key", relay: "wss://relay.ovis.example", name });
@@ -38,7 +37,6 @@ describe("the account's PCs in the sidebar", () => {
   let statusFails: boolean;
   let invalidAway: boolean;
   let extraReady: ReadonlySet<string>;
-  let savedStorage: PropertyDescriptor | undefined;
 
   beforeEach(() => {
     requests = [];
@@ -62,8 +60,7 @@ describe("the account's PCs in the sidebar", () => {
       admit: async (serverId) => { admitted.push(serverId); },
     };
     page = openPage("http://127.0.0.1:7318/");
-    savedStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: page.window.localStorage });
+    page.mirrorGlobals(["localStorage"]);
     Object.defineProperty(page.window, "setTimeout", { configurable: true, value: (...args: Parameters<typeof setTimeout>) => setTimeout(...args) });
     Object.defineProperty(page.window, "clearTimeout", { configurable: true, value: (...args: Parameters<typeof clearTimeout>) => clearTimeout(...args) });
     const fetch = async (input: string | URL | Request, init?: RequestInit) => {
@@ -71,25 +68,23 @@ describe("the account's PCs in the sidebar", () => {
       const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : null;
       requests.push({ path, body });
       if (path === "/api/relay") return Response.json({ phase: relayPhase, blocked: null, error: null });
-      if (path === "/api/account/status" && statusFails) return Response.json({ error: { code: "unavailable", message: "no" } }, { status: 503 });
-      if (path === "/api/account/status") return Response.json({ account: pcAccount, unlinked: [], removals: [], adds: [], blocked: [] });
+      if (path === "/api/account/status") return statusFails ? Response.json({ error: { code: "unavailable", message: "no" } }, { status: 503 }) : Response.json({ account: pcAccount, unlinked: [], removals: [], adds: [], blocked: [] });
       if (path === "/api/machines/relay/account/check") {
         const asked = (body as { pcs: AccountPcEntry[] }).pcs;
-        if (invalidAway && asked[0]?.server_id === AWAY.server_id) return Response.json({ error: { code: "account_pc_invalid", message: "no" } }, { status: 400 });
-        if (failAwayCheck && asked[0]?.server_id === AWAY.server_id && awayHold !== null) await awayHold;
-        if (failAwayCheck && asked[0]?.server_id === AWAY.server_id) return Response.json({ error: { code: "relay_unavailable", message: "The relay did not answer." } }, { status: 503 });
-        const states: Record<string, string> = { [DESK.server_id]: "ready", [LAB.server_id]: "ready", [OLD.server_id]: "outdated" };
         if (asked[0]?.server_id === AWAY.server_id) {
-          const answer = awayAnswers.shift();
-          const hold = awayHold;
-          if (hold !== null) await hold;
-          return Response.json({ pcs: [{ server_id: AWAY.server_id, state: answer }] });
+          if (invalidAway) return Response.json({ error: { code: "account_pc_invalid", message: "no" } }, { status: 400 });
+          if (awayHold !== null) await awayHold;
+          if (failAwayCheck) return Response.json({ error: { code: "relay_unavailable", message: "The relay did not answer." } }, { status: 503 });
+          return Response.json({ pcs: [{ server_id: AWAY.server_id, state: awayAnswers.shift() }] });
         }
+        const states: Record<string, string> = { [DESK.server_id]: "ready", [LAB.server_id]: "ready", [OLD.server_id]: "outdated" };
         return Response.json({ pcs: asked.map((entry) => ({ server_id: entry.server_id, state: extraReady.has(entry.server_id) ? "ready" : states[entry.server_id] })) });
       }
       if (path === "/api/machines/relay/account/start") return Response.json({ ticket: "ticket-1", key: "a-key", label: "Ovis on here" });
-      if (path === "/api/machines/relay/account/pair") pairSignal = init?.signal ?? null;
-      if (path === "/api/machines/relay/account/pair") return new Response(new ReadableStream<Uint8Array>({ start: (controller) => { pairLines = controller; } }));
+      if (path === "/api/machines/relay/account/pair") {
+        pairSignal = init?.signal ?? null;
+        return new Response(new ReadableStream<Uint8Array>({ start: (controller) => { pairLines = controller; } }));
+      }
       return Response.json({ error: { code: "not_found", message: "no" } }, { status: 404 });
     };
     spyOn(globalThis, "fetch").mockImplementation(Object.assign(fetch, { preconnect: globalThis.fetch.preconnect }));
@@ -99,19 +94,24 @@ describe("the account's PCs in the sidebar", () => {
     jest.useRealTimers();
     await page.close();
     mock.restore();
-    if (savedStorage) Object.defineProperty(globalThis, "localStorage", savedStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
   });
 
   const text = (node: Element): string => node.textContent ?? "";
   const sections = () => [...page.container.querySelectorAll("section")];
-  const groups = () => sections().map((group) => [
-    group.getAttribute("aria-label"), group.getAttribute("data-pc-state"),
-    [...group.querySelectorAll("button")].map(text).join(","),
-  ]);
+  const groups = () => sections().map((group) => [group.getAttribute("aria-label"), group.getAttribute("data-pc-state"), [...group.querySelectorAll("button")].map(text).join(",")]);
+  const groupNames = () => groups().map(([name]) => name);
   const row = (name: string) => page.one(`section[aria-label="PC ${name}"]`);
-  const starts = () => requests.filter((request) => request.path.endsWith("/start")).length;
+  const countPath = (suffix: string) => requests.filter((request) => request.path.endsWith(suffix)).length;
+  const starts = () => countPath("/start");
+  const checks = () => countPath("/check");
   const line = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value)}\n`);
+  const settle = async () => { for (let round = 0; round < 6; round += 1) await act(async () => {}); };
+  const emitPair = async (value: unknown, close = true) => {
+    await act(async () => { pairLines!.enqueue(line(value)); if (close) pairLines!.close(); });
+    await settle();
+  };
+  const failPair = (code: string, message = "no") => emitPair({ error: { code, message } });
+  const declinePair = () => failPair("account_pc_declined", "That PC was not approved. Nothing was added.");
   /** the window is left and comes back, as a tab switch does: blur, then focus and visibilitychange together */
   const comeBack = async () => {
     await act(async () => {
@@ -121,11 +121,23 @@ describe("the account's PCs in the sidebar", () => {
     });
     await settle();
   };
-  const settle = async () => { for (let round = 0; round < 6; round += 1) await act(async () => {}); };
-  const tree = (onAdded: (machine: Machine) => void, machines: readonly Machine[], hidden = false) => <SettingsProvider><SidebarAccountPcs machines={machines} onAdded={onAdded} source={source} hidden={hidden} /></SettingsProvider>;
-  const mount = async (onAdded: (machine: Machine) => void = () => {}, machines: readonly Machine[] = [local, lab]) => {
-    await page.render(tree(onAdded, machines));
+  const fireSessionEvent = async () => {
+    await act(async () => { page.window.dispatchEvent(new page.window.Event(ACCOUNT_SESSION_EVENT)); });
     await settle();
+  };
+  const tree = (onAdded: (machine: Machine) => void, machines: readonly Machine[], extra: Partial<ComponentProps<typeof SidebarAccountPcs>> = {}) =>
+    <SettingsProvider><SidebarAccountPcs machines={machines} onAdded={onAdded} source={source} {...extra} /></SettingsProvider>;
+  const mount = async (onAdded: (machine: Machine) => void = () => {}, machines: readonly Machine[] = [local, lab], extra: Partial<ComponentProps<typeof SidebarAccountPcs>> = {}) => {
+    await page.render(tree(onAdded, machines, extra));
+    await settle();
+  };
+  const setupSignedOutBeforeTurn = async () => {
+    let reads = 0;
+    source.account = async () => (reads += 1) === 1 ? "acct" : mine;
+    listAccount = "acct";
+    mine = null;
+    await mount();
+    expect(text(row("Desk"))).toContain("Sign in again");
   };
 
   it("lists the account's PCs not in this app yet and adds one that would pair on its own, with nothing to press", async () => {
@@ -141,17 +153,15 @@ describe("the account's PCs in the sidebar", () => {
 
   it("draws the tails the sidebar counted over all its rows, and tells it the rows it draws", async () => {
     const told: string[][] = [];
-    await page.render(<SettingsProvider><SidebarAccountPcs machines={[local, lab]} onAdded={() => {}} source={source} tails={new Map([[`pc:${DESK.server_id}`, "d35k"]])} onRows={(rows) => told.push(rows.map((row) => row.name))} /></SettingsProvider>);
-    await settle();
+    await mount(() => {}, [local, lab], { tails: new Map([[`pc:${DESK.server_id}`, "d35k"]]), onRows: (rows) => told.push(rows.map((r) => r.name)) });
     expect(text(row("Desk"))).toContain("· d35k");
     expect(text(row("Away"))).not.toContain("·");
     expect(told.at(-1)).toEqual(["Desk", "Old box", "Away"]);
   });
 
   it("leaves out, and never adds, a PC the desktop app's window opens with its own key", async () => {
-    await page.render(<SettingsProvider><SidebarAccountPcs machines={[local, lab]} onAdded={() => {}} source={source} byKey={new Set([DESK.server_id])} /></SettingsProvider>);
-    await settle();
-    expect(groups().map(([name]) => name)).toEqual(["PC Old box", "PC Away"]);
+    await mount(() => {}, [local, lab], { byKey: new Set([DESK.server_id]) });
+    expect(groupNames()).toEqual(["PC Old box", "PC Away"]);
     expect(admitted).toEqual([]);
   });
 
@@ -170,29 +180,25 @@ describe("the account's PCs in the sidebar", () => {
     await mount((machine) => { machines = [...machines, machine]; });
     expect(text(row("Away"))).toContain("Connecting…");
     expect(starts()).toBe(1);
-    await act(async () => { pairLines!.enqueue(line({ machine: desk })); pairLines!.close(); });
-    await settle();
-    await page.render(tree(() => {}, machines));
-    await settle();
+    await emitPair({ machine: desk });
+    await mount(() => {}, machines);
     expect(admitted).toEqual([DESK.server_id, AWAY.server_id]);
-    expect(groups().map(([name]) => name)).toEqual(["PC Old box", "PC Away"]);
+    expect(groupNames()).toEqual(["PC Old box", "PC Away"]);
   });
 
   it("adds a PC as the relay tab does and hands it over, Connecting… while a member approves on the account's devices", async () => {
     const opened: Machine[] = [];
     await mount((machine) => opened.push(machine));
-    await act(async () => { pairLines!.enqueue(line({ waiting: true })); });
+    await emitPair({ waiting: true }, false);
     expect(admitted).toEqual([DESK.server_id]);
     expect(text(row("Desk"))).toContain("Connecting…");
-    await act(async () => { pairLines!.enqueue(line({ machine: desk })); pairLines!.close(); });
-    await settle();
+    await emitPair({ machine: desk });
     expect(opened.map((machine) => machine.id)).toEqual(["desk-id"]);
   });
 
   it("says why a PC was not added and asks it nothing more, also when the window comes back or the account lists another PC", async () => {
     await mount();
-    await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_declined", message: "That PC was not approved. Nothing was added." } })); pairLines!.close(); });
-    await settle();
+    await declinePair();
     expect(text(row("Desk"))).toContain("Not approved");
     expect(text(row("Desk"))).not.toContain("Connecting…");
     await comeBack();
@@ -207,8 +213,7 @@ describe("the account's PCs in the sidebar", () => {
 
   it("remembers a member's Deny across a page load: the PC is not asked again, and its row says so", async () => {
     await mount();
-    await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_declined", message: "That PC was not approved. Nothing was added." } })); pairLines!.close(); });
-    await settle();
+    await declinePair();
     await page.render(null);
     await mount();
     expect(starts()).toBe(1);
@@ -221,8 +226,7 @@ describe("the account's PCs in the sidebar", () => {
 
   it("remembers nothing when nobody answered in time: the PC gets its one more try and is asked again on the next load", async () => {
     await mount();
-    await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_unanswered", message: "Nobody approved that PC in time. Nothing was added." } })); pairLines!.close(); });
-    await settle();
+    await failPair("account_pc_unanswered", "Nobody approved that PC in time. Nothing was added.");
     await comeBack();
     expect(starts()).toBe(2);
     await page.render(null);
@@ -232,24 +236,17 @@ describe("the account's PCs in the sidebar", () => {
 
   it("keeps a Deny to the PC that asked: another PC of the account still adds that PC", async () => {
     await mount();
-    await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_declined", message: "That PC was not approved. Nothing was added." } })); pairLines!.close(); });
-    await settle();
+    await declinePair();
     await page.render(null);
-    // the same browser on another PC's page (the hosted app and the phone app share one origin)
-    const other = { ...local, server_id: "c".repeat(32) } as unknown as Machine;
-    await mount(() => {}, [other, lab]);
+    await mount(() => {}, [{ ...local, server_id: "c".repeat(32) } as unknown as Machine, lab]);
     expect(starts()).toBe(2);
   });
 
   it("tries a PC that used its one more try again once the relay comes back on", async () => {
     await mount();
-    const fail = async (code: string) => {
-      await act(async () => { pairLines!.enqueue(line({ error: { code, message: "no" } })); pairLines!.close(); });
-      await settle();
-    };
-    await fail("account_pc_offline");
+    await failPair("account_pc_offline");
     await comeBack();
-    await fail("account_pc_offline");
+    await failPair("account_pc_offline");
     expect(starts()).toBe(2);
     relayPhase = "off";
     await comeBack();
@@ -260,8 +257,7 @@ describe("the account's PCs in the sidebar", () => {
 
   it("does not ask a declined PC again after one failed read of the account's list", async () => {
     await mount();
-    await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_declined", message: "That PC was not approved. Nothing was added." } })); pairLines!.close(); });
-    await settle();
+    await declinePair();
     const list = source.list;
     source.list = async () => { throw new TypeError("The account service could not be reached"); };
     await comeBack();
@@ -272,14 +268,10 @@ describe("the account's PCs in the sidebar", () => {
 
   it("tries a PC whose add failed for a passing reason once more when the window comes back, and no more", async () => {
     await mount();
-    const fail = async () => {
-      await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_offline", message: "That PC could not be reached through the relay." } })); pairLines!.close(); });
-      await settle();
-    };
-    await fail();
+    await failPair("account_pc_offline", "That PC could not be reached through the relay.");
     await comeBack();
     expect(starts()).toBe(2);
-    await fail();
+    await failPair("account_pc_offline", "That PC could not be reached through the relay.");
     await comeBack();
     expect(starts()).toBe(2);
   });
@@ -311,12 +303,12 @@ describe("the account's PCs in the sidebar", () => {
     expect(groups()).toEqual([]);
     mine = "acct";
     await comeBack();
-    expect(groups().map(([name]) => name)).toEqual(["PC Desk", "PC Old box", "PC Away"]);
+    expect(groupNames()).toEqual(["PC Desk", "PC Old box", "PC Away"]);
   });
 
   it("leaves out a PC that is in this app already: the sidebar lists it as its own", async () => {
     await mount(() => {}, [local, lab, desk]);
-    expect(groups().map(([name]) => name)).toEqual(["PC Old box", "PC Away"]);
+    expect(groupNames()).toEqual(["PC Old box", "PC Away"]);
   });
 
   it("keeps only the account it checked this PC against: a list read under another sign-in shows and asks nothing", async () => {
@@ -336,23 +328,13 @@ describe("the account's PCs in the sidebar", () => {
   });
 
   it("says to sign in again only until this page is signed in to that account again, then adds the PC it asked nothing of", async () => {
-    // signed out after the list was read, before Desk's turn
-    let reads = 0;
-    source.account = async () => (reads += 1) === 1 ? "acct" : mine;
-    listAccount = "acct";
-    mine = null;
-    await mount();
-    expect(text(row("Desk"))).toContain("Sign in again");
-    // signed in to another account: still nothing is asked of Desk
+    await setupSignedOutBeforeTurn();
     mine = "other";
-    await act(async () => { page.window.dispatchEvent(new page.window.Event(ACCOUNT_SESSION_EVENT)); });
-    await settle();
+    await fireSessionEvent();
     expect(text(row("Desk"))).toContain("Sign in again");
     expect(starts()).toBe(0);
-    // signed in to that account again in this window: no reload, no other window in between
     mine = "acct";
-    await act(async () => { page.window.dispatchEvent(new page.window.Event(ACCOUNT_SESSION_EVENT)); });
-    await settle();
+    await fireSessionEvent();
     expect(text(row("Desk"))).not.toContain("Sign in again");
     expect(starts()).toBe(1);
     expect(admitted).toEqual([DESK.server_id]);
@@ -365,19 +347,13 @@ describe("the account's PCs in the sidebar", () => {
     expect(text(row("Desk"))).toContain("Sign in again");
     expect(admitted).toEqual([]);
     gone = false;
-    await act(async () => { page.window.dispatchEvent(new page.window.Event(ACCOUNT_SESSION_EVENT)); });
-    await settle();
+    await fireSessionEvent();
     expect(text(row("Desk"))).not.toContain("Sign in again");
     expect(admitted).toEqual([DESK.server_id]);
   });
 
   it("clears a Sign in again when the window comes back signed in to that account", async () => {
-    let reads = 0;
-    source.account = async () => (reads += 1) === 1 ? "acct" : mine;
-    listAccount = "acct";
-    mine = null;
-    await mount();
-    expect(text(row("Desk"))).toContain("Sign in again");
+    await setupSignedOutBeforeTurn();
     mine = "acct";
     await comeBack();
     expect(text(row("Desk"))).not.toContain("Sign in again");
@@ -387,7 +363,6 @@ describe("the account's PCs in the sidebar", () => {
   it("says why a PC was not added in the page's language: the PC's server says it in English only", async () => {
     Object.defineProperty(page.window.navigator, "languages", { configurable: true, value: ["ko"] });
     const said: Record<string, string> = {
-      // refused before the request was shown: most often a PC with no device of the account paired at it to approve
       account_pc_refused: "그 PC가 요청을 받지 않았습니다. 그 PC와 페어링된 내 계정의 기기만 다른 PC를 들여보낼 수 있습니다.",
       account_pc_declined: "승인되지 않음",
       account_pc_unanswered: "승인되지 않음",
@@ -397,8 +372,7 @@ describe("the account's PCs in the sidebar", () => {
     for (const [code, words] of Object.entries(said)) {
       page.window.localStorage.clear();
       await mount();
-      await act(async () => { pairLines!.enqueue(line({ error: { code, message: "An English sentence from the PC's server." } })); pairLines!.close(); });
-      await settle();
+      await failPair(code, "An English sentence from the PC's server.");
       const dot = row("Desk").querySelector("span.machine-dot");
       expect([code, dot?.getAttribute("title"), text(row("Desk")).includes("English sentence")]).toEqual([code, words, false]);
       await page.render(null);
@@ -407,12 +381,9 @@ describe("the account's PCs in the sidebar", () => {
 
   it("tells the sidebar only the PCs it is adding, so a device keeps its own link to one that is outdated, off or declined", async () => {
     const told: (readonly string[])[] = [];
-    await page.render(<SettingsProvider><SidebarAccountPcs machines={[local, lab]} onAdded={() => {}} onListed={(ids) => told.push(ids)} source={source} /></SettingsProvider>);
-    await settle();
-    // Desk is being added; Old box (outdated) and Away (off) are not, and keep any link of this device's own
+    await mount(() => {}, [local, lab], { onListed: (ids) => told.push(ids) });
     expect(told.at(-1)).toEqual([DESK.server_id]);
-    await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_declined", message: "That PC was not approved. Nothing was added." } })); pairLines!.close(); });
-    await settle();
+    await declinePair();
     expect(told.at(-1)).toEqual([]);
     relayPhase = "off";
     await comeBack();
@@ -420,8 +391,7 @@ describe("the account's PCs in the sidebar", () => {
   });
 
   it("opens a PC being added by its row, where this device keeps its own link to it, so the add never hides the way to it", async () => {
-    await page.render(<SettingsProvider><SidebarAccountPcs machines={[local, lab]} onAdded={() => {}} openable={new Set([DESK.server_id])} source={source} /></SettingsProvider>);
-    await settle();
+    await mount(() => {}, [local, lab], { openable: new Set([DESK.server_id]) });
     expect(text(row("Desk"))).toContain("Connecting…");
     expect([...row("Desk").querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([`/s/${DESK.server_id}/`]);
     expect(row("Away").querySelectorAll("a")).toHaveLength(0);
@@ -430,8 +400,7 @@ describe("the account's PCs in the sidebar", () => {
   it("keeps each PC's own failure while the next PC is added", async () => {
     awayAnswers = ["ready"];
     await mount();
-    await act(async () => { pairLines!.enqueue(line({ error: { code: "account_pc_unreachable", message: "Desk did not answer." } })); pairLines!.close(); });
-    await settle();
+    await failPair("account_pc_unreachable", "Desk did not answer.");
     expect(admitted).toEqual([DESK.server_id, AWAY.server_id]);
     expect(text(row("Away"))).toContain("Connecting…");
     expect(text(row("Desk"))).toContain("That PC could not be added. Try again.");
@@ -440,9 +409,8 @@ describe("the account's PCs in the sidebar", () => {
 
   it("steps aside for the sidebar filter without ending a pairing under way", async () => {
     await mount();
-    await page.render(tree(() => {}, [local, lab], true));
-    const hidden = Object.fromEntries(sections().map((group) => [group.getAttribute("aria-label"), group.hidden]));
-    expect(hidden).toEqual({ "PC Desk": false, "PC Old box": true, "PC Away": true });
+    await page.render(tree(() => {}, [local, lab], { hidden: true }));
+    expect(Object.fromEntries(sections().map((group) => [group.getAttribute("aria-label"), group.hidden]))).toEqual({ "PC Desk": false, "PC Old box": true, "PC Away": true });
     expect(pairSignal?.aborted).toBe(false);
   });
 
@@ -460,7 +428,6 @@ describe("the account's PCs in the sidebar", () => {
     expect(reads()).toBe(2);
     await comeBack();
     expect(reads()).toBe(4);
-    // focus alone, with the window never left, reads nothing
     await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
     await settle();
     expect(reads()).toBe(4);
@@ -471,18 +438,17 @@ describe("the account's PCs in the sidebar", () => {
     expect(lists).toBe(1);
     await comeBack();
     expect(lists).toBe(2);
-    expect(groups().map(([name]) => name)).toEqual(["PC Desk", "PC Old box", "PC Away"]);
-    // what each PC said stays, and none of them is asked again
+    expect(groupNames()).toEqual(["PC Desk", "PC Old box", "PC Away"]);
     expect(groups().map(([, state]) => state)).toEqual(["ready", "outdated", "offline"]);
-    expect(requests.filter((request) => request.path.endsWith("/check"))).toHaveLength(3);
+    expect(checks()).toBe(3);
   });
 
   it("keeps a pairing under way when the window comes back, and starts no second one", async () => {
     await mount();
-    await act(async () => { pairLines!.enqueue(line({ waiting: true })); });
-    const checks = requests.filter((request) => request.path.endsWith("/check")).length;
+    await emitPair({ waiting: true }, false);
+    const before = checks();
     await comeBack();
-    expect(requests.filter((request) => request.path.endsWith("/check"))).toHaveLength(checks);
+    expect(checks()).toBe(before);
     expect(starts()).toBe(1);
     expect(text(row("Desk"))).toContain("Connecting…");
     expect(pairSignal?.aborted).toBe(false);
@@ -508,12 +474,11 @@ describe("the account's PCs in the sidebar", () => {
   });
 
   it("during a pairing, a PC whose first check fails reads as not answering, and the pairing stays", async () => {
-    let releaseAway = () => {};
-    // Away's first check is still out while Desk is being paired, and then fails
-    awayHold = new Promise<void>((resolve) => { releaseAway = resolve; });
+    const held = Promise.withResolvers<void>();
+    awayHold = held.promise;
     failAwayCheck = true;
     await mount();
-    await act(async () => { releaseAway(); });
+    await act(async () => { held.resolve(); });
     await settle();
     expect(groups()[2]).toEqual(["PC Away", "unreachable", ""]);
     expect(pairSignal?.aborted).toBe(false);
@@ -522,9 +487,9 @@ describe("the account's PCs in the sidebar", () => {
   it("keeps a PC this PC cannot use out of the list after a refresh reads it again", async () => {
     invalidAway = true;
     await mount();
-    expect(groups().map(([name]) => name)).toEqual(["PC Desk", "PC Old box"]);
+    expect(groupNames()).toEqual(["PC Desk", "PC Old box"]);
     await comeBack();
-    expect(groups().map(([name]) => name)).toEqual(["PC Desk", "PC Old box"]);
+    expect(groupNames()).toEqual(["PC Desk", "PC Old box"]);
   });
 
   it("keeps the rows and a pairing under way while the relay only reconnects, and ends them when it is off", async () => {
@@ -532,7 +497,7 @@ describe("the account's PCs in the sidebar", () => {
     relayPhase = "connecting";
     await comeBack();
     expect(pairSignal?.aborted).toBe(false);
-    expect(groups().map(([name]) => name)).toEqual(["PC Desk", "PC Old box", "PC Away"]);
+    expect(groupNames()).toEqual(["PC Desk", "PC Old box", "PC Away"]);
     relayPhase = "off";
     await comeBack();
     expect(groups()).toEqual([]);
@@ -542,21 +507,15 @@ describe("the account's PCs in the sidebar", () => {
   it("asks a PC that did not answer nothing more when the roster changes: only a refresh asks it", async () => {
     failAwayCheck = true;
     await mount();
-    const checks = () => requests.filter((request) => request.path.endsWith("/check")).length;
     const before = checks();
-    // the roster changes as panes and agents move: a new array each time
-    for (let round = 0; round < 3; round += 1) {
-      await page.render(tree(() => {}, [{ ...local }, { ...lab }]));
-      await settle();
-    }
+    for (let round = 0; round < 3; round += 1) await mount(() => {}, [{ ...local }, { ...lab }]);
     expect(checks()).toBe(before);
     expect(groups()[2]).toEqual(["PC Away", "unreachable", ""]);
   });
 
   it("keeps a pairing under way when the roster changes", async () => {
     await mount();
-    await page.render(tree(() => {}, [{ ...local }, { ...lab }]));
-    await settle();
+    await mount(() => {}, [{ ...local }, { ...lab }]);
     expect(pairSignal?.aborted).toBe(false);
     expect(starts()).toBe(1);
   });

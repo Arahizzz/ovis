@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-
 import type { Machine } from "../../shared/machines.ts";
 import type { AgentStatus, PaneSummaries, PaneSummary } from "../../shared/protocol.ts";
 import machinesFixture from "../../site/demo/fixtures/machines.json";
@@ -7,627 +6,423 @@ import { inboxOrder } from "./agentInbox.ts";
 import type { SidebarActivity } from "./sidebarActivity.tsx";
 import { SUMMARY_RETRIES, SUMMARY_RETRY_MS, SummaryReads, summaryTargets, type SummaryTarget } from "./useInboxSummaries.ts";
 
-function harness(now: number | (() => number) = 0, subscribed = true) {
-  const calls: { machineId: string; paneIds: readonly string[]; resolve(answer: PaneSummaries | null): void; reject(error: Error): void }[] = [];
-  const waits: { ms: number; run(): void; cancelled: boolean }[] = [];
-  const reads = new SummaryReads(
-    (machineId, paneIds) => new Promise((resolve, reject) => { calls.push({ machineId, paneIds, resolve, reject }); }),
-    (run, ms) => {
-      const wait = { ms, run, cancelled: false };
-      waits.push(wait);
-      return () => { wait.cancelled = true; };
-    },
-    typeof now === "function" ? now : () => now,
-  );
-  let notified = 0;
-  if (subscribed) reads.subscribe(() => { notified++; });
-  return { reads, calls, waits, notified: () => notified };
-}
-
 const target = (key: string, stamp = "1", machineId = "local", lifetime = ""): SummaryTarget => ({ key, machineId, paneId: `pane-${key}`, stamp, lifetime });
 const said = (text: string, at: string | null = null): PaneSummary => ({ role: "assistant", text, at, asked_at: null });
 const answer = (summaries: Record<string, PaneSummary | null>, server_time = "1970-01-01T00:00:00.000Z"): PaneSummaries => ({ server_time, summaries });
 const settled = () => new Promise<void>((resolve) => queueMicrotask(resolve)).then(() => undefined);
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-async function omitThrough({ calls, waits }: ReturnType<typeof harness>, retries = SUMMARY_RETRIES) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    if (attempt > 0) waits.at(-1)?.run();
-    calls.at(-1)?.resolve(answer({}));
+function harness(now: number | (() => number) = 0, subscribed = true) {
+  const calls: { machineId: string; paneIds: readonly string[]; resolve(answer: PaneSummaries | null): void; reject(error: Error): void }[] = [];
+  const waits: { ms: number; run(): void; cancelled: boolean }[] = [];
+  const reads = new SummaryReads(
+    (machineId, paneIds) => new Promise((resolve, reject) => { calls.push({ machineId, paneIds, resolve, reject }); }),
+    (run, ms) => { const wait = { ms, run, cancelled: false }; waits.push(wait); return () => { wait.cancelled = true; }; },
+    typeof now === "function" ? now : () => now,
+  );
+  let notified = 0;
+  if (subscribed) reads.subscribe(() => { notified++; });
+  const reply = async (index: number, summaries: Record<string, PaneSummary | null> | null, serverTime?: string) => {
+    calls.at(index)?.resolve(summaries === null ? null : answer(summaries, serverTime));
     await settled();
+  };
+  const fail = async (index: number, msg = "offline") => { calls.at(index)?.reject(new Error(msg)); await settled(); };
+  const text = (key: string) => reads.summaries().get(key)?.text;
+  return { reads, calls, waits, notified: () => notified, reply, fail, text };
+}
+
+async function omitThrough(h: ReturnType<typeof harness>, retries = SUMMARY_RETRIES) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) h.waits.at(-1)?.run();
+    await h.reply(-1, {});
   }
 }
 
 describe("summaryTargets", () => {
   it("stamps a row with its PC's herdr lifetime, so a replaced herdr reusing the pane reads it again", () => {
-    const activity: SidebarActivity = { seqs: () => new Map(), status: (_machineId, pane) => pane.agent_status as AgentStatus };
+    const activity: SidebarActivity = { seqs: () => new Map(), status: (_m, pane) => pane.agent_status as AgentStatus };
     const living = (lifetime: string): Machine[] => (JSON.parse(JSON.stringify(machinesFixture.machines)) as Machine[])
-      .map((machine) => machine.snapshot === null ? machine : { ...machine, snapshot: { ...machine.snapshot, herdr_lifetime: lifetime } });
+      .map((m) => m.snapshot === null ? m : { ...m, snapshot: { ...m.snapshot, herdr_lifetime: lifetime } });
     const before = summaryTargets(inboxOrder(living("first"), activity), activity);
     const after = summaryTargets(inboxOrder(living("second"), activity), activity);
     expect(before.length).toBeGreaterThan(0);
-    expect(after.map((target) => target.key)).toEqual(before.map((target) => target.key));
-    after.forEach((target, index) => expect(target.stamp).not.toBe(before[index]!.stamp));
+    expect(after.map((t) => t.key)).toEqual(before.map((t) => t.key));
+    after.forEach((t, i) => expect(t.stamp).not.toBe(before[i]!.stamp));
   });
 });
 
 describe("SummaryReads", () => {
   it("retries a timed-out row without shrinking the fresh batches queued ahead of it", async () => {
-    const { reads, calls, waits } = harness();
-    const missed = target("missed");
-    const fresh = Array.from({ length: 59 }, (_, index) => target(`fresh${index}`));
-    reads.sync([missed]);
-    calls[0]?.resolve(answer({}));
-    await settled();
-
-    reads.sync([missed, ...fresh]);
-    waits[0]?.run();
-    const first = calls[1];
-    first?.resolve(answer(Object.fromEntries((first?.paneIds ?? []).map((id) => [id, said(id)]))));
-    await settled();
-
-    expect(calls[2]?.paneIds).toEqual([missed.paneId]);
-    calls[2]?.resolve(answer({ [missed.paneId]: said("Recovered") }));
-    await settled();
-    expect(reads.summaries().get(missed.key)?.text).toBe("Recovered");
-    expect(calls[3]?.paneIds).toEqual(fresh.slice(24, 48).map((row) => row.paneId));
+    const h = harness(), missed = target("missed"), fresh = Array.from({ length: 59 }, (_, i) => target(`fresh${i}`));
+    h.reads.sync([missed]); await h.reply(0, {});
+    h.reads.sync([missed, ...fresh]); h.waits[0]?.run();
+    await h.reply(1, Object.fromEntries((h.calls[1]?.paneIds ?? []).map((id) => [id, said(id)])));
+    expect(h.calls[2]?.paneIds).toEqual([missed.paneId]);
+    await h.reply(2, { [missed.paneId]: said("Recovered") });
+    expect([h.text(missed.key), h.calls[3]?.paneIds]).toEqual(["Recovered", fresh.slice(24, 48).map((r) => r.paneId)]);
   });
 
   it("fills every row when a large batch runs out of time after making progress", async () => {
-    const { reads, calls, waits } = harness();
-    const rows = Array.from({ length: 24 }, (_, index) => target(`slow${index}`));
-    reads.sync(rows);
-    for (let turn = 0, next = 0; turn < rows.length && (next < calls.length || waits.length > 0); turn++) {
-      for (const wait of waits.splice(0)) if (!wait.cancelled) wait.run();
-      const call = calls[next++];
+    const h = harness(), rows = Array.from({ length: 24 }, (_, i) => target(`slow${i}`));
+    h.reads.sync(rows);
+    for (let turn = 0, next = 0; turn < rows.length && (next < h.calls.length || h.waits.length > 0); turn++) {
+      for (const wait of h.waits.splice(0)) if (!wait.cancelled) wait.run();
+      const call = h.calls[next++];
       if (!call) break;
       call.resolve(answer(Object.fromEntries(call.paneIds.slice(0, 5).map((id) => [id, said(id)]))));
       await settled();
     }
-    expect(reads.summaries().size).toBe(rows.length);
+    expect(h.reads.summaries().size).toBe(rows.length);
   });
 
   it("still fills a row after other reads repeatedly use up the batch deadline", async () => {
-    const { reads, calls, waits } = harness();
-    const last = target("tail");
-    const rows = [...Array.from({ length: 6 }, (_, index) => target(`slow-${index}`)), last];
-    reads.sync(rows);
+    const h = harness(), last = target("tail"), rows = [...Array.from({ length: 6 }, (_, i) => target(`slow-${i}`)), last];
+    h.reads.sync(rows);
     for (let turn = 0; turn < rows.length * (SUMMARY_RETRIES + 1); turn++) {
-      const call = calls[turn];
+      const call = h.calls[turn];
       if (!call) break;
       const [first, ...skipped] = call.paneIds;
-      // Each slow read takes the whole deadline; the tail answers as soon as it is reached.
-      const reply = { ...answer(first === last.paneId ? { [last.paneId]: said("Reached the tail") } : {}), skipped };
-      call.resolve(reply);
+      call.resolve({ ...answer(first === last.paneId ? { [last.paneId]: said("Reached the tail") } : {}), skipped });
       await settled();
-      if (reads.summaries().has(last.key)) break;
-      for (const wait of waits.splice(0)) if (!wait.cancelled) wait.run();
+      if (h.reads.summaries().has(last.key)) break;
+      for (const wait of h.waits.splice(0)) if (!wait.cancelled) wait.run();
     }
-    expect(reads.summaries().get(last.key)?.text).toBe("Reached the tail");
+    expect(h.text(last.key)).toBe("Reached the tail");
   });
+
   it("asks each PC in batches of at most 24, one request in flight per PC", async () => {
-    const { reads, calls } = harness();
-    const many = Array.from({ length: 30 }, (_, index) => target(`a${index}`));
-    reads.sync([...many, target("b0", "1", "other")]);
-    expect(calls.map((call) => [call.machineId, call.paneIds.length])).toEqual([["local", 24], ["other", 1]]);
-    reads.sync([...many, target("b0", "1", "other"), target("a30")]);
-    expect(calls).toHaveLength(2);
-    calls[0]!.resolve(answer(Object.fromEntries(calls[0]!.paneIds.map((id) => [id, said(id)]))));
-    await settled();
-    expect(calls).toHaveLength(3);
-    expect(calls[2]!.machineId).toBe("local");
-    expect(calls[2]!.paneIds).toEqual([...many.slice(24).map((t) => t.paneId), "pane-a30"]);
-    expect(reads.summaries().get("a0")?.text).toBe("pane-a0");
+    const h = harness(), many = Array.from({ length: 30 }, (_, i) => target(`a${i}`));
+    h.reads.sync([...many, target("b0", "1", "other")]);
+    expect(h.calls.map((c) => [c.machineId, c.paneIds.length])).toEqual([["local", 24], ["other", 1]]);
+    h.reads.sync([...many, target("b0", "1", "other"), target("a30")]);
+    expect(h.calls).toHaveLength(2);
+    await h.reply(0, Object.fromEntries(h.calls[0]!.paneIds.map((id) => [id, said(id)])));
+    expect([h.calls.length, h.calls[2]!.machineId, h.calls[2]!.paneIds, h.text("a0")])
+      .toEqual([3, "local", [...many.slice(24).map((t) => t.paneId), "pane-a30"], "pane-a0"]);
   });
 
   it("reads a target again when its stamp changes and replaces its words", async () => {
-    const { reads, calls } = harness();
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": said("First") }));
-    await settled();
-    reads.sync([target("a", "1")]);
-    expect(calls).toHaveLength(1);
-    reads.sync([target("a", "2")]);
-    expect(calls).toHaveLength(2);
-    calls[1]!.resolve(answer({ "pane-a": said("Second") }));
-    await settled();
-    expect(reads.summaries().get("a")?.text).toBe("Second");
+    const h = harness();
+    h.reads.sync([target("a", "1")]); await h.reply(0, { "pane-a": said("First") });
+    h.reads.sync([target("a", "1")]); expect(h.calls).toHaveLength(1);
+    h.reads.sync([target("a", "2")]); expect(h.calls).toHaveLength(2);
+    await h.reply(1, { "pane-a": said("Second") });
+    expect(h.text("a")).toBe("Second");
   });
 
   it("asks again after the wait for a pane the answer left out, three times at most", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a"), target("b")]);
-    calls[0]!.resolve(answer({ "pane-b": said("here") }));
-    await settled();
-    expect(reads.summaries().get("b")?.text).toBe("here");
+    const h = harness();
+    h.reads.sync([target("a"), target("b")]);
+    await h.reply(0, { "pane-b": said("here") });
+    expect(h.text("b")).toBe("here");
     for (let attempt = 1; attempt <= SUMMARY_RETRIES; attempt++) {
-      expect(waits).toHaveLength(attempt);
-      expect(waits[attempt - 1]!.ms).toBe(SUMMARY_RETRY_MS);
-      waits[attempt - 1]!.run();
-      expect(calls).toHaveLength(attempt + 1);
-      expect(calls[attempt]!.paneIds).toEqual(["pane-a"]);
-      calls[attempt]!.resolve(answer({}));
-      await settled();
+      expect([h.waits.length, h.waits[attempt - 1]!.ms]).toEqual([attempt, SUMMARY_RETRY_MS]);
+      h.waits[attempt - 1]!.run();
+      expect([h.calls.length, h.calls[attempt]!.paneIds]).toEqual([attempt + 1, ["pane-a"]]);
+      await h.reply(attempt, {});
     }
-    expect(waits).toHaveLength(SUMMARY_RETRIES);
-    expect(calls).toHaveLength(SUMMARY_RETRIES + 1);
+    expect([h.waits.length, h.calls.length]).toEqual([SUMMARY_RETRIES, SUMMARY_RETRIES + 1]);
   });
 
   it("asks the panes an answer left out again with the first of them last, so no pane heads every retry", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a"), target("b"), target("c")]);
-    calls[0]!.resolve(answer({}));
-    await settled();
-    for (const wait of waits) wait.run();
-    for (let index = 1; index < calls.length; index++) {
-      calls[index]!.resolve(answer({}));
-      await settled();
-    }
-    expect(calls.slice(1, 3).flatMap((call) => call.paneIds)).toEqual(["pane-b", "pane-c", "pane-a"]);
+    const h = harness();
+    h.reads.sync([target("a"), target("b"), target("c")]);
+    await h.reply(0, {});
+    for (const wait of h.waits) wait.run();
+    for (let i = 1; i < h.calls.length; i++) await h.reply(i, {});
+    expect(h.calls.slice(1, 3).flatMap((c) => c.paneIds)).toEqual(["pane-b", "pane-c", "pane-a"]);
   });
 
   it("asks a PC that had no route again once a sync held none of its rows (it went away)", async () => {
-    const { reads, calls } = harness();
-    reads.sync([target("a"), target("x", "1", "other")]);
-    calls[0]!.resolve(null);
-    await settled();
-    reads.sync([target("a", "2"), target("x", "1", "other")]);
-    expect(calls.map((call) => call.machineId)).toEqual(["local", "other"]);
-    reads.sync([target("x", "1", "other")]);
-    reads.sync([target("a", "2"), target("x", "1", "other")]);
-    expect(calls.map((call) => call.machineId)).toEqual(["local", "other", "local"]);
+    const h = harness();
+    h.reads.sync([target("a"), target("x", "1", "other")]); await h.reply(0, null);
+    h.reads.sync([target("a", "2"), target("x", "1", "other")]);
+    expect(h.calls.map((c) => c.machineId)).toEqual(["local", "other"]);
+    h.reads.sync([target("x", "1", "other")]);
+    h.reads.sync([target("a", "2"), target("x", "1", "other")]);
+    expect(h.calls.map((c) => c.machineId)).toEqual(["local", "other", "local"]);
   });
 
   it("counts a summary with a field of the wrong type as none", async () => {
-    const { reads, calls } = harness();
-    reads.sync(["a", "b", "c", "d", "e", "f"].map((key) => target(key)));
-    const wrong = (summary: Record<string, unknown>) => summary as unknown as PaneSummary;
-    calls[0]!.resolve(answer({
-      "pane-a": wrong({ text: 5 }),
-      "pane-b": wrong({ ...said("x"), role: "robot" }),
-      "pane-c": wrong({ ...said("x"), at: 5 }),
-      "pane-d": wrong({ ...said("x"), asked_at: {} }),
-      "pane-e": wrong({ ...said("x"), text: null }),
-      "pane-f": said("fine"),
-    }));
-    await settled();
-    expect([...reads.summaries().keys()]).toEqual(["f"]);
+    const h = harness(), wrong = (s: Record<string, unknown>) => s as unknown as PaneSummary;
+    h.reads.sync(["a", "b", "c", "d", "e", "f"].map((k) => target(k)));
+    await h.reply(0, {
+      "pane-a": wrong({ text: 5 }), "pane-b": wrong({ ...said("x"), role: "robot" }), "pane-c": wrong({ ...said("x"), at: 5 }),
+      "pane-d": wrong({ ...said("x"), asked_at: {} }), "pane-e": wrong({ ...said("x"), text: null }), "pane-f": said("fine"),
+    });
+    expect([...h.reads.summaries().keys()]).toEqual(["f"]);
   });
 
   it("asks a row once more after the wait when its new stamp answers with the words and time it had, whatever its state", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a", "1:4:working")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Last turn", "1970-01-01T00:00:01.000Z") }));
-    await settled();
-    expect(waits).toHaveLength(0);
-    reads.sync([target("a", "2:5:done")]);
-    calls[1]!.resolve(answer({ "pane-a": said("Last turn", "1970-01-01T00:00:01.000Z") }));
-    await settled();
-    expect(waits.map((wait) => wait.ms)).toEqual([SUMMARY_RETRY_MS]);
-    waits[0]!.run();
-    expect(calls).toHaveLength(3);
-    expect(calls[2]!.paneIds).toEqual(["pane-a"]);
-    calls[2]!.resolve(answer({ "pane-a": said("Last turn", "1970-01-01T00:00:01.000Z") }));
-    await settled();
-    expect(waits).toHaveLength(1);
-    expect(calls).toHaveLength(3);
+    const h = harness(), same = { "pane-a": said("Last turn", "1970-01-01T00:00:01.000Z") };
+    h.reads.sync([target("a", "1:4:working")]); await h.reply(0, same);
+    expect(h.waits).toHaveLength(0);
+    h.reads.sync([target("a", "2:5:done")]); await h.reply(1, same);
+    expect(h.waits.map((w) => w.ms)).toEqual([SUMMARY_RETRY_MS]);
+    h.waits[0]!.run();
+    expect([h.calls.length, h.calls[2]!.paneIds]).toEqual([3, ["pane-a"]]);
+    await h.reply(2, same);
+    expect([h.waits.length, h.calls.length]).toEqual([1, 3]);
   });
 
   it("asks a row once more when its new stamp answers with the same source times, whatever the clock correction", async () => {
     let deviceNow = Date.parse("2026-11-12T10:00:00.000Z");
-    const { reads, calls, waits } = harness(() => deviceNow);
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": { ...said("Last turn", "2026-11-12T09:59:00.000Z"), asked_at: "2026-11-12T09:58:00.000Z" } }, "2026-11-12T10:00:00.000Z"));
-    await settled();
+    const h = harness(() => deviceNow), row = { ...said("Last turn", "2026-11-12T09:59:00.000Z"), asked_at: "2026-11-12T09:58:00.000Z" };
+    h.reads.sync([target("a", "1")]); await h.reply(0, { "pane-a": row }, "2026-11-12T10:00:00.000Z");
     deviceNow += 1000;
-    reads.sync([target("a", "2")]);
-    calls[1]!.resolve(answer({ "pane-a": { ...said("Last turn", "2026-11-12T09:59:00.000Z"), asked_at: "2026-11-12T09:58:00.000Z" } }, "2026-11-12T10:00:01.050Z"));
-    await settled();
-    expect(waits.map((wait) => wait.ms)).toEqual([SUMMARY_RETRY_MS]);
+    h.reads.sync([target("a", "2")]); await h.reply(1, { "pane-a": row }, "2026-11-12T10:00:01.050Z");
+    expect(h.waits.map((w) => w.ms)).toEqual([SUMMARY_RETRY_MS]);
   });
 
   it("counts a corrected time a Date cannot hold as no time", async () => {
-    const { reads, calls } = harness(Date.parse("2026-11-12T10:00:00.000Z"));
-    reads.sync([target("a")]);
-    calls[0]!.resolve(answer({ "pane-a": { ...said("far", "+275760-09-13T00:00:00.000Z"), asked_at: "+275760-09-13T00:00:00.000Z" } }, "2026-11-12T09:00:00.000Z"));
-    await settled();
-    expect(reads.summaries().get("a")).toMatchObject({ text: "far", at: null, askedAt: null });
+    const h = harness(Date.parse("2026-11-12T10:00:00.000Z"));
+    h.reads.sync([target("a")]);
+    await h.reply(0, { "pane-a": { ...said("far", "+275760-09-13T00:00:00.000Z"), asked_at: "+275760-09-13T00:00:00.000Z" } }, "2026-11-12T09:00:00.000Z");
+    expect(h.reads.summaries().get("a")).toMatchObject({ text: "far", at: null, askedAt: null });
   });
 
   it("keeps the words answered for the current stamp when its once-more read uses up its retries", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Same") }));
-    await settled();
-    reads.sync([target("a", "2")]);
-    calls[1]!.resolve(answer({ "pane-a": said("Same") }));
-    await settled();
-    for (let attempt = 0; attempt <= SUMMARY_RETRIES; attempt++) {
-      waits[attempt]!.run();
-      calls[attempt + 2]!.reject(new Error("offline"));
-      await settled();
-    }
-    expect(calls).toHaveLength(SUMMARY_RETRIES + 3);
-    expect(waits).toHaveLength(SUMMARY_RETRIES + 1);
-    expect(reads.summaries().get("a")?.text).toBe("Same");
+    const h = harness();
+    h.reads.sync([target("a", "1")]); await h.reply(0, { "pane-a": said("Same") });
+    h.reads.sync([target("a", "2")]); await h.reply(1, { "pane-a": said("Same") });
+    for (let attempt = 0; attempt <= SUMMARY_RETRIES; attempt++) { h.waits[attempt]!.run(); await h.fail(attempt + 2); }
+    expect([h.calls.length, h.waits.length, h.text("a")]).toEqual([SUMMARY_RETRIES + 3, SUMMARY_RETRIES + 1, "Same"]);
   });
 
   it("asks a row once more under a new stamp even when its words changed, and the second answer's words replace the first's", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("b")]);
-    calls[0]!.resolve(answer({ "pane-b": said("Old") }));
-    await settled();
-    reads.sync([target("b", "2")]);
-    calls[1]!.resolve(answer({ "pane-b": said("Let me run the tests") }));
-    await settled();
-    expect(reads.summaries().get("b")?.text).toBe("Let me run the tests");
-    expect(waits.map((wait) => wait.ms)).toEqual([SUMMARY_RETRY_MS]);
-    waits[0]!.run();
-    expect(calls).toHaveLength(3);
-    expect(calls[2]!.paneIds).toEqual(["pane-b"]);
-    calls[2]!.resolve(answer({ "pane-b": said("All tests pass.") }));
-    await settled();
-    expect(reads.summaries().get("b")?.text).toBe("All tests pass.");
-    expect(waits).toHaveLength(1);
-    expect(calls).toHaveLength(3);
+    const h = harness();
+    h.reads.sync([target("b")]); await h.reply(0, { "pane-b": said("Old") });
+    h.reads.sync([target("b", "2")]); await h.reply(1, { "pane-b": said("Let me run the tests") });
+    expect([h.text("b"), h.waits.map((w) => w.ms)]).toEqual(["Let me run the tests", [SUMMARY_RETRY_MS]]);
+    h.waits[0]!.run();
+    expect([h.calls.length, h.calls[2]!.paneIds]).toEqual([3, ["pane-b"]]);
+    await h.reply(2, { "pane-b": said("All tests pass.") });
+    expect([h.text("b"), h.waits.length, h.calls.length]).toEqual(["All tests pass.", 1, 3]);
   });
 
   it("asks a row once more after its first answer under a stamp that replaced one never answered", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a", "1")]);
-    reads.sync([target("a", "2")]);
-    calls[0]!.resolve(answer({ "pane-a": said("dropped") }));
-    await settled();
-    calls[1]!.resolve(answer({ "pane-a": null }));
-    await settled();
-    expect(waits.map((wait) => wait.ms)).toEqual([SUMMARY_RETRY_MS]);
+    const h = harness();
+    h.reads.sync([target("a", "1")]); h.reads.sync([target("a", "2")]);
+    await h.reply(0, { "pane-a": said("dropped") });
+    await h.reply(1, { "pane-a": null });
+    expect(h.waits.map((w) => w.ms)).toEqual([SUMMARY_RETRY_MS]);
   });
 
   it("asks no row once more under its first stamp on the page", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a"), target("b")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Hi"), "pane-b": null }));
-    await settled();
-    expect(waits).toHaveLength(0);
-    expect(calls).toHaveLength(1);
+    const h = harness();
+    h.reads.sync([target("a"), target("b")]);
+    await h.reply(0, { "pane-a": said("Hi"), "pane-b": null });
+    expect([h.waits.length, h.calls.length]).toEqual([0, 1]);
   });
 
   it("cancels the once-more ask under a new stamp when the target leaves, whatever its answer said", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Old") }));
-    await settled();
-    reads.sync([target("a", "2")]);
-    calls[1]!.resolve(answer({ "pane-a": said("New") }));
-    await settled();
-    expect(waits.map((wait) => wait.cancelled)).toEqual([false]);
-    reads.sync([]);
-    expect(waits.map((wait) => wait.cancelled)).toEqual([true]);
-    waits[0]!.run();
-    expect(calls).toHaveLength(2);
+    const h = harness();
+    h.reads.sync([target("a")]); await h.reply(0, { "pane-a": said("Old") });
+    h.reads.sync([target("a", "2")]); await h.reply(1, { "pane-a": said("New") });
+    expect(h.waits.map((w) => w.cancelled)).toEqual([false]);
+    h.reads.sync([]);
+    expect(h.waits.map((w) => w.cancelled)).toEqual([true]);
+    h.waits[0]!.run();
+    expect(h.calls).toHaveLength(2);
   });
 
   it("keeps a row's words answered under an absent herdr lifetime when it becomes known, until the new answer replaces them", async () => {
-    const { reads, calls } = harness();
-    reads.sync([target("a", ":f1:3:done")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Words before the proof") }));
-    await settled();
-    reads.sync([target("a", "life-1:f1:3:done", "local", "life-1")]);
-    expect(reads.summaries().get("a")?.text).toBe("Words before the proof");
-    expect(calls).toHaveLength(2);
-    calls[1]!.resolve(answer({ "pane-a": said("Words after the proof") }));
-    await settled();
-    expect(reads.summaries().get("a")?.text).toBe("Words after the proof");
+    const h = harness();
+    h.reads.sync([target("a", ":f1:3:done")]); await h.reply(0, { "pane-a": said("Words before the proof") });
+    h.reads.sync([target("a", "life-1:f1:3:done", "local", "life-1")]);
+    expect([h.text("a"), h.calls.length]).toEqual(["Words before the proof", 2]);
+    await h.reply(1, { "pane-a": said("Words after the proof") });
+    expect(h.text("a")).toBe("Words after the proof");
   });
 
   it("drops a row's words at once when its PC's herdr lifetime changes, and fills them from the new answer", async () => {
-    const { reads, calls, notified } = harness();
-    reads.sync([target("a", "life-1:f1:3:done", "local", "life-1")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Old pane's words") }));
-    await settled();
-    reads.sync([target("a", "life-2:f1:3:done", "local", "life-2")]);
-    expect(reads.summaries().has("a")).toBe(false);
-    expect(notified()).toBe(2);
-    calls[1]!.resolve(answer({ "pane-a": said("New pane's words") }));
-    await settled();
-    expect(reads.summaries().get("a")?.text).toBe("New pane's words");
-    reads.sync([target("a", "life-2:f2:4:done", "local", "life-2")]);
-    expect(reads.summaries().get("a")?.text).toBe("New pane's words");
+    const h = harness();
+    h.reads.sync([target("a", "life-1:f1:3:done", "local", "life-1")]); await h.reply(0, { "pane-a": said("Old pane's words") });
+    h.reads.sync([target("a", "life-2:f1:3:done", "local", "life-2")]);
+    expect([h.reads.summaries().has("a"), h.notified()]).toEqual([false, 2]);
+    await h.reply(1, { "pane-a": said("New pane's words") });
+    expect(h.text("a")).toBe("New pane's words");
+    h.reads.sync([target("a", "life-2:f2:4:done", "local", "life-2")]);
+    expect(h.text("a")).toBe("New pane's words");
   });
 
   it("cancels the once-more ask of a row whose target moved on or left", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a"), target("b")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Same"), "pane-b": said("Same") }));
-    await settled();
-    reads.sync([target("a", "2"), target("b", "2")]);
-    calls[1]!.resolve(answer({ "pane-a": said("Same"), "pane-b": said("Same") }));
-    await settled();
-    expect(waits.map((wait) => wait.cancelled)).toEqual([false, false]);
-    reads.sync([target("a", "3")]);
-    expect(waits.map((wait) => wait.cancelled)).toEqual([true, true]);
+    const h = harness();
+    h.reads.sync([target("a"), target("b")]); await h.reply(0, { "pane-a": said("Same"), "pane-b": said("Same") });
+    h.reads.sync([target("a", "2"), target("b", "2")]); await h.reply(1, { "pane-a": said("Same"), "pane-b": said("Same") });
+    expect(h.waits.map((w) => w.cancelled)).toEqual([false, false]);
+    h.reads.sync([target("a", "3")]);
+    expect(h.waits.map((w) => w.cancelled)).toEqual([true, true]);
   });
 
   it("asks a PC that has no route only once", async () => {
-    const { reads, calls } = harness();
-    reads.sync([target("a")]);
-    calls[0]!.resolve(null);
-    await settled();
-    reads.sync([target("a", "2"), target("b")]);
-    expect(calls).toHaveLength(1);
-    reads.sync([target("a", "2"), target("b"), target("c", "1", "other")]);
-    expect(calls.map((call) => call.machineId)).toEqual(["local", "other"]);
+    const h = harness();
+    h.reads.sync([target("a")]); await h.reply(0, null);
+    h.reads.sync([target("a", "2"), target("b")]); expect(h.calls).toHaveLength(1);
+    h.reads.sync([target("a", "2"), target("b"), target("c", "1", "other")]);
+    expect(h.calls.map((c) => c.machineId)).toEqual(["local", "other"]);
   });
 
   it("drops an answer for a target that left, and its summary with it", async () => {
-    const { reads, calls, notified } = harness();
-    reads.sync([target("a"), target("b")]);
-    reads.sync([target("b")]);
-    calls[0]!.resolve(answer({ "pane-a": said("gone"), "pane-b": said("kept") }));
-    await settled();
-    expect([...reads.summaries().keys()]).toEqual(["b"]);
-    reads.sync([]);
-    expect(reads.summaries().size).toBe(0);
-    expect(notified()).toBe(2);
+    const h = harness();
+    h.reads.sync([target("a"), target("b")]); h.reads.sync([target("b")]);
+    await h.reply(0, { "pane-a": said("gone"), "pane-b": said("kept") });
+    expect([...h.reads.summaries().keys()]).toEqual(["b"]);
+    h.reads.sync([]);
+    expect([h.reads.summaries().size, h.notified()]).toEqual([0, 2]);
   });
 
   it("drops an answer for a stamp that moved on while it was in flight, then reads the new stamp", async () => {
-    const { reads, calls, notified } = harness();
-    reads.sync([target("a", "1")]);
-    reads.sync([target("a", "2")]);
-    expect(calls).toHaveLength(1);
-    const before = reads.summaries();
-    calls[0]!.resolve(answer({ "pane-a": said("Old") }));
-    await settled();
-    expect(reads.summaries()).toBe(before);
-    expect(notified()).toBe(0);
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.paneIds).toEqual(["pane-a"]);
-    calls[1]!.resolve(answer({ "pane-a": said("New") }));
-    await settled();
-    expect(reads.summaries().get("a")?.text).toBe("New");
-    expect(notified()).toBe(1);
+    const h = harness();
+    h.reads.sync([target("a", "1")]); h.reads.sync([target("a", "2")]);
+    expect(h.calls).toHaveLength(1);
+    const before = h.reads.summaries();
+    await h.reply(0, { "pane-a": said("Old") });
+    expect([h.reads.summaries() === before, h.notified(), h.calls.length, h.calls[1]!.paneIds]).toEqual([true, 0, 2, ["pane-a"]]);
+    await h.reply(1, { "pane-a": said("New") });
+    expect([h.text("a"), h.notified()]).toEqual(["New", 1]);
   });
 
   it("cancels a waiting retry when its stamp moves on or its key leaves", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a"), target("b")]);
-    calls[0]!.resolve(answer({}));
-    await settled();
-    expect(waits.map((wait) => wait.cancelled)).toEqual([false, false]);
-    reads.sync([target("a", "2")]);
-    expect(waits.map((wait) => wait.cancelled)).toEqual([true, true]);
+    const h = harness();
+    h.reads.sync([target("a"), target("b")]); await h.reply(0, {});
+    expect(h.waits.map((w) => w.cancelled)).toEqual([false, false]);
+    h.reads.sync([target("a", "2")]);
+    expect(h.waits.map((w) => w.cancelled)).toEqual([true, true]);
   });
 
   it("takes the server's clock offset out of at and askedAt", async () => {
-    const deviceNow = Date.parse("2026-11-12T10:00:00.000Z");
-    const { reads, calls } = harness(deviceNow);
-    reads.sync([target("a"), target("b")]);
-    calls[0]!.resolve(answer({
+    const h = harness(Date.parse("2026-11-12T10:00:00.000Z"));
+    h.reads.sync([target("a"), target("b")]);
+    await h.reply(0, {
       "pane-a": { ...said("ok", "2026-11-12T10:04:00.000Z"), asked_at: "2026-11-12T10:01:00.000Z" },
       "pane-b": said("never asked", "2026-11-12T10:03:00.000Z"),
-    }, "2026-11-12T10:05:00.000Z"));
-    await settled();
-    expect(reads.summaries().get("a")).toEqual({
-      role: "assistant", text: "ok", failed: false,
-      at: Date.parse("2026-11-12T09:59:00.000Z"), askedAt: Date.parse("2026-11-12T09:56:00.000Z"),
-    });
-    expect(reads.summaries().get("b")).toEqual({ role: "assistant", text: "never asked", failed: false, at: Date.parse("2026-11-12T09:58:00.000Z"), askedAt: null });
+    }, "2026-11-12T10:05:00.000Z");
+    expect(h.reads.summaries().get("a")).toEqual({ role: "assistant", text: "ok", failed: false, at: Date.parse("2026-11-12T09:59:00.000Z"), askedAt: Date.parse("2026-11-12T09:56:00.000Z") });
+    expect(h.reads.summaries().get("b")).toEqual({ role: "assistant", text: "never asked", failed: false, at: Date.parse("2026-11-12T09:58:00.000Z"), askedAt: null });
   });
 
   it("keeps failed: true from the wire, and false when the wire says nothing", async () => {
-    const { reads, calls } = harness();
-    reads.sync([target("a"), target("b")]);
-    calls[0]!.resolve(answer({ "pane-a": { ...said("Deploy failed"), failed: true }, "pane-b": said("Done") }));
-    await settled();
-    expect(reads.summaries().get("a")?.failed).toBe(true);
-    expect(reads.summaries().get("b")?.failed).toBe(false);
+    const h = harness();
+    h.reads.sync([target("a"), target("b")]);
+    await h.reply(0, { "pane-a": { ...said("Deploy failed"), failed: true }, "pane-b": said("Done") });
+    expect([h.reads.summaries().get("a")?.failed, h.reads.summaries().get("b")?.failed]).toEqual([true, false]);
   });
 
   it("replaces kept words and notifies once when only failed or askedAt changes", async () => {
-    const { reads, calls, notified } = harness();
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": said("Same") }));
-    await settled();
-    expect(notified()).toBe(1);
-    reads.sync([target("a", "2")]);
-    calls[1]!.resolve(answer({ "pane-a": said("Same") }));
-    await settled();
-    expect(notified()).toBe(1);
-    reads.sync([target("a", "3")]);
-    calls[2]!.resolve(answer({ "pane-a": { ...said("Same"), failed: true } }));
-    await settled();
-    expect(notified()).toBe(2);
-    expect(reads.summaries().get("a")?.failed).toBe(true);
-    reads.sync([target("a", "4")]);
-    expect(notified()).toBe(3);
-    expect(reads.summaries().get("a")?.failed).toBe(false);
-    calls[3]!.resolve(answer({ "pane-a": { ...said("Same"), failed: true, asked_at: "1970-01-01T00:00:01.000Z" } }));
-    await settled();
-    expect(notified()).toBe(4);
-    expect(reads.summaries().get("a")?.failed).toBe(true);
-    expect(reads.summaries().get("a")?.askedAt).toBe(1000);
+    const h = harness();
+    h.reads.sync([target("a", "1")]); await h.reply(0, { "pane-a": said("Same") }); expect(h.notified()).toBe(1);
+    h.reads.sync([target("a", "2")]); await h.reply(1, { "pane-a": said("Same") }); expect(h.notified()).toBe(1);
+    h.reads.sync([target("a", "3")]); await h.reply(2, { "pane-a": { ...said("Same"), failed: true } });
+    expect([h.notified(), h.reads.summaries().get("a")?.failed]).toEqual([2, true]);
+    h.reads.sync([target("a", "4")]);
+    expect([h.notified(), h.reads.summaries().get("a")?.failed]).toEqual([3, false]);
+    await h.reply(3, { "pane-a": { ...said("Same"), failed: true, asked_at: "1970-01-01T00:00:01.000Z" } });
+    expect([h.notified(), h.reads.summaries().get("a")?.failed, h.reads.summaries().get("a")?.askedAt]).toEqual([4, true, 1000]);
   });
 
   it("carries a row's words to its new stamp without their failed mark, which holds only for the state it was answered for", async () => {
-    const { reads, calls } = harness();
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": { ...said("Error: rate limited"), failed: true } }));
-    await settled();
-    expect(reads.summaries().get("a")?.failed).toBe(true);
-    reads.sync([target("a", "2")]);
-    expect(reads.summaries().get("a")).toMatchObject({ text: "Error: rate limited", failed: false });
-    calls[1]!.resolve(answer({ "pane-a": { ...said("Error: rate limited"), failed: true } }));
-    await settled();
-    expect(reads.summaries().get("a")?.failed).toBe(true);
+    const h = harness();
+    h.reads.sync([target("a", "1")]); await h.reply(0, { "pane-a": { ...said("Error: rate limited"), failed: true } });
+    expect(h.reads.summaries().get("a")?.failed).toBe(true);
+    h.reads.sync([target("a", "2")]);
+    expect(h.reads.summaries().get("a")).toMatchObject({ text: "Error: rate limited", failed: false });
+    await h.reply(1, { "pane-a": { ...said("Error: rate limited"), failed: true } });
+    expect(h.reads.summaries().get("a")?.failed).toBe(true);
   });
 
   it("keeps the old words after a stamp change until the new read settles", async () => {
-    const { reads, calls } = harness();
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": said("First") }));
-    await settled();
-    reads.sync([target("a", "2")]);
-    expect(reads.summaries().get("a")?.text).toBe("First");
-    calls[1]!.resolve(answer({ "pane-a": said("Second") }));
-    await settled();
-    expect(reads.summaries().get("a")?.text).toBe("Second");
-    reads.sync([target("a", "3")]);
-    expect(reads.summaries().get("a")?.text).toBe("Second");
-    calls[2]!.resolve(answer({ "pane-a": null }));
-    await settled();
-    expect(reads.summaries().has("a")).toBe(false);
+    const h = harness();
+    h.reads.sync([target("a", "1")]); await h.reply(0, { "pane-a": said("First") });
+    h.reads.sync([target("a", "2")]); expect(h.text("a")).toBe("First");
+    await h.reply(1, { "pane-a": said("Second") }); expect(h.text("a")).toBe("Second");
+    h.reads.sync([target("a", "3")]); expect(h.text("a")).toBe("Second");
+    await h.reply(2, { "pane-a": null }); expect(h.reads.summaries().has("a")).toBe(false);
   });
 
   it("asks a failed request again after the wait, three times at most", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a")]);
-    calls[0]!.reject(new Error("offline"));
-    await settled();
+    const h = harness();
+    h.reads.sync([target("a")]); await h.fail(0);
     for (let attempt = 1; attempt <= SUMMARY_RETRIES; attempt++) {
-      expect(waits).toHaveLength(attempt);
-      expect(waits[attempt - 1]!.ms).toBe(SUMMARY_RETRY_MS);
-      waits[attempt - 1]!.run();
-      expect(calls).toHaveLength(attempt + 1);
-      expect(calls[attempt]!.paneIds).toEqual(["pane-a"]);
-      calls[attempt]!.reject(new Error("offline"));
-      await settled();
+      expect([h.waits.length, h.waits[attempt - 1]!.ms]).toEqual([attempt, SUMMARY_RETRY_MS]);
+      h.waits[attempt - 1]!.run();
+      expect([h.calls.length, h.calls[attempt]!.paneIds]).toEqual([attempt + 1, ["pane-a"]]);
+      await h.fail(attempt);
     }
-    expect(waits).toHaveLength(SUMMARY_RETRIES);
-    expect(calls).toHaveLength(SUMMARY_RETRIES + 1);
-    reads.sync([target("a")]);
-    expect(calls).toHaveLength(SUMMARY_RETRIES + 1);
+    expect([h.waits.length, h.calls.length]).toEqual([SUMMARY_RETRIES, SUMMARY_RETRIES + 1]);
+    h.reads.sync([target("a")]);
+    expect(h.calls).toHaveLength(SUMMARY_RETRIES + 1);
   });
 
   it("does not recheck a returned row whose exhausted stamp departed during reopening", async () => {
-    const h = harness();
-    const working = target("a", ":0:working");
-    const blocked = target("a", ":0:blocked");
-    h.reads.sync([working]);
-    h.calls.at(-1)?.resolve(answer({ "pane-a": said("Working") }));
-    await settled();
-    h.reads.sync([blocked]);
-    await omitThrough(h);
-
-    h.reads.sync([], true);
-    h.reads.sync([blocked]);
-    const requests = h.calls.length;
-    const waits = h.waits.length;
-    h.calls.at(-1)?.resolve(answer({ "pane-a": said("Returned") }));
-    await settled();
+    const h = harness(), working = target("a", ":0:working"), blocked = target("a", ":0:blocked");
+    h.reads.sync([working]); await h.reply(-1, { "pane-a": said("Working") });
+    h.reads.sync([blocked]); await omitThrough(h);
+    h.reads.sync([], true); h.reads.sync([blocked]);
+    const requests = h.calls.length, waits = h.waits.length;
+    await h.reply(-1, { "pane-a": said("Returned") });
     for (const wait of h.waits.slice(waits)) wait.run();
-
-    expect(h.reads.summaries().get("a")?.text).toBe("Returned");
-    expect(h.calls).toHaveLength(requests);
+    expect([h.text("a"), h.calls.length]).toEqual(["Returned", requests]);
   });
 
   it.each([false, true])("reopening during the final retry recovers the row without a duplicate request (final retry answers: %s)", async (answers) => {
-    const h = harness();
-    const row = target("a");
-    h.reads.sync([row]);
-    await omitThrough(h, SUMMARY_RETRIES - 1);
+    const h = harness(), row = target("a");
+    h.reads.sync([row]); await omitThrough(h, SUMMARY_RETRIES - 1);
     h.waits.at(-1)?.run();
-    const requests = h.calls.length;
-    const waits = h.waits.length;
-
+    const requests = h.calls.length, waits = h.waits.length;
     h.reads.sync([row], true);
-    h.calls.at(-1)?.resolve(answer(answers ? { "pane-a": said("Recovered") } : {}));
-    await settled();
+    await h.reply(-1, answers ? { "pane-a": said("Recovered") } : {});
     for (const wait of h.waits.slice(waits)) wait.run();
-    if (!answers && h.calls.length > requests) {
-      h.calls.at(-1)?.resolve(answer({ "pane-a": said("Recovered") }));
-      await settled();
-    }
-
-    expect(h.reads.summaries().get("a")?.text).toBe("Recovered");
-    expect(h.calls).toHaveLength(requests + (answers ? 0 : 1));
+    if (!answers && h.calls.length > requests) await h.reply(-1, { "pane-a": said("Recovered") });
+    expect([h.text("a"), h.calls.length]).toEqual(["Recovered", requests + (answers ? 0 : 1)]);
   });
 
   it("retries on reopening when working returns with the same stamp after blocked", async () => {
-    const h = harness();
-    const working = target("a", ":0:working");
-    h.reads.sync([working]);
-    h.calls.at(-1)?.resolve(answer({ "pane-a": said("Previous working state") }));
-    await settled();
-    h.reads.sync([target("a", ":0:blocked")]);
-    await omitThrough(h);
+    const h = harness(), working = target("a", ":0:working");
+    h.reads.sync([working]); await h.reply(-1, { "pane-a": said("Previous working state") });
+    h.reads.sync([target("a", ":0:blocked")]); await omitThrough(h);
     expect(h.reads.summaries().has("a")).toBe(false);
-    h.reads.sync([working]);
-    await omitThrough(h);
-
-    h.reads.sync([working], true);
-    h.calls.at(-1)?.resolve(answer({ "pane-a": said("Current working state") }));
-    await settled();
-
-    expect(h.reads.summaries().get("a")?.text).toBe("Current working state");
+    h.reads.sync([working]); await omitThrough(h);
+    h.reads.sync([working], true); await h.reply(-1, { "pane-a": said("Current working state") });
+    expect(h.text("a")).toBe("Current working state");
   });
 
-  it("removes the words of an earlier stamp once the new read has used its retries", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": said("First") }));
-    await settled();
-    reads.sync([target("a", "2")]);
-    calls[1]!.reject(new Error("offline"));
-    await settled();
+  it.each<[string, boolean]>([
+    ["removes the words of an earlier stamp once the new read has used its retries", true],
+    ["removes the words of an earlier stamp once a pane left out of every answer has used its retries", false],
+  ])("%s", async (_name, mixedFail) => {
+    const h = harness();
+    h.reads.sync([target("a", "1")]); await h.reply(0, { "pane-a": said("First") });
+    h.reads.sync([target("a", "2")]);
+    if (mixedFail) await h.fail(1); else await h.reply(1, {});
     for (let attempt = 1; attempt <= SUMMARY_RETRIES; attempt++) {
-      expect(reads.summaries().get("a")?.text).toBe("First");
-      waits[attempt - 1]!.run();
-      if (attempt % 2 === 1) calls[attempt + 1]!.reject(new Error("offline")); else calls[attempt + 1]!.resolve(answer({}));
-      await settled();
+      expect(h.text("a")).toBe("First");
+      h.waits[attempt - 1]!.run();
+      if (mixedFail && attempt % 2 === 1) await h.fail(attempt + 1); else await h.reply(attempt + 1, {});
     }
-    expect(calls).toHaveLength(SUMMARY_RETRIES + 2);
-    expect(reads.summaries().has("a")).toBe(false);
-  });
-
-  it("removes the words of an earlier stamp once a pane left out of every answer has used its retries", async () => {
-    const { reads, calls, waits } = harness();
-    reads.sync([target("a", "1")]);
-    calls[0]!.resolve(answer({ "pane-a": said("First") }));
-    await settled();
-    reads.sync([target("a", "2")]);
-    calls[1]!.resolve(answer({}));
-    await settled();
-    for (let attempt = 1; attempt <= SUMMARY_RETRIES; attempt++) {
-      expect(reads.summaries().get("a")?.text).toBe("First");
-      waits[attempt - 1]!.run();
-      calls[attempt + 1]!.resolve(answer({}));
-      await settled();
-    }
-    expect(waits).toHaveLength(SUMMARY_RETRIES);
-    expect(calls).toHaveLength(SUMMARY_RETRIES + 2);
-    expect(reads.summaries().has("a")).toBe(false);
+    expect([h.waits.length, h.calls.length, h.reads.summaries().has("a")]).toEqual([SUMMARY_RETRIES, SUMMARY_RETRIES + 2, false]);
   });
 
   it("releases the PC and retries the batch when taking an answer throws, leaving no unhandled rejection", async () => {
-    const unhandled: unknown[] = [];
-    const hear = (error: unknown) => { unhandled.push(error); };
+    const unhandled: unknown[] = [], hear = (e: unknown) => { unhandled.push(e); };
     process.on("unhandledRejection", hear);
     try {
-      const { reads, calls, waits } = harness();
-      reads.sync([target("a")]);
-      reads.sync([target("a"), target("b")]);
-      calls[0]!.resolve({ server_time: "1970-01-01T00:00:00.000Z" } as PaneSummaries);
-      await settled();
-      await tick();
-      expect(calls.map((call) => call.paneIds)).toEqual([["pane-a"], ["pane-b"]]);
-      expect(waits.map((wait) => wait.ms)).toEqual([SUMMARY_RETRY_MS]);
-      expect(unhandled).toEqual([]);
+      const h = harness();
+      h.reads.sync([target("a")]); h.reads.sync([target("a"), target("b")]);
+      h.calls[0]!.resolve({ server_time: "1970-01-01T00:00:00.000Z" } as PaneSummaries);
+      await settled(); await tick();
+      expect([h.calls.map((c) => c.paneIds), h.waits.map((w) => w.ms), unhandled]).toEqual([[["pane-a"], ["pane-b"]], [SUMMARY_RETRY_MS], []]);
     } finally { process.off("unhandledRejection", hear); }
   });
 
   it("keeps an answer taken with no subscriber, and starts no read for the same targets again", async () => {
-    const { reads, calls } = harness(0, false);
-    reads.sync([target("a")]);
-    calls[0]!.resolve(answer({ "pane-a": said("while away") }));
-    await settled();
-    expect(reads.summaries().get("a")?.text).toBe("while away");
+    const h = harness(0, false);
+    h.reads.sync([target("a")]); await h.reply(0, { "pane-a": said("while away") });
+    expect(h.text("a")).toBe("while away");
     let notified = 0;
-    const unsubscribe = reads.subscribe(() => { notified++; });
-    reads.sync([target("a")]);
-    expect(calls).toHaveLength(1);
-    expect(notified).toBe(0);
-    expect(reads.summaries().get("a")?.text).toBe("while away");
+    const unsubscribe = h.reads.subscribe(() => { notified++; });
+    h.reads.sync([target("a")]);
+    expect([h.calls.length, notified, h.text("a")]).toEqual([1, 0, "while away"]);
     unsubscribe();
   });
 });

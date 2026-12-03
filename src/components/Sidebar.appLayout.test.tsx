@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, jest, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from "bun:test";
 import { act, createElement } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { stubProperties } from "../lib/test-helpers.ts";
 
 import { HC_OTHER_WORKSPACE_ID } from "../../shared/machines.ts";
 import type { SessionSnapshot, WorkspaceInfo } from "../../shared/protocol.ts";
@@ -26,365 +27,238 @@ const roster = (workspaces: WorkspaceInfo[]): SessionSnapshot => ({
   tabs: workspaces.map((w) => ({ tab_id: w.active_tab_id, workspace_id: w.workspace_id, label: w.label, number: 1, pane_count: 1, focused: false, agent_status: "idle" })),
   panes: workspaces.map((w) => ({ pane_id: `${w.workspace_id}:p`, workspace_id: w.workspace_id, tab_id: w.active_tab_id, terminal_id: `${w.workspace_id}:term`, revision: 1, focused: false, agent_status: "idle" })),
 });
+const withAgents = (shown: SessionSnapshot): SessionSnapshot => ({ ...shown, panes: shown.panes.map((e) => ({ ...e, agent: "claude" })) });
 const actions = new Proxy({}, { get: () => () => {} }) as AppActions;
+const urlOf = (input: string | URL | Request) => typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+const mockFetch = (fn: (input: string | URL | Request, init?: RequestInit) => Promise<Response>) =>
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(fn, { preconnect: globalThis.fetch.preconnect }));
+const notFoundFetch = () => mockFetch(async () => Response.json({ error: "not_found" }, { status: 404 }));
+const openTabSpy = () => {
+  const opened: unknown[] = [];
+  const spying = new Proxy({}, { get: (_, name) => name === "openNewTab" ? (target: unknown) => opened.push(target) : () => {} }) as AppActions;
+  return { opened, spying };
+};
+
 describe("the sidebar on a PC the Herdr app lays out", () => {
   let page: Page;
-  const browserGlobals = ["HTMLElement", "Element", "Node", "Event", "CustomEvent", "localStorage"] as const;
-  const savedBrowserGlobals = new Map(browserGlobals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   let pinsBefore: string[];
   let requested: string[];
 
   beforeEach(() => {
     page = openPage();
-    Object.defineProperties(page.window, {
-      innerWidth: { configurable: true, value: 1280 },
-      innerHeight: { configurable: true, value: 800 },
-      requestAnimationFrame: { configurable: true, value: () => 1 },
-      cancelAnimationFrame: { configurable: true, value: () => {} },
-    });
-    Object.defineProperty(page.window.navigator, "platform", { configurable: true, value: "Linux" });
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-    for (const key of browserGlobals) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: page.window[key] });
+    stubProperties(page.window, { innerWidth: 1280, innerHeight: 800, requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} });
+    stubProperties(page.window.navigator, { platform: "Linux" });
+    stubProperties(page.window.document, { visibilityState: "visible" });
+    page.mirrorGlobals(["HTMLElement", "Element", "Node", "Event", "CustomEvent", "localStorage"]);
     requested = [];
     pinsBefore = currentSidebarPins();
     setSidebarPins([]);
   });
 
   afterEach(async () => {
+    jest.useRealTimers();
     await page.close();
     setSidebarPins(pinsBefore);
-    for (const [key, descriptor] of savedBrowserGlobals) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
+    mock.restore();
   });
 
-  async function draw(snapshot: SessionSnapshot, offer: LayoutOffer, online = false, given: { actions?: AppActions; watching?: boolean; filter?: SidebarFilter } = {}): Promise<ReorderCoordinator> {
-    const coordinator = new ReorderCoordinator();
+  async function draw(
+    snapshot: SessionSnapshot, offer: LayoutOffer, online = false,
+    given: { actions?: AppActions; watching?: boolean; filter?: SidebarFilter; selectedPaneId?: string | null; coordinator?: ReorderCoordinator } = {},
+  ): Promise<ReorderCoordinator> {
+    const coordinator = given.coordinator ?? new ReorderCoordinator();
+    const selectedPaneId = "selectedPaneId" in given ? given.selectedPaneId! : (snapshot.workspaces[0] ? `${snapshot.workspaces[0].workspace_id}:p` : null);
     await page.render(createElement(SettingsProvider, null, createElement(SidebarFilterProvider, { value: { filter: given.filter ?? inactiveSidebarFilter(), reportBranches: () => {} } },
-        createElement(AppLayoutContext.Provider, { value: offer }, createElement(ReorderContext.Provider, { value: coordinator },
-          createElement(Sidebar, { snapshot, online, selectedPaneId: `${snapshot.workspaces[0]!.workspace_id}:p`, actions: given.actions ?? actions, watching: given.watching }))))));
+      createElement(AppLayoutContext.Provider, { value: offer }, createElement(ReorderContext.Provider, { value: coordinator },
+        createElement(Sidebar, { snapshot, online, selectedPaneId, actions: given.actions ?? actions, watching: given.watching }))))));
     return coordinator;
   }
+
   const menuButtons = () => [...document.querySelectorAll<HTMLButtonElement>(".row-menu button[data-item]")];
-  const menuItem = (id: string) => {
-    const item = menuButtons().find((button) => button.getAttribute("data-item") === id);
-    if (!item) throw new Error(`Missing menu item ${id}`);
-    return item;
-  };
+  const menuItem = (id: string) => { const item = menuButtons().find((b) => b.getAttribute("data-item") === id); if (!item) throw new Error(`Missing menu item ${id}`); return item; };
   const pressMenu = (id: string) => act(async () => { menuItem(id).click(); });
-  const menuOf = async (label: string): Promise<(string | null)[]> => {
-    await act(async () => { page.one(`[aria-label="More for ${label}"]`).click(); });
-    return menuButtons().map((item) => item.getAttribute("data-item"));
-  };
+  const menuOf = async (label: string) => { await act(async () => { page.one(`[aria-label="More for ${label}"]`).click(); }); return menuButtons().map((i) => i.getAttribute("data-item")); };
   const row = (id: string) => page.one(`[data-pane="${id}:p"]`);
   const keyPress = (key: string, altKey: boolean) => new window.KeyboardEvent("keydown", { key, altKey, bubbles: true, cancelable: true });
   const confirmButton = () => document.querySelector<HTMLButtonElement>(".confirm-dialog .btn-danger");
-  const confirm = () => act(async () => {
-    const button = confirmButton();
-    if (!button) throw new Error("Missing confirmation action");
-    button.click();
-  });
+  const confirm = () => act(async () => { const b = confirmButton(); if (!b) throw new Error("Missing confirmation action"); b.click(); });
   const confirmError = () => document.querySelector(".confirm-dialog [role=alert]")?.textContent;
+  const agentsUnder = (id: string) => [...page.container.querySelectorAll(`li[data-workspace="${id}"] li[data-agent-pane]`)].map((a) => a.getAttribute("data-agent-pane"));
 
-  it("offers a TUI PC's rows their rename, worktree and delete items", async () => {
-    await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), TUI);
-    expect(await menuOf("root")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close", "new-worktree", "open-worktree", "fold"]);
-    expect(await menuOf("child")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close", "delete-worktree"]);
+  it.each([
+    ["TUI", TUI, ["pin-workspace", "rename-workspace", "session-history", "close", "new-worktree", "open-worktree", "fold"], ["pin-workspace", "rename-workspace", "session-history", "close", "delete-worktree"]],
+    ["APP_CORE", APP_CORE, ["pin-workspace", "session-history", "close", "fold"], ["pin-workspace", "session-history", "close"]],
+    ["OVIS_CORE", OVIS_CORE, ["pin-workspace", "rename-workspace", "session-history", "close", "new-worktree", "open-worktree", "fold"], ["pin-workspace", "rename-workspace", "session-history", "close", "delete-worktree"]],
+  ] as const)("offers the expected workspace menu items for %s", async (_name, offer, rootItems, childItems) => {
+    await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), offer);
+    expect([await menuOf("root"), await menuOf("child")]).toEqual([[...rootItems], [...childItems]]);
   });
 
-  it("offers no close or delete for a workspace, or its repository's group, holding a locked pinned agent (#2432)", async () => {
+  it("handles locked pinned agent close guards, Close group confirmation snapshotting, and Other terminals no-rename (#2432, #2806)", async () => {
     page.window.localStorage.setItem("ovis:settings", JSON.stringify({ agentLocks: true, lockedAgents: ["local:child:p"] }));
     setSidebarPins(["local:child:p"]);
     await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true)), workspace("other")]), TUI);
-    expect(await menuOf("root")).toEqual(["pin-workspace", "rename-workspace", "session-history", "new-worktree", "open-worktree", "fold"]);
-    expect(await menuOf("child")).toEqual(["pin-workspace", "rename-workspace", "session-history"]);
-    expect(await menuOf("other")).toContain("close");
-  });
+    expect([await menuOf("root"), await menuOf("child"), (await menuOf("other")).includes("close")])
+      .toEqual([["pin-workspace", "rename-workspace", "session-history", "new-worktree", "open-worktree", "fold"], ["pin-workspace", "rename-workspace", "session-history"], true]);
 
-  it("sends Close group only for the group the confirmation was opened over (#2432)", async () => {
-    const view = (shown: SessionSnapshot) => createElement(SettingsProvider, null, createElement(SidebarFilterProvider, { value: { filter: inactiveSidebarFilter(), reportBranches: () => {} } },
-      createElement(AppLayoutContext.Provider, { value: TUI }, createElement(ReorderContext.Provider, { value: new ReorderCoordinator() },
-        createElement(Sidebar, { snapshot: shown, online: false, selectedPaneId: "root:p", actions })))));
+    await page.render(null);
+    page.window.localStorage.setItem("ovis:settings", JSON.stringify({}));
+    setSidebarPins([]);
     const group = [workspace("root", worktree(false)), workspace("child", worktree(true))];
     const closes: unknown[] = [];
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
-      if (String(input).endsWith("/workspace/close")) closes.push(JSON.parse(String(init?.body)));
-      return Response.json({ ok: true });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    const confirmAfter = async (shown: SessionSnapshot): Promise<void> => {
+    mockFetch(async (input, init) => { if (String(input).endsWith("/workspace/close")) closes.push(JSON.parse(String(init?.body))); return Response.json({ ok: true }); });
+    const confirmAfter = async (shown: SessionSnapshot) => {
       await draw(roster(group), TUI);
       await menuOf("root");
       await pressMenu("close");
-      await page.render(view(shown));
+      await draw(shown, TUI);
       if (confirmButton()) await confirm();
       await page.render(null);
     };
-    try {
-      await confirmAfter(roster(group));
-      expect(closes).toEqual([{ workspace_id: "root", close_group: true }]);
-      closes.length = 0;
-      page.window.localStorage.setItem("ovis:settings", JSON.stringify({ agentLocks: true, lockedAgents: ["local:late:p"] }));
-      setSidebarPins(["local:late:p"]);
-      await confirmAfter(roster([...group, workspace("late", worktree(true))]));
-      page.window.localStorage.setItem("ovis:settings", JSON.stringify({}));
-      setSidebarPins([]);
-      await confirmAfter(roster([...group, workspace("late", worktree(true))]));
-      expect(closes).toEqual([]);
-    } finally {
-      fetch.mockRestore();
-    }
+    await confirmAfter(roster(group));
+    expect(closes).toEqual([{ workspace_id: "root", close_group: true }]);
+    closes.length = 0;
+    page.window.localStorage.setItem("ovis:settings", JSON.stringify({ agentLocks: true, lockedAgents: ["local:late:p"] }));
+    setSidebarPins(["local:late:p"]);
+    await confirmAfter(roster([...group, workspace("late", worktree(true))]));
+    page.window.localStorage.setItem("ovis:settings", JSON.stringify({}));
+    setSidebarPins([]);
+    await confirmAfter(roster([...group, workspace("late", worktree(true))]));
+    expect(closes).toEqual([]);
+
+    await draw(roster([workspace("root"), { ...workspace(HC_OTHER_WORKSPACE_ID), label: "Other terminals" }]), OVIS_CORE);
+    expect([await menuOf("root"), await menuOf("Other terminals")]).toEqual([["pin-workspace", "rename-workspace", "session-history", "close"], ["pin-workspace", "session-history", "close"]]);
   });
 
   it("deletes the checkout the confirmation named, even when a later snapshot draws the workspace on another (#4211)", async () => {
     const at = (path: string, git_id: string) => ({ is_linked_worktree: true, repo_key: "r", repo_name: "r", repo_root: "/repo", checkout_path: path, git_id }) as WorkspaceInfo["worktree"];
-    const view = (shown: SessionSnapshot) => createElement(SettingsProvider, null, createElement(SidebarFilterProvider, { value: { filter: inactiveSidebarFilter(), reportBranches: () => {} } },
-      createElement(AppLayoutContext.Provider, { value: OVIS_CORE }, createElement(ReorderContext.Provider, { value: new ReorderCoordinator() },
-        createElement(Sidebar, { snapshot: shown, online: false, selectedPaneId: "root:p", actions })))));
     const removes: unknown[] = [];
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    mockFetch(async (input, init) => {
       if (String(input).endsWith("/worktree/remove")) {
         removes.push(JSON.parse(String(init?.body)));
         return Response.json({ error: { code: "dirty_worktree_requires_force", message: "contains modified or untracked files" } }, { status: 404 });
       }
       return Response.json({ ok: true });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    try {
-      await draw(roster([workspace("root", worktree(false)), workspace("child", at("/checkouts/a", "1:2:3"))]), OVIS_CORE);
-      await menuOf("child");
-      await pressMenu("delete-worktree");
-      await page.render(view(roster([workspace("root", worktree(false)), workspace("child", at("/checkouts/b", "1:2:4"))])));
-      await confirm();
-      expect({ error: confirmError(), action: confirmButton()?.textContent }).toEqual({ error: "contains modified or untracked files", action: "Delete anyway" });
-      // git refused a dirty checkout: Delete anyway names the same folder
-      await confirm();
-      expect(confirmError()).toBe("contains modified or untracked files");
-      expect(removes).toEqual([{ workspace_id: "child", expected_checkout: "/checkouts/a", expected_git_id: "1:2:3" }, { workspace_id: "child", force: true, expected_checkout: "/checkouts/a", expected_git_id: "1:2:3" }]);
-    } finally {
-      fetch.mockRestore();
-    }
-  });
-
-  it("leaves rename, the worktree actions and the checkout's delete out on a core PC, and keeps pin, earlier sessions, close and the fold", async () => {
-    await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), APP_CORE);
-    expect(await menuOf("root")).toEqual(["pin-workspace", "session-history", "close", "fold"]);
-    expect(await menuOf("child")).toEqual(["pin-workspace", "session-history", "close"]);
-  });
-
-  it("offers a core PC's rows their rename and worktree items where Ovis keeps its layout", async () => {
-    await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), OVIS_CORE);
-    expect(await menuOf("root")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close", "new-worktree", "open-worktree", "fold"]);
-    expect(await menuOf("child")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close", "delete-worktree"]);
-  });
-
-  it("offers no rename for a core's Other terminals, which has no name to change (#2806)", async () => {
-    await draw(roster([workspace("root"), { ...workspace(HC_OTHER_WORKSPACE_ID), label: "Other terminals" }]), OVIS_CORE);
-    expect(await menuOf("root")).toEqual(["pin-workspace", "rename-workspace", "session-history", "close"]);
-    expect(await menuOf("Other terminals")).toEqual(["pin-workspace", "session-history", "close"]);
-  });
-
-  it("counts the empty list's New workspace as a button, and starts one even when the count fails", async () => {
-    for (const failing of [false, true]) {
-      const told: string[] = [];
-      const started: string[] = [];
-      const counting = new Proxy({}, { get: (_, name) => name === "counted" ? (action: string, source: string) => { if (failing) throw new Error("storage full"); told.push(`${action}:${source}`); }
-        : name === "openNewSession" ? () => started.push("new") : () => {} }) as AppActions;
-      const logged = spyOn(console, "error").mockImplementation(() => {});
-      try {
-        await page.render(createElement(SettingsProvider, null, createElement(SidebarFilterProvider, { value: { filter: inactiveSidebarFilter(), reportBranches: () => {} } },
-            createElement(AppLayoutContext.Provider, { value: TUI }, createElement(ReorderContext.Provider, { value: new ReorderCoordinator() },
-              createElement(Sidebar, { snapshot: roster([]), online: true, selectedPaneId: null, actions: counting }))))));
-        const button = page.container.querySelectorAll<HTMLButtonElement>('button[class="btn"]')[0]!;
-        await act(async () => { button.click(); });
-      } finally { logged.mockRestore(); }
-      expect([told, started]).toEqual([failing ? [] : ["new_workspace:button"], ["new"]]);
-      await page.render(null);
-
-    }
-  });
-
-  it("opens a new tab in a row's workspace from its menu, on a connected PC to a device that drives (#3772)", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
-    try {
-      const opened: unknown[] = [];
-      const spying = new Proxy({}, { get: (_, name) => name === "openNewTab" ? (target: unknown) => opened.push(target) : () => {} }) as AppActions;
-      await draw(roster([workspace("a"), workspace("b")]), TUI, true, { actions: spying });
-      expect(await menuOf("b")).toEqual(["pin-workspace", "new-tab", "rename-workspace", "session-history", "close"]);
-      const told: string[] = [];
-      const counting = spyOn(usageCounters, "paneUse").mockImplementation((name, machineId) => { told.push(`${name}@${machineId}`); });
-      try {
-        await pressMenu("new-tab");
-      } finally { counting.mockRestore(); }
-      expect(opened).toEqual([{ machineId: "local", workspaceId: "b" }]);
-      expect(told).toEqual(["new_tab_by_menu@local"]);
-      await page.render(null);
-
-      await draw(roster([workspace("a"), workspace("b")]), TUI, true, { actions: spying, watching: true });
-      expect(await menuOf("b")).not.toContain("new-tab");
-    } finally {
-      fetch.mockRestore();
-    }
-  });
-
-  it("leaves a folded repository's saved fold alone when New tab with agent… runs while Agents under workspaces is off", async () => {
-    page.window.localStorage.setItem("ovis:worktree-group-collapsed:local:r", "1");
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
-    try {
-      const opened: unknown[] = [];
-      const spying = new Proxy({}, { get: (_, name) => name === "openNewTab" ? (target: unknown) => opened.push(target) : () => {} }) as AppActions;
-      await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), TUI, true, { actions: spying });
-      expect(await menuOf("root")).toContain("new-tab");
-      await pressMenu("new-tab");
-      expect(opened).toEqual([{ machineId: "local", workspaceId: "root" }]);
-      expect(page.window.localStorage.getItem("ovis:worktree-group-collapsed:local:r")).toBe("1");
-      expect(await menuOf("root")).toContain("fold");
-      expect(menuItem("fold").textContent?.trim()).toBe("Expand");
-    } finally {
-      fetch.mockRestore();
-    }
-  });
-
-  it("unfolds a workspace whose fold outlived its agents when New tab with agent… makes a new one there", async () => {
-    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
-    page.window.localStorage.setItem("ovis:workspace-agents-folded:local", JSON.stringify(["a"]));
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
-    try {
-      const opened: unknown[] = [];
-      const spying = new Proxy({}, { get: (_, name) => name === "openNewTab" ? (target: unknown) => opened.push(target) : () => {} }) as AppActions;
-      await draw(roster([workspace("a"), workspace("b")]), TUI, true, { actions: spying });
-      await menuOf("a");
-      await pressMenu("new-tab");
-      expect(opened).toEqual([{ machineId: "local", workspaceId: "a" }]);
-      expect(page.window.localStorage.getItem("ovis:workspace-agents-folded:local")).toBe(JSON.stringify([]));
-    } finally {
-      fetch.mockRestore();
-    }
-  });
-
-  it("drops a workspace's saved fold when New tab with agent… makes an agent there while the sidebar filter is on", async () => {
-    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
-    page.window.localStorage.setItem("ovis:workspace-agents-folded:local", JSON.stringify(["a"]));
-    const kept = new Set(["a"]);
-    const filter: SidebarFilter = { query: "a", active: true, matches: 1, machines: new Map([["local", { shown: true, matched: false, workspaces: kept, matchedWorkspaces: kept, revealedWorkspaces: kept, panes: new Set(["a:p"]), matchedPanes: new Set() }]]) };
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
-    try {
-      const opened: unknown[] = [];
-      const spying = new Proxy({}, { get: (_, name) => name === "openNewTab" ? (target: unknown) => opened.push(target) : () => {} }) as AppActions;
-      await draw(roster([workspace("a"), workspace("b")]), TUI, true, { actions: spying, filter });
-      await menuOf("a");
-      await pressMenu("new-tab");
-      expect(opened).toEqual([{ machineId: "local", workspaceId: "a" }]);
-      expect(page.window.localStorage.getItem("ovis:workspace-agents-folded:local")).toBe(JSON.stringify([]));
-    } finally {
-      fetch.mockRestore();
-    }
-  });
-
-  it("offers Collapse and Expand for a row's agents while Agents under workspaces is on, one fold per row (#3771)", async () => {
-    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
-    const withAgents = (shown: SessionSnapshot): SessionSnapshot => ({ ...shown, panes: shown.panes.map((entry) => ({ ...entry, agent: "claude" })) });
-    await draw(withAgents(roster([workspace("a"), workspace("root", worktree(false)), workspace("child", worktree(true))])), TUI, true);
-    expect((await menuOf("a")).filter((id) => id === "fold")).toEqual(["fold"]);
-    const fold = () => menuItem("fold");
-    expect(fold().textContent?.trim()).toBe("Collapse");
-    await pressMenu("fold");
-    expect(page.window.localStorage.getItem("ovis:workspace-agents-folded:local")).toBe(JSON.stringify(["a"]));
-    expect((await menuOf("a")).filter((id) => id === "fold")).toEqual(["fold"]);
-    expect(fold().textContent?.trim()).toBe("Expand");
-    await pressMenu("new-tab");
-    expect(page.window.localStorage.getItem("ovis:workspace-agents-folded:local")).toBe(JSON.stringify([]));
-    expect((await menuOf("root")).filter((id) => id === "fold")).toEqual(["fold"]);
-    fetch.mockRestore();
-  });
-
-  // a repository row drawn without its worktrees (its group pinned apart, or the filter keeping none) folds its
-  // agents: its menu's fold and New tab with agent… work that same fold (#3884)
-  const agentsUnder = (id: string) => [...page.container.querySelectorAll(`li[data-workspace="${id}"] li[data-agent-pane]`)].map((agent) => agent.getAttribute("data-agent-pane"));
-  const keptRoot = new Set(["root"]);
-  const cases: [string, string[], SidebarFilter | undefined][] = [
-    ["its repository is pinned", ["local:workspace:root"], undefined],
-    ["only its worktree is pinned", ["local:workspace:child"], undefined],
-    ["the filter keeps it without its worktrees", [], { query: "root", active: true, matches: 1, machines: new Map([["local", { shown: true, matched: false, workspaces: keptRoot, matchedWorkspaces: keptRoot, revealedWorkspaces: keptRoot, panes: new Set(["root:p"]), matchedPanes: new Set<string>() }]]) }],
-  ];
-  for (const [name, pins, filter] of cases) {
-    it(`folds and unfolds a repository row's agents from its menu as from its row when ${name} (#3884)`, async () => {
-      page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
-      setSidebarPins(pins);
-      const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ error: "not_found" }, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
-      try {
-        const withAgents = (shown: SessionSnapshot): SessionSnapshot => ({ ...shown, panes: shown.panes.map((entry) => ({ ...entry, agent: "claude" })) });
-        await draw(withAgents(roster([workspace("root", worktree(false)), workspace("child", worktree(true))])), TUI, true, { filter });
-        expect(agentsUnder("root")).toEqual(["root:p"]);
-        await act(async () => { row("root").click(); });
-        expect(agentsUnder("root")).toEqual([]);
-        await menuOf("root");
-        expect(menuItem("fold").textContent?.trim()).toBe("Expand");
-        await pressMenu("fold");
-        expect(agentsUnder("root")).toEqual(["root:p"]);
-        await act(async () => { row("root").click(); });
-        await menuOf("root");
-        await pressMenu("new-tab");
-        expect(agentsUnder("root")).toEqual(["root:p"]);
-        expect(page.window.localStorage.getItem("ovis:worktree-group-collapsed:local:r")).toBeNull();
-      } finally {
-        fetch.mockRestore();
-      }
     });
-  }
+    await draw(roster([workspace("root", worktree(false)), workspace("child", at("/checkouts/a", "1:2:3"))]), OVIS_CORE);
+    await menuOf("child");
+    await pressMenu("delete-worktree");
+    await draw(roster([workspace("root", worktree(false)), workspace("child", at("/checkouts/b", "1:2:4"))]), OVIS_CORE);
+    await confirm();
+    expect({ error: confirmError(), action: confirmButton()?.textContent }).toEqual({ error: "contains modified or untracked files", action: "Delete anyway" });
+    await confirm();
+    expect([confirmError(), removes]).toEqual(["contains modified or untracked files", [
+      { workspace_id: "child", expected_checkout: "/checkouts/a", expected_git_id: "1:2:3" },
+      { workspace_id: "child", force: true, expected_checkout: "/checkouts/a", expected_git_id: "1:2:3" },
+    ]]);
+  });
 
-  it("says a folded repository row is open while the filter shows its own agents (#3884)", async () => {
-    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
+  it.each([false, true])("counts empty list New workspace button and starts even when counting fails (failing=%s)", async (failing) => {
+    const told: string[] = [], started: string[] = [];
+    const counting = new Proxy({}, { get: (_, name) => name === "counted"
+      ? (action: string, source: string) => { if (failing) throw new Error("storage full"); told.push(`${action}:${source}`); }
+      : name === "openNewSession" ? () => started.push("new") : () => {} }) as AppActions;
+    spyOn(console, "error").mockImplementation(() => {});
+    await draw(roster([]), TUI, true, { actions: counting, selectedPaneId: null });
+    await act(async () => { page.container.querySelectorAll<HTMLButtonElement>('button[class="btn"]')[0]!.click(); });
+    expect([told, started]).toEqual([failing ? [] : ["new_workspace:button"], ["new"]]);
+  });
+
+  it("opens New tab from menu with usage counting, respects watching, and preserves repository fold when agent tree is off (#3772)", async () => {
+    notFoundFetch();
+    const { opened, spying } = openTabSpy();
+    await draw(roster([workspace("a"), workspace("b")]), TUI, true, { actions: spying });
+    expect(await menuOf("b")).toEqual(["pin-workspace", "new-tab", "rename-workspace", "session-history", "close"]);
+    const told: string[] = [];
+    spyOn(usageCounters, "paneUse").mockImplementation((name, machineId) => { told.push(`${name}@${machineId}`); });
+    await pressMenu("new-tab");
+    expect([opened, told]).toEqual([[{ machineId: "local", workspaceId: "b" }], ["new_tab_by_menu@local"]]);
+    await page.render(null);
+    await draw(roster([workspace("a"), workspace("b")]), TUI, true, { actions: spying, watching: true });
+    expect(await menuOf("b")).not.toContain("new-tab");
+
+    await page.render(null);
+    opened.length = 0;
     page.window.localStorage.setItem("ovis:worktree-group-collapsed:local:r", "1");
-    const kept = new Set(["root", "child"]);
-    const filter: SidebarFilter = { query: "root", active: true, matches: 1, machines: new Map([["local", { shown: true, matched: false, workspaces: kept, matchedWorkspaces: new Set(["root"]), revealedWorkspaces: new Set<string>(), panes: new Set(["root:p", "child:p"]), matchedPanes: new Set(["root:p"]) }]]) };
-    const withAgents = (shown: SessionSnapshot): SessionSnapshot => ({ ...shown, panes: shown.panes.map((entry) => ({ ...entry, agent: "claude" })) });
+    await draw(roster([workspace("root", worktree(false)), workspace("child", worktree(true))]), TUI, true, { actions: spying });
+    expect(await menuOf("root")).toContain("new-tab");
+    await pressMenu("new-tab");
+    expect([opened, page.window.localStorage.getItem("ovis:worktree-group-collapsed:local:r")]).toEqual([[{ machineId: "local", workspaceId: "root" }], "1"]);
+    expect(await menuOf("root")).toContain("fold");
+    expect(menuItem("fold").textContent?.trim()).toBe("Expand");
+  });
+
+  it.each([
+    ["without filter", undefined],
+    ["while the sidebar filter is on", { query: "a", active: true, matches: 1, machines: new Map([["local", { shown: true, matched: false, workspaces: new Set(["a"]), matchedWorkspaces: new Set(["a"]), revealedWorkspaces: new Set(["a"]), panes: new Set(["a:p"]), matchedPanes: new Set<string>() }]]) }],
+  ] as const)("unfolds a workspace's saved fold when New tab with agent… runs (%s)", async (_name, filter) => {
+    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
+    page.window.localStorage.setItem("ovis:workspace-agents-folded:local", JSON.stringify(["a"]));
+    notFoundFetch();
+    const { opened, spying } = openTabSpy();
+    await draw(roster([workspace("a"), workspace("b")]), TUI, true, { actions: spying, filter });
+    await menuOf("a");
+    await pressMenu("new-tab");
+    expect([opened, page.window.localStorage.getItem("ovis:workspace-agents-folded:local")]).toEqual([[{ machineId: "local", workspaceId: "a" }], JSON.stringify([])]);
+  });
+
+  it("offers Collapse/Expand per row with agent tree on, and handles folded repo aria-expanded/arrows under filter (#3771, #3884)", async () => {
+    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
+    notFoundFetch();
+    await draw(withAgents(roster([workspace("a"), workspace("root", worktree(false)), workspace("child", worktree(true))])), TUI, true);
+    expect([(await menuOf("a")).filter((id) => id === "fold"), menuItem("fold").textContent?.trim()]).toEqual([["fold"], "Collapse"]);
+    await pressMenu("fold");
+    expect([page.window.localStorage.getItem("ovis:workspace-agents-folded:local"), (await menuOf("a")).filter((id) => id === "fold"), menuItem("fold").textContent?.trim()]).toEqual([JSON.stringify(["a"]), ["fold"], "Expand"]);
+    await pressMenu("new-tab");
+    expect([page.window.localStorage.getItem("ovis:workspace-agents-folded:local"), (await menuOf("root")).filter((id) => id === "fold")]).toEqual([JSON.stringify([]), ["fold"]]);
+
+    await page.render(null);
+    page.window.localStorage.setItem("ovis:worktree-group-collapsed:local:r", "1");
+    const filter: SidebarFilter = { query: "root", active: true, matches: 1, machines: new Map([["local", { shown: true, matched: false, workspaces: new Set(["root", "child"]), matchedWorkspaces: new Set(["root"]), revealedWorkspaces: new Set<string>(), panes: new Set(["root:p", "child:p"]), matchedPanes: new Set(["root:p"]) }]]) };
     await draw(withAgents(roster([workspace("root", worktree(false)), workspace("child", worktree(true))])), TUI, false, { filter });
-    expect(agentsUnder("root")).toEqual(["root:p"]);
-    expect(row("root").getAttribute("aria-expanded")).toBe("true");
-    // the arrows follow what the row says: ArrowLeft folds the agents it shows, ArrowRight brings them back
-    const arrow = async (key: string) => { await act(async () => { row("root").dispatchEvent(keyPress(key, false)); }); };
+    expect([agentsUnder("root"), row("root").getAttribute("aria-expanded")]).toEqual([["root:p"], "true"]);
+    const arrow = (key: string) => act(async () => { row("root").dispatchEvent(keyPress(key, false)); });
     await arrow("ArrowLeft");
     expect([row("root").getAttribute("aria-expanded"), agentsUnder("root")]).toEqual(["false", []]);
     await arrow("ArrowRight");
     expect([row("root").getAttribute("aria-expanded"), agentsUnder("root")]).toEqual(["true", ["root:p"]]);
   });
 
-  it("lets a TUI PC's rows be dragged and moved with Alt+arrows", async () => {
-    const coordinator = await draw(roster([workspace("a"), workspace("b")]), TUI);
-    const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
-    expect(row("a").getAttribute("draggable")).toBe("true");
-    expect(row("a").getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown");
-    await act(async () => row("a").dispatchEvent(keyPress("ArrowDown", true)));
-    expect(reorder).toHaveBeenCalledTimes(1);
-    expect(reorder.mock.calls[0]![2]).toEqual(["b", "a"]);
+  const keptRoot = new Set(["root"]);
+  it.each<[string, string[], SidebarFilter | undefined]>([
+    ["its repository is pinned", ["local:workspace:root"], undefined],
+    ["only its worktree is pinned", ["local:workspace:child"], undefined],
+    ["the filter keeps it without its worktrees", [], { query: "root", active: true, matches: 1, machines: new Map([["local", { shown: true, matched: false, workspaces: keptRoot, matchedWorkspaces: keptRoot, revealedWorkspaces: keptRoot, panes: new Set(["root:p"]), matchedPanes: new Set<string>() }]]) }],
+  ])("folds/unfolds a repo row's agents from menu and row when %s (#3884)", async (_name, pins, filter) => {
+    page.window.localStorage.setItem("ovis:sidebar-agent-tree", "true");
+    setSidebarPins(pins);
+    notFoundFetch();
+    await draw(withAgents(roster([workspace("root", worktree(false)), workspace("child", worktree(true))])), TUI, true, { filter });
+    expect(agentsUnder("root")).toEqual(["root:p"]);
+    await act(async () => { row("root").click(); });
+    expect(agentsUnder("root")).toEqual([]);
+    await menuOf("root");
+    expect(menuItem("fold").textContent?.trim()).toBe("Expand");
+    await pressMenu("fold");
+    expect(agentsUnder("root")).toEqual(["root:p"]);
+    await act(async () => { row("root").click(); });
+    await menuOf("root");
+    await pressMenu("new-tab");
+    expect([agentsUnder("root"), page.window.localStorage.getItem("ovis:worktree-group-collapsed:local:r")]).toEqual([["root:p"], null]);
   });
 
-  it("keeps a core PC's rows where the Herdr app put them, still draggable into half of the pane area", async () => {
-    const coordinator = await draw(roster([workspace("a"), workspace("b")]), APP_CORE);
+  it.each([
+    ["TUI", TUI, "Alt+ArrowUp Alt+ArrowDown", 1, ["b", "a"], ["/api/worktree/list?workspace_id=a", "/api/worktree/list?workspace_id=b"]],
+    ["APP_CORE", APP_CORE, null, 0, undefined, []],
+  ] as const)("handles draggable, Alt+arrow reorder, and worktree probing on %s", async (_name, offer, shortcuts, calls, order, probed) => {
+    mockFetch(async (input) => { requested.push(urlOf(input)); return Response.json({ error: "not_found" }, { status: 404 }); });
+    const coordinator = await draw(roster([workspace("a"), workspace("b")]), offer, true);
     const reorder = spyOn(coordinator, "reorder").mockImplementation(async () => undefined);
-    expect(row("a").getAttribute("draggable")).toBe("true");
-    expect(row("a").getAttribute("aria-keyshortcuts")).toBeNull();
+    expect([row("a").getAttribute("draggable"), row("a").getAttribute("aria-keyshortcuts"), requested.filter((u) => u.includes("/api/worktree/list?")).sort()])
+      .toEqual(["true", shortcuts, [...probed]]);
     await act(async () => row("a").dispatchEvent(keyPress("ArrowDown", true)));
-    expect(reorder).not.toHaveBeenCalled();
-  });
-
-  it("asks a TUI PC which unmarked rows are repositories, and a core PC not at all", async () => {
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
-      requested.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-      return Response.json({ error: "not_found" }, { status: 404 });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    try {
-      await draw(roster([workspace("a"), workspace("b")]), TUI, true);
-      expect(requested.filter((url) => url.includes("/api/worktree/list?")).sort()).toEqual(["/api/worktree/list?workspace_id=a", "/api/worktree/list?workspace_id=b"]);
-      await page.render(null);
-
-      requested = [];
-      await draw(roster([workspace("a"), workspace("b")]), APP_CORE, true);
-      expect(requested.filter((url) => url.includes("/api/worktree/list?"))).toEqual([]);
-    } finally {
-      fetch.mockRestore();
-    }
+    expect(reorder).toHaveBeenCalledTimes(calls);
+    if (order) expect(reorder.mock.calls[0]![2]).toEqual([...order]);
   });
 
   const answerFor = (url: string, refusal: { code: string; message: string } | null): Response => {
@@ -392,63 +266,31 @@ describe("the sidebar on a PC the Herdr app lays out", () => {
     if (url.startsWith("/api/worktree/inventory?")) return Response.json({ entries: [{ workspace_id: "a", ...(refusal ? { error: { status: 404, ...refusal } } : { listing }) }] });
     return refusal ? Response.json({ error: refusal }, { status: 404 }) : Response.json(listing);
   };
-  const askedAbout = (id: string) => requested.filter((url) => url === `/api/worktree/list?workspace_id=${id}` || url === `/api/worktree/inventory?workspace_id=${id}`).length;
+  const askedAbout = (id: string) => requested.filter((u) => u === `/api/worktree/list?workspace_id=${id}` || u === `/api/worktree/inventory?workspace_id=${id}`).length;
+  const settle = async () => { for (let turn = 0; turn < 50; turn++) await act(async () => { await Promise.resolve(); }); };
 
-  it("keeps asking about a checkout after herdr dropped one poll's connection (#2726)", async () => {
-    let dropped = false;
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      requested.push(url);
-      return answerFor(url, dropped ? { code: "closed", message: "herdr closed the connection" } : null);
-    }, { preconnect: globalThis.fetch.preconnect }));
+  it.each([
+    ["keeps asking after a dropped connection", { code: "closed", message: "herdr closed the connection" }, true],
+    ["stops asking once a folder stops being a checkout", { code: "not_git_worktree", message: "not a git worktree" }, false],
+  ] as const)("worktree polling %s (#2726)", async (_name, errorBody, recovers) => {
+    let refusal: { code: string; message: string } | null = null;
+    mockFetch(async (input) => { const url = urlOf(input); requested.push(url); return answerFor(url, refusal); });
     jest.useFakeTimers();
-    const asked = () => askedAbout("a");
-    const settle = async () => { for (let turn = 0; turn < 50; turn++) await act(async () => { await Promise.resolve(); }); };
-    try {
-      await draw(roster([workspace("a")]), TUI, true);
-      await settle();
-      expect(asked()).toBe(2);
-      dropped = true;
+    await draw(roster([workspace("a")]), TUI, true);
+    await settle();
+    expect(askedAbout("a")).toBe(2);
+    refusal = errorBody;
+    await act(async () => { jest.advanceTimersByTime(30_000); });
+    await settle();
+    expect(askedAbout("a")).toBe(3);
+    if (recovers) {
+      refusal = null;
       await act(async () => { jest.advanceTimersByTime(30_000); });
       await settle();
-      expect(asked()).toBe(3);
-      dropped = false;
-      await act(async () => { jest.advanceTimersByTime(30_000); });
-      await settle();
-      expect(asked()).toBe(4);
-    } finally {
-      jest.useRealTimers();
-      fetch.mockRestore();
-    }
-  });
-
-  it("stops asking about a row whose folder stopped being a checkout (#2726)", async () => {
-    let checkout = true;
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      requested.push(url);
-      return answerFor(url, checkout ? null : { code: "not_git_worktree", message: "not a git worktree" });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    jest.useFakeTimers();
-    const asked = () => askedAbout("a");
-    const settle = async () => { for (let turn = 0; turn < 50; turn++) await act(async () => { await Promise.resolve(); }); };
-    try {
-      await draw(roster([workspace("a")]), TUI, true);
-      await settle();
-      expect(asked()).toBe(2);
-      checkout = false;
-      await act(async () => { jest.advanceTimersByTime(30_000); });
-      await settle();
-      const afterRefusal = asked();
-      expect(afterRefusal).toBe(3);
-      for (let poll = 0; poll < 3; poll++) {
-        await act(async () => { jest.advanceTimersByTime(30_000); });
-        await settle();
-      }
-      expect(asked()).toBe(afterRefusal);
-    } finally {
-      jest.useRealTimers();
-      fetch.mockRestore();
+      expect(askedAbout("a")).toBe(4);
+    } else {
+      for (let poll = 0; poll < 3; poll++) { await act(async () => { jest.advanceTimersByTime(30_000); }); await settle(); }
+      expect(askedAbout("a")).toBe(3);
     }
   });
 });

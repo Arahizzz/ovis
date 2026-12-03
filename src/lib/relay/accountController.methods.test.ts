@@ -8,22 +8,27 @@ import { createShellTestPage } from "./shell.test.tsx";
 import { mountRelayShell } from "./shell.tsx";
 
 const PC = "a".repeat(32);
+const must = <T,>(value: T | undefined, what: string): T => { if (value === undefined) throw new Error(what); return value; };
+
 async function setup(now: () => number = Date.now) {
   const signedIn = await signInSetup(now);
   const { before, fake, store, callback } = signedIn;
-  // Drive a real OAuth return independently of the controller's start, so these cases can
-  // distinguish sending a redemption from refusing one before it reaches the service.
-  const pendingLink = async () => {
-    if (before.sign_in_id === undefined) throw new Error("the sign-in has no id");
+  const linkToken = async (): Promise<string> => {
     const answer = await fake.fetch(`${SERVICE}/v1/identities/link`, {
       method: "POST", headers: { authorization: `Bearer ${before.access_token}`, "content-type": "application/json" },
       body: JSON.stringify({ provider: "google" }),
     });
     const { link_token } = await answer.json();
     if (typeof link_token !== "string") throw new Error("the service issued no link token");
+    return link_token;
+  };
+  // Drive a real OAuth return independently of the controller's start, so these cases can
+  // distinguish sending a redemption from refusing one before it reaches the service.
+  const pendingLink = async (pairing?: Parameters<typeof beginSignIn>[1]["pairing"]) => {
+    const signInId = must(before.sign_in_id, "the sign-in has no id");
     const url = await beginSignIn("google", {
-      store, service: SERVICE, redirectUri: WEB_REDIRECT, linkToken: link_token,
-      link: { account: before.account, sign_in_id: before.sign_in_id },
+      store, service: SERVICE, redirectUri: WEB_REDIRECT, linkToken: await linkToken(),
+      link: { account: before.account, sign_in_id: signInId }, ...(pairing ? { pairing } : {}),
     });
     return signInReturn(await callback(url));
   };
@@ -39,8 +44,8 @@ describe("linking sign-in methods in the hosted shell", () => {
     setSystemTime(new Date());
     const { fake, store, before, controller, callback } = await signInSetup(Date.now, 120);
     const key = await store.key();
-    if (before.sign_in_id === undefined) throw new Error("the sign-in has no id");
-    const signInKey = { account: before.account, sign_in_id: before.sign_in_id, key, no: fake.registerSessionKey(before.access_token, key.public_spki, "Test phone") };
+    const signInId = must(before.sign_in_id, "the sign-in has no id");
+    const signInKey = { account: before.account, sign_in_id: signInId, key, no: fake.registerSessionKey(before.access_token, key.public_spki, "Test phone") };
     await store.set("signin_key", signInKey);
     let went: string | undefined;
     const first = controller((url) => { went = url; });
@@ -48,21 +53,19 @@ describe("linking sign-in methods in the hosted shell", () => {
     expect(first.openKey).toEqual(signInKey);
     await first.addMethod("google", before, PC);
     first.dispose();
-    if (went === undefined) throw new Error("the browser did not start the link");
-    const state = new URL(went).searchParams.get("state") ?? "";
-    expect((await store.get("pending"))?.[state]).toMatchObject({ pc: PC, link: { account: before.account, sign_in_id: before.sign_in_id } });
+    const linkUrl = must(went, "the browser did not start the link");
+    const state = new URL(linkUrl).searchParams.get("state") ?? "";
+    expect((await store.get("pending"))?.[state]).toMatchObject({ pc: PC, link: { account: before.account, sign_in_id: signInId } });
     setSystemTime(new Date(before.expires_at + 1));
-    const returned = signInReturn(await callback(went));
+    const returned = signInReturn(await callback(linkUrl));
     const second = controller();
     let resumed: string | undefined;
     let refused: string | null | undefined;
     await second.load(returned, undefined, (outcome) => { refused = outcome?.refused; }, (id) => { resumed = id; });
 
-    expect(resumed).toBe(PC);
-    expect(refused).toBeNull();
+    expect([resumed, refused]).toEqual([PC, null]);
     expect(second.methodsChange).toEqual({ account: before.account, provider: "google", error: null });
-    const installed = await store.get("session");
-    if (installed === undefined) throw new Error("the linked sign-in was not installed");
+    const installed = must(await store.get("session"), "the linked sign-in was not installed");
     expect(installed).toMatchObject({ account: before.account, provider: "google" });
     expect(installed.access_token).not.toBe(before.access_token);
     expect(second.openKey).toMatchObject({ account: before.account, sign_in_id: installed.sign_in_id, no: 2 });
@@ -73,23 +76,11 @@ describe("linking sign-in methods in the hosted shell", () => {
   });
 
   it("hands back the pairing a returned link sign-in carried, as an older build stored it", async () => {
-    const { fake, store, before, controller, callback } = await signInSetup();
-    if (before.sign_in_id === undefined) throw new Error("the sign-in has no id");
-    const answer = await fake.fetch(`${SERVICE}/v1/identities/link`, {
-      method: "POST", headers: { authorization: `Bearer ${before.access_token}`, "content-type": "application/json" },
-      body: JSON.stringify({ provider: "google" }),
-    });
-    const { link_token } = await answer.json();
+    const { controller, pendingLink } = await setup();
     const pairing = { offer: { v: 1, server_id: PC, server_public_key: "key", relay: "wss://relay.example", name: "Desk", code: "123456", admission: 1 }, at: Date.now() } as const;
-    const url = await beginSignIn("google", {
-      store, service: SERVICE, redirectUri: WEB_REDIRECT, linkToken: link_token,
-      link: { account: before.account, sign_in_id: before.sign_in_id }, pairing,
-    });
-    const page = controller();
     const carried: unknown[] = [];
     let ended: unknown = "not told";
-    await page.load(signInReturn(await callback(url)), (p) => { carried.push(p); }, (outcome) => { ended = outcome; });
-
+    await controller().load(await pendingLink(pairing), (p) => { carried.push(p); }, (outcome) => { ended = outcome; });
     expect(carried).toEqual([pairing]);
     expect(ended).toEqual({ provider: "google", refused: null });
   });
@@ -116,16 +107,11 @@ describe("linking sign-in methods in the hosted shell", () => {
 
   it("moves both tabs to the linked sign-in and revokes the family another tab refreshed", async () => {
     const { fake, before, store, controller, callback } = await setup();
-    const urls: string[] = [];
-    const first = controller((url) => { urls.push(url); });
-    await first.addMethod("google", before);
-    const [url] = urls;
-    if (url === undefined) throw new Error("the browser did not start the link");
-    const returned = signInReturn(await callback(url));
-    const service = new AccountService({ store, fetch: fake.fetch, now: () => before.expires_at });
-    await service.listPcs();
-    const refreshed = await store.get("session");
-    if (refreshed === undefined) throw new Error("the other tab did not refresh the sign-in");
+    let went: string | undefined;
+    await controller((url) => { went = url; }).addMethod("google", before);
+    const returned = signInReturn(await callback(must(went, "the browser did not start the link")));
+    await new AccountService({ store, fetch: fake.fetch, now: () => before.expires_at }).listPcs();
+    const refreshed = must(await store.get("session"), "the other tab did not refresh the sign-in");
     expect(refreshed.sign_in_id).toBe(before.sign_in_id);
     expect(refreshed.access_token).not.toBe(before.access_token);
     const otherTab = controller();
@@ -150,28 +136,21 @@ describe("linking sign-in methods in the hosted shell", () => {
     expect(await first.addMethod("google", before, PC)).toBe(false);
     expect(first.methodsChange?.error).toBe("reauth_required");
     await first.signInAgainForMethod(before, "google", PC);
-    const signInAgain = opened.shift();
-    if (signInAgain === undefined) throw new Error("the browser did not start reauthentication");
+    const signInAgain = must(opened.shift(), "the browser did not start reauthentication");
     fake.signInAs("github", account);
     const resumedPc: string[] = [];
     const reloaded = controller((url) => { opened.push(url); });
     const continued = await reloaded.load(signInReturn(await callback(signInAgain)), undefined, undefined, (id) => { resumedPc.push(id); });
 
     if (account !== before.account) {
-      expect(continued).toBeUndefined();
-      expect(opened).toEqual([]);
-      expect(resumedPc).toEqual([PC]);
+      expect([continued, opened, resumedPc]).toEqual([undefined, [], [PC]]);
       expect(fake.requests.filter((request) => request === "POST /v1/identities/link")).toHaveLength(1);
       return;
     }
     expect(continued).toBe(true);
     expect(reloaded.signedInAs).toMatchObject({ account, provider: "github" });
-    expect(resumedPc).toEqual([]);
-    expect(opened).toHaveLength(1);
-    const [link] = opened;
-    if (link === undefined) throw new Error("the browser did not resume Add");
-    const finished = controller();
-    await finished.load(signInReturn(await callback(link)));
+    expect([resumedPc, opened.length]).toEqual([[], 1]);
+    await controller().load(signInReturn(await callback(must(opened[0], "the browser did not resume Add"))));
     expect((await service.identities()).identities.map(({ provider }) => provider).sort()).toEqual(["github", "google"]);
   });
 
@@ -179,10 +158,8 @@ describe("linking sign-in methods in the hosted shell", () => {
     const { fake, store, service, signIn, controller, pendingLink } = await setup();
     const returned = await pendingLink();
     if (change === "signed out") await service.signOut();
-    else if (change === "another account") {
-      fake.signInAs("apple", "acct_other");
-      await signIn("apple");
-    } else await signIn("github");
+    else if (change === "another account") { fake.signInAs("apple", "acct_other"); await signIn("apple"); }
+    else await signIn("github");
     const replacement = await store.get("session");
     const requests = fake.requests.length;
 
@@ -199,26 +176,22 @@ describe("linking sign-in methods in the hosted shell", () => {
     fake.signInAs("google", "acct_other");
     await signIn("google");
     await store.set("session", before);
-    const returned = await pendingLink();
-
     const reloaded = controller();
-    await reloaded.load(returned);
+    await reloaded.load(await pendingLink());
 
     expect(reloaded.methodsChange).toEqual({ account: before.account, provider: "google", error: "in_use" });
     expect(await store.get("session")).toEqual(before);
     expect(await service.identities()).toMatchObject({ identities: [{ provider: "github" }], history: [] });
   });
 
-  it.each(["identity_exists", "reauth_required"])("reports %s without leaving the page", async (error) => {
+  it.each(["identity_exists", "reauth_required"] as const)("reports %s without leaving the page", async (error) => {
     let now = Date.now();
     const { before, store, controller } = await setup(() => now);
     if (error === "reauth_required") now += 11 * 60_000;
     const opened: string[] = [];
     const page = controller((url) => { opened.push(url); });
     const provider = error === "identity_exists" ? "github" : "google";
-
     await page.addMethod(provider, before);
-
     expect(page.methodsChange).toEqual({ account: before.account, provider, error });
     expect(opened).toEqual([]);
     expect(await store.get("session")).toEqual(before);
@@ -229,12 +202,9 @@ describe("linking sign-in methods in the hosted shell", () => {
     const { before, store, controller, callback } = await setup(() => now);
     let went: string | undefined;
     await controller((url) => { went = url; }).addMethod("google", before);
-    if (went === undefined) throw new Error("the browser did not start the link");
     now += LINK_TOKEN_TTL_S * 1000;
     const reloaded = controller();
-
-    await reloaded.load(signInReturn(await callback(went)));
-
+    await reloaded.load(signInReturn(await callback(must(went, "the browser did not start the link"))));
     expect(reloaded.methodsChange).toEqual({ account: before.account, provider: "google", error: "expired" });
     expect(await store.get("session")).toEqual(before);
   });

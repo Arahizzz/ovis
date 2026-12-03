@@ -6,316 +6,199 @@ import { Framer } from "./framer.ts";
 
 const ESCAPE = { type: "key", key: "ESCAPE", mods: {}, action: "press" } as const;
 const UP = { type: "key", key: "ARROW_UP", mods: {}, action: "press" } as const;
-const kinds = (events: readonly InputEvent[]) => events.map((event) => event.type);
+const kinds = (events: readonly InputEvent[]) => events.map((e) => e.type);
 
 describe("esc", () => {
-  it("gives a lone ESC as Escape at exactly the wait, not before, stamped when it was read", () => {
-    const framer = new Framer();
-    expect(framer.feed(bytes("\x1b"), T0)).toEqual([]);
-    expect(framer.deadline()).toBe(T0 + ESC_WAIT_MS);
-    expect(framer.tick(T0 + ESC_WAIT_MS - 1)).toEqual([]);
-    expect(framer.tick(T0 + ESC_WAIT_MS)).toEqual([{ ...ESCAPE, at: T0 }]);
-    expect(framer.deadline()).toBeUndefined();
-  });
+  it("handles lone ESC, slow modes, split mouse report, and introducer deadlines", () => {
+    const f = new Framer();
+    expect([f.feed(bytes("\x1b"), T0), f.deadline(), f.tick(T0 + ESC_WAIT_MS - 1), f.tick(T0 + ESC_WAIT_MS), f.deadline()])
+      .toEqual([[], T0 + ESC_WAIT_MS, [], [{ ...ESCAPE, at: T0 }], undefined]);
 
-  it("waits longer while the host reports the mouse or has the kitty flag on", () => {
     for (const modes of [{ mouse: true }, { kitty: true }]) {
-      const framer = new Framer();
-      framer.setModes(modes);
-      framer.feed(bytes("\x1b"), T0);
-      expect(framer.tick(T0 + ESC_WAIT_SLOW_MS - 1)).toEqual([]);
-      expect(normalize(framer.tick(T0 + ESC_WAIT_SLOW_MS))).toEqual([ESCAPE]);
+      const slow = new Framer();
+      slow.setModes(modes);
+      slow.feed(bytes("\x1b"), T0);
+      expect([slow.tick(T0 + ESC_WAIT_SLOW_MS - 1), normalize(slow.tick(T0 + ESC_WAIT_SLOW_MS))]).toEqual([[], [ESCAPE]]);
     }
+
+    const m = new Framer();
+    m.setModes({ mouse: true });
+    m.feed(bytes("\x1b["), T0);
+    expect([m.tick(T0 + ESC_WAIT_MS), normalize(m.feed(bytes("<0;3;4M"), T0 + ESC_WAIT_MS + 1))])
+      .toEqual([[], [{ type: "mouse", action: "press", button: "left", mods: {}, col: 2, row: 3 }]]);
+
+    const intro = new Framer();
+    intro.feed(bytes("\x1b"), T0);
+    intro.feed(bytes("["), T0 + 20);
+    expect([intro.deadline(), intro.tick(T0 + 49), intro.tick(T0 + 50)])
+      .toEqual([T0 + 20 + ESC_WAIT_MS, [], [{ type: "key", key: "BRACKET_LEFT", mods: { alt: true }, action: "press", text: "[", unshifted: "[", at: T0 }]]);
+
+    const arrow = new Framer();
+    arrow.feed(bytes("\x1b"), T0);
+    expect(arrow.feed(bytes("[A"), T0 + ESC_WAIT_MS - 1)).toEqual([{ ...UP, at: T0 }]);
   });
 
-  it("keeps a mouse report cut after ESC [ whole inside the longer wait", () => {
-    const framer = new Framer();
-    framer.setModes({ mouse: true });
-    framer.feed(bytes("\x1b["), T0);
-    expect(framer.tick(T0 + ESC_WAIT_MS)).toEqual([]);
-    expect(normalize(framer.feed(bytes("<0;3;4M"), T0 + ESC_WAIT_MS + 1))).toEqual([{ type: "mouse", action: "press", button: "left", mods: {}, col: 2, row: 3 }]);
-  });
-
-  it("counts the Esc wait from the read that ended in the introducer, not from the ESC's own read", () => {
-    const framer = new Framer();
-    framer.feed(bytes("\x1b"), T0);
-    framer.feed(bytes("["), T0 + 20);
-    expect(framer.deadline()).toBe(T0 + 20 + ESC_WAIT_MS);
-    expect(framer.tick(T0 + 49)).toEqual([]);
-    expect(framer.tick(T0 + 50)).toEqual([{ type: "key", key: "BRACKET_LEFT", mods: { alt: true }, action: "press", text: "[", unshifted: "[", at: T0 }]);
-  });
-
-  it("gives ESC then [A inside the wait as one arrow", () => {
-    const framer = new Framer();
-    framer.feed(bytes("\x1b"), T0);
-    expect(framer.feed(bytes("[A"), T0 + ESC_WAIT_MS - 1)).toEqual([{ ...UP, at: T0 }]);
-  });
-
-  it("gives ESC ], ESC P or ESC _ alone as its Alt key at the wait, and reads what follows as typed", () => {
-    const cases = [["]", "BRACKET_RIGHT", "]"], ["P", "P", "p"], ["_", "MINUS", "-"]] as const;
-    for (const [introducer, key, unshifted] of cases) {
-      const framer = new Framer();
-      expect(framer.feed(bytes(`\x1b${introducer}`), T0)).toEqual([]);
-      expect(framer.deadline()).toBe(T0 + ESC_WAIT_MS);
-      expect(framer.tick(T0 + ESC_WAIT_MS)).toEqual([{ type: "key", key, mods: { alt: true }, action: "press", text: introducer, unshifted, at: T0 }]);
-      expect(normalize(framer.feed(bytes("abc\r"), T0 + ESC_WAIT_MS + 1))).toEqual([{ type: "text", text: "abc" }, { type: "key", key: "ENTER", mods: {}, action: "press" }]);
+  it("handles Alt introducers, trailing ESC on dropped strings, ESC pairs, and drop deadlines", () => {
+    for (const [introducer, key, unshifted] of [["]", "BRACKET_RIGHT", "]"], ["P", "P", "p"], ["_", "MINUS", "-"]] as const) {
+      const f = new Framer();
+      expect([f.feed(bytes(`\x1b${introducer}`), T0), f.deadline(), f.tick(T0 + ESC_WAIT_MS), normalize(f.feed(bytes("abc\r"), T0 + ESC_WAIT_MS + 1))])
+        .toEqual([[], T0 + ESC_WAIT_MS, [{ type: "key", key, mods: { alt: true }, action: "press", text: introducer, unshifted, at: T0 }], [{ type: "text", text: "abc" }, { type: "key", key: "ENTER", mods: {}, action: "press" }]]);
     }
-  });
 
-  it("keeps an ESC read last in a string the drop wait ends, as the start of what follows or as a lone Escape", () => {
     const escAt = T0 + SEQUENCE_DROP_MS - 1;
     const arrow = new Framer();
     arrow.feed(bytes("\x1b]11;x"), T0);
     arrow.feed(bytes("\x1b"), escAt);
     expect(arrow.feed(bytes("[A"), T0 + SEQUENCE_DROP_MS)).toEqual([{ type: "unknown", raw: "\x1b]11;x", at: T0 }, { ...UP, at: escAt }]);
+
     const lone = new Framer();
     lone.feed(bytes("\x1b]11;x"), T0);
     lone.feed(bytes("\x1b"), escAt);
-    expect(lone.tick(T0 + SEQUENCE_DROP_MS)).toEqual([{ type: "unknown", raw: "\x1b]11;x", at: T0 }]);
-    expect(lone.deadline()).toBe(escAt + ESC_WAIT_MS);
-    expect(lone.tick(escAt + ESC_WAIT_MS - 1)).toEqual([]);
-    expect(lone.tick(escAt + ESC_WAIT_MS)).toEqual([{ ...ESCAPE, at: escAt }]);
-  });
+    expect([lone.tick(T0 + SEQUENCE_DROP_MS), lone.deadline(), lone.tick(escAt + ESC_WAIT_MS - 1), lone.tick(escAt + ESC_WAIT_MS)])
+      .toEqual([[{ type: "unknown", raw: "\x1b]11;x", at: T0 }], escAt + ESC_WAIT_MS, [], [{ ...ESCAPE, at: escAt }]]);
 
-  it("gives ESC ESC as two Escapes", () => {
     expectEveryWay(bytes("\x1b\x1b"), [ESCAPE, ESCAPE]);
-  });
-
-  it("gives ESC a as alt+a", () => {
     expectEveryWay(bytes("\x1ba"), [{ type: "key", key: "A", mods: { alt: true }, action: "press", text: "a", unshifted: "a" }]);
-  });
 
-  it("gives ESC and a letter read after the wait as Escape and the letter", () => {
-    const framer = new Framer();
-    framer.feed(bytes("\x1b"), T0);
-    expect(normalize(framer.feed(bytes("a"), T0 + ESC_WAIT_MS))).toEqual([ESCAPE, { type: "text", text: "a" }]);
-  });
+    const delayed = new Framer();
+    delayed.feed(bytes("\x1b"), T0);
+    expect(normalize(delayed.feed(bytes("a"), T0 + ESC_WAIT_MS))).toEqual([ESCAPE, { type: "text", text: "a" }]);
 
-  it("gives ESC [ < cut there no key and no text, before or after the wait", () => {
-    const framer = new Framer();
-    expect(framer.feed(bytes("\x1b[<"), T0)).toEqual([]);
-    expect(framer.deadline()).toBe(T0 + SEQUENCE_DROP_MS);
-    expect(framer.tick(T0 + ESC_WAIT_SLOW_MS)).toEqual([]);
-    expect(framer.tick(T0 + SEQUENCE_DROP_MS - 1)).toEqual([]);
-    expect(framer.tick(T0 + SEQUENCE_DROP_MS)).toEqual([{ type: "unknown", raw: "\x1b[<", at: T0 }]);
-    expect(framer.deadline()).toBeUndefined();
-  });
+    const cut = new Framer();
+    expect([cut.feed(bytes("\x1b[<"), T0), cut.deadline(), cut.tick(T0 + ESC_WAIT_SLOW_MS), cut.tick(T0 + SEQUENCE_DROP_MS - 1), cut.tick(T0 + SEQUENCE_DROP_MS), cut.deadline()])
+      .toEqual([[], T0 + SEQUENCE_DROP_MS, [], [], [{ type: "unknown", raw: "\x1b[<", at: T0 }], undefined]);
 
-  it("counts the drop of a longer sequence from the read that held its first byte, not from its last read", () => {
-    const framer = new Framer();
-    framer.feed(bytes("\x1b[1"), T0);
-    framer.feed(bytes(";5"), T0 + 400);
-    expect(framer.deadline()).toBe(T0 + 500);
-    expect(framer.tick(T0 + 499)).toEqual([]);
-    expect(framer.tick(T0 + 500)).toEqual([{ type: "unknown", raw: "\x1b[1;5", at: T0 }]);
+    const longer = new Framer();
+    longer.feed(bytes("\x1b[1"), T0);
+    longer.feed(bytes(";5"), T0 + 400);
+    expect([longer.deadline(), longer.tick(T0 + 499), longer.tick(T0 + 500)]).toEqual([T0 + 500, [], [{ type: "unknown", raw: "\x1b[1;5", at: T0 }]]);
   });
 });
 
 describe("paste", () => {
   const PASTE = "\x1b[200~a\nb\x1b[201~rest";
 
-  it("gives start mark, a, newline, b, end mark, rest as one paste then the text, cut anywhere", () => {
+  it("frames split pastes, BOM, buffer reuse, embedded ESC, size limits, and reset", () => {
     expectEveryWay(bytes(PASTE), [{ type: "paste", text: "a\nb", complete: true }, { type: "text", text: "rest" }]);
-  });
-
-  it("waits for an end mark cut inside itself however long the gap, stamping the paste at its start", () => {
-    const framer = new Framer();
-    const cut = PASTE.indexOf("\x1b[201~") + 3;
-    expect(framer.feed(bytes(PASTE.slice(0, cut)), T0)).toEqual([]);
-    expect(framer.deadline()).toBeUndefined();
-    expect(framer.tick(T0 + 60_000)).toEqual([]);
-    expect(framer.feed(bytes(PASTE.slice(cut)), T0 + 60_001)).toEqual([
-      { type: "paste", text: "a\nb", complete: true, at: T0 },
-      { type: "text", text: "rest", at: T0 + 60_001 },
-    ]);
-  });
-
-  it("keeps a U+FEFF wherever a read starts, in text and at the start of a paste", () => {
     expectEveryWay(bytes("a\uFEFFb"), [{ type: "text", text: "a\uFEFFb" }]);
     expectEveryWay(bytes("\x1b[200~\uFEFFabc\x1b[201~"), [{ type: "paste", text: "\uFEFFabc", complete: true }]);
-  });
-
-  it("keeps its own copy of a read, so a caller that reuses its buffer changes no paste", () => {
-    const framer = new Framer();
-    const reused = Buffer.from("abc");
-    framer.feed(bytes("\x1b[200~"), T0);
-    framer.feed(reused, T0 + 1);
-    reused.write("xyz");
-    expect(normalize(framer.feed(bytes("\x1b[201~"), T0 + 2))).toEqual([{ type: "paste", text: "abc", complete: true }]);
-  });
-
-  it("keeps an ESC inside a paste as data", () => {
     expectEveryWay(bytes("\x1b[200~x\x1by\x1b[20z\x1b[201~"), [{ type: "paste", text: "x\x1by\x1b[20z", complete: true }]);
-  });
 
-  it("takes a paste of exactly the limit, and refuses one byte more whole", () => {
+    const wait = new Framer();
+    const cut = PASTE.indexOf("\x1b[201~") + 3;
+    expect([wait.feed(bytes(PASTE.slice(0, cut)), T0), wait.deadline(), wait.tick(T0 + 60_000), wait.feed(bytes(PASTE.slice(cut)), T0 + 60_001)])
+      .toEqual([[], undefined, [], [{ type: "paste", text: "a\nb", complete: true, at: T0 }, { type: "text", text: "rest", at: T0 + 60_001 }]]);
+
+    const copy = new Framer();
+    const reused = Buffer.from("abc");
+    copy.feed(bytes("\x1b[200~"), T0);
+    copy.feed(reused, T0 + 1);
+    reused.write("xyz");
+    expect(normalize(copy.feed(bytes("\x1b[201~"), T0 + 2))).toEqual([{ type: "paste", text: "abc", complete: true }]);
+
     const fits = feedReads([bytes("\x1b[200~"), new Uint8Array(PASTE_LIMIT_BYTES).fill(0x61), bytes("\x1b[201~")]);
-    expect(fits).toHaveLength(1);
-    expect(fits[0]).toMatchObject({ type: "paste", complete: true });
-    expect(fits[0]?.type === "paste" && fits[0].text.length).toBe(PASTE_LIMIT_BYTES);
-    const over = feedReads([bytes("\x1b[200~"), new Uint8Array(PASTE_LIMIT_BYTES + 1).fill(0x61), bytes("\x1b[201~z")]);
-    expect(normalize(over)).toEqual([{ type: "paste", text: "", complete: false }, { type: "text", text: "z" }]);
-  });
+    expect([fits.length, fits[0]?.type, fits[0]?.type === "paste" && [fits[0].complete, fits[0].text.length]]).toEqual([1, "paste", [true, PASTE_LIMIT_BYTES]]);
+    expect(normalize(feedReads([bytes("\x1b[200~"), new Uint8Array(PASTE_LIMIT_BYTES + 1).fill(0x61), bytes("\x1b[201~z")])))
+      .toEqual([{ type: "paste", text: "", complete: false }, { type: "text", text: "z" }]);
 
-  it("refuses a paste as soon as it passes the limit, and swallows the rest of it up to its end mark", () => {
-    const framer = new Framer();
-    const start = framer.feed(Buffer.concat([bytes("\x1b[200~"), new Uint8Array(PASTE_LIMIT_BYTES + 1).fill(0x61)]), T0);
-    expect(start).toEqual([{ type: "paste", text: "", complete: false, at: T0 }]);
-    expect(framer.feed(bytes("more of the paste\x1b[A"), T0 + 1)).toEqual([]);
-    expect(framer.feed(bytes("\x1b[201~y"), T0 + 2)).toEqual([{ type: "text", text: "y", at: T0 + 2 }]);
-  });
+    const over = new Framer();
+    expect([
+      over.feed(Buffer.concat([bytes("\x1b[200~"), new Uint8Array(PASTE_LIMIT_BYTES + 1).fill(0x61)]), T0),
+      over.feed(bytes("more of the paste\x1b[A"), T0 + 1),
+      over.feed(bytes("\x1b[201~y"), T0 + 2),
+    ]).toEqual([[{ type: "paste", text: "", complete: false, at: T0 }], [], [{ type: "text", text: "y", at: T0 + 2 }]]);
 
-  it("drops a paste or sequence in progress on reset, keeping the host modes", () => {
-    const framer = new Framer();
-    framer.setModes({ mouse: true });
-    framer.feed(bytes("\x1b[200~never ends"), T0);
-    framer.reset();
-    expect(framer.feed(bytes("x"), T0 + 1)).toEqual([{ type: "text", text: "x", at: T0 + 1 }]);
-    framer.feed(bytes("\x1b"), T0 + 2);
-    framer.reset();
-    expect(framer.deadline()).toBeUndefined();
-    expect(framer.tick(T0 + 60_000)).toEqual([]);
-    framer.feed(bytes("\x1b"), T0 + 3);
-    expect(framer.deadline()).toBe(T0 + 3 + ESC_WAIT_SLOW_MS);
+    const rst = new Framer();
+    rst.setModes({ mouse: true });
+    rst.feed(bytes("\x1b[200~never ends"), T0);
+    rst.reset();
+    expect(rst.feed(bytes("x"), T0 + 1)).toEqual([{ type: "text", text: "x", at: T0 + 1 }]);
+    rst.feed(bytes("\x1b"), T0 + 2);
+    rst.reset();
+    expect([rst.deadline(), rst.tick(T0 + 60_000)]).toEqual([undefined, []]);
+    rst.feed(bytes("\x1b"), T0 + 3);
+    expect(rst.deadline()).toBe(T0 + 3 + ESC_WAIT_SLOW_MS);
   });
 });
 
 describe("hangul once", () => {
   const HANGUL = bytes("\u{D55C}\u{AE00}");
 
-  it("gives U+D55C U+AE00 cut at each of its 5 inner offsets as those two characters once, never split", () => {
+  it("reassembles UTF-8 across every cut offset and holds across arbitrary delays", () => {
     expect(HANGUL).toHaveLength(6);
     for (let cut = 1; cut < HANGUL.length; cut++) {
       const events = feedReads([HANGUL.subarray(0, cut), HANGUL.subarray(cut)]);
-      expect(kinds(events).every((kind) => kind === "text")).toBe(true);
-      expect(events.map((event) => (event.type === "text" ? event.text : "")).join("")).toBe("\u{D55C}\u{AE00}");
+      expect([kinds(events).every((k) => k === "text"), events.map((e) => (e.type === "text" ? e.text : "")).join("")]).toEqual([true, "\u{D55C}\u{AE00}"]);
     }
-  });
-
-  it("holds a cut character for the next read however late it comes, and stamps it when its first byte was read", () => {
-    const framer = new Framer();
-    expect(framer.feed(HANGUL.subarray(0, 2), T0)).toEqual([]);
-    expect(framer.deadline()).toBeUndefined();
-    expect(framer.tick(T0 + 60_000)).toEqual([]);
-    expect(framer.feed(HANGUL.subarray(2), T0 + 60_001)).toEqual([{ type: "text", text: "\u{D55C}\u{AE00}", at: T0 }]);
+    const f = new Framer();
+    expect([f.feed(HANGUL.subarray(0, 2), T0), f.deadline(), f.tick(T0 + 60_000), f.feed(HANGUL.subarray(2), T0 + 60_001)])
+      .toEqual([[], undefined, [], [{ type: "text", text: "\u{D55C}\u{AE00}", at: T0 }]]);
   });
 });
 
 describe("replies", () => {
   const OSC_11 = "\x1b]11;rgb:1e1e/1e1e/2e2e";
   const COLOUR = { type: "reply", kind: "color", data: "11;rgb:1e1e/1e1e/2e2e" } as const;
-  const probing = (framer: Framer) => framer.expectReplies(T0);
-  // with no DA1 among the bytes, the probe's wait runs out after them
+  const probing = (f: Framer) => f.expectReplies(T0);
   const TIMEOUT = { type: "reply", kind: "timeout", data: "" };
 
-  it("gives an OSC 11 reply during the probe as one reply, cut anywhere, ended by BEL or by ST", () => {
+  it("decodes probe replies, live display updates, DA1 termination, and reply timeouts", () => {
     expectEveryWay(bytes(`${OSC_11}\x07`), [COLOUR, TIMEOUT], probing);
     expectEveryWay(bytes(`${OSC_11}\x1b\\`), [COLOUR, TIMEOUT], probing);
-  });
-
-  it("gives the same bytes with no query waiting as unknown only", () => {
     expectEveryWay(bytes(`${OSC_11}\x07`), [{ type: "unknown", raw: `${OSC_11}\x07` }]);
-  });
 
-  it("recognizes live display changes between ordinary keys across every read boundary", () => {
     const wire = bytes(`a\x1b[?997;1n${OSC_11}\x1b\\\x1b[6;20;9tb`);
-    const wanted = [
-      { type: "text", text: "a" },
-      { type: "reply", kind: "scheme", data: "1" },
-      COLOUR,
-      { type: "reply", kind: "cellSize", data: "20;9" },
-      { type: "text", text: "b" },
-    ] satisfies Unstamped[];
+    const wanted: Unstamped[] = [
+      { type: "text", text: "a" }, { type: "reply", kind: "scheme", data: "1" }, COLOUR,
+      { type: "reply", kind: "cellSize", data: "20;9" }, { type: "text", text: "b" },
+    ];
     for (let cut = 0; cut <= wire.length; cut++) {
-      const framer = new Framer(true);
-      expect([...framer.feed(wire.subarray(0, cut), T0), ...framer.feed(wire.subarray(cut), T0)]
-        .map(({ at: _at, ...event }) => event)).toEqual(wanted);
+      const f = new Framer(true);
+      expect([...f.feed(wire.subarray(0, cut), T0), ...f.feed(wire.subarray(cut), T0)].map(({ at: _at, ...e }) => e)).toEqual(wanted);
     }
-  });
 
-  it("reads the probe's other replies and keeps keys typed meanwhile as keys", () => {
     expectEveryWay(bytes("\x1b[?1u\x1b[?2026;2$y\x1b[6;16;8tx\x1b[A"), [
-      { type: "reply", kind: "kittyFlags", data: "1" },
-      { type: "reply", kind: "mode", data: "2026;2" },
-      { type: "reply", kind: "cellSize", data: "16;8" },
-      { type: "text", text: "x" },
-      UP,
-      TIMEOUT,
+      { type: "reply", kind: "kittyFlags", data: "1" }, { type: "reply", kind: "mode", data: "2026;2" },
+      { type: "reply", kind: "cellSize", data: "16;8" }, { type: "text", text: "x" }, UP, TIMEOUT,
     ], probing);
-  });
-
-  it("ends the wait at DA1: a reply after it is unknown", () => {
     expectEveryWay(bytes(`\x1b[?62;22c${OSC_11}\x07`), [{ type: "reply", kind: "deviceAttributes", data: "62;22" }, { type: "unknown", raw: `${OSC_11}\x07` }], probing);
-  });
 
-  it("ends the wait at its limit with a timeout reply, after which a reply is unknown", () => {
-    const framer = new Framer();
-    framer.expectReplies(T0);
-    expect(framer.deadline()).toBe(T0 + REPLY_WAIT_MS);
-    expect(framer.tick(T0 + REPLY_WAIT_MS - 1)).toEqual([]);
-    expect(framer.tick(T0 + REPLY_WAIT_MS)).toEqual([{ type: "reply", kind: "timeout", data: "", at: T0 + REPLY_WAIT_MS }]);
-    expect(framer.deadline()).toBeUndefined();
-    expect(kinds(framer.feed(bytes(`${OSC_11}\x07`), T0 + REPLY_WAIT_MS + 1))).toEqual(["unknown"]);
+    const t = new Framer();
+    t.expectReplies(T0);
+    expect([t.deadline(), t.tick(T0 + REPLY_WAIT_MS - 1), t.tick(T0 + REPLY_WAIT_MS), t.deadline(), kinds(t.feed(bytes(`${OSC_11}\x07`), T0 + REPLY_WAIT_MS + 1))])
+      .toEqual([T0 + REPLY_WAIT_MS, [], [{ type: "reply", kind: "timeout", data: "", at: T0 + REPLY_WAIT_MS }], undefined, ["unknown"]]);
   });
 });
 
 describe("robustness", () => {
-  /** a fixed-seed generator (mulberry32), so every run sees the same bytes */
-  function random(seed: number): () => number {
-    let state = seed;
-    return () => {
-      state = (state + 0x6d2b79f5) | 0;
-      let t = Math.imul(state ^ (state >>> 15), 1 | state);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
+  const random = (seed: number) => {
+    let s = seed;
+    return () => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  };
   const MIB = 1024 * 1024;
   const PIECES = ["hello ", "한글 ", "😀", "\r", "\x7f", "\x01", "\x1ba", "\x1b[A", "\x1b[1;5C", "\x1b[3~", "\x1bOP", "\x1b[97;5u", "\x1b[27;2;65~",
     "\x1b[<0;12;7M", "\x1b[<0;12;7m", "\x1b[<65;3;3M", "\x1b[I", "\x1b[O", "\x1b[200~pasted\n한 줄\x1b[201~", "\x1b]11;rgb:0/0/0\x07", "\x1b[?1u"];
 
-  function mixed(next: () => number): Uint8Array {
-    const parts: Uint8Array[] = [];
-    let size = 0;
-    while (size < MIB) {
-      const part = bytes(PIECES[Math.floor(next() * PIECES.length)]!);
-      parts.push(part);
-      size += part.length;
-    }
-    return Buffer.concat(parts);
-  }
+  const readInChunks = (input: Uint8Array, next: () => number) => {
+    const f = new Framer();
+    const out: InputEvent[] = [];
+    for (let at = 0; at < input.length;) { const n = 1 + Math.floor(next() * 4096); out.push(...f.feed(input.subarray(at, at + n), T0)); at += n; }
+    out.push(...f.tick(T0 + 60_000));
+    return out;
+  };
 
-  /** reads of 1 to 4096 bytes, all at one time, so no wait passes between them */
-  function readInChunks(input: Uint8Array, next: () => number): InputEvent[] {
-    const framer = new Framer();
-    const events: InputEvent[] = [];
-    for (let at = 0; at < input.length;) {
-      const size = 1 + Math.floor(next() * 4096);
-      events.push(...framer.feed(input.subarray(at, at + size), T0));
-      at += size;
-    }
-    events.push(...framer.tick(T0 + 60_000));
-    return events;
-  }
-
-  it("gives 1 MiB of random bytes and 1 MiB of mixed input the same events however they are cut", () => {
+  it("is chunk-invariant over 1 MiB random/mixed streams, caps unterminated sequences, and drops trailing partial sequences consistently", () => {
     const next = random(18);
     const noise = Uint8Array.from({ length: MIB }, () => Math.floor(next() * 256));
-    for (const input of [noise, mixed(next)]) {
+    const parts: Uint8Array[] = [];
+    for (let size = 0; size < MIB;) { const p = bytes(PIECES[Math.floor(next() * PIECES.length)]!); parts.push(p); size += p.length; }
+    for (const input of [noise, Buffer.concat(parts)]) {
       const whole = normalize(readInChunks(input, () => 1));
       expect(whole.length).toBeGreaterThan(0);
-      expect(normalize(readInChunks(input, next))).toEqual(whole);
-      expect(normalize(readInChunks(input, next))).toEqual(whole);
+      expect([normalize(readInChunks(input, next)), normalize(readInChunks(input, next))]).toEqual([whole, whole]);
     }
-  });
-
-  it("keeps no more than the sequence limit of a sequence that never ends", () => {
-    const events = feedReads([bytes("\x1b]11;"), new Uint8Array(2 * MIB).fill(0x41)]);
-    expect(kinds(events)).toEqual(["unknown"]);
-    expect(events[0]?.type === "unknown" && events[0].raw.length).toBe(SEQUENCE_LIMIT_BYTES);
-  });
-
-  it("drops every way of cutting an unfinished sequence at the end of input the same way", () => {
+    const capped = feedReads([bytes("\x1b]11;"), new Uint8Array(2 * MIB).fill(0x41)]);
+    expect([kinds(capped), capped[0]?.type === "unknown" && capped[0].raw.length]).toEqual([["unknown"], SEQUENCE_LIMIT_BYTES]);
     for (const { reads } of readWays(raw("ab\x1b[1;5"))) {
       expect(normalize(feedReads(reads))).toEqual([{ type: "text", text: "ab" }, { type: "unknown", raw: "\x1b[1;5" }]);
     }

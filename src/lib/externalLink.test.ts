@@ -2,20 +2,23 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createWebLinkOpener, ExternalLink, isWebLink, openExternal, reserveTab } from "./externalLink.ts";
+import { withGlobals } from "./test-helpers.ts";
 import { getTransport, nativeTransport, setTransport } from "./transport.ts";
 
 /** Runs `run` with `window.open` answering `answer`, and gives back each call's arguments. */
 function withWindowOpen(answer: (url: string) => unknown, run: () => void): unknown[][] {
   const calls: unknown[][] = [];
-  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
-  Object.defineProperty(globalThis, "window", { configurable: true, value: { open: (...args: unknown[]) => { calls.push(args); return answer(args[0] as string); } } });
-  try {
-    run();
-  } finally {
-    if (original) Object.defineProperty(globalThis, "window", original);
-    else Reflect.deleteProperty(globalThis, "window");
-  }
+  withGlobals({ window: { open: (...args: unknown[]) => { calls.push(args); return answer(args[0] as string); } } }, run);
   return calls;
+}
+
+function fakeAnchorDocument(onClick: (link: { href: string; target: string; rel: string }) => void) {
+  return {
+    createElement: () => {
+      const link = { href: "", target: "", rel: "", click: () => onClick(link) };
+      return link;
+    },
+  };
 }
 
 describe("ExternalLink", () => {
@@ -42,75 +45,79 @@ describe("openExternal", () => {
     const opened: string[] = [];
     const builtIn: string[] = [];
     let available = true;
-    const originals = { window: Object.getOwnPropertyDescriptor(globalThis, "window"), location: Object.getOwnPropertyDescriptor(globalThis, "location") };
-    Object.defineProperty(globalThis, "window", { configurable: true, value: {
-      ovisBrowsers: {
-        list: async () => null, choose: async () => {}, open: (url: string) => opened.push(url),
-        canForward: () => available, openForwarded: async (url: string) => { if (!available) return false; builtIn.push(url); return true; },
-      },
-    } });
-    Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("http://127.0.0.1:7317") });
+    const setLocation = (url: string) => { (globalThis as { location: unknown }).location = new URL(url); };
+    const ssh = { id: "ssh-pc", kind: "ssh" } as const;
     const request = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ url: "http://127.0.0.1:42001" }));
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     const transport = getTransport();
     try {
-      setTransport(nativeTransport);
-      await openExternal("https://localhost:5173/preview?q=one#two", "link", false, { id: "ssh-pc", kind: "ssh" });
-      expect(builtIn).toEqual(["https://localhost:42001/preview?q=one#two"]);
-      expect(opened).toEqual([]);
-      expect(request).toHaveBeenCalledWith("/api/machines/ssh-pc/forward", expect.objectContaining({
-        method: "POST", body: JSON.stringify({ port: 5173 }),
-      }));
-      request.mockClear();
-      await openExternal("http://localhost:5173/local", "link", false, { id: "local", kind: "local" });
-      await openExternal("http://localhost:5173/relay", "link", false, { id: "paired-pc", kind: "relay" });
-      await openExternal("https://example.com/", "link", false, { id: "ssh-pc", kind: "ssh" });
-      Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://ovis.example.com") });
-      await openExternal("http://localhost:5173/nonlocal", "link", false, { id: "ssh-pc", kind: "ssh" });
-      Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("capacitor://localhost") });
-      await openExternal("http://localhost:5173/packaged", "link", false, { id: "ssh-pc", kind: "ssh" });
-      Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("http://localhost:7317") });
-      setTransport({ ...nativeTransport, kind: "relay" });
-      await openExternal("http://localhost:5173/relayed", "link", false, { id: "ssh-pc", kind: "ssh" });
-      setTransport(nativeTransport);
-      expect(request).not.toHaveBeenCalled();
-      expect(opened).toEqual([
-        "http://localhost:5173/local", "http://localhost:5173/relay", "https://example.com/", "http://localhost:5173/nonlocal",
-        "http://localhost:5173/packaged", "http://localhost:5173/relayed",
-      ]);
-      Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("http://[::1]:7317") });
-      available = false;
-      await openExternal("http://127.0.0.1:8080/system-browser", "link", false, { id: "ssh-pc", kind: "ssh" });
-      expect(request).not.toHaveBeenCalled();
-      expect(opened.at(-1)).toBe("http://127.0.0.1:8080/system-browser");
-      available = true;
-      request.mockResolvedValueOnce(Response.json({ url: "http://[::1]:42002" }));
-      await openExternal("http://[::1]:8080/ipv6", "link", false, { id: "ssh-pc", kind: "ssh" });
-      expect(builtIn.at(-1)).toBe("http://[::1]:42002/ipv6");
-      expect(request).toHaveBeenLastCalledWith("/api/machines/ssh-pc/forward", expect.objectContaining({
-        body: JSON.stringify({ port: 8080, bind: "[::1]" }),
-      }));
-      const beforeFailure = [...opened];
-      const beforeBuiltInFailure = [...builtIn];
-      request.mockResolvedValueOnce(Response.json({ url: "http://127.0.0.1:7317" }));
-      await openExternal("http://127.0.0.1:8080/", "link", false, { id: "ssh-pc", kind: "ssh" });
-      request.mockRejectedValueOnce(new Error("connection failed"));
-      await openExternal("http://[::1]:8080/", "link", false, { id: "ssh-pc", kind: "ssh" });
-      request.mockResolvedValueOnce(Response.json({ url: "http://127.0.0.1:42001" }));
-      const switching = openExternal("http://localhost:8080/", "link", false, { id: "ssh-pc", kind: "ssh" });
-      available = false;
-      await switching;
-      expect(opened).toEqual(beforeFailure);
-      expect(builtIn).toEqual(beforeBuiltInFailure);
-      expect(warn).toHaveBeenCalledTimes(3);
+      await withGlobals({
+        window: {
+          ovisBrowsers: {
+            list: async () => null, choose: async () => {}, open: (url: string) => opened.push(url),
+            canForward: () => available, openForwarded: async (url: string) => { if (!available) return false; builtIn.push(url); return true; },
+          },
+        },
+        location: new URL("http://127.0.0.1:7317"),
+      }, async () => {
+        setTransport(nativeTransport);
+        await openExternal("https://localhost:5173/preview?q=one#two", "link", false, ssh);
+        expect(builtIn).toEqual(["https://localhost:42001/preview?q=one#two"]);
+        expect(opened).toEqual([]);
+        expect(request).toHaveBeenCalledWith("/api/machines/ssh-pc/forward", expect.objectContaining({
+          method: "POST", body: JSON.stringify({ port: 5173 }),
+        }));
+        request.mockClear();
+
+        const skipped: Array<[string, { id: string; kind: "local" | "relay" | "ssh" }, string?, "relay"?]> = [
+          ["http://localhost:5173/local", { id: "local", kind: "local" }],
+          ["http://localhost:5173/relay", { id: "paired-pc", kind: "relay" }],
+          ["https://example.com/", ssh],
+          ["http://localhost:5173/nonlocal", ssh, "https://ovis.example.com"],
+          ["http://localhost:5173/packaged", ssh, "capacitor://localhost"],
+          ["http://localhost:5173/relayed", ssh, "http://localhost:7317", "relay"],
+        ];
+        for (const [url, machine, loc, transportKind] of skipped) {
+          if (loc) setLocation(loc);
+          setTransport(transportKind ? { ...nativeTransport, kind: transportKind } : nativeTransport);
+          await openExternal(url, "link", false, machine);
+        }
+        setTransport(nativeTransport);
+        expect(request).not.toHaveBeenCalled();
+        expect(opened).toEqual(skipped.map(([url]) => url));
+
+        setLocation("http://[::1]:7317");
+        available = false;
+        await openExternal("http://127.0.0.1:8080/system-browser", "link", false, ssh);
+        expect(request).not.toHaveBeenCalled();
+        expect(opened.at(-1)).toBe("http://127.0.0.1:8080/system-browser");
+
+        available = true;
+        request.mockResolvedValueOnce(Response.json({ url: "http://[::1]:42002" }));
+        await openExternal("http://[::1]:8080/ipv6", "link", false, ssh);
+        expect(builtIn.at(-1)).toBe("http://[::1]:42002/ipv6");
+        expect(request).toHaveBeenLastCalledWith("/api/machines/ssh-pc/forward", expect.objectContaining({
+          body: JSON.stringify({ port: 8080, bind: "[::1]" }),
+        }));
+
+        const beforeFailure = [...opened];
+        const beforeBuiltInFailure = [...builtIn];
+        request.mockResolvedValueOnce(Response.json({ url: "http://127.0.0.1:7317" }));
+        await openExternal("http://127.0.0.1:8080/", "link", false, ssh);
+        request.mockRejectedValueOnce(new Error("connection failed"));
+        await openExternal("http://[::1]:8080/", "link", false, ssh);
+        request.mockResolvedValueOnce(Response.json({ url: "http://127.0.0.1:42001" }));
+        const switching = openExternal("http://localhost:8080/", "link", false, ssh);
+        available = false;
+        await switching;
+        expect(opened).toEqual(beforeFailure);
+        expect(builtIn).toEqual(beforeBuiltInFailure);
+        expect(warn).toHaveBeenCalledTimes(3);
+      });
     } finally {
       setTransport(transport);
       request.mockRestore();
       warn.mockRestore();
-      for (const name of ["window", "location"] as const) {
-        if (originals[name]) Object.defineProperty(globalThis, name, originals[name]);
-        else Reflect.deleteProperty(globalThis, name);
-      }
     }
   });
 });
@@ -120,22 +127,12 @@ describe("the desktop app's browser for links", () => {
   function inDesktopApp(run: () => void): { bridged: string[]; tabs: unknown[][] } {
     const bridged: string[] = [];
     const tabs: unknown[][] = [];
-    const originals = { window: Object.getOwnPropertyDescriptor(globalThis, "window"), document: Object.getOwnPropertyDescriptor(globalThis, "document"), location: Object.getOwnPropertyDescriptor(globalThis, "location") };
     const ovisBrowsers = { list: async () => null, choose: async () => {}, open: (url: string) => { bridged.push(url); } };
-    Object.defineProperty(globalThis, "window", { configurable: true, value: { ovisBrowsers, open: (...args: unknown[]) => { tabs.push(args); return null; } } });
-    Object.defineProperty(globalThis, "location", { configurable: true, value: { origin: "http://127.0.0.1:7317" } });
-    Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => {
-      const link = { href: "", target: "", rel: "", click: () => tabs.push([link.href, link.target, link.rel]) };
-      return link;
-    } } });
-    try {
-      run();
-    } finally {
-      for (const name of ["window", "document", "location"] as const) {
-        if (originals[name]) Object.defineProperty(globalThis, name, originals[name]);
-        else Reflect.deleteProperty(globalThis, name);
-      }
-    }
+    withGlobals({
+      window: { ovisBrowsers, open: (...args: unknown[]) => { tabs.push(args); return null; } },
+      location: { origin: "http://127.0.0.1:7317" },
+      document: fakeAnchorDocument((link) => tabs.push([link.href, link.target, link.rel])),
+    }, run);
     return { bridged, tabs };
   }
 
@@ -182,28 +179,18 @@ describe("reserveTab", () => {
     withWindowOpen(() => null, () => { reserved = reserveTab(); });
     expect(reserved).toBeNull();
   });
-
 });
-
 
 describe("openWebLink", () => {
   it("opens a new tab unless asked to reuse, and falls back to one whenever the reused tab is gone or refused", () => {
     const clicked: Record<string, string>[] = [];
     const opened: { closed: boolean; location: { href: string }; focus: () => void; focused: number }[] = [];
     let blocked = false;
-    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
-    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-    Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => {
-      const link = { href: "", target: "", rel: "", click: () => clicked.push({ href: link.href, target: link.target, rel: link.rel }) };
-      return link;
-    } } });
-    Object.defineProperty(globalThis, "window", { configurable: true, value: { open: (uri: string) => {
-      if (blocked) return null;
-      const tab = { closed: false, location: { href: uri }, focused: 0, focus() { this.focused++; } };
-      opened.push(tab);
-      return tab;
-    } } });
-    try {
+    withGlobals({
+      document: fakeAnchorDocument((link) => clicked.push({ href: link.href, target: link.target, rel: link.rel })),
+      window: { open: (uri: string) => { if (blocked) return null; const tab = { closed: false, location: { href: uri }, focused: 0, focus() { this.focused++; } }; opened.push(tab); return tab; } },
+      Capacitor: undefined,
+    }, () => {
       const open = createWebLinkOpener();
       open("https://one.example", false);
       open("https://two.example", true);
@@ -235,13 +222,7 @@ describe("openWebLink", () => {
       createWebLinkOpener()("https://app.example", true);
       expect(opened).toHaveLength(3);
       expect(clicked.at(-1)).toEqual({ href: "https://app.example", target: "_blank", rel: "noopener noreferrer" });
-    } finally {
-      Reflect.deleteProperty(globalThis, "Capacitor");
-      if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
-      else Reflect.deleteProperty(globalThis, "document");
-      if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
-      else Reflect.deleteProperty(globalThis, "window");
-    }
+    });
   });
 
   it.each([
@@ -251,23 +232,15 @@ describe("openWebLink", () => {
   ])("opens a terminal or chat link with tab reuse on in the %s Home Screen app", (_, userAgent, handOff) => {
     const clicked: string[] = [];
     const opened: string[] = [];
-    const saved = ["document", "window", "navigator", "location"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
-    const values: Record<string, unknown> = {
-      document: { createElement: () => { const link = { href: "", target: "", rel: "", click: () => clicked.push(link.href) }; return link; } },
+    withGlobals({
+      document: fakeAnchorDocument((link) => clicked.push(link.href)),
       window: { open: (uri: string) => { opened.push(uri); return null; } },
       navigator: { userAgent, maxTouchPoints: 5, standalone: true },
       location: { origin: "https://ovis.example.com" },
-    };
-    for (const [key] of saved) Object.defineProperty(globalThis, key, { configurable: true, value: values[key] });
-    try {
+    }, () => {
       openExternal("https://gitlab.com/issues/7", "link", true);
       openExternal("https://ovis.example.com/x", "link");
-    } finally {
-      for (const [key, descriptor] of saved) {
-        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-        else Reflect.deleteProperty(globalThis, key);
-      }
-    }
+    });
     expect({ clicked, opened }).toEqual(handOff
       ? { clicked: ["x-safari-https://gitlab.com/issues/7", "https://ovis.example.com/x"], opened: [] }
       : { clicked: ["https://gitlab.com/issues/7", "https://ovis.example.com/x"], opened: ["https://gitlab.com/issues/7"] });

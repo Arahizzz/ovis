@@ -1,37 +1,32 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { act } from "react";
-import { openPage, reactProps, type Page } from "../lib/page.fixture.ts";
-
 import { FakeAccountService } from "../../shared/account-service-fake.ts";
 import { type AccountSession, indexedAccountStore } from "../lib/account/store.ts";
 import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
+import { openPage, reactProps, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { nativeTransport, setTransport } from "../lib/transport.ts";
-
 import { AccountSection } from "./AccountSection.tsx";
 
-// In the desktop app, which signs in by redirect, the same button asks before it deletes, and the service's
-// refusals are said in the person's words. On a PC's own page in a browser, whose sign-in is a device code or the
-// link page, the service refuses any delete (web_sign_in_required): the section says where to delete instead.
 const SERVICE = "https://account.ovis.example";
 const ACCOUNT = "acct_one";
+const SIGN_IN = "Continue with GitHub";
+const REFUSED_MSG = "The account service did not take this block, so a PC that was off may still let that device in. Block it from an older device, or use Sign out every device.";
+
 let signsInAs = ACCOUNT;
 let desktop = true;
-const SIGN_IN = "Continue with GitHub";
 let onDelete: (() => Promise<void>) | null = null;
-/** the account service's answer to a Not me block post, when a test sets one */
 let safetyAnswer: ((id: string) => Response | Promise<Response>) | null = null;
-/** this PC explicitly withdrew the account release (its last feature list lacked it) */
 let withdrawnNow = false;
 let safetyPosts = 0;
-/** the desktop app's providers, and whether the account service refuses to start a link */
 let bridgeProviders: string[] = ["github"];
 let linkFails = false;
 /** the changes to the account's ways in the account service lists, newest first, when a test sets some */
 let methodChanges: unknown[] = [];
 
+const errJson = (code: string, status: number, message = "x") => Response.json({ error: { code, message } }, { status });
+
 describe("deleting the account from Settings", () => {
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let fake: FakeAccountService;
   let userCode: string | null;
@@ -53,18 +48,13 @@ describe("deleting the account from Settings", () => {
     fake.offerLinkPage(["github", "google"]);
     page = openPage("https://workstation.example.ts.net/");
     Object.defineProperty(page.window, "isSecureContext", { configurable: true, value: true });
-    for (const key of ["indexedDB", "location", "HTMLElement", "Event", "CustomEvent"]) descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, "Event", { configurable: true, value: page.window.Event });
-    Object.defineProperty(globalThis, "CustomEvent", { configurable: true, value: page.window.CustomEvent });
-    Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: fakeIndexedDB().factory });
-    Object.defineProperty(globalThis, "location", { configurable: true, value: page.window.location });
-    Object.defineProperty(globalThis, "HTMLElement", { configurable: true, value: page.window.HTMLElement });
+    page.mirrorGlobals(["location", "HTMLElement", "Event", "CustomEvent"]);
+    page.stubGlobals({ indexedDB: fakeIndexedDB().factory });
     Object.defineProperty(page.window.navigator, "userAgent", { configurable: true, value: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36" });
     const meta = page.window.document.createElement("meta");
     meta.name = "ovis-pc-account-service";
     meta.content = SERVICE;
     page.window.document.head.append(meta);
-    // the desktop app's sign-in: the system browser at the provider, back to its loopback server with the code
     const bridge = {
       service: SERVICE, get providers() { return bridgeProviders; },
       start: async () => "http://127.0.0.1:4321/callback",
@@ -81,9 +71,9 @@ describe("deleting the account from Settings", () => {
         if (url.pathname === "/api/relay") return Response.json({ phase: "online", relay: "wss://relay.ovis.example", app: "https://app.ovis.example", sessions: 0, blocked: null, error: null });
         if (url.pathname === "/api/health") return Response.json({ ok: true, bridge_protocol: 1, auth: { required: false, authenticated: true, via: "loopback", role: "drive" }, security: { pairing_gate: "closed", token_configured: false } });
         if (url.pathname === "/api/account/status") return Response.json({ account: ACCOUNT, unlinked: [], removals: [], adds: [], blocked: [] });
-        return Response.json({ error: { code: "not_found", message: "no such route" } }, { status: 404 });
+        return errJson("not_found", 404, "no such route");
       }
-      if (url.pathname === "/v1/identities/link" && linkFails) return Response.json({ error: { code: "unavailable", message: "down" } }, { status: 503 });
+      if (url.pathname === "/v1/identities/link" && linkFails) return errJson("unavailable", 503, "down");
       if (url.pathname === "/v1/safety-records") safetyPosts++;
       if (url.pathname === "/v1/safety-records" && safetyAnswer !== null) return safetyAnswer(String((JSON.parse(String(init?.body)) as { record: { id: unknown } }).record.id));
       if (url.pathname === "/v1/token" && userCode !== null) { fake.approveOnLinkPage(userCode, signsInAs, "github"); fake.approveDevice(userCode, signsInAs); userCode = null; }
@@ -104,11 +94,6 @@ describe("deleting the account from Settings", () => {
     await page.close();
     setTransport(nativeTransport);
     mock.restore();
-    for (const [key, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    descriptors.clear();
   });
 
   const text = (node: { textContent: string | null }): string => node.textContent ?? "";
@@ -125,18 +110,32 @@ describe("deleting the account from Settings", () => {
   };
   const inSheet = (node: Element): boolean => node.closest('[data-testid="manage-account"]') !== null;
   const sheet = (): string => text(document.body.querySelector('[data-testid="manage-account"]')!);
+  const sheetCount = (): number => document.body.querySelectorAll('[data-testid="manage-account"]').length;
   const button = (label: string): HTMLButtonElement => {
     const found = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((node) => text(node) === label);
     if (!found) throw new Error(`Missing button: ${label}`);
     return found;
   };
+  const closeSheet = () => act(async () => { document.body.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click(); });
+  const deleteTwice = async () => { await press("Delete account"); await press("Delete account for good?"); };
+  const unsentKeys = async () => Object.keys(await indexedAccountStore.get("unsent_blocks") ?? {});
+  const queueFor = async (sign: { account: string; sign_in_id?: string | undefined }, id: string) => {
+    await indexedAccountStore.update("unsent_blocks", (current) => ({ ...current, [id]: { account: sign.account, sign_in_id: sign.sign_in_id, records: [{ id } as never] } }));
+  };
+  const switchTabAccount = async (account = "acct_two") => {
+    const mine = (await indexedAccountStore.get("session"))!;
+    await indexedAccountStore.set("session", { ...mine, account, access_token: fake.issueToken(account), refresh_token: "rt-two", sign_in_id: "another-sign-in" });
+  };
+  const openManageAfterSignIn = async () => {
+    await press(SIGN_IN);
+    await until(() => buttons().includes("Manage account"));
+    await press("Manage account");
+  };
   /** signed in, with Manage account's sheet open: Delete account is in it */
   const signedIn = async (): Promise<void> => {
     await page.render(<SettingsProvider><AccountSection withdrawn={() => withdrawnNow} /></SettingsProvider>);
     await until(() => buttons().includes(SIGN_IN));
-    await press(SIGN_IN);
-    await until(() => buttons().includes("Manage account"));
-    await press("Manage account");
+    await openManageAfterSignIn();
     await until(() => buttons().includes("Delete account"));
   };
 
@@ -149,8 +148,7 @@ describe("deleting the account from Settings", () => {
     expect(shown()).toContain("Devices stay paired with your PCs until you revoke them on each PC.");
     await press("Cancel");
     expect(buttons()).toContain("Delete account");
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await until(() => shown().includes("Your account was deleted."));
     expect(fake.deleted(ACCOUNT)).toBe(true);
     expect(await indexedAccountStore.get("session")).toBeUndefined();
@@ -161,8 +159,7 @@ describe("deleting the account from Settings", () => {
   it("asks for a sign-in again when this one is over ten minutes old, then deletes without asking twice", async () => {
     await signedIn();
     ahead = 11 * 60_000;
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await until(() => shown().includes("To delete your account, sign in again with GitHub first."));
     expect(fake.deleted(ACCOUNT)).toBe(false);
     await press("Sign in again");
@@ -173,8 +170,7 @@ describe("deleting the account from Settings", () => {
   it("deletes only the account it asked about: another tab's sign-in to another account meanwhile is left alone", async () => {
     await signedIn();
     await press("Delete account");
-    const mine = (await indexedAccountStore.get("session"))!;
-    await indexedAccountStore.set("session", { ...mine, account: "acct_two", access_token: fake.issueToken("acct_two"), refresh_token: "rt-two", sign_in_id: "another-sign-in" });
+    await switchTabAccount();
     const before = fake.requests.length;
     await press("Delete account for good?");
     await until(() => fake.requests.length > before);
@@ -186,21 +182,16 @@ describe("deleting the account from Settings", () => {
 
   it("S32-1: signing out with a block the account has not confirmed says so first, signs out only when asked again, and keeps the block", async () => {
     await signedIn();
-    const session = await indexedAccountStore.get("session");
-    if (session === undefined) throw new Error("Not signed in");
-    await indexedAccountStore.set("unsent_blocks", { b1: { account: session.account, sign_in_id: session.sign_in_id, records: [{ id: "b1" } as never] } });
+    const session = (await indexedAccountStore.get("session"))!;
+    await queueFor(session, "b1");
     await press("Sign out");
     await until(() => shown().includes("A block has not reached the account yet."));
     expect(buttons()).toEqual(expect.arrayContaining(["Send it now", "Sign out anyway"]));
     expect((await indexedAccountStore.get("session"))?.account).toBe(ACCOUNT);
     await press("Sign out anyway");
     await until(() => buttons().includes(SIGN_IN));
-    expect(Object.keys(await indexedAccountStore.get("unsent_blocks") ?? {})).toEqual(["b1"]);
+    expect(await unsentKeys()).toEqual(["b1"]);
   });
-
-  const queueFor = async (sign: { account: string; sign_in_id?: string | undefined }, id: string) => {
-    await indexedAccountStore.update("unsent_blocks", (current) => ({ ...current, [id]: { account: sign.account, sign_in_id: sign.sign_in_id, records: [{ id } as never] } }));
-  };
 
   it("S32-1: the sign-out question belongs to the sign-in that asked: after a switch to another sign-in it signs nobody out and keeps that one's queue", async () => {
     await signedIn();
@@ -214,7 +205,7 @@ describe("deleting the account from Settings", () => {
     await press("Sign out anyway");
     await until(() => !shown().includes("A block has not reached the account yet."));
     expect((await indexedAccountStore.get("session"))?.sign_in_id).toBe("another-sign-in");
-    expect(Object.keys(await indexedAccountStore.get("unsent_blocks") ?? {})).toContain("b1");
+    expect(await unsentKeys()).toContain("b1");
   });
 
   it("S32-1: a queue that cannot be read is not empty: sign-out asks, keeps the session, and offers to check again", async () => {
@@ -227,13 +218,13 @@ describe("deleting the account from Settings", () => {
     await press("Sign out");
     await until(() => shown().includes("Could not check whether a block still waits to reach the account."));
     expect(buttons()).toEqual(expect.arrayContaining(["Check again", "Sign out anyway"]));
-    expect(await get.call(indexedAccountStore, "session")).toBeDefined();
-    await queueFor((await get.call(indexedAccountStore, "session")) as AccountSession, "kept-1");
+    const current = (await get.call(indexedAccountStore, "session")) as AccountSession;
+    expect(current).toBeDefined();
+    await queueFor(current, "kept-1");
     await press("Sign out anyway");
     await until(() => buttons().includes(SIGN_IN));
     failing.mockRestore();
-    // the sign-out ended the session and took no block with it
-    expect(Object.keys(await indexedAccountStore.get("unsent_blocks") ?? {})).toContain("kept-1");
+    expect(await unsentKeys()).toContain("kept-1");
   });
 
   it.each([
@@ -243,11 +234,11 @@ describe("deleting the account from Settings", () => {
     await signedIn();
     const a = (await indexedAccountStore.get("session"))!;
     await queueFor(a, "a1");
-    safetyAnswer = () => Response.json({ error: { code: status === 403 ? "signer_not_older" : "unavailable", message: "x" } }, { status });
+    safetyAnswer = () => errJson(status === 403 ? "signer_not_older" : "unavailable", status);
     await press("Sign out");
     await until(() => buttons().includes("Send it now"));
     await press("Send it now");
-    await until(() => shown().includes(retry ? "The block did not go through yet." : "The account service did not take this block, so a PC that was off may still let that device in. Block it from an older device, or use Sign out every device."));
+    await until(() => shown().includes(retry ? "The block did not go through yet." : REFUSED_MSG));
     expect((await indexedAccountStore.get("session"))?.sign_in_id).toBe(a.sign_in_id);
     expect(buttons().includes("Try again")).toBe(retry);
     expect(buttons()).toContain("Sign out anyway");
@@ -259,8 +250,7 @@ describe("deleting the account from Settings", () => {
     await queueFor(a, "refused-1");
     await queueFor(a, "busy-1");
     let busy = 503;
-    safetyAnswer = (id) => id === "refused-1" ? Response.json({ error: { code: "signer_not_older", message: "x" } }, { status: 403 })
-      : busy === 200 ? Response.json({ id }) : Response.json({ error: { code: "unavailable", message: "x" } }, { status: busy });
+    safetyAnswer = (id) => id === "refused-1" ? errJson("signer_not_older", 403) : busy === 200 ? Response.json({ id }) : errJson("unavailable", busy);
     await press("Sign out");
     await until(() => buttons().includes("Send it now"));
     await press("Send it now");
@@ -268,13 +258,12 @@ describe("deleting the account from Settings", () => {
     busy = 200;
     await press("Try again");
     await until(() => !buttons().includes("Try again"));
-    expect(shown()).toContain("The account service did not take this block, so a PC that was off may still let that device in. Block it from an older device, or use Sign out every device.");
+    expect(shown()).toContain(REFUSED_MSG);
     expect(buttons()).toContain("Sign out anyway");
     expect((await indexedAccountStore.get("session"))?.sign_in_id).toBe(a.sign_in_id);
-    // the refusal stays queued until its owner presses OK
-    expect(Object.keys(await indexedAccountStore.get("unsent_blocks") ?? {})).toEqual(["refused-1"]);
+    expect(await unsentKeys()).toEqual(["refused-1"]);
     await press("OK");
-    await until(() => !shown().includes("The account service did not take this block, so a PC that was off may still let that device in. Block it from an older device, or use Sign out every device."));
+    await until(() => !shown().includes(REFUSED_MSG));
     expect(await indexedAccountStore.get("unsent_blocks")).toBeUndefined();
   });
 
@@ -291,7 +280,6 @@ describe("deleting the account from Settings", () => {
     await asked.promise;
     await press("Sign out anyway");
     await until(() => buttons().includes(SIGN_IN));
-    // the send's answer is written, then the sign-in it asked for is read again before anything is said
     const { update, get } = indexedAccountStore;
     let written = false;
     const checked = Promise.withResolvers<void>();
@@ -304,12 +292,9 @@ describe("deleting the account from Settings", () => {
       if (written && name === "session") checked.resolve();
       return value;
     }) as typeof indexedAccountStore.get);
-    await act(async () => {
-      answer.resolve(Response.json({ error: { code: "signer_not_older", message: "x" } }, { status: 403 }));
-      await checked.promise;
-    });
+    await act(async () => { answer.resolve(errJson("signer_not_older", 403)); await checked.promise; });
     await act(async () => {});
-    expect(shown()).not.toContain("The account service did not take this block, so a PC that was off may still let that device in. Block it from an older device, or use Sign out every device.");
+    expect(shown()).not.toContain(REFUSED_MSG);
     expect(Object.values(await indexedAccountStore.get("unsent_blocks") ?? {}).map((entry) => [entry.records[0]?.id, entry.refused])).toEqual([["late-1", true]]);
   });
 
@@ -324,7 +309,7 @@ describe("deleting the account from Settings", () => {
     await press("Send it now");
     await until(() => buttons().includes("Try again"));
     expect(safetyPosts).toBe(0);
-    expect(Object.keys(await indexedAccountStore.get("unsent_blocks") ?? {})).toEqual(["w1"]);
+    expect(await unsentKeys()).toEqual(["w1"]);
     expect((await indexedAccountStore.get("session"))?.sign_in_id).toBe(a.sign_in_id);
   });
 
@@ -333,9 +318,7 @@ describe("deleting the account from Settings", () => {
     await press("Delete account");
     await press("Sign out");
     await until(() => buttons().includes(SIGN_IN));
-    await press(SIGN_IN);
-    await until(() => buttons().includes("Manage account"));
-    await press("Manage account");
+    await openManageAfterSignIn();
     expect(buttons()).not.toContain("Delete account for good?");
     expect(shown()).not.toContain("for good");
   });
@@ -343,15 +326,12 @@ describe("deleting the account from Settings", () => {
   it("drops a sign-in-again prompt to delete when the person signs out, so it never deletes the next account", async () => {
     await signedIn();
     ahead = 11 * 60_000;
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await until(() => shown().includes("To delete your account, sign in again"));
     await press("Sign out");
     await until(() => buttons().includes(SIGN_IN));
     signsInAs = "acct_two";
-    await press(SIGN_IN);
-    await until(() => buttons().includes("Manage account"));
-    await press("Manage account");
+    await openManageAfterSignIn();
     expect(buttons()).not.toContain("Sign in again");
     expect(shown()).not.toContain("To delete your account, sign in again");
     expect(fake.deleted("acct_two")).toBe(false);
@@ -359,25 +339,20 @@ describe("deleting the account from Settings", () => {
 
   it("shows the sign-in that took the deleted one's place while the delete was out, not a signed-out page", async () => {
     await signedIn();
-    const mine = (await indexedAccountStore.get("session"))!;
-    onDelete = () => indexedAccountStore.set("session", { ...mine, account: "acct_two", access_token: fake.issueToken("acct_two"), refresh_token: "rt-two", sign_in_id: "another-sign-in" });
-    await press("Delete account");
-    await press("Delete account for good?");
+    onDelete = () => switchTabAccount();
+    await deleteTwice();
     await until(() => fake.deleted(ACCOUNT) && (buttons().includes(SIGN_IN) || (fake.requests.slice(fake.requests.indexOf("DELETE /v1/account") + 1).some((line) => line.startsWith("GET ")) && buttons().includes("Manage account"))));
     expect(buttons()).not.toContain(SIGN_IN);
-    // Manage account was the deleted account's: it does not stay open for the sign-in that took its place
-    expect(document.body.querySelectorAll('[data-testid="manage-account"]')).toHaveLength(0);
+    expect(sheetCount()).toBe(0);
     expect((await indexedAccountStore.get("session"))?.account).toBe("acct_two");
   });
 
   it("leaves another tab's sign-in stored after the refusal: the sign-in again neither replaces it nor deletes", async () => {
     await signedIn();
     ahead = 11 * 60_000;
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await until(() => shown().includes("To delete your account, sign in again"));
-    const mine = (await indexedAccountStore.get("session"))!;
-    await indexedAccountStore.set("session", { ...mine, account: "acct_two", access_token: fake.issueToken("acct_two"), refresh_token: "rt-two", sign_in_id: "another-sign-in" });
+    await switchTabAccount();
     const before = fake.requests.length;
     await press("Sign in again");
     await until(() => fake.requests.slice(before).includes("POST /v1/token") && fake.requests.slice(fake.requests.lastIndexOf("POST /v1/token") + 1).some((line) => line.startsWith("GET ")));
@@ -404,15 +379,14 @@ describe("deleting the account from Settings", () => {
     const reached = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     onDelete = async () => { reached.resolve(); await gate.promise; };
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await act(async () => { await reached.promise; });
-    const button = document.body.querySelector<HTMLButtonElement>('button[data-action="delete-account"]')!;
-    expect(button.disabled).toBe(true);
-    expect(button.getAttribute("aria-busy")).toBe("true");
-    await act(async () => { button.click(); });
+    const del = document.body.querySelector<HTMLButtonElement>('button[data-action="delete-account"]')!;
+    expect(del.disabled).toBe(true);
+    expect(del.getAttribute("aria-busy")).toBe("true");
+    await act(async () => { del.click(); });
     // React drops the click on the disabled button: the handler's own check must hold too
-    await act(async () => { (reactProps(button).onClick as () => void)(); });
+    await act(async () => { (reactProps(del).onClick as () => void)(); });
     expect(shown()).not.toContain("for good");
     gate.resolve();
     await until(() => shown().includes("Your account was deleted."));
@@ -422,8 +396,7 @@ describe("deleting the account from Settings", () => {
   it("says to cancel a subscription that still renews, and keeps the account", async () => {
     await signedIn();
     fake.subscribe(ACCOUNT);
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await until(() => shown().includes("Cancel your subscription first, then delete the account."));
     expect(fake.deleted(ACCOUNT)).toBe(false);
     expect(buttons()).toContain("Delete account");
@@ -443,13 +416,12 @@ describe("deleting the account from Settings", () => {
     await press("Cancel");
     expect(sheet()).not.toContain("for good");
     fake.subscribe(ACCOUNT);
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await until(() => sheet().includes("Cancel your subscription first, then delete the account."));
     expect(fake.deleted(ACCOUNT)).toBe(false);
     await press("Sign out");
     await until(() => buttons().includes(SIGN_IN));
-    expect(document.body.querySelectorAll('[data-testid="manage-account"]')).toHaveLength(0);
+    expect(sheetCount()).toBe(0);
     expect(shown()).not.toContain("Cancel your subscription first");
   });
 
@@ -457,8 +429,8 @@ describe("deleting the account from Settings", () => {
     await signedIn();
     await press("Delete account");
     expect(buttons()).toContain("Delete account for good?");
-    await act(async () => { document.body.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click(); });
-    expect(document.body.querySelectorAll('[data-testid="manage-account"]')).toHaveLength(0);
+    await closeSheet();
+    expect(sheetCount()).toBe(0);
     await press("Manage account");
     expect(buttons()).toContain("Delete account");
     expect(buttons()).not.toContain("Delete account for good?");
@@ -472,7 +444,7 @@ describe("deleting the account from Settings", () => {
     const session = indexedAccountService.session.bind(indexedAccountService);
     const held = spyOn(indexedAccountService, "session").mockImplementationOnce(async () => { await read.promise; return await session(); });
     await press("Delete account");
-    await act(async () => { document.body.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click(); });
+    await closeSheet();
     await act(async () => { read.resolve(); });
     held.mockRestore();
     await press("Manage account");
@@ -486,7 +458,7 @@ describe("deleting the account from Settings", () => {
     await signedIn();
     ahead = 11 * 60_000;
     await press("Add Google");
-    await until(() => document.body.querySelectorAll('[data-testid="manage-account"]').length === 1 && sheet().includes("To change how you sign in, sign in again with GitHub first."));
+    await until(() => sheetCount() === 1 && sheet().includes("To change how you sign in, sign in again with GitHub first."));
     expect(inSheet(button("Sign in again"))).toBe(true);
   });
 
@@ -495,7 +467,7 @@ describe("deleting the account from Settings", () => {
     linkFails = true;
     await signedIn();
     await press("Add Google");
-    await until(() => document.body.querySelectorAll('[data-testid="manage-account"]').length === 1 && sheet().includes("The sign-in did not finish. Try again."));
+    await until(() => sheetCount() === 1 && sheet().includes("The sign-in did not finish. Try again."));
     const alerts = [...document.body.querySelectorAll('[role="alert"]')].filter((node) => text(node).includes("The sign-in did not finish"));
     expect(alerts).toHaveLength(1);
     expect(inSheet(alerts[0]!)).toBe(true);
@@ -512,8 +484,7 @@ describe("deleting the account from Settings", () => {
   it("asks for a sign-in again in Manage account's sheet, then deletes", async () => {
     await signedIn();
     ahead = 11 * 60_000;
-    await press("Delete account");
-    await press("Delete account for good?");
+    await deleteTwice();
     await until(() => sheet().includes("To delete your account, sign in again with GitHub first."));
     expect(inSheet(button("Sign in again"))).toBe(true);
     await press("Sign in again");

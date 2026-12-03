@@ -1,252 +1,126 @@
 import { describe, expect, it } from "bun:test";
+import { altOtherKeySequence, altSequence, clipboardKey, controlCode, ctrlEnterSequence, isPrintable, keyFromData, keySequence, mirroredCtrlEnterKey, modifyOtherKeysLevel, navigationSequence, NO_MODIFIER_LATCH, physicalKey, releaseLatched, sanitizeKeyBarExtras, stepModifier, terminalChord } from "./keys.ts";
 import { evaluateKeyboardEvent } from "./terminalInput/keyboard.ts";
-import { altOtherKeySequence, altSequence, clipboardKey, physicalKey, controlCode, ctrlEnterSequence, mirroredCtrlEnterKey, isPrintable, keySequence, modifyOtherKeysLevel, sanitizeKeyBarExtras, navigationSequence, terminalChord, keyFromData, NO_MODIFIER_LATCH, releaseLatched, stepModifier } from "./keys.ts";
 
-describe("clipboardKey", () => {
-  it("recognizes native Ctrl+C/V on Korean and Russian layouts without replacing Latin layout letters", () => {
-    expect(clipboardKey("ㅍ", "KeyV")).toBe("v");
-    expect(clipboardKey("м", "KeyV")).toBe("v");
-    expect(clipboardKey("ㅊ", "KeyC")).toBe("c");
-    expect(clipboardKey("с", "KeyC")).toBe("c");
-    expect(clipboardKey("c", "KeyJ")).toBe("c");
-    expect(clipboardKey("j", "KeyC")).toBe("j");
-    expect(clipboardKey("V", "KeyV")).toBe("v");
-    expect(clipboardKey("ArrowLeft", "ArrowLeft")).toBe("arrowleft");
+describe("clipboardKey & physicalKey", () => {
+  it("maps non-Latin layout letters by code while keeping Latin layout letters", () => {
+    for (const [k, code, want] of [
+      ["ㅍ", "KeyV", "v"], ["м", "KeyV", "v"], ["ㅊ", "KeyC", "c"], ["с", "KeyC", "c"],
+      ["c", "KeyJ", "c"], ["j", "KeyC", "j"], ["V", "KeyV", "v"], ["ArrowLeft", "ArrowLeft", "arrowleft"],
+    ] as const) expect(clipboardKey(k, code)).toBe(want);
+
+    for (const [k, code, want] of [
+      ["ㅊ", "KeyC", "c"], ["с", "KeyC", "c"], ["ㅉ", "KeyC", "c"], ["j", "KeyC", "j"],
+      ["C", "KeyC", "C"], ["!", "Digit1", "!"], ["ArrowLeft", "ArrowLeft", "ArrowLeft"], ["한", "KeyG", "g"],
+    ] as const) expect(physicalKey(k, code)).toBe(want);
   });
 });
 
-describe("physicalKey", () => {
-  it("names a non-Latin layout's letter by its position and keeps a Latin layout's own", () => {
-    expect(physicalKey("ㅊ", "KeyC")).toBe("c");
-    expect(physicalKey("с", "KeyC")).toBe("c");
-    expect(physicalKey("ㅉ", "KeyC")).toBe("c");
-    expect(physicalKey("j", "KeyC")).toBe("j");
-    expect(physicalKey("C", "KeyC")).toBe("C");
-    expect(physicalKey("!", "Digit1")).toBe("!");
-    expect(physicalKey("ArrowLeft", "ArrowLeft")).toBe("ArrowLeft");
-    expect(physicalKey("한", "KeyG")).toBe("g");
-  });
-});
+describe("terminalChord & navigationSequence", () => {
+  const all = { ctrl: true, alt: true, shift: true };
+  const alt = { ctrl: false, alt: true, shift: false };
 
-describe("terminalChord", () => {
-  it("combines held modifiers with optional navigation and symbol keys", () => {
-    const held = { ctrl: true, alt: true, shift: true };
-    for (const [key, name] of [["pipe", "|"], ["tilde", "~"], ["slash", "/"], ["BackTab", "tab"]]) {
-      expect(terminalChord(key!, held)).toBe(`ctrl+alt+shift+${name}`);
-    }
-    for (const [key, sequence] of [["Home", "\x1b[1;8H"], ["End", "\x1b[1;8F"], ["PageUp", "\x1b[5;8~"], ["PageDown", "\x1b[6;8~"]]) {
-      expect(terminalChord(key!, held)).toBeNull();
-      expect(navigationSequence(key!, held)).toBe(sequence!);
+  it("combines held modifiers with symbols, cursor keys, intrinsic control buttons, and navigation", () => {
+    for (const [k, name] of [["pipe", "|"], ["tilde", "~"], ["slash", "/"], ["BackTab", "tab"]] as const) expect(terminalChord(k, all)).toBe(`ctrl+alt+shift+${name}`);
+    for (const [k, seq] of [["Home", "\x1b[1;8H"], ["End", "\x1b[1;8F"], ["PageUp", "\x1b[5;8~"], ["PageDown", "\x1b[6;8~"]] as const) {
+      expect([terminalChord(k, all), navigationSequence(k, all)]).toEqual([null, seq]);
     }
     expect(terminalChord("BackTab", { ctrl: true, alt: false, shift: false })).toBe("ctrl+shift+tab");
-  });
-  it("preserves every combination for cursor keys, letters and symbols", () => {
+
     for (let mask = 0; mask < 8; mask++) {
       const modifiers = { ctrl: !!(mask & 4), alt: !!(mask & 2), shift: !!(mask & 1) };
       const prefix = [modifiers.ctrl && "ctrl", modifiers.alt && "alt", modifiers.shift && "shift"].filter(Boolean).join("+");
-      for (const [key, name] of [["ArrowLeft", "left"], ["a", "a"], ["я", "я"], ["!", "!"], ["+", "plus"], [" ", "space"], ["Enter", "enter"], ["Tab", "tab"]]) {
-        expect(terminalChord(key!, modifiers)).toBe((prefix ? prefix + "+" : "") + name);
+      for (const [k, name] of [["ArrowLeft", "left"], ["a", "a"], ["я", "я"], ["!", "!"], ["+", "plus"], [" ", "space"], ["Enter", "enter"], ["Tab", "tab"]] as const) {
+        expect(terminalChord(k, modifiers)).toBe((prefix ? `${prefix}+` : "") + name);
       }
     }
-  });
-  it("rejects text blocks and unidentified hardware keys", () => {
-    for (const key of ["Dead", "Unidentified", "paste me", "constructor", "toString", "__proto__", "\x03", ""]) {
-      expect(terminalChord(key, { ctrl: true, alt: true, shift: true })).toBeNull();
-    }
-  });
-  it("combines intrinsic control buttons with held Alt and Shift", () => {
-    const alt = { ctrl: false, alt: true, shift: false };
-    expect(terminalChord("ctrl-d", alt)).toBe("ctrl+alt+d");
-    expect(terminalChord("ctrl-z", { ...alt, shift: true })).toBe("ctrl+alt+shift+z");
-    expect(terminalChord("ctrl-c", { ctrl: false, alt: false, shift: false })).toBe("ctrl+c");
-    expect(altSequence(keySequence("ctrl-d", false))).toBe("\x1b\x04");
-    expect(altSequence(keySequence("ctrl-z", false))).toBe("\x1b\x1a");
-  });
-  it("keeps the existing Alt editing sequences and supports combined attach navigation", () => {
-    const alt = { ctrl: false, alt: true, shift: false };
-    for (const key of ["Delete", "Insert"] as const) {
-      expect(terminalChord(key, alt)).toBeNull();
-      expect(navigationSequence(key, alt)).toBe(altSequence(keySequence(key, false)));
-    }
-    expect(navigationSequence("Delete", { ctrl: true, alt: true, shift: true })).toBe("\x1b[3;8~");
-    expect(navigationSequence("Insert", { ctrl: true, alt: false, shift: false })).toBe("\x1b[2;5~");
+
+    for (const bad of ["Dead", "Unidentified", "paste me", "constructor", "toString", "__proto__", "\x03", ""]) expect(terminalChord(bad, all)).toBeNull();
+
+    expect([
+      terminalChord("ctrl-d", alt), terminalChord("ctrl-z", { ...alt, shift: true }), terminalChord("ctrl-c", { ctrl: false, alt: false, shift: false }),
+      altSequence(keySequence("ctrl-d", false)), altSequence(keySequence("ctrl-z", false)),
+    ]).toEqual(["ctrl+alt+d", "ctrl+alt+shift+z", "ctrl+c", "\x1b\x04", "\x1b\x1a"]);
+
+    for (const k of ["Delete", "Insert"] as const) expect([terminalChord(k, alt), navigationSequence(k, alt)]).toEqual([null, altSequence(keySequence(k, false))]);
+    expect([navigationSequence("Delete", all), navigationSequence("Insert", { ctrl: true, alt: false, shift: false })]).toEqual(["\x1b[3;8~", "\x1b[2;5~"]);
   });
 });
 
-describe("keyFromData", () => {
-  it("identifies single committed keys without guessing inside paste or encoded chords", () => {
-    expect(keyFromData("\x1bOA")).toBe("ArrowUp");
-    expect(keyFromData("\x1b[D")).toBe("ArrowLeft");
-    expect(keyFromData("\r")).toBe("Enter");
-    expect(keyFromData("я")).toBe("я");
-    expect(keyFromData("😀")).toBe("😀");
-    for (const data of ["paste me", "한글", "constructor", "toString", "__proto__", "\x1b[1;5A", "\x1b[200~a\x1b[201~", ""]) expect(keyFromData(data)).toBeNull();
-  });
-});
-
-describe("controlCode", () => {
-  it("maps letters to their control code regardless of case", () => {
-    expect(controlCode("c")).toBe("\u0003");
-    expect(controlCode("C")).toBe("\u0003");
-    expect(controlCode("a")).toBe("\u0001");
-    expect(controlCode("z")).toBe("\u001a");
+describe("keyFromData, controlCode & isPrintable", () => {
+  it("parses committed single keys and rejects paste/encoded/prototype keys", () => {
+    for (const [data, want] of [["\x1bOA", "ArrowUp"], ["\x1b[D", "ArrowLeft"], ["\r", "Enter"], ["я", "я"], ["😀", "😀"]] as const) expect(keyFromData(data)).toBe(want);
+    for (const bad of ["paste me", "한글", "constructor", "toString", "__proto__", "\x1b[1;5A", "\x1b[200~a\x1b[201~", ""]) expect(keyFromData(bad)).toBeNull();
   });
 
-  it("maps the six punctuation keys terminals define control codes for", () => {
-    expect(controlCode("@")).toBe("\u0000");
-    expect(controlCode("[")).toBe("\u001b");
-    expect(controlCode("\\")).toBe("\u001c");
-    expect(controlCode("]")).toBe("\u001d");
-    expect(controlCode("^")).toBe("\u001e");
-    expect(controlCode("_")).toBe("\u001f");
-  });
-
-  it("returns null for anything else, so the character is sent as typed", () => {
+  it("maps letters and punctuation to control codes and classifies printable characters", () => {
+    for (const [ch, want] of [
+      ["c", "\u0003"], ["C", "\u0003"], ["a", "\u0001"], ["z", "\u001a"],
+      ["@", "\u0000"], ["[", "\u001b"], ["\\", "\u001c"], ["]", "\u001d"], ["^", "\u001e"], ["_", "\u001f"],
+    ] as const) expect(controlCode(ch)).toBe(want);
     for (const ch of ["1", " ", "?", "é", "ㄱ", "ab", ""]) expect(controlCode(ch)).toBeNull();
+
+    expect(["a", " ", "ㄱ", "\u001b", "\u007f", "ab", ""].map(isPrintable)).toEqual([true, true, true, false, false, false, false]);
   });
 });
 
-describe("isPrintable", () => {
-  it("accepts one printable character and rejects control characters, DEL and multi-character input", () => {
-    expect(isPrintable("a")).toBe(true);
-    expect(isPrintable(" ")).toBe(true);
-    expect(isPrintable("ㄱ")).toBe(true);
-    expect(isPrintable("\u001b")).toBe(false);
-    expect(isPrintable("\u007f")).toBe(false);
-    expect(isPrintable("ab")).toBe(false);
-    expect(isPrintable("")).toBe(false);
+describe("keySequence, altSequence & sanitizeKeyBarExtras", () => {
+  it("encodes fixed, arrow, optional, and Alt sequences and ignores pastes/reports", () => {
+    for (const [k, appCursor, want] of [
+      ["Escape", false, "\u001b"], ["Tab", false, "\t"], ["ctrl-c", true, "\u0003"],
+      ["ArrowUp", false, "\u001b[A"], ["ArrowDown", false, "\u001b[B"], ["ArrowRight", false, "\u001b[C"], ["ArrowLeft", false, "\u001b[D"],
+      ["ArrowUp", true, "\u001bOA"], ["ArrowLeft", true, "\u001bOD"],
+      ["BackTab", false, "\u001b[Z"], ["Home", false, "\u001b[H"], ["End", false, "\u001b[F"], ["Home", true, "\u001bOH"], ["End", true, "\u001bOF"],
+      ["PageUp", true, "\u001b[5~"], ["PageDown", false, "\u001b[6~"], ["ctrl-d", false, "\u0004"], ["ctrl-z", false, "\u001a"],
+      ["pipe", false, "|"], ["tilde", false, "~"], ["slash", false, "/"],
+    ] as const) expect(keySequence(k, appCursor)).toBe(want);
+
+    for (const [data, want] of [
+      ["b", "\u001bb"], ["\u007f", "\u001b\u007f"], ["\r", "\u001b\r"], ["\u0003", "\u001b\u0003"], ["한", "\u001b한"], ["😀", "\u001b😀"],
+      ["\u001b[D", "\u001b[1;3D"], ["\u001bOA", "\u001b[1;3A"], ["\u001bOH", "\u001b[1;3H"], ["\u001b[5~", "\u001b[5;3~"],
+    ] as const) expect(altSequence(data)).toBe(want);
+    for (const bad of ["ab", "", "\u001b[12;5R", "\u001b[I", "\u001b[<0;3;4M", "\u001b[200~x\u001b[201~", "\u001b[Z"]) expect(altSequence(bad)).toBeNull();
+
+    expect([
+      sanitizeKeyBarExtras(["slash", "alt", "nope", "alt", 3], ["alt"]),
+      sanitizeKeyBarExtras([], ["alt"]),
+      sanitizeKeyBarExtras(undefined, ["alt"]),
+      sanitizeKeyBarExtras("alt", ["alt"]),
+    ]).toEqual([["alt", "slash"], [], ["alt"], ["alt"]]);
   });
 });
 
-describe("keySequence", () => {
-  it("sends the fixed bytes for Escape, Tab and Ctrl+C", () => {
-    expect(keySequence("Escape", false)).toBe("\u001b");
-    expect(keySequence("Tab", false)).toBe("\t");
-    expect(keySequence("ctrl-c", true)).toBe("\u0003");
-  });
-
-  it("sends CSI arrows normally and SS3 arrows under application cursor keys mode", () => {
-    expect(keySequence("ArrowUp", false)).toBe("\u001b[A");
-    expect(keySequence("ArrowDown", false)).toBe("\u001b[B");
-    expect(keySequence("ArrowRight", false)).toBe("\u001b[C");
-    expect(keySequence("ArrowLeft", false)).toBe("\u001b[D");
-    expect(keySequence("ArrowUp", true)).toBe("\u001bOA");
-    expect(keySequence("ArrowLeft", true)).toBe("\u001bOD");
-  });
-
-  it("sends the optional keys as xterm does: Home/End follow DECCKM, the rest are fixed", () => {
-    expect(keySequence("BackTab", false)).toBe("\u001b[Z");
-    expect(keySequence("Home", false)).toBe("\u001b[H");
-    expect(keySequence("End", false)).toBe("\u001b[F");
-    expect(keySequence("Home", true)).toBe("\u001bOH");
-    expect(keySequence("End", true)).toBe("\u001bOF");
-    expect(keySequence("PageUp", true)).toBe("\u001b[5~");
-    expect(keySequence("PageDown", false)).toBe("\u001b[6~");
-    expect(keySequence("ctrl-d", false)).toBe("\u0004");
-    expect(keySequence("ctrl-z", false)).toBe("\u001a");
-    expect([keySequence("pipe", false), keySequence("tilde", false), keySequence("slash", false)]).toEqual(["|", "~", "/"]);
-  });
-});
-
-describe("altSequence", () => {
-  it("puts ESC before one character, control characters and IME syllables included", () => {
-    expect(altSequence("b")).toBe("\u001bb");
-    expect(altSequence("\u007f")).toBe("\u001b\u007f");
-    expect(altSequence("\r")).toBe("\u001b\r");
-    expect(altSequence("\u0003")).toBe("\u001b\u0003");
-    expect(altSequence("한")).toBe("\u001b한");
-    expect(altSequence("😀")).toBe("\u001b😀");
-  });
-
-  it("adds the Alt modifier to cursor and editing keys in either cursor mode", () => {
-    expect(altSequence("\u001b[D")).toBe("\u001b[1;3D");
-    expect(altSequence("\u001bOA")).toBe("\u001b[1;3A");
-    expect(altSequence("\u001bOH")).toBe("\u001b[1;3H");
-    expect(altSequence("\u001b[5~")).toBe("\u001b[5;3~");
-  });
-
-  it("leaves pastes and terminal reports alone, so they do not use up the armed Alt", () => {
-    for (const data of ["ab", "", "\u001b[12;5R", "\u001b[I", "\u001b[<0;3;4M", "\u001b[200~x\u001b[201~", "\u001b[Z"]) expect(altSequence(data)).toBeNull();
-  });
-});
-
-describe("sanitizeKeyBarExtras", () => {
-  it("keeps known keys once, in the bar's order, and the default for a missing list", () => {
-    expect(sanitizeKeyBarExtras(["slash", "alt", "nope", "alt", 3], ["alt"])).toEqual(["alt", "slash"]);
-    expect(sanitizeKeyBarExtras([], ["alt"])).toEqual([]);
-    expect(sanitizeKeyBarExtras(undefined, ["alt"])).toEqual(["alt"]);
-    expect(sanitizeKeyBarExtras("alt", ["alt"])).toEqual(["alt"]);
-  });
-});
-
-describe("modifyOtherKeysLevel", () => {
-  it("follows CSI > 4 ; Pv m and turns off on CSI > 4 m and CSI > 4 n", () => {
-    expect(modifyOtherKeysLevel(0, "m", [4, 2])).toBe(2);
-    expect(modifyOtherKeysLevel(0, "m", [4, 1])).toBe(1);
-    // herdr turns it off as CSI > 4 ; 0 m, a program may leave the value out
-    expect(modifyOtherKeysLevel(2, "m", [4, 0])).toBe(0);
-    expect(modifyOtherKeysLevel(2, "m", [4])).toBe(0);
-    expect(modifyOtherKeysLevel(2, "n", [4])).toBe(0);
-    // a bare CSI > m or CSI > n resets every resource; xterm.js reports it as [0] or []
-    expect(modifyOtherKeysLevel(2, "m", [0])).toBe(0);
-    expect(modifyOtherKeysLevel(2, "n", [0])).toBe(0);
-    expect(modifyOtherKeysLevel(2, "m", [])).toBe(0);
-  });
-
-  it("leaves the level alone for the other key modifier resources", () => {
-    expect(modifyOtherKeysLevel(2, "m", [1, 2])).toBe(2);
-    expect(modifyOtherKeysLevel(2, "n", [1])).toBe(2);
-    expect(modifyOtherKeysLevel(0, "m", [[4, 2]])).toBe(0);
-  });
-});
-
-describe("ctrlEnterSequence", () => {
-  it("keeps xterm.js's CR until the program asks for modifyOtherKeys", () => {
-    expect(ctrlEnterSequence(0)).toBeNull();
-    expect(ctrlEnterSequence(1)).toBe("\u001b[27;5;13~");
-    expect(ctrlEnterSequence(2)).toBe("\u001b[27;5;13~");
-  });
-});
-
-describe("altOtherKeySequence", () => {
+describe("modifyOtherKeys, ctrlEnter & altOtherKeySequence", () => {
   const key = (value: string, shiftKey = false) => ({ key: value, shiftKey });
 
-  it("encodes Alt with a character as Ghostty and xterm do under modifyOtherKeys level 2 (#4898)", () => {
-    expect(altOtherKeySequence(key("k"), "\u001bk", 2)).toBe("\u001b[27;3;107~");
-    expect(altOtherKeySequence(key("K", true), "\u001bK", 2)).toBe("\u001b[27;4;75~");
-    expect(altOtherKeySequence(key(" "), "\u001b ", 2)).toBe("\u001b[27;3;32~");
-    expect(altOtherKeySequence(key("😀"), "\u001b😀", 2)).toBe("\u001b[27;3;128512~");
-    expect(altOtherKeySequence(key("Dead"), "\u001bn", 2)).toBe("\u001b[27;3;110~");
+  it("tracks modifyOtherKeys level and encodes Ctrl+Enter / mirrored Ctrl+Enter", () => {
+    for (const [cur, fin, params, want] of [
+      [0, "m", [4, 2], 2], [0, "m", [4, 1], 1], [2, "m", [4, 0], 0], [2, "m", [4], 0], [2, "n", [4], 0],
+      [2, "m", [0], 0], [2, "n", [0], 0], [2, "m", [], 0], [2, "m", [1, 2], 2], [2, "n", [1], 2], [0, "m", [[4, 2]], 0],
+    ] as const) expect(modifyOtherKeysLevel(cur, fin, params as unknown as (number | number[])[])).toBe(want);
+
+    expect([ctrlEnterSequence(0), ctrlEnterSequence(1), ctrlEnterSequence(2)]).toEqual([null, "\u001b[27;5;13~", "\u001b[27;5;13~"]);
+    expect([mirroredCtrlEnterKey(true, 0), mirroredCtrlEnterKey(false, 0), mirroredCtrlEnterKey(false, 2)]).toEqual(["ctrl+enter", null, null]);
   });
 
-  it("keeps ESC before the character below level 2, and every control or non-Alt key at any level", () => {
-    expect(altOtherKeySequence(key("k"), "\u001bk", 0)).toBeNull();
-    expect(altOtherKeySequence(key("k"), "\u001bk", 1)).toBeNull();
+  it("encodes Alt+char at level 2 and preserves macOS Option+Arrow word moves (#4898)", () => {
+    for (const [ev, typed, want] of [
+      [key("k"), "\u001bk", "\u001b[27;3;107~"], [key("K", true), "\u001bK", "\u001b[27;4;75~"],
+      [key(" "), "\u001b ", "\u001b[27;3;32~"], [key("😀"), "\u001b😀", "\u001b[27;3;128512~"], [key("Dead"), "\u001bn", "\u001b[27;3;110~"],
+    ] as const) expect(altOtherKeySequence(ev, typed, 2)).toBe(want);
+
+    expect([altOtherKeySequence(key("k"), "\u001bk", 0), altOtherKeySequence(key("k"), "\u001bk", 1)]).toEqual([null, null]);
     for (const typed of ["\u001b\r", "\u001b\u000b", "\u001b\u007f", "\u001b[1;3D", "\u001b", "k"]) expect(altOtherKeySequence(key("k"), typed, 2)).toBeNull();
-  });
 
-  it("keeps macOS Option+Left/Right as the ESC b / ESC f word moves Ghostty sends at level 2", () => {
     for (const [keyCode, name, typed] of [[37, "ArrowLeft", "\u001bb"], [39, "ArrowRight", "\u001bf"]] as const) {
       const event = { keyCode, key: name, code: name, shiftKey: false, altKey: true, ctrlKey: false, metaKey: false };
-      expect(evaluateKeyboardEvent(event, false, true, false).key).toBe(typed);
-      expect(altOtherKeySequence(event, typed, 2)).toBeNull();
+      expect([evaluateKeyboardEvent(event, false, true, false).key, altOtherKeySequence(event, typed, 2)]).toEqual([typed, null]);
     }
-  });
-});
-
-describe("mirroredCtrlEnterKey", () => {
-  it("sends a mirrored pane's Ctrl+Enter as herdr's key, which herdr encodes in the program's own mode (#924)", () => {
-    expect(mirroredCtrlEnterKey(true, 0)).toBe("ctrl+enter");
-  });
-
-  it("leaves an attached pane's Ctrl+Enter to xterm and to what its stream asked for", () => {
-    expect(mirroredCtrlEnterKey(false, 0)).toBeNull();
-    expect(mirroredCtrlEnterKey(false, 2)).toBeNull();
   });
 });
 
 describe("key bar modifier latch", () => {
-  it("steps one modifier off, once, locked and off again, leaving the others", () => {
+  it("steps off -> once -> locked -> off and releases only non-locked modifiers", () => {
     const once = stepModifier(NO_MODIFIER_LATCH, "ctrl");
     expect(once).toEqual({ held: { ctrl: true, alt: false, shift: false }, locked: { ctrl: false, alt: false, shift: false } });
     const locked = stepModifier(once, "ctrl");
@@ -254,13 +128,10 @@ describe("key bar modifier latch", () => {
     const withAlt = stepModifier(locked, "alt");
     expect(withAlt.held).toEqual({ ctrl: true, alt: true, shift: false });
     expect(stepModifier(withAlt, "ctrl")).toEqual({ held: { ctrl: false, alt: true, shift: false }, locked: { ctrl: false, alt: false, shift: false } });
-  });
 
-  it("lets go of the modifiers held for one key and keeps the locked ones", () => {
-    const latch = stepModifier(stepModifier(stepModifier(NO_MODIFIER_LATCH, "ctrl"), "ctrl"), "shift");
-    expect(releaseLatched(latch)).toEqual({ held: { ctrl: true, alt: false, shift: false }, locked: { ctrl: true, alt: false, shift: false } });
+    const latch = stepModifier(locked, "shift");
     const settled = releaseLatched(latch);
-    expect(releaseLatched(settled)).toBe(settled);
-    expect(releaseLatched(NO_MODIFIER_LATCH)).toBe(NO_MODIFIER_LATCH);
+    expect(settled).toEqual(locked);
+    expect([releaseLatched(settled), releaseLatched(NO_MODIFIER_LATCH)]).toEqual([settled, NO_MODIFIER_LATCH]);
   });
 });

@@ -1,52 +1,59 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { act } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
-
 import { FakeAccountService } from "../../shared/account-service-fake.ts";
+import type { RelayStatus } from "../../shared/protocol.ts";
 import { exportPublicKey, generateKeyPair, importPublicKey } from "../../shared/relay-e2ee.ts";
 import { encodeOffer } from "../../shared/relay-offer.ts";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
 import { handOverReturn } from "../lib/account/ownWindow.ts";
 import { indexedAccountStore } from "../lib/account/store.ts";
 import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
+import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { nativeTransport, setTransport } from "../lib/transport.ts";
+import type { RelayState } from "../lib/useRelay.ts";
 import { AccountSection } from "./AccountSection.tsx";
 import { RelayTab } from "./ConnectPhoneDialog.tsx";
-import type { RelayState } from "../lib/useRelay.ts";
-import type { RelayStatus } from "../../shared/protocol.ts";
 
-// The PC's own window in a browser on the PC signs in at the provider and back (lib/account/ownWindow.ts).
 const SERVICE = "https://account.ovis.example";
 const PORT = 7317;
 const publicKey = exportPublicKey(generateKeyPair().publicKey);
 const SERVER = deriveServerId(importPublicKey(publicKey));
 const OFFER = encodeOffer({ v: 1, server_id: SERVER, server_public_key: publicKey, relay: "wss://relay.ovis.example", name: "desk" }, "https://app.ovis.example");
 
-function openAccountPage(): Page {
+function setupOwnPage(fetchHandler: (input: string | URL | Request, init?: RequestInit) => Promise<Response>, openWindow: () => unknown): Page {
   const page = openPage(`http://127.0.0.1:${PORT}/`);
   const meta = page.window.document.createElement("meta");
   meta.name = "ovis-pc-account-service";
   meta.content = SERVICE;
   page.window.document.head.append(meta);
   Object.defineProperty(page.window, "isSecureContext", { configurable: true, value: true });
+  Object.defineProperty(page.window, "open", { configurable: true, value: openWindow });
+  page.mirrorGlobals(["location", "Event", "CustomEvent", "HTMLElement"]);
+  page.stubGlobals({ indexedDB: fakeIndexedDB().factory });
+  setTransport({ ...nativeTransport, fetch: fetchHandler as typeof nativeTransport.fetch });
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(fetchHandler, { preconnect: globalThis.fetch.preconnect }));
+  spyOn(console, "warn").mockImplementation(() => {});
   return page;
 }
 
 const buttonNodes = (page: Page) => [...page.container.querySelectorAll("button")];
 const words = (page: Page) => page.container.textContent ?? "";
+const until = async (shown: () => boolean, within = 5_000): Promise<void> => {
+  const deadline = Date.now() + within;
+  while (!shown()) {
+    if (Date.now() > deadline) throw new Error("the screen never showed it");
+    await Bun.sleep(5);
+    await act(async () => {});
+  }
+};
 
 describe("signing in on the PC's own window", () => {
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let fake: FakeAccountService;
   let popupBlocked: boolean;
   let sent: ReturnType<typeof Promise.withResolvers<string>>;
   let links: number;
-  let relayPhase: "online" | "off";
-  let pcAccount: string | null;
-  let enrolling: boolean;
-  /** holds the code's exchange until released, and says when it was asked */
   let exchange: { asked: ReturnType<typeof Promise.withResolvers<void>>; release: ReturnType<typeof Promise.withResolvers<void>> } | null;
   let revoke: ReturnType<typeof Promise.withResolvers<void>> | null;
 
@@ -56,26 +63,14 @@ describe("signing in on the PC's own window", () => {
     popupBlocked = false;
     sent = Promise.withResolvers<string>();
     links = 0;
-    relayPhase = "online";
-    pcAccount = null;
-    enrolling = false;
     exchange = null;
     revoke = null;
-    page = openAccountPage();
-    for (const key of ["indexedDB", "location", "Event", "CustomEvent", "HTMLElement"]) descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: fakeIndexedDB().factory });
-    for (const key of ["location", "Event", "CustomEvent", "HTMLElement"] as const) Object.defineProperty(globalThis, key, { configurable: true, value: page.window[key] });
-    Object.defineProperty(page.window, "open", { configurable: true, value: () => {
-      if (popupBlocked) return null;
-      let href = "about:blank";
-      return { opener: "ovis", closed: false, close() {}, location: { get href() { return href; }, set href(next: string) { href = next; sent.resolve(next); } } };
-    } });
-    const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    page = setupOwnPage(async (input, init) => {
       const url = new URL(String(input instanceof Request ? input.url : input), `http://127.0.0.1:${PORT}`);
       if (url.origin !== SERVICE) {
         if (url.pathname === "/api/health") return Response.json({ ok: true, bridge_protocol: 1, own_window: { port: PORT }, auth: { required: false, authenticated: true, via: "local", role: "drive" } });
-        if (url.pathname === "/api/relay") return Response.json({ phase: relayPhase, relay: "wss://relay.ovis.example", app: "https://app.ovis.example", sessions: 0, blocked: null, error: null });
-        if (url.pathname === "/api/account/status") return Response.json({ account: pcAccount, enrolling, unlinked: [], removals: [], adds: [], blocked: [] });
+        if (url.pathname === "/api/relay") return Response.json({ phase: "online", relay: "wss://relay.ovis.example", app: "https://app.ovis.example", sessions: 0, blocked: null, error: null });
+        if (url.pathname === "/api/account/status") return Response.json({ account: null, enrolling: false, unlinked: [], removals: [], adds: [], blocked: [] });
         if (url.pathname === "/api/relay/link") { links++; return Response.json({ url: OFFER, window_id: "1".repeat(32) }); }
         if (url.pathname === "/api/relay/link/close") return Response.json({ ok: true });
         return Response.json({ error: { code: "not_found", message: "no such route" } }, { status: 404 });
@@ -83,33 +78,21 @@ describe("signing in on the PC's own window", () => {
       if (url.pathname === "/v1/token" && exchange !== null) { exchange.asked.resolve(); await exchange.release.promise; }
       if (url.pathname === "/v1/signout" && revoke !== null) { revoke.resolve(); return new Response(null, { status: 503 }); }
       return fake.fetch(input, init);
-    };
-    setTransport({ ...nativeTransport, fetch: fetch as typeof nativeTransport.fetch });
-    spyOn(globalThis, "fetch").mockImplementation(Object.assign(fetch, { preconnect: globalThis.fetch.preconnect }));
-    spyOn(console, "warn").mockImplementation(() => {});
+    }, () => {
+      if (popupBlocked) return null;
+      let href = "about:blank";
+      return { opener: "ovis", closed: false, close() {}, location: { get href() { return href; }, set href(next: string) { href = next; sent.resolve(next); } } };
+    });
   });
 
   afterEach(async () => {
     await page.close();
     setTransport(nativeTransport);
     mock.restore();
-    for (const [key, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    descriptors.clear();
   });
 
   const buttons = (): string[] => buttonNodes(page).map((node) => (node.textContent ?? "").trim());
   const signInLinks = () => [...page.container.querySelectorAll("a")].filter((node) => node.textContent === "Open the sign-in page");
-  const until = async (shown: () => boolean): Promise<void> => {
-    const deadline = Date.now() + 5_000;
-    while (!shown()) {
-      if (Date.now() > deadline) throw new Error("the screen never showed it");
-      await Bun.sleep(5);
-      await act(async () => {});
-    }
-  };
   const press = async (label: string): Promise<void> => {
     const found = buttonNodes(page).filter((node) => node.textContent?.trim() === label);
     expect(found).toHaveLength(1);
@@ -139,11 +122,9 @@ describe("signing in on the PC's own window", () => {
     await until(() => buttons().includes("Continue with Google"));
     await press("Continue with Google");
     await until(() => signInLinks().length === 1);
-    const link = signInLinks()[0];
-    const href = link?.getAttribute("href");
+    const href = signInLinks()[0]?.getAttribute("href");
     if (!href) throw new Error("No sign-in link");
-    const returned = await back(href);
-    const stop = handOverReturn(returned, () => undefined);
+    const stop = handOverReturn(await back(href), () => undefined);
     await act(async () => { await exchange!.asked.promise; });
     await press("Cancel");
     await act(async () => { exchange!.release.resolve(); });
@@ -166,7 +147,6 @@ describe("signing in on the PC's own window", () => {
       await act(async () => { await token.asked.promise; });
       await press("Cancel");
       await act(async () => { token.release.resolve(); await revoked.promise; });
-
       expect(words(page)).not.toContain("The sign-in did not finish. Try again.");
       expect(await indexedAccountStore.get("session")).toBeUndefined();
     } finally { stop(); }
@@ -177,24 +157,20 @@ describe("the relay tab reopened already signed in", () => {
   const ACCOUNT = "acct_first";
   const status = (phase: "online" | "off"): RelayStatus => ({ phase, relay: "wss://relay.ovis.example", app: "https://app.ovis.example", sessions: 0, blocked: null, error: null });
   const relayOf = (phase: "online" | "off"): RelayState => ({ status: status(phase), unsupported: false, readFailed: false, pending: false, request: async () => status("online"), reread: () => {} });
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let state: { relay: "online" | "off"; pcAccount: string | null; enrolling: boolean };
   let service: FakeAccountService;
   let linkGate: ReturnType<typeof Promise.withResolvers<void>> | null;
   let pressed: string[];
+  let opensAll = false;
 
   beforeEach(async () => {
     state = { relay: "off", pcAccount: null, enrolling: false };
     service = new FakeAccountService();
     linkGate = null;
     pressed = [];
-    page = openAccountPage();
-    for (const key of ["indexedDB", "location", "Event", "CustomEvent", "HTMLElement"]) descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: fakeIndexedDB().factory });
-    for (const key of ["location", "Event", "CustomEvent", "HTMLElement"] as const) Object.defineProperty(globalThis, key, { configurable: true, value: page.window[key] });
-    Object.defineProperty(page.window, "open", { configurable: true, value: () => null });
-    const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    opensAll = false;
+    page = setupOwnPage(async (input, init) => {
       const url = new URL(String(input instanceof Request ? input.url : input), `http://127.0.0.1:${PORT}`);
       if (url.pathname === "/api/health") return Response.json({ ok: true, bridge_protocol: 1, own_window: { port: PORT }, auth: { required: false, authenticated: true, via: "local", role: "drive" }, security: { pairing_gate: "closed", token_configured: false } });
       if (url.pathname === "/api/relay") return Response.json(status(state.relay));
@@ -207,10 +183,7 @@ describe("the relay tab reopened already signed in", () => {
       if (url.origin === SERVICE && url.pathname === "/v1/providers") return Response.json({ providers: ["google"], device: ["google"], device_page: ["google"] });
       if (url.origin === SERVICE) return service.fetch(input, init);
       return Response.json({ error: { code: "not_found", message: "no such route" } }, { status: 404 });
-    };
-    setTransport({ ...nativeTransport, fetch: fetch as typeof nativeTransport.fetch });
-    spyOn(globalThis, "fetch").mockImplementation(Object.assign(fetch, { preconnect: globalThis.fetch.preconnect }));
-    spyOn(console, "warn").mockImplementation(() => {});
+    }, () => null);
     await indexedAccountStore.set("session", { service: SERVICE, account: ACCOUNT, provider: "google", access_token: service.issueToken(ACCOUNT), refresh_token: "r", expires_at: Date.now() + 3_600_000 });
   });
 
@@ -218,29 +191,12 @@ describe("the relay tab reopened already signed in", () => {
     await page.close();
     setTransport(nativeTransport);
     mock.restore();
-    for (const [key, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    descriptors.clear();
   });
 
-  const until = async (shown: () => boolean, within = 5_000): Promise<void> => {
-    const deadline = Date.now() + within;
-    while (!shown()) {
-      if (Date.now() > deadline) throw new Error("the screen never showed it");
-      await Bun.sleep(10);
-      await act(async () => {});
-    }
-  };
-  let opensAll = false;
   const account = { service: SERVICE, onOpen: () => undefined, onSignedIn: () => undefined, opensAll: () => opensAll };
   const tabAt = (phase: "online" | "off") => <SettingsProvider><RelayTab relay={relayOf(phase)} closesGate={false} signedIn accountId={ACCOUNT} joinBySignIn={false} account={account} phone={false} /></SettingsProvider>;
-  const mount = async (phase: "online" | "off"): Promise<void> => {
-    await page.render(tabAt(phase));
-  };
+  const mount = (phase: "online" | "off") => page.render(tabAt(phase));
   const button = (label: string) => buttonNodes(page).filter((node) => node.textContent === label);
-  /** Add this PC reads the same either way: the press that also turns the relay on is marked apart */
   const relayButton = () => [...page.container.querySelectorAll<HTMLButtonElement>('button[data-relay="off"]')];
   const plainButton = () => button("Add this PC to my account").filter((node) => !node.hasAttribute("data-relay"));
 
@@ -271,7 +227,7 @@ describe("the relay tab reopened already signed in", () => {
   it("offers the plain add once the relay's switch turns it on", async () => {
     await mount("off");
     await until(() => relayButton().length === 1);
-    await page.render(tabAt("online"));
+    await mount("online");
     await until(() => plainButton().length === 1);
   });
 
@@ -280,7 +236,7 @@ describe("the relay tab reopened already signed in", () => {
     await mount("online");
     await until(() => button("Add this PC to my account").length === 1);
     state.relay = "off";
-    await page.render(tabAt("off"));
+    await mount("off");
     await until(() => relayButton().length === 1);
     await act(async () => { page.one('button[data-relay="off"]').click(); });
     await until(() => button("Stop waiting").length === 1);
@@ -291,7 +247,7 @@ describe("the relay tab reopened already signed in", () => {
     await until(() => relayButton().length === 1);
     linkGate = Promise.withResolvers<void>();
     await act(async () => { page.one('button[data-relay="off"]').click(); });
-    await page.render(tabAt("online"));
+    await mount("online");
     linkGate.resolve();
     await until(() => button("Stop waiting").length === 1);
   });
@@ -299,13 +255,11 @@ describe("the relay tab reopened already signed in", () => {
   it("adds the PC in one press from the relay tab where the PC's step-2 switch is on, as Settings does", async () => {
     opensAll = true;
     state.relay = "online";
-    try {
-      await mount("online");
-      await until(() => button("Add this PC to my account").length === 1);
-      await act(async () => { button("Add this PC to my account")[0]?.click(); });
-      await until(() => pressed.includes("/api/account/one-press"));
-      expect(pressed).toEqual(["admit", "/api/account/one-press"]);
-      expect(button("Stop waiting")).toHaveLength(0);
-    } finally { opensAll = false; }
+    await mount("online");
+    await until(() => button("Add this PC to my account").length === 1);
+    await act(async () => { button("Add this PC to my account")[0]?.click(); });
+    await until(() => pressed.includes("/api/account/one-press"));
+    expect(pressed).toEqual(["admit", "/api/account/one-press"]);
+    expect(button("Stop waiting")).toHaveLength(0);
   });
 });

@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { act, createElement, type ComponentProps } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { stubProperties } from "../lib/test-helpers.ts";
 
 import * as i18n from "../lib/i18n.ts";
 import { SettingsProvider } from "../lib/settings.ts";
@@ -16,11 +17,9 @@ class Scroller {
   set scrollTop(value: number) { this.top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); }
 }
 
-const descriptors = new Map<string, PropertyDescriptor | undefined>();
 let page: Page;
 let scroller: Scroller;
 let fetchSpy: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
-let translationSpy: ReturnType<typeof spyOn<typeof i18n, "useT">>;
 const translateEnglish: i18n.Translate = (key, vars) => i18n.translate("en", key, vars);
 const observers = new Set<TestResizeObserver>();
 const listResize = Symbol.for("ovis.test.legendListResize");
@@ -34,13 +33,11 @@ class TestResizeObserver {
   }
   disconnect() { this.targets.clear(); observers.delete(this); }
 }
+
 const resize = (target: Element, height: number) => {
-  const contentRect = new DOMRect(0, 0, 600, height);
   const size = [{ blockSize: height, inlineSize: 600 }];
-  const entries = [{ target, contentRect, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size }];
-  for (const observer of observers) {
-    if (observer.targets.has(target)) observer.callback(entries);
-  }
+  const entries = [{ target, contentRect: new DOMRect(0, 0, 600, height), borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size }];
+  for (const observer of observers) if (observer.targets.has(target)) observer.callback(entries);
   const notify: unknown = Object.getOwnPropertyDescriptor(target, listResize)?.value;
   if (typeof notify === "function") notify(entries);
 };
@@ -50,6 +47,8 @@ const scroll = () => {
   box().dispatchEvent(new page.window.Event("scrollend") as unknown as Event);
 };
 const jumps = () => page.container.querySelectorAll('[aria-label="Jump to latest"]');
+const pointer = (type: string, clientY: number, clientX = 601) =>
+  box().dispatchEvent(new page.window.PointerEvent(type, { bubbles: true, clientY, clientX, buttons: 1, button: 0, pointerType: "mouse" }) as unknown as Event);
 const measure = (height: number) => {
   const row = page.one("[data-chat-row]");
   const targets = new Set([...observers].flatMap((observer) => [...observer.targets]));
@@ -58,24 +57,34 @@ const measure = (height: number) => {
   if (!target || target === box()) throw new Error("The list did not observe its item");
   resize(target, height);
 };
+const renderChat = (over: Partial<ComponentProps<typeof ChatView>> & { paneId: string }) =>
+  page.render(createElement(SettingsProvider, null, createElement(ChatView, {
+    refreshKey: 0, connected: true, ended: false, agent: null, agentStatus: "idle", ...over,
+  })));
+async function mountVirtualChat(paneId: string, pageScroll?: ComponentProps<typeof ChatView>["pageScroll"]) {
+  await loadChatTimeline();
+  fetchSpy.mockImplementation(Object.assign(async () => Response.json({ source: "grok-transcript", turns: [{ role: "assistant", parts: [{ kind: "text", text: "A transcript to read" }] }] }),
+    { preconnect: globalThis.fetch.preconnect }));
+  await renderChat({ paneId, pageScroll });
+  box().style.lineHeight = "20px";
+}
 
 beforeEach(() => {
   page = openPage();
-  // Keep the translator stable across renders, even after suites that mock useT.
-  translationSpy = spyOn(i18n, "useT").mockReturnValue(translateEnglish);
+  spyOn(i18n, "useT").mockReturnValue(translateEnglish);
   scroller = new Scroller();
   const proto = page.window.HTMLElement.prototype;
   const bounds = proto.getBoundingClientRect;
   const query = proto.querySelector;
-  const isScroller = (element: HTMLElement) => element.classList.contains("chat-view");
-  const px = (dimension: "clientHeight" | "clientWidth" | "scrollHeight") => ({
-    configurable: true, get(this: HTMLElement) { return isScroller(this) || (dimension === "scrollHeight" && this.classList.contains("chat-transcript-virtual")) ? scroller[dimension] : 0; },
-  });
   const nativeScrollTo = proto.scrollTo;
+  const isScroller = (el: HTMLElement) => el.classList.contains("chat-view");
+  const px = (dim: "clientHeight" | "clientWidth" | "scrollHeight") => ({
+    configurable: true,
+    get(this: HTMLElement) { return isScroller(this) || (dim === "scrollHeight" && this.classList.contains("chat-transcript-virtual")) ? scroller[dim] : 0; },
+  });
   Object.defineProperties(proto, {
     scrollTo: { configurable: true, value(this: HTMLElement, options: ScrollToOptions) {
       if (!isScroller(this)) return nativeScrollTo.call(this, options.left ?? this.scrollLeft, options.top ?? this.scrollTop);
-      // The fixture supplies browser/list offsets explicitly; only pane paging moves the viewport here.
       if (options.behavior === "instant" && options.top !== undefined) this.scrollTop = options.top;
     } },
     onscrollend: { configurable: true, value: null },
@@ -92,20 +101,14 @@ beforeEach(() => {
     } },
   });
   page.window.innerWidth = 1440;
-  Object.defineProperty(page.window, "requestAnimationFrame", { configurable: true, value: () => 1 });
-  page.window.cancelAnimationFrame = () => {};
-  const values = {
-    Node: page.window.Node, Element: page.window.Element, HTMLElement: page.window.HTMLElement, HTMLDivElement: page.window.HTMLDivElement,
-    DOMRect: page.window.DOMRect, CSS: page.window.CSS,
-    requestAnimationFrame: () => 1, cancelAnimationFrame() {},
-    WheelEvent: page.window.WheelEvent, KeyboardEvent: page.window.KeyboardEvent, PointerEvent: page.window.PointerEvent, TouchEvent: page.window.TouchEvent,
-    ResizeObserver: TestResizeObserver, MutationObserver: page.window.MutationObserver,
+  stubProperties(page.window, { requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} });
+  page.mirrorGlobals(["Node", "Element", "HTMLElement", "HTMLDivElement", "DOMRect", "CSS", "WheelEvent", "KeyboardEvent", "PointerEvent", "TouchEvent", "MutationObserver"]);
+  page.stubGlobals({
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    ResizeObserver: TestResizeObserver,
     getSelection: page.window.getSelection.bind(page.window),
-  };
-  for (const [key, value] of Object.entries(values)) {
-    descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
+  });
   fetchSpy = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () =>
     Response.json({ source: "scrollback", scrollback: "A transcript to read", messages: [], truncated: false }),
   { preconnect: globalThis.fetch.preconnect }));
@@ -113,21 +116,13 @@ beforeEach(() => {
 
 afterEach(async () => {
   await page.close();
-  fetchSpy.mockRestore();
-  translationSpy.mockRestore();
-  for (const [key, descriptor] of descriptors) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else Reflect.deleteProperty(globalThis, key);
-  }
-  descriptors.clear();
+  mock.restore();
 });
 
 test.each(["wheel", "touch", "key", "scrollbar", "scrollbar track click", "layout", "returned"] as const)(
   "%s during a shrink keeps the reader's scroll; layout alone follows",
   async (input) => {
-    await page.render(createElement(SettingsProvider, null, createElement(ChatView, {
-        paneId: `shrink-${input}`, refreshKey: 0, connected: true, ended: false, agent: null, agentStatus: "idle",
-    })));
+    await renderChat({ paneId: `shrink-${input}` });
     await act(async () => { scroll(); });
     expect(scroller.scrollTop).toBe(1242);
 
@@ -152,17 +147,13 @@ test.each(["wheel", "touch", "key", "scrollbar", "scrollbar track click", "layou
     });
 
     const follows = input === "layout" || input === "returned";
-    expect(scroller.scrollTop).toBe(follows ? 1373 : input === "scrollbar track click" ? 1353 : 1183);
-    expect(jumps()).toHaveLength(follows ? 0 : 1);
+    expect([scroller.scrollTop, jumps().length]).toEqual([follows ? 1373 : input === "scrollbar track click" ? 1353 : 1183, follows ? 0 : 1]);
   },
 );
 
 test("a mounted Chat withdraws its card watch during Terminal peek and restores it on return", async () => {
   const changes: boolean[] = [];
-  const watch = (_id: string, enabled: boolean) => { changes.push(enabled); };
-  const render = (covered: boolean) => page.render(createElement(SettingsProvider, null, createElement(ChatView, {
-    paneId: "peek-watch", refreshKey: 0, connected: true, ended: false, agent: null, agentStatus: "idle", covered, onConversationWatch: watch,
-  })));
+  const render = (covered: boolean) => renderChat({ paneId: "peek-watch", covered, onConversationWatch: (_id, enabled) => { changes.push(enabled); } });
   await render(false);
   await render(true);
   expect(changes).toEqual([true, false]);
@@ -177,9 +168,7 @@ test("the open terminal preview follows the end when only the background wait fo
     if (url.includes("pane/read?")) return Response.json({ read: { text: "Terminal output" } });
     return Response.json({ commands: [], prompt: null });
   }, { preconnect: globalThis.fetch.preconnect }));
-  const render = (backgroundWait: boolean) => page.render(createElement(SettingsProvider, null, createElement(ChatView, {
-    paneId: "fallback-background-wait", refreshKey: 0, connected: true, ended: false, agent: "claude", agentStatus: "idle", backgroundWait,
-  })));
+  const render = (backgroundWait: boolean) => renderChat({ paneId: "fallback-background-wait", agent: "claude", backgroundWait });
   await render(false);
   await act(async () => {
     const details = page.one<HTMLDetailsElement>(".chat-terminal-fallback");
@@ -191,91 +180,50 @@ test("the open terminal preview follows the end when only the background wait fo
   expect(page.one(".chat-terminal-fallback pre").textContent).toBe("Terminal output");
 
   const node = box();
-  // The simulated browser gives the footer one line of height only when it's rendered.
   Object.defineProperties(node, {
     scrollHeight: { get: () => scroller.scrollHeight + (node.querySelector(".chat-activity-line") === null ? 0 : 24) },
-    scrollTop: {
-      get: () => scroller.top,
-      set: (top: number) => { scroller.top = Math.max(0, Math.min(top, node.scrollHeight - node.clientHeight)); },
-    },
+    scrollTop: { get: () => scroller.top, set: (top: number) => { scroller.top = Math.max(0, Math.min(top, node.scrollHeight - node.clientHeight)); } },
   });
   const gap = () => node.scrollHeight - node.clientHeight - node.scrollTop;
   await act(async () => { node.scrollTop = node.scrollHeight; scroll(); });
   expect(gap()).toBe(0);
-
   await render(true);
-  expect(page.one(".chat-activity-line").textContent).toBe("Waiting for background tasks…");
-  expect(gap()).toBe(0);
+  expect([page.one(".chat-activity-line").textContent, gap()]).toEqual(["Waiting for background tasks…", 0]);
 });
 
-async function mountVirtualChat(paneId: string, pageScroll?: ComponentProps<typeof ChatView>["pageScroll"]) {
-  await loadChatTimeline();
-  fetchSpy.mockImplementation(Object.assign(async () => Response.json({ source: "grok-transcript", turns: [{ role: "assistant", parts: [{ kind: "text", text: "A transcript to read" }] }] }),
-    { preconnect: globalThis.fetch.preconnect }));
-  await page.render(createElement(SettingsProvider, null, createElement(ChatView, {
-    paneId, pageScroll, refreshKey: 0, connected: true, ended: false, agent: null, agentStatus: "idle",
-  })));
-  box().style.lineHeight = "20px";
-}
-
-const pointer = (type: string, clientY: number, clientX = 601) => box().dispatchEvent(new page.window.PointerEvent(type, { bubbles: true, clientY, clientX, buttons: 1, button: 0, pointerType: "mouse" }) as unknown as Event);
-
-test("a first-open list scroll clamped at the old height catches up to the end", async () => {
+test("handles first-open clamp catch-up, downward scrollbar track click, and one-pixel selection trim", async () => {
   scroller.scrollHeight = 1200;
   await mountVirtualChat("first-open");
-
   await act(async () => {
-    scroller.scrollHeight = scroller.clientHeight;
-    scroller.scrollTop = 0;
-    scroll();
-    scroller.scrollHeight = 1200;
-    scroller.scrollTop = scroller.scrollHeight; // clamped at the old end, 442 px
-    scroller.scrollHeight = 2000;
-    scroll();
+    scroller.scrollHeight = scroller.clientHeight; scroller.scrollTop = 0; scroll();
+    scroller.scrollHeight = 1200; scroller.scrollTop = scroller.scrollHeight;
+    scroller.scrollHeight = 2000; scroll();
   });
+  expect([scroller.scrollTop, jumps().length]).toEqual([1242, 0]);
 
-  expect(scroller.scrollTop).toBe(1242);
-  expect(jumps()).toHaveLength(0);
-});
-
-test("a downward scrollbar track click stops where the browser scrolled after pointerup", async () => {
+  await page.render(null);
+  scroller = new Scroller();
   scroller.scrollTop = scroller.scrollHeight;
   await mountVirtualChat("scrollbar-track-down");
   await act(async () => { scroll(); });
-
   await act(async () => {
-    scroller.scrollHeight += 600; // the thumb is no longer at the bottom
-    // This press is on the browser's scrollbar track, not in the transcript's selectable contents.
+    scroller.scrollHeight += 600;
     for (const type of ["pointerdown", "pointerup"]) {
       const event = new page.window.PointerEvent(type, { clientX: 601, clientY: scroller.clientHeight - 1, button: 0, buttons: type === "pointerdown" ? 1 : 0, pointerType: "mouse" });
       Object.defineProperty(event, "target", { get: () => box() });
       page.window.document.dispatchEvent(event);
     }
-    scroller.scrollTop += 100;
-    scroll();
+    scroller.scrollTop += 100; scroll();
   });
+  expect([scroller.scrollTop, jumps().length]).toEqual([1342, 0]);
 
-  expect(scroller.scrollTop).toBe(1342);
-  expect(jumps()).toHaveLength(0);
-});
-
-test("a one-pixel browser trim does not stop following during selection", async () => {
+  await page.render(null);
+  scroller = new Scroller();
   scroller.scrollTop = scroller.scrollHeight;
   await mountVirtualChat("selection-trim");
-  await act(async () => {
-    pointer("pointerdown", 20, 10);
-    scroller.scrollHeight += 61; // the selection holds the view while the last row grows
-    scroll();
-  });
-
-  await act(async () => {
-    scroller.scrollHeight -= 1;
-    scroller.scrollTop -= 1;
-    scroll();
-  });
-
-  expect(scroller.scrollTop).toBe(1241);
-  expect(jumps()).toHaveLength(0);
+  await act(async () => { pointer("pointerdown", 20, 10); scroller.scrollHeight += 61; scroll(); });
+  await act(async () => { scroller.scrollHeight -= 1; scroller.scrollTop -= 1; scroll(); });
+  expect([scroller.scrollTop, jumps().length]).toEqual([1241, 0]);
 });
 
 test.each(["wheel", "input-less"] as const)(
@@ -286,10 +234,8 @@ test.each(["wheel", "input-less"] as const)(
     await act(async () => { scroll(); });
     expect(scroller.scrollTop).toBe(1242);
 
-    // The virtual list re-anchors after measuring, with no net change in scroll height.
     await act(async () => { measure(121); scroller.scrollTop -= 61; });
-    expect(jumps()).toHaveLength(0);
-    expect(scroller.scrollTop).toBe(1242);
+    expect([jumps().length, scroller.scrollTop]).toEqual([0, 1242]);
 
     if (input === "wheel") {
       await act(async () => {
@@ -302,8 +248,7 @@ test.each(["wheel", "input-less"] as const)(
       expect(jumps()).toHaveLength(0);
       await act(async () => { scroller.scrollTop -= 31; scroll(); });
     }
-    expect(jumps()).toHaveLength(1);
-    expect(scroller.scrollTop).toBe(1181);
+    expect([jumps().length, scroller.scrollTop]).toEqual([1, 1181]);
   },
 );
 
@@ -318,16 +263,12 @@ test.each(["from the bottom", "clamped at the history start"] as const)(
     expect(scroller.scrollTop).toBe(1242);
 
     await act(async () => {
-      // PageUp can arrive at the top before the browser delivers the scroll that got there.
       if (start === "clamped at the history start") scroller.scrollTop = 0;
       pageScroll.current?.(-1);
     });
     const paged = start === "from the bottom" ? 504 : 0;
-    expect(scroller.scrollTop).toBe(paged);
-    expect(jumps()).toHaveLength(1);
-
+    expect([scroller.scrollTop, jumps().length]).toEqual([paged, 1]);
     await act(async () => { measure(121); });
-    expect(scroller.scrollTop).toBe(paged);
-    expect(jumps()).toHaveLength(1);
+    expect([scroller.scrollTop, jumps().length]).toEqual([paged, 1]);
   },
 );

@@ -32,16 +32,11 @@ describe("the composer's model switch", () => {
   let agent: PaneModelState;
   let takesChange: boolean;
   let reports: ConversationMetadata | null;
-  /** what the agent answers a change with instead of taking it */
   let refuses: string | null;
-  /** the 404 code a pane with no lists answers, and its words */
   let noControl: { code: string; message: string };
-  /** a read is answered, with what the agent ran when it was asked, once this settles */
   let readHolds: Promise<void> | null;
-  /** a change is answered once this settles */
   let holds: Promise<void> | null;
   let changes: number;
-  /** a read fails without saying anything of the pane */
   let breaks: boolean;
   let reads: number;
 
@@ -54,7 +49,6 @@ describe("the composer's model switch", () => {
     page = openPage();
     page.window.innerWidth = 1280;
     page.window.innerHeight = 900;
-    // happy-dom lays nothing out: the panel's frame-by-frame follow of its pill would find the pill off the screen and close
     window.requestAnimationFrame = () => 0;
     window.cancelAnimationFrame = () => {};
     agent = {
@@ -65,13 +59,7 @@ describe("the composer's model switch", () => {
     };
     takesChange = true;
     noControl = { code: "no_model_control", message: "This pane's agent takes no model change from here" };
-    reports = null;
-    refuses = null;
-    holds = null;
-    readHolds = null;
-    changes = 0;
-    breaks = false;
-    reads = 0;
+    reports = null; refuses = null; holds = null; readHolds = null; changes = 0; breaks = false; reads = 0;
     spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
       const { pathname } = new URL(input instanceof Request ? input.url : String(input), "http://localhost/");
       if (pathname !== "/api/pane/model") return new Response(null, { status: 404 });
@@ -93,23 +81,20 @@ describe("the composer's model switch", () => {
     }, { preconnect: globalThis.fetch.preconnect }));
   });
 
-  afterEach(async () => {
-    await page.close();
-    mock.restore();
-  });
+  afterEach(async () => { await page.close(); mock.restore(); });
 
   async function until(done: () => boolean): Promise<void> {
     for (let turn = 0; turn < 200 && !done(); turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     if (!done()) throw new Error("what the test waits for never came");
   }
-  const press = (node: HTMLElement | null | undefined) => {
-    if (!node) throw new Error("nothing to press");
-    return act(async () => { node.click(); });
-  };
-  // what is compared is always text or a count: a failed comparison of happy-dom's nodes prints the whole document
+  const deferred = () => { let resolve!: () => void; return { promise: new Promise<void>((r) => { resolve = r; }), resolve }; };
+  async function withFakeTimers(run: () => Promise<void>) { jest.useFakeTimers(); try { await run(); } finally { jest.useRealTimers(); } }
+  const press = (node: HTMLElement | null | undefined) => { if (!node) throw new Error("nothing to press"); return act(async () => { node.click(); }); };
+  const keyDown = (target: Element | null, key: string, init: { isComposing?: boolean; shiftKey?: boolean } = {}) => act(async () => {
+    target?.dispatchEvent(new page.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }) as unknown as Event);
+  });
   const menu = () => document.querySelector<HTMLElement>(".composer-model-menu");
   const all = (selector: string) => [...(menu()?.querySelectorAll<HTMLElement>(selector) ?? [])];
-  const edges = () => ({ top: menu()?.style.top, bottom: menu()?.style.bottom });
   const models = () => all('.composer-model-models [role="menuitemradio"]');
   const efforts = () => all('.composer-model-efforts [role="menuitemradio"]');
   const names = (rows: HTMLElement[]) => rows.map((row) => row.textContent);
@@ -118,81 +103,63 @@ describe("the composer's model switch", () => {
   const more = () => all(".composer-model-more")[0];
   const switches = () => page.container.querySelectorAll(".composer-model-switch").length;
   const pill = () => page.one(".composer-model-switch");
+  const spinners = () => pill().querySelectorAll(".composer-model-switch-spinner").length;
 
-  async function show(status = "idle", kind = "claude"): Promise<void> {
-    await page.render(<SettingsProvider><Pill kind={kind} status={status} /></SettingsProvider>);
-    await until(() => switches() === (takesChange ? 1 : 0));
+  const renderPill = (status = "idle", kind = "claude") => page.render(<SettingsProvider><Pill kind={kind} status={status} /></SettingsProvider>);
+  async function show(status = "idle", kind = "claude") { await renderPill(status, kind); await until(() => switches() === (takesChange ? 1 : 0)); }
+  async function reopen() { await press(pill()); await until(() => menu() !== null); }
+  async function open(at?: DOMRect, kind?: string) { await show("idle", kind); if (at) pill().getBoundingClientRect = () => at; await reopen(); }
+  async function openTerminalOnly(kind: string, message: string) {
+    takesChange = false; noControl = { code: "model_in_terminal", message };
+    await renderPill("idle", kind); await until(() => switches() === 1); await reopen();
   }
-  async function open(at?: DOMRect, kind?: string): Promise<void> {
-    await show("idle", kind);
-    if (at) pill().getBoundingClientRect = () => at;
-    await press(pill());
-    await until(() => menu() !== null);
-  }
 
-  it("lists the models and the reasoning levels at once, each with a check on what the agent runs", async () => {
-    await open();
-    expect(checks(models())).toEqual([["Opus 5.5", "true"], ["Sonnet 5", "false"]]);
-    expect(checks(efforts())).toEqual([["low", "false"], ["high", "true"]]);
-  });
+  it("lists models and efforts with checks, unlisted current first, agent marks, Default badge, Claude footnote, and omits empty efforts", async () => {
+    await open(undefined, "codex");
+    expect([checks(models()), checks(efforts())]).toEqual([[["Opus 5.5", "true"], ["Sonnet 5", "false"]], [["low", "false"], ["high", "true"]]]);
+    expect([models().map((r) => r.querySelectorAll('[aria-hidden="true"] .agent-mark.codex').length), efforts().map((r) => r.querySelectorAll(".agent-mark").length)]).toEqual([[1, 1], [0, 0]]);
 
-  it("lists the model the agent runs first, by its id and with the check, where its list does not name it", async () => {
-    agent = { ...agent, current: { model: "axwith/gpt-6-luna", effort: "high" } };
+    await page.render(null);
+    agent = { ...agent, via: "claude", current: { model: "axwith/gpt-6-luna", effort: "high" }, efforts: [{ id: "low", label: "low" }, { id: "medium", label: "medium", default: true }, { id: "high", label: "high" }] };
     await open();
     expect(checks(models())).toEqual([["axwith/gpt-6-luna", "true"], ["Opus 5.5", "false"], ["Sonnet 5", "false"]]);
-  });
+    expect(efforts().map((r) => [r.querySelector(".menu-item-main")?.textContent, r.querySelector(".composer-model-default")?.textContent ?? null, r.classList.contains("is-default")]))
+      .toEqual([["low", null, false], ["medium", "Default", true], ["high", null, false]]);
+    expect(all(".composer-model-foot").map((n) => n.textContent)).toEqual(["Claude Code may also keep what you pick as its default for new sessions."]);
 
-  it("draws the words alone, with nothing to press, once the agent leaves nothing to choose", async () => {
-    await show();
-    agent = { ...agent, models: [{ id: "opus", label: "Opus 5.5" }], efforts: [] };
-    await page.render(<SettingsProvider><Pill kind="claude" status="working" /></SettingsProvider>);
-    await until(() => switches() === 0);
-    expect(page.one(".composer-model-info").tagName).toBe("SPAN");
-  });
-
-  it("draws no reasoning column for an agent that reports no efforts", async () => {
+    await page.render(null);
     agent = { ...agent, efforts: [], current: { model: "opus", effort: null } };
     await open();
-    expect(names(models())).toEqual(["Opus 5.5", "Sonnet 5"]);
-    expect(all(".composer-model-efforts").length).toBe(0);
+    expect([names(models()), all(".composer-model-efforts").length]).toEqual([["Opus 5.5", "Sonnet 5"], 0]);
   });
 
-  it("starts each model's row with the mark of the pane's agent, which is read on none of them, and no level's row", async () => {
-    await open(undefined, "codex");
-    expect(models().map((row) => row.querySelectorAll('[aria-hidden="true"] .agent-mark.codex').length)).toEqual([1, 1]);
-    expect(efforts().map((row) => row.querySelectorAll(".agent-mark").length)).toEqual([0, 0]);
-  });
-
-  it("marks Default on the level the agent names as its model's own, read and drawn on that level alone", async () => {
-    agent = { ...agent, efforts: [{ id: "low", label: "low" }, { id: "medium", label: "medium", default: true }, { id: "high", label: "high" }], current: { model: "opus", effort: "high" } };
-    await open();
-    expect(efforts().map((row) => [row.querySelector(".menu-item-main")?.textContent, row.querySelector(".composer-model-default")?.textContent ?? null, row.classList.contains("is-default")]))
-      .toEqual([["low", null, false], ["medium", "Default", true], ["high", null, false]]);
-  });
-
-  it("draws the model as plain words, with nothing to press, once the agent answers that it takes no change from here", async () => {
-    reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
+  it("renders plain words when nothing is choosable or no_model_control, keeps button on failed read, and resets on agent change", async () => {
     await show();
-    takesChange = false;
-    await show("working");
-    const words = page.one(".composer-model-info");
-    expect([words.tagName, words.textContent, page.container.querySelectorAll("button, svg, [aria-haspopup]").length]).toEqual(["SPAN", "claude-opus-5-5 high", 0]);
-    await press(words);
-    expect(document.querySelectorAll(".composer-model-menu").length).toBe(0);
-  });
+    agent = { ...agent, models: [{ id: "opus", label: "Opus 5.5" }], efforts: [] };
+    await renderPill("working");
+    await until(() => switches() === 0);
+    expect(page.one(".composer-model-info").tagName).toBe("SPAN");
 
-  it("keeps the button when a later read fails without the agent saying it takes no change", async () => {
+    await page.render(null);
+    agent = { via: "acp", models: [{ id: "opus", label: "Opus 5.5" }, { id: "sonnet", label: "Sonnet 5" }], efforts: [{ id: "low", label: "low" }, { id: "high", label: "high" }], current: { model: "opus", effort: "high" } };
+    reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
     await show();
     breaks = true;
     const read = spyOn(api, "fetchPaneModel");
-    await page.render(<SettingsProvider><Pill kind="claude" status="working" /></SettingsProvider>);
+    await renderPill("working");
     await until(() => read.mock.results.length > 0);
-    // the pill handles the failed read on the very promise it was handed, before this catch runs
     await act(async () => { await (read.mock.results[0]!.value as Promise<unknown>).catch(() => {}); });
     expect(switches()).toBe(1);
-  });
 
-  it("shows nothing of what one agent answered once the pane runs another agent", async () => {
+    breaks = false; takesChange = false;
+    await show("idle");
+    const words = page.one(".composer-model-info");
+    expect([words.tagName, words.textContent, page.container.querySelectorAll("button, svg, [aria-haspopup]").length]).toEqual(["SPAN", "claude-opus-5-5 high", 0]);
+    await press(words);
+    expect(menu()).toBeNull();
+
+    await page.render(null);
+    reports = null; takesChange = true;
     await open();
     await press(models()[1]);
     await until(() => pill().textContent === "sonnet high");
@@ -201,15 +168,31 @@ describe("the composer's model switch", () => {
     expect(page.one(".composer-model-info").textContent).toBe("none none");
   });
 
-  it("filters the models by the words typed, in a name or an id, and says when none is left", async () => {
-    agent = { ...agent, models: NINE };
+  it("filters long lists by name/id, takes first match on Enter, leaves IME Escape alone, and expands Show more with focus", async () => {
     await open();
+    expect(all("input").length).toBe(0);
+    await press(pill());
+    agent = { ...agent, models: NINE, current: { model: NINE[0]!.id, effort: "high" } };
+    await show("working");
+    await reopen();
     await page.type(field(), "son 4");
     expect(names(models())).toEqual(["Sonnet 4.8", "Sonnet 4.6"]);
     await page.type(field(), "opus-4");
     expect(names(models())).toEqual(["Opus 4.7", "Opus 4.5"]);
     await page.type(field(), "zzz");
     expect([models().length, all('.composer-model-models [role="status"]').length]).toEqual([0, 1]);
+    await keyDown(field(), "Escape", { isComposing: true });
+    expect(menu()).not.toBeNull();
+    await keyDown(field(), "Escape", { isComposing: false });
+    expect(menu()).toBeNull();
+
+    await reopen();
+    more()?.focus();
+    await press(more());
+    expect([names(models()), all(".composer-model-more").length, document.activeElement?.textContent]).toEqual([NINE.map((m) => m.label), 0, "Haiku 4.6"]);
+    await page.type(field(), "son");
+    await keyDown(field(), "Enter");
+    await until(() => pill().textContent === "sonnet-5 high");
   });
 
   it.each([
@@ -222,227 +205,132 @@ describe("the composer's model switch", () => {
     expect([models().length, all(".composer-model-more").length]).toEqual([shown, folded]);
   });
 
-  it("lists the rest on Show more, and hands its focus to the model that takes its place", async () => {
-    agent = { ...agent, models: NINE, current: { model: NINE[0]!.id, effort: "high" } };
-    await open();
-    more()?.focus();
-    await press(more());
-    expect(names(models())).toEqual(NINE.map((model) => model.label));
-    expect([all(".composer-model-more").length, document.activeElement?.textContent]).toEqual([0, "Haiku 4.6"]);
-  });
-
   it.each([
-    ["model", () => models()[1], "sonnet high"],
-    ["effort", () => efforts()[0], "opus low"],
-  ] as const)("shows what the agent runs after a change of %s, and closes", async (_what, row, runs) => {
+    ["model change", () => models()[1], "sonnet high", 1],
+    ["effort change", () => efforts()[0], "opus low", 1],
+    ["same model no-op", () => models()[0], "opus high", 0],
+    ["same effort no-op", () => efforts()[1], "opus high", 0],
+  ] as const)("menu pick (%s) updates pill if changed and closes", async (_what, row, runs, expectedChanges) => {
     await open();
     await press(row());
-    await until(() => pill().textContent === runs);
-    expect(document.querySelectorAll(".composer-model-menu").length).toBe(0);
+    await until(() => pill().textContent === runs && changes === expectedChanges);
+    expect(menu()).toBeNull();
   });
 
-  it.each([
-    ["model", () => models()[0]],
-    ["level", () => efforts()[1]],
-  ] as const)("closes without a request on the %s already in force", async (_what, row) => {
-    await open();
-    await press(row());
-    expect([document.querySelectorAll(".composer-model-menu").length, changes]).toEqual([0, 0]);
-  });
-
-  it("keeps the model's name as the conversation gives it through a change of level", async () => {
+  it("preserves conversation/confirmed model naming across effort changes and returning to reported model", async () => {
     reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
     await open();
     await press(efforts()[0]);
     await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
     expect(pill().textContent).toBe("claude-opus-5-5 low");
-  });
 
-  it("keeps the model a change confirmed through a later change of level, while the conversation still reports the one before", async () => {
-    reports = { model: "opus", reasoning_effort: "high" };
+    await page.render(null);
+    changes = 0; reports = { model: "opus", reasoning_effort: "high" };
+    agent = { ...agent, current: { model: "opus", effort: "high" } };
     await open();
     await press(models()[1]);
     await until(() => pill().textContent === "sonnet high");
-    await press(pill());
-    await until(() => menu() !== null);
+    await reopen();
     await press(efforts()[0]);
     await until(() => pill().getAttribute("aria-busy") === null && changes === 2);
     expect(pill().textContent).toBe("sonnet low");
-  });
 
-  it("shows the model an OmO agent answers with by the id its conversation will report, without the provider", async () => {
-    agent = { ...agent, via: "omo", models: [{ id: "team/claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "team/claude-sonnet-5", label: "Claude Sonnet 5" }], current: { model: "team/claude-opus-5-5", effort: "high" } };
-    reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
-    await open();
-    await press(models()[1]);
-    await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
-    expect(pill().textContent).toBe("claude-sonnet-5 high");
-  });
-
-  it("lists a plain pi's models and thinking levels as its extension answers them, and takes a level from them", async () => {
-    agent = {
-      via: "pi",
-      models: [{ id: "anthropic/claude-sonnet-5", label: "Claude Sonnet 5" }, { id: "ollama/org/qwen:7b", label: "org/qwen:7b" }],
-      efforts: ["off", "low", "high"].map((id) => ({ id, label: id })),
-      current: { model: "anthropic/claude-sonnet-5", effort: "low" },
-    };
-    reports = { model: "claude-sonnet-5", reasoning_effort: "low" };
-    await open(undefined, "pi");
-    // the pill draws the maker's mark in place of its word, as for any agent
-    expect(checks(models())).toEqual([["Sonnet 5", "true"], ["org/qwen:7b", "false"]]);
-    expect(checks(efforts())).toEqual([["off", "false"], ["low", "true"], ["high", "false"]]);
-    await press(efforts()[2]);
-    await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
-    expect(pill().textContent).toBe("claude-sonnet-5 high");
-  });
-
-  it("shows the model a plain pi answers with by the id its conversation will report, without the provider", async () => {
-    agent = { ...agent, via: "pi", models: [{ id: "anthropic/claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "ollama/org/qwen:7b", label: "org/qwen:7b" }], current: { model: "anthropic/claude-opus-5-5", effort: "high" } };
-    reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
-    await open(undefined, "pi");
-    await press(models()[1]);
-    await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
-    // the id itself may hold a slash: only the provider before the first one goes
-    expect(pill().textContent).toBe("org/qwen:7b high");
-  });
-
-  it("names the model as the conversation does when a change comes back to the model it still reports", async () => {
+    await page.render(null);
+    changes = 0;
     agent = { ...agent, models: [{ id: "team/claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "team/claude-sonnet-5", label: "Claude Sonnet 5" }], current: { model: "team/claude-opus-5-5", effort: "high" } };
     reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
     await open();
     await press(models()[1]);
     await until(() => pill().textContent === "team/claude-sonnet-5 high");
-    await press(pill());
-    await until(() => menu() !== null);
+    await reopen();
     await press(models()[0]);
     await until(() => pill().getAttribute("aria-busy") === null && changes === 2);
     expect(pill().textContent).toBe("claude-opus-5-5 high");
   });
 
-  it("says at once that a change is out, and draws its spinner only once it has been out a second", async () => {
-    holds = new Promise<void>(() => {});
+  it.each([
+    ["OmO", "omo", "claude", [{ id: "team/claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "team/claude-sonnet-5", label: "Claude Sonnet 5" }], "team/claude-opus-5-5", "claude-sonnet-5 high"],
+    ["plain pi", "pi", "pi", [{ id: "anthropic/claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "ollama/org/qwen:7b", label: "org/qwen:7b" }], "anthropic/claude-opus-5-5", "org/qwen:7b high"],
+  ] as const)("shows the model a %s agent answers with without the provider prefix", async (_name, via, kind, list, currentModel, expected) => {
+    agent = { ...agent, via, models: [...list], current: { model: currentModel, effort: "high" } };
+    reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
+    await open(undefined, kind);
+    await press(models()[1]);
+    await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
+    expect(pill().textContent).toBe(expected);
+  });
+
+  it("lists a plain pi's models and thinking levels as its extension answers them, and takes a level from them", async () => {
+    agent = { via: "pi", models: [{ id: "anthropic/claude-sonnet-5", label: "Claude Sonnet 5" }, { id: "ollama/org/qwen:7b", label: "org/qwen:7b" }], efforts: ["off", "low", "high"].map((id) => ({ id, label: id })), current: { model: "anthropic/claude-sonnet-5", effort: "low" } };
+    reports = { model: "claude-sonnet-5", reasoning_effort: "low" };
+    await open(undefined, "pi");
+    expect([checks(models()), checks(efforts())]).toEqual([[["Sonnet 5", "true"], ["org/qwen:7b", "false"]], [["off", "false"], ["low", "true"], ["high", "false"]]]);
+    await press(efforts()[2]);
+    await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
+    expect(pill().textContent).toBe("claude-sonnet-5 high");
+  });
+
+  it("shows busy immediately, draws spinner after 1s or on busy click, and frees the next agent", async () => {
+    const wait = deferred();
+    holds = wait.promise;
     await open();
-    jest.useFakeTimers();
-    try {
+    await withFakeTimers(async () => {
       await press(models()[1]);
-      const spinners = () => pill().querySelectorAll(".composer-model-switch-spinner").length;
       expect([pill().getAttribute("aria-busy"), pill().querySelectorAll(".visually-hidden").length, spinners()]).toEqual(["true", 1, 0]);
       await act(async () => { jest.advanceTimersByTime(999); });
       expect(spinners()).toBe(0);
       await act(async () => { jest.advanceTimersByTime(1); });
       expect(spinners()).toBe(1);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it("leaves Escape to the input method while a word is being composed in the field", async () => {
-    agent = { ...agent, models: NINE, current: { model: NINE[0]!.id, effort: "high" } };
-    await open();
-    const escape = (isComposing: boolean) => act(async () => {
-      field().dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing }) as unknown as Event);
     });
-    await escape(true);
-    expect(document.querySelectorAll(".composer-model-menu").length).toBe(1);
-    await escape(false);
-    expect(document.querySelectorAll(".composer-model-menu").length).toBe(0);
-  });
+    wait.resolve();
+    await until(() => pill().textContent === "sonnet high");
 
-  it("opens nothing while a change is out, and answers a press on the busy pill with its spinner", async () => {
-    let answer = (): void => {};
-    holds = new Promise<void>((resolve) => { answer = resolve; });
-    await open();
-    await press(models()[1]);
+    const wait2 = deferred();
+    holds = wait2.promise;
+    await reopen();
+    await press(models()[0]);
     await until(() => pill().getAttribute("aria-busy") === "true");
-    const spinners = () => pill().querySelectorAll(".composer-model-switch-spinner").length;
     const before = spinners();
     await press(pill());
-    expect([document.querySelectorAll(".composer-model-menu").length, before, spinners()]).toEqual([0, 0, 1]);
-    answer();
-    await until(() => pill().textContent === "sonnet high");
+    expect([menu(), before, spinners()]).toEqual([null, 0, 1]);
+    wait2.resolve();
+    await until(() => pill().textContent === "opus high");
+
+    holds = new Promise<void>(() => {});
+    await reopen();
+    await press(models()[1]);
+    await until(() => pill().getAttribute("aria-busy") === "true");
+    await show("idle", "codex");
+    await until(() => pill().getAttribute("aria-busy") === null);
+    await reopen();
   });
 
-  it("says in the panel what the agent refused, and settles the alert as that panel closes", async () => {
+  it("shows refusal alert until panel closes, handles initial read failure + Try again, and re-reads terminal-only agents on reopen", async () => {
     refuses = "Codex refused the change";
     await open();
     await press(models()[1]);
     await until(() => pill().classList.contains("is-failed"));
-    await press(pill());
-    await until(() => menu() !== null);
+    await reopen();
     expect([all(".composer-model-refused")[0]?.textContent, pill().classList.contains("is-failed")]).toEqual(["Codex refused the change", true]);
     await press(pill());
-    expect([document.querySelectorAll(".composer-model-menu").length, pill().classList.contains("is-failed")]).toEqual([0, false]);
-  });
+    expect([menu(), pill().classList.contains("is-failed")]).toEqual([null, false]);
 
-  it("searches only a list long enough to need it, and takes the first match on Enter", async () => {
-    await open();
-    expect(all("input").length).toBe(0);
-    await press(pill());
-    agent = { ...agent, models: NINE, current: { model: NINE[0]!.id, effort: "high" } };
-    await show("working");
-    await press(pill());
-    await until(() => menu() !== null);
-    await page.type(field(), "son");
-    await act(async () => { field().dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }) as unknown as Event); });
-    await until(() => pill().textContent === "sonnet-5 high");
-  });
-
-  it("moves within a part with the arrows, and between the models and the levels with Tab", async () => {
-    await open();
-    const key = (name: string, shiftKey = false) => act(async () => {
-      document.activeElement?.dispatchEvent(new page.window.KeyboardEvent("keydown", { key: name, shiftKey, bubbles: true, cancelable: true }) as unknown as Event);
-    });
-    const at = () => document.activeElement?.tagName === "INPUT" ? "field" : document.activeElement?.textContent;
-    models()[0]!.focus();
-    const reached: Array<string | null | undefined> = [];
-    for (const [name, shiftKey] of [["ArrowDown"], ["Tab"], ["ArrowLeft"], ["ArrowRight"], ["Tab", true], ["ArrowUp"]] as const) {
-      await key(name, shiftKey);
-      reached.push(at());
-    }
-    // the levels are one row: Left and Right move along it as Up and Down do
-    expect(reached).toEqual(["Sonnet 5", "high", "low", "high", "Opus 5.5", "Sonnet 5"]);
-  });
-
-  it.each([
-    ["above a pill low on the screen", 800, { bottom: "104px", top: "" }],
-    ["below a pill high on it", 40, { top: "78px", bottom: "" }],
-  ] as const)("hangs from the pill's edge, %s", async (_name, y, edge) => {
-    await open(new page.window.DOMRect(1000, y, 100, 34));
-    expect(edges()).toEqual(edge);
-  });
-
-  it("says so in the panel where the first read failed, and reads again on Try again", async () => {
-    breaks = true;
+    await page.render(null);
+    refuses = null; breaks = true;
     await show();
     await until(() => page.container.querySelector(".composer-model-switch.is-failed") !== null);
-    await press(pill());
-    await until(() => menu() !== null);
+    await reopen();
     expect([all(".composer-model-note")[0]?.textContent, models().length]).toEqual(["Could not read the agent's models: the server could not ask the agent", 0]);
     breaks = false;
     await press(all(".composer-model-retry")[0]);
     await until(() => !pill().classList.contains("is-failed"));
     await press(pill());
     await until(() => models().length === 2);
-  });
 
-  it("opens why where the agent's own terminal is the place to pick, and lists nothing", async () => {
-    takesChange = false;
-    noControl = { code: "model_in_terminal", message: "omp lists its models only by refreshing its sign-in: pick one in its terminal with /model" };
-    await page.render(<SettingsProvider><Pill kind="omp" status="idle" /></SettingsProvider>);
-    await until(() => switches() === 1);
-    await press(pill());
-    await until(() => menu() !== null);
-    expect([all(".composer-model-note")[0]?.textContent, all(".menu-item").length, pill().classList.contains("is-failed")])
-      .toEqual(["omp lists its models only by refreshing its sign-in: pick one in its terminal with /model", 0, false]);
-  });
-
-  it("reads again as a panel that sent the pick to the agent's terminal opens, and lists what the agent lists by then", async () => {
-    takesChange = false;
-    noControl = { code: "model_in_terminal", message: "pick one in its terminal" };
-    await page.render(<SettingsProvider><Pill kind="claude" status="idle" /></SettingsProvider>);
-    await until(() => switches() === 1);
-    await press(pill());
-    await until(() => menu() !== null);
+    await page.render(null);
+    const msg = "omp lists its models only by refreshing its sign-in: pick one in its terminal with /model";
+    await openTerminalOnly("omp", msg);
+    expect([all(".composer-model-note")[0]?.textContent, all(".menu-item").length, pill().classList.contains("is-failed")]).toEqual([msg, 0, false]);
     await press(pill());
     await until(() => menu() === null);
     takesChange = true;
@@ -452,137 +340,96 @@ describe("the composer's model switch", () => {
     expect(reads).toBe(before + 1);
   });
 
-  it("stops waiting for a change the agent has not answered in time, says so, and reads again", async () => {
-    holds = new Promise<void>(() => {});
+  it("moves within parts with arrows and between models and levels with Tab", async () => {
     await open();
-    jest.useFakeTimers();
-    try {
-      await press(models()[1]);
-      const before = reads;
-      await act(async () => { jest.advanceTimersByTime(CHANGE_DEADLINE_MS); });
-      expect([pill().getAttribute("aria-busy"), pill().classList.contains("is-failed"), pill().title]).toEqual([null, true, "The agent did not answer in time. Check its terminal."]);
-      jest.useRealTimers();
-      await until(() => reads > before);
-    } finally {
-      jest.useRealTimers();
+    models()[0]!.focus();
+    const reached: Array<string | null | undefined> = [];
+    for (const [name, shiftKey] of [["ArrowDown"], ["Tab"], ["ArrowLeft"], ["ArrowRight"], ["Tab", true], ["ArrowUp"]] as const) {
+      await keyDown(document.activeElement, name, { shiftKey: Boolean(shiftKey) });
+      reached.push(document.activeElement?.tagName === "INPUT" ? "field" : document.activeElement?.textContent);
     }
+    expect(reached).toEqual(["Sonnet 5", "high", "low", "high", "Opus 5.5", "Sonnet 5"]);
   });
 
-  it("leaves a newer change alone when the answer to one it stopped waiting for comes late", async () => {
-    let first = (): void => {};
-    holds = new Promise<void>((resolve) => { first = resolve; });
+  it.each([
+    ["above a pill low on the screen", 800, { bottom: "104px", top: "" }],
+    ["below a pill high on it", 40, { top: "78px", bottom: "" }],
+  ] as const)("hangs from the pill's edge, %s", async (_name, y, edge) => {
+    await open(new page.window.DOMRect(1000, y, 100, 34));
+    expect({ top: menu()?.style.top, bottom: menu()?.style.bottom }).toEqual(edge);
+  });
+
+  it("times out an unanswered change, re-reads, and ignores late answer when a newer change is in flight", async () => {
+    const first = deferred();
+    holds = first.promise;
     const posts = spyOn(api, "changePaneModel");
     await open();
-    jest.useFakeTimers();
-    try {
+    let before = 0;
+    await withFakeTimers(async () => {
       await press(models()[1]);
+      before = reads;
       await act(async () => { jest.advanceTimersByTime(CHANGE_DEADLINE_MS); });
-    } finally {
-      jest.useRealTimers();
-    }
-    let second = (): void => {};
-    holds = new Promise<void>((resolve) => { second = resolve; });
-    await press(pill());
-    await until(() => menu() !== null);
+      expect([pill().getAttribute("aria-busy"), pill().classList.contains("is-failed"), pill().title]).toEqual([null, true, "The agent did not answer in time. Check its terminal."]);
+    });
+    await until(() => reads > before);
+    const second = deferred();
+    holds = second.promise;
+    await reopen();
     await press(efforts()[0]);
     await until(() => changes === 2 && pill().getAttribute("aria-busy") === "true");
-    first();
-    // the pill takes the first answer on the very promise it was handed (its finally, then its then): one as deep settles after it
+    first.resolve();
     await act(async () => { await (posts.mock.results[0]!.value as Promise<unknown>).finally(() => {}).then(() => {}, () => {}); });
     expect(pill().getAttribute("aria-busy")).toBe("true");
-    second();
+    second.resolve();
     await until(() => pill().getAttribute("aria-busy") === null);
     expect(pill().textContent).toBe("sonnet low");
   });
 
-  it("leaves the next agent of the pane free to pick while a change for the one before is still out", async () => {
-    holds = new Promise<void>(() => {});
+  it.each(["stale-read", "failing-read"] as const)("keeps what a change confirmed when an earlier read settles after it (%s)", async (mode) => {
     await open();
-    await press(models()[1]);
-    await until(() => pill().getAttribute("aria-busy") === "true");
-    await show("idle", "codex");
-    await until(() => pill().getAttribute("aria-busy") === null);
-    await press(pill());
-    await until(() => menu() !== null);
-  });
-
-  it("keeps what a change confirmed when a read that went out while it was out comes back after it", async () => {
-    let answerChange = (): void => {};
-    let answerRead = (): void => {};
-    await open();
-    holds = new Promise<void>((resolve) => { answerChange = resolve; });
-    await press(models()[1]);
-    await until(() => changes === 1);
-    // a status the pane reports sends a read out while the change is out; the agent answers it, with what it ran then,
-    // only after the change
-    readHolds = new Promise<void>((resolve) => { answerRead = resolve; });
-    const before = reads;
+    const readWait = deferred();
     const read = spyOn(api, "fetchPaneModel");
-    await page.render(<SettingsProvider><Pill kind="claude" status="working" /></SettingsProvider>);
-    await until(() => reads > before);
-    answerChange();
-    await until(() => pill().textContent === "sonnet high");
-    answerRead();
-    // the pill takes the read on the very promise it was handed: one as deep settles after it
+    if (mode === "stale-read") {
+      const changeWait = deferred();
+      holds = changeWait.promise;
+      await press(models()[1]);
+      await until(() => changes === 1);
+      readHolds = readWait.promise;
+      const before = reads;
+      await renderPill("working");
+      await until(() => reads > before);
+      changeWait.resolve();
+      await until(() => pill().textContent === "sonnet high");
+    } else {
+      readHolds = readWait.promise;
+      await renderPill("working");
+      await until(() => read.mock.results.length > 0);
+      await press(models()[1]);
+      await until(() => pill().textContent === "sonnet high");
+      takesChange = false;
+      noControl = { code: "model_in_terminal", message: "pick one in its terminal" };
+    }
+    readWait.resolve();
     await act(async () => { await (read.mock.results.at(-1)!.value as Promise<unknown>).then(() => {}, () => {}); });
-    await press(pill());
-    await until(() => menu() !== null);
-    expect(checks(models())).toEqual([["Opus 5.5", "false"], ["Sonnet 5", "true"]]);
-  });
-
-  it("keeps what a change confirmed when a read that went out before it fails after it", async () => {
-    await open();
-    let answerRead = (): void => {};
-    readHolds = new Promise<void>((resolve) => { answerRead = resolve; });
-    const read = spyOn(api, "fetchPaneModel");
-    await page.render(<SettingsProvider><Pill kind="claude" status="working" /></SettingsProvider>);
-    await until(() => read.mock.results.length > 0);
-    await press(models()[1]);
-    await until(() => pill().textContent === "sonnet high");
-    takesChange = false;
-    noControl = { code: "model_in_terminal", message: "pick one in its terminal" };
-    answerRead();
-    // the pill takes the read on the very promise it was handed: one as deep settles after it
-    await act(async () => { await (read.mock.results.at(-1)!.value as Promise<unknown>).then(() => {}, () => {}); });
-    await press(pill());
-    await until(() => menu() !== null);
+    await reopen();
     expect([checks(models()), all(".composer-model-note").length]).toEqual([[["Opus 5.5", "false"], ["Sonnet 5", "true"]], 0]);
   });
 
-  it("gives the focus to a phone sheet that has nothing to press, so it holds it", async () => {
+  it("renders a phone bottom sheet with focus hold, Tab wrap, and scrim close", async () => {
     page.window.innerWidth = 390;
-    takesChange = false;
-    noControl = { code: "model_in_terminal", message: "pick one in its terminal" };
-    // the panel's focus is placed on its first frame: run that one frame
     let frames = 0;
     window.requestAnimationFrame = (frame: FrameRequestCallback) => { if (frames++ === 0) frame(0); return 0; };
-    await page.render(<SettingsProvider><Pill kind="omp" status="idle" /></SettingsProvider>);
-    await until(() => switches() === 1);
-    await press(pill());
-    await until(() => menu() !== null);
+    await openTerminalOnly("omp", "pick one in its terminal");
     await until(() => document.activeElement === menu());
-  });
 
-  it("keeps Tab inside the phone sheet, which comes round from its last part to its first", async () => {
-    page.window.innerWidth = 390;
-    await open();
-    efforts()[1]!.focus();
-    await act(async () => {
-      document.activeElement?.dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }) as unknown as Event);
-    });
-    expect(document.activeElement?.textContent).toBe("Opus 5.5");
-  });
-
-  it("says under a Claude Code's lists that it may keep the pick for its new sessions", async () => {
-    agent = { ...agent, via: "claude" };
-    await open();
-    expect(all(".composer-model-foot").map((note) => note.textContent)).toEqual(["Claude Code may also keep what you pick as its default for new sessions."]);
-  });
-
-  it("is a bottom sheet on a phone, which its scrim closes", async () => {
-    page.window.innerWidth = 390;
+    await page.render(null);
+    takesChange = true;
+    window.requestAnimationFrame = () => 0;
     await open();
     expect([menu()?.classList.contains("row-sheet"), document.querySelectorAll(".modal-scrim .row-sheet-grip").length]).toEqual([true, 1]);
+    efforts()[1]!.focus();
+    await keyDown(document.activeElement, "Tab");
+    expect(document.activeElement?.textContent).toBe("Opus 5.5");
     const scrim = document.querySelector<HTMLElement>(".modal-scrim")!;
     await act(async () => {
       scrim.dispatchEvent(new page.window.PointerEvent("pointerdown", { bubbles: true }) as unknown as Event);

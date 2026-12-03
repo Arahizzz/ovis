@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
 import { act } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { memoryStorage, stubProperties } from "../lib/test-helpers.ts";
 import { Composer, type ComposerProps } from "./Composer.tsx";
 import { SideQuestions } from "./SideQuestions.tsx";
 import * as settingsModule from "../lib/settings.ts";
@@ -16,8 +17,6 @@ import { MAX_COMPOSER_CHARS } from "../lib/compose.ts";
 import { paneStorageId } from "../../shared/machines.ts";
 import type { SideQuestionAnswer } from "../../shared/protocol.ts";
 
-const globals = ["requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver"];
-const saved = new Map<string, PropertyDescriptor | undefined>();
 let page: Page;
 let written: string[];
 let panes = 0;
@@ -27,15 +26,12 @@ beforeEach(() => {
   pane = `side-pane-${++panes}`;
   page = openPage("https://ovis.test/");
   written = [];
-  Object.defineProperty(page.window.navigator, "clipboard", { configurable: true, get: () => ({ writeText: async (text: string) => { written.push(text); } }) });
-  for (const key of globals) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  Object.defineProperty(globalThis, "requestAnimationFrame", { configurable: true, value: () => 1 });
-  Object.defineProperty(globalThis, "cancelAnimationFrame", { configurable: true, value: () => {} });
-  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: page.window.ResizeObserver });
-  const data = new Map<string, string>();
-  spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((key) => data.get(key) ?? null);
-  spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
-  spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
+  stubProperties(page.window.navigator, { get clipboard() { return { writeText: async (t: string) => { written.push(t); } }; } });
+  page.stubGlobals({ requestAnimationFrame: () => 1, cancelAnimationFrame: () => {}, ResizeObserver: page.window.ResizeObserver });
+  const storage = memoryStorage();
+  spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((k) => storage.getItem(k));
+  spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((k, v) => { storage.setItem(k, v); });
+  spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((k) => { storage.removeItem(k); });
   spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...settingsModule.DEFAULT_SETTINGS, showUsage: false }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
   spyOn(commandsModule, "usePaneCommands").mockReturnValue([]);
   spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
@@ -48,35 +44,33 @@ afterEach(async () => {
   await page.close();
   composerDrafts.set(draftKey(), "", "replace");
   mock.restore();
-  for (const [name, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-    else Reflect.deleteProperty(globalThis, name);
-  }
-  saved.clear();
 });
 
-const key = (): string => paneStorageId("local", pane);
-const draftKey = (): string => `ovis:composer-draft:${pane}`;
-const text = (): string => page.container.textContent ?? "";
-const button = (name: string): HTMLButtonElement | undefined => [...page.container.querySelectorAll<HTMLButtonElement>("button")].find((found) => found.textContent === name || found.getAttribute("aria-label") === name);
-const click = async (name: string): Promise<void> => { const found = button(name); if (!found) throw new Error(`no button ${name}: ${text()}`); await act(async () => { found.click(); }); };
+const key = () => paneStorageId("local", pane);
+const draftKey = () => `ovis:composer-draft:${pane}`;
+const text = () => page.container.textContent ?? "";
+const button = (name: string) => [...page.container.querySelectorAll<HTMLButtonElement>("button")].find((f) => f.textContent === name || f.getAttribute("aria-label") === name);
+const click = async (name: string) => { const found = button(name); if (!found) throw new Error(`no button ${name}: ${text()}`); await act(async () => { found.click(); }); };
+const mountQuestions = (over: { readOnly?: boolean; onAddToMessage?: (quoted: string) => void } = {}) =>
+  page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} {...over} />);
+const askQuestion = (q: string, ask: Parameters<typeof sideQuestions.ask>[2], onClose: () => void = () => {}) =>
+  act(async () => { sideQuestions.ask(key(), q, ask, onClose); });
 
-/** One answer the test hands out when it wants, and the signal it was asked with. */
-function deferred(): { ask: (question: string, signal: AbortSignal, thread?: string) => Promise<SideQuestionAnswer>; answer: (value: SideQuestionAnswer) => Promise<void>; fail: (error: unknown) => Promise<void>; signal: () => AbortSignal | undefined } {
+function deferred() {
   let resolve!: (value: SideQuestionAnswer) => void;
   let reject!: (error: unknown) => void;
   let seen: AbortSignal | undefined;
   const promise = new Promise<SideQuestionAnswer>((yes, no) => { resolve = yes; reject = no; });
   return {
-    ask: (_question, signal) => { seen = signal; return promise; },
-    answer: async (value) => { await act(async () => { resolve(value); await promise; }); },
-    fail: async (error) => { await act(async () => { reject(error); await promise.catch(() => {}); }); },
+    ask: (_question: string, signal: AbortSignal, _thread?: string) => { seen = signal; return promise; },
+    answer: async (value: SideQuestionAnswer) => { await act(async () => { resolve(value); await promise; }); },
+    fail: async (error: unknown) => { await act(async () => { reject(error); await promise.catch(() => {}); }); },
     signal: () => seen,
   };
 }
 
 function composer(agent: string, sent: unknown[][]): ComposerProps {
-  return { paneId: pane, agent, agentStatus: "working", connected: true, autoFocus: false, onSend: (...args) => { sent.push(args); return true; }, onAbort() {}, onUploadImage: async () => "" };
+  return { paneId: pane, agent, agentStatus: "idle", connected: true, autoFocus: false, onSend: (...args) => { sent.push(args); return true; }, onAbort() {}, onUploadImage: async () => "" };
 }
 
 it("asks /btw beside the conversation: nothing is sent to the agent, the box empties, and the answer shows above it", async () => {
@@ -85,16 +79,11 @@ it("asks /btw beside the conversation: nothing is sent to the agent, the box emp
     String(input).includes("/api/pane/side-question") ? await new Promise<Response>((resolve) => { release = resolve; }) : Response.json({ error: { code: "not_found", message: "not in this test" } }, { status: 404 }), globalThis.fetch));
   const sent: unknown[][] = [];
   composerDrafts.set(draftKey(), "/btw where is the port set?", "replace");
-  await page.render(<Composer {...composer("claude", sent)} agentStatus="idle" />);
-
+  await page.render(<Composer {...composer("claude", sent)} />);
   await click("Send message");
-
-  expect(sent).toEqual([]);
-  expect(composerDrafts.read(draftKey()).text).toBe("");
   const asked = fetched.mock.calls.filter(([url]) => String(url).includes("/api/pane/side-question"));
-  expect(asked).toHaveLength(1);
-  const [, init] = asked[0]!;
-  expect(JSON.parse(String(init?.body))).toEqual({ pane_id: pane, question: "where is the port set?" });
+  expect([sent, composerDrafts.read(draftKey()).text, asked.length, JSON.parse(String(asked[0]![1]?.body))])
+    .toEqual([[], "", 1, { pane_id: pane, question: "where is the port set?" }]);
   expect(text()).toContain("Asking the agent…");
 
   await act(async () => { release(Response.json({ answer: "In **vite.config.ts**, port 5173.", via: "fork" })); });
@@ -104,191 +93,134 @@ it("asks /btw beside the conversation: nothing is sent to the agent, the box emp
   expect(text()).not.toContain("Asking the agent…");
 
   await click("Add to message");
-  expect(composerDrafts.read(draftKey()).text).toBe("> /btw where is the port set?\n> In **vite.config.ts**, port 5173.");
-  // quoted lines go to an agent only: a shell would read them as redirects
-  expect(composerDrafts.isAgentOnly(draftKey())).toBe(true);
+  expect([composerDrafts.read(draftKey()).text, composerDrafts.isAgentOnly(draftKey())])
+    .toEqual(["> /btw where is the port set?\n> In **vite.config.ts**, port 5173.", true]);
 });
 
-it("sends /btw to an OMP pane as before, where OMP answers it in its own terminal", async () => {
+it("sends /btw to an OMP pane as before, and keeps a bare /btw in the box with a prompt", async () => {
   const fetched = spyOn(globalThis, "fetch");
   const sent: unknown[][] = [];
   composerDrafts.set(draftKey(), "/btw which port?", "replace");
-  await page.render(<Composer {...composer("omp", sent)} agentStatus="idle" />);
-
+  await page.render(<Composer {...composer("omp", sent)} />);
   await click("Send message");
+  expect([sent.map((c) => c[0]), fetched.mock.calls.some(([url]) => String(url).includes("side-question"))]).toEqual([["/btw which port?"], false]);
 
-  expect(sent.map((call) => call[0])).toEqual(["/btw which port?"]);
-  expect(fetched.mock.calls.some(([url]) => String(url).includes("side-question"))).toBe(false);
-});
-
-it("keeps a bare /btw in the box and says to write the question", async () => {
-  const sent: unknown[][] = [];
+  sent.length = 0;
   composerDrafts.set(draftKey(), "/btw", "replace");
-  await page.render(<Composer {...composer("codex", sent)} agentStatus="idle" />);
-
+  await page.render(<Composer {...composer("codex", sent)} />);
   await click("Send message");
-
-  expect(sent).toEqual([]);
-  expect(composerDrafts.read(draftKey()).text).toBe("/btw");
-  expect(text()).toContain("Write your question after /btw.");
+  expect([sent, composerDrafts.read(draftKey()).text, text().includes("Write your question after /btw.")]).toEqual([[], "/btw", true]);
 });
 
-it("shows one progress line and Cancel while asking; Cancel stops the question and takes the card away", async () => {
+it("handles Cancel while asking, folding earlier questions on a second ask, unsupported errors, and summary badge", async () => {
   const asked = deferred();
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
-  await act(async () => { sideQuestions.ask(key(), "is the retry test flaky?", asked.ask, () => {}); });
-
-  expect(text()).toContain("is the retry test flaky?");
-  expect(page.container.querySelectorAll('[role="status"]')).toHaveLength(1);
-  expect(button("Copy")).toBeUndefined();
-
+  await mountQuestions();
+  await askQuestion("is the retry test flaky?", asked.ask);
+  expect([text().includes("is the retry test flaky?"), page.container.querySelectorAll('[role="status"]').length, button("Copy")]).toEqual([true, 1, undefined]);
   await click("Cancel");
+  expect([asked.signal()?.aborted, page.container.querySelector(".side-question")]).toEqual([true, null]);
 
-  expect(asked.signal()?.aborted).toBe(true);
-  expect(page.container.querySelector(".side-question")).toBeNull();
-});
-
-it("answers with Copy, Add to message, Fold and Close; Add puts the answer in the box quoted; Fold leaves a chip that opens it again", async () => {
-  const asked = deferred();
-  const added: string[] = [];
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={(quoted) => added.push(quoted)} />);
-  await act(async () => { sideQuestions.ask(key(), "is it flaky?", asked.ask, () => {}); });
-  await asked.answer({ answer: "Yes, about 6% of runs.\nIt uses Math.random.", via: "fork" });
-
-  for (const name of ["Copy", "Add to message", "Fold", "Close"]) expect(button(name)).toBeDefined();
-  await click("Copy");
-  expect(written).toEqual(["Yes, about 6% of runs.\nIt uses Math.random."]);
-  expect(text()).toContain("Copied");
-
-  await click("Add to message");
-  expect(added).toEqual(["> /btw is it flaky?\n> Yes, about 6% of runs.\n> It uses Math.random."]);
-
-  await click("Fold");
-  expect(page.container.querySelector(".side-question")).toBeNull();
-  await click("Open side question: is it flaky?");
-  expect(text()).toContain("Yes, about 6% of runs.");
-
-  await click("Close");
-  expect(page.container.querySelector(".side-questions")).toBeNull();
-});
-
-it("quotes every line of a question asked over several lines", async () => {
-  const asked = deferred();
-  const added: string[] = [];
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={(quoted) => added.push(quoted)} />);
-  await act(async () => { sideQuestions.ask(key(), "why?\nPlease explain", asked.ask, () => {}); });
-  await asked.answer({ answer: "Because.", via: "fork" });
-
-  await click("Add to message");
-  expect(added).toEqual(["> /btw why?\n> Please explain\n> Because."]);
-});
-
-it("lets a device that only watches read, copy and close an answer, never follow up or add it to the message", async () => {
-  const asked = deferred();
-  const added: string[] = [];
-  await page.render(<SideQuestions paneId={pane} readOnly onAddToMessage={(quoted) => added.push(quoted)} />);
-  await act(async () => { sideQuestions.ask(key(), "is it flaky?", asked.ask, () => {}); });
-  await asked.answer({ answer: "Yes.", via: "fork", thread: "t-1" });
-
-  expect(button("Add to message")?.disabled).toBe(true);
-  expect(page.container.querySelector<HTMLInputElement>(".side-question-reply-text")?.disabled).toBe(true);
-  expect(button("Copy")?.disabled).toBe(false);
-  await click("Close");
-  expect(added).toEqual([]);
-  expect(page.container.querySelector(".side-questions")).toBeNull();
-});
-
-it("leaves the box as it was, and says so, when the side conversation does not fit in it whole", async () => {
-  const asked = deferred();
-  const full = "x".repeat(MAX_COMPOSER_CHARS - 1);
-  composerDrafts.set(draftKey(), full, "replace");
-  await page.render(<Composer {...composer("claude", [])} agentStatus="idle" />);
-  await act(async () => { sideQuestions.ask(key(), "which port?", asked.ask, () => {}); });
-  await asked.answer({ answer: "5173.", via: "fork" });
-
-  await click("Add to message");
-
-  expect(composerDrafts.read(draftKey()).text).toBe(full);
-  expect(text()).toContain("The side conversation does not fit in the box");
-});
-
-it("folds the earlier question into a chip when a second one is asked", async () => {
   const first = deferred(), second = deferred();
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
-  await act(async () => { sideQuestions.ask(key(), "first question", first.ask, () => {}); });
+  await askQuestion("first question", first.ask);
   await first.answer({ answer: "first answer", via: "fork" });
-  await act(async () => { sideQuestions.ask(key(), "second question", second.ask, () => {}); });
+  await askQuestion("second question", second.ask);
+  expect([
+    page.container.querySelectorAll(".side-question").length,
+    page.container.querySelector(".side-question")?.textContent?.includes("second question"),
+    page.container.querySelector(".side-question-chip")?.textContent?.includes("first question"),
+    text().includes("first answer"),
+  ]).toEqual([1, true, true, false]);
 
-  expect(page.container.querySelectorAll(".side-question")).toHaveLength(1);
-  expect(page.container.querySelector(".side-question")?.textContent).toContain("second question");
-  expect(page.container.querySelector(".side-question-chip")?.textContent).toContain("first question");
-  expect(text()).not.toContain("first answer");
-});
-
-it("says the agent cannot take side questions, and marks an answer agy gave from a summary", async () => {
   const refused = deferred(), summary = deferred();
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
-  await act(async () => { sideQuestions.ask(key(), "which port?", refused.ask, () => {}); });
+  await askQuestion("which port?", refused.ask);
   await refused.fail(new ApiError("/api/pane/side-question", 422, "This agent cannot take a side question.", "side_question_unsupported"));
   expect(page.container.querySelector('[role="alert"]')?.textContent).toBe("This agent can't take side questions.");
-
-  await act(async () => { sideQuestions.ask(key(), "what was the codeword?", summary.ask, () => {}); });
+  await askQuestion("what was the codeword?", summary.ask);
   await summary.answer({ answer: "ZEBRA-42", via: "summary" });
   expect(text()).toContain("Asked with a summary");
 });
 
-it("takes a follow-up in the card's side conversation, keeps the earlier question above it, and lets the server throw the copy away on close", async () => {
-  const first = deferred(), second = deferred();
-  const threads: (string | undefined)[] = [];
-  const closed: string[] = [];
-  const answers = [first, second];
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
-  await act(async () => { sideQuestions.ask(key(), "what was the codeword?", (question, signal, thread) => { threads.push(thread); return answers[threads.length - 1]!.ask(question, signal, thread); }, (thread) => closed.push(thread)); });
-  expect(page.container.querySelector(".side-question-reply")).toBeNull();
-  await first.answer({ answer: "ZEBRA-42", via: "fork", thread: "t1" });
+it("answers with Copy, Add to message, Fold, Close, multiline quoting, watch-only restriction, and overflow guard", async () => {
+  const asked = deferred(), added: string[] = [];
+  await mountQuestions({ onAddToMessage: (q) => added.push(q) });
+  await askQuestion("is it flaky?", asked.ask);
+  await asked.answer({ answer: "Yes, about 6% of runs.\nIt uses Math.random.", via: "fork" });
+  for (const name of ["Copy", "Add to message", "Fold", "Close"]) expect(button(name)).toBeDefined();
+  await click("Copy");
+  expect([written, text().includes("Copied")]).toEqual([["Yes, about 6% of runs.\nIt uses Math.random."], true]);
+  await click("Add to message");
+  expect(added).toEqual(["> /btw is it flaky?\n> Yes, about 6% of runs.\n> It uses Math.random."]);
+  await click("Fold");
+  expect(page.container.querySelector(".side-question")).toBeNull();
+  await click("Open side question: is it flaky?");
+  expect(text()).toContain("Yes, about 6% of runs.");
+  await click("Close");
+  expect(page.container.querySelector(".side-questions")).toBeNull();
 
+  added.length = 0;
+  const multi = deferred();
+  await askQuestion("why?\nPlease explain", multi.ask);
+  await multi.answer({ answer: "Because.", via: "fork" });
+  await click("Add to message");
+  expect(added).toEqual(["> /btw why?\n> Please explain\n> Because."]);
+  await click("Close");
+
+  added.length = 0;
+  const watched = deferred();
+  await mountQuestions({ readOnly: true, onAddToMessage: (q) => added.push(q) });
+  await askQuestion("is it flaky?", watched.ask);
+  await watched.answer({ answer: "Yes.", via: "fork", thread: "t-1" });
+  expect([button("Add to message")?.disabled, page.container.querySelector<HTMLInputElement>(".side-question-reply-text")?.disabled, button("Copy")?.disabled]).toEqual([true, true, false]);
+  await click("Close");
+  expect([added, page.container.querySelector(".side-questions")]).toEqual([[], null]);
+
+  const full = "x".repeat(MAX_COMPOSER_CHARS - 1);
+  composerDrafts.set(draftKey(), full, "replace");
+  await page.render(<Composer {...composer("claude", [])} />);
+  const over = deferred();
+  await askQuestion("which port?", over.ask);
+  await over.answer({ answer: "5173.", via: "fork" });
+  await click("Add to message");
+  expect([composerDrafts.read(draftKey()).text, text().includes("The side conversation does not fit in the box")]).toEqual([full, true]);
+});
+
+it("takes a follow-up in the card's side conversation, keeps the earlier question above it, and lets the server throw the copy away on close", async () => {
+  const answers = [deferred(), deferred()];
+  const threads: (string | undefined)[] = [], closed: string[] = [];
+  await mountQuestions();
+  await act(async () => {
+    sideQuestions.ask(key(), "what was the codeword?", (q, signal, thread) => { threads.push(thread); return answers[threads.length - 1]!.ask(q, signal, thread); }, (t) => closed.push(t));
+  });
+  expect(page.container.querySelector(".side-question-reply")).toBeNull();
+  await answers[0]!.answer({ answer: "ZEBRA-42", via: "fork", thread: "t1" });
   const reply = page.container.querySelector<HTMLInputElement>(".side-question-reply-text")!;
   expect(reply.getAttribute("aria-label")).toBe("Ask a follow-up…");
-  await act(async () => {
-    // React reads an input's value through its own setter's tracker
-    Object.getOwnPropertyDescriptor(page.window.HTMLInputElement.prototype, "value")!.set!.call(reply, "and the colour?");
-    reply.dispatchEvent(new page.window.Event("input", { bubbles: true }) as unknown as Event);
-  });
+  await page.type(reply, "and the colour?");
   await click("Send follow-up");
-  expect(threads).toEqual([undefined, "t1"]);
-  expect(page.container.querySelector(".side-question-earlier")?.textContent).toContain("ZEBRA-42");
-  expect(text()).toContain("Asking the agent…");
-  expect(button("Send follow-up")?.disabled).toBe(true);
-  await second.answer({ answer: "TEAL", via: "fork", thread: "t1" });
+  expect([threads, page.container.querySelector(".side-question-earlier")?.textContent?.includes("ZEBRA-42"), text().includes("Asking the agent…"), button("Send follow-up")?.disabled])
+    .toEqual([[undefined, "t1"], true, true, true]);
+  await answers[1]!.answer({ answer: "TEAL", via: "fork", thread: "t1" });
   expect(page.container.querySelector(".side-question-answer")?.textContent).toContain("TEAL");
-
   await click("Close");
   expect(closed).toEqual(["t1"]);
 });
 
-it("says a closed side conversation takes no more follow-ups", async () => {
-  const first = deferred(), second = deferred();
-  const answers = [first, second];
+it("handles closed follow-ups and hides the reply line at MAX_EXCHANGES", async () => {
+  const answers = [deferred(), deferred()];
   let asked = 0;
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
-  await act(async () => { sideQuestions.ask(key(), "which port?", (question, signal, thread) => answers[asked++]!.ask(question, signal, thread), () => {}); });
-  await first.answer({ answer: "7421", via: "fork", thread: "t2" });
+  await mountQuestions();
+  await askQuestion("which port?", (q, signal, thread) => answers[asked++]!.ask(q, signal, thread));
+  await answers[0]!.answer({ answer: "7421", via: "fork", thread: "t2" });
   await act(async () => { sideQuestions.follow(key(), sideQuestions.read(key())[0]!.id, "and the API?"); });
-  await second.fail(new ApiError("/api/pane/side-question", 410, "This side conversation was closed.", "side_question_gone"));
+  await answers[1]!.fail(new ApiError("/api/pane/side-question", 410, "This side conversation was closed.", "side_question_gone"));
+  expect([page.container.querySelector('[role="alert"]')?.textContent, page.container.querySelector(".side-question-reply")])
+    .toEqual(["This side conversation was closed. Ask again with /btw.", null]);
 
-  expect(page.container.querySelector('[role="alert"]')?.textContent).toBe("This side conversation was closed. Ask again with /btw.");
-  expect(page.container.querySelector(".side-question-reply")).toBeNull();
-});
-
-it("hides the reply line once a card holds as many questions as it takes", async () => {
-  let asked = 0;
-  await page.render(<SideQuestions paneId={pane} onAddToMessage={() => {}} />);
-  await act(async () => {
-    sideQuestions.ask(key(), "question 1", async () => { asked++; return { answer: "answer", via: "fork", thread: "t3" }; }, () => {});
-  });
-  for (let index = 2; index <= MAX_EXCHANGES; index++) {
-    await act(async () => { sideQuestions.follow(key(), sideQuestions.read(key())[0]!.id, `question ${index}`); });
+  await click("Close");
+  let count = 0;
+  await askQuestion("question 1", async () => { count++; return { answer: "answer", via: "fork", thread: "t3" }; });
+  for (let i = 2; i <= MAX_EXCHANGES; i++) {
+    await act(async () => { sideQuestions.follow(key(), sideQuestions.read(key())[0]!.id, `question ${i}`); });
   }
-  expect(asked).toBe(MAX_EXCHANGES);
-  expect(page.container.querySelector(".side-question-reply")).toBeNull();
+  expect([count, page.container.querySelector(".side-question-reply")]).toEqual([MAX_EXCHANGES, null]);
 });

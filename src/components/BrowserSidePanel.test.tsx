@@ -1,15 +1,19 @@
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, type ComponentProps } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { stubProperties } from "../lib/test-helpers.ts";
 
 import { BrowserSidePanel, type BrowserSidePanelPane } from "./BrowserSidePanel.tsx";
 import { useDesktopBrowser } from "../lib/desktopBrowser.ts";
 import { SettingsProvider } from "../lib/settings.ts";
-import { getTransport, setTransport } from "../lib/transport.ts";
+import { getTransport, setTransport, type Transport } from "../lib/transport.ts";
 import { RelayResourceTooLargeError } from "../lib/relay/resources.ts";
 import { SETTINGS_STORAGE_KEY } from "../lib/themeBoot.ts";
 
 let page: Page;
+let transportBefore: Transport;
+let pictures = 0;
+const opened: number[] = [];
 
 interface Stub {
   current: () => Promise<unknown>;
@@ -21,33 +25,29 @@ interface Stub {
   tell: (view: unknown) => void;
 }
 
-let pictures = 0;
-
 function stub(current: () => Promise<unknown>): Stub {
   const listeners = new Set<(view: unknown) => void>();
   return {
     current,
-    onChange: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    onChange: (l) => { listeners.add(l); return () => { listeners.delete(l); }; },
     close: jest.fn(),
     reveal: jest.fn(),
     thumbnail: async () => { pictures += 1; return "data:image/jpeg;base64,AAAA"; },
-    tell: (view) => { for (const listener of listeners) listener(view); },
+    tell: (v) => { for (const l of listeners) l(v); },
   };
 }
 
-function install(bridge: Stub | undefined): void {
-  Object.defineProperty(page.window, "ovisBrowser", { configurable: true, value: bridge });
-}
-
-const opened: number[] = [];
-
+const install = (bridge: Stub | undefined) => stubProperties(page.window, { ovisBrowser: bridge });
 function Harness({ pane }: { pane: BrowserSidePanelPane | null }) {
   const browser = useDesktopBrowser();
-  return browser === null ? null : createElement(BrowserSidePanel, { browser, pane, agentOf: (paneId: string) => paneId === "w1:p1" ? "claude" : null, onOpen: (tab: number) => opened.push(tab) });
+  return browser === null ? null : createElement(BrowserSidePanel, { browser, pane, agentOf: (id) => id === "w1:p1" ? "claude" : null, onOpen: (tab) => opened.push(tab) });
 }
-
-const render = async (pane: BrowserSidePanelPane | null = null) => {
-  await page.render(createElement(SettingsProvider, { children: createElement(Harness, { pane }) }));
+const render = (pane: BrowserSidePanelPane | null = null) => page.render(createElement(SettingsProvider, { children: createElement(Harness, { pane }) }));
+const renderServer = (server: NonNullable<ComponentProps<typeof BrowserSidePanel>["server"]>, extra: Partial<ComponentProps<typeof BrowserSidePanel>> = {}) =>
+  page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server, pane: null, agentOf: () => null, onOpen: () => {}, ...extra }) }));
+const setVisibility = async (state: "hidden" | "visible", dispatch = false) => {
+  stubProperties(page.window.document, { visibilityState: state });
+  if (dispatch) await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")); });
 };
 
 const view = {
@@ -57,14 +57,21 @@ const view = {
   ],
   results: [{ id: "r1", kind: "download", name: "report.pdf", at: 1_700_000_000_000, bytes: 10, done: true, tab: 2, profile: "agent" }],
 };
+const emptyView = { tabs: [], results: [] };
+const claudePane: BrowserSidePanelPane = { id: "w1:p1", agent: "claude", status: "idle" };
+const startedMsg = "This Claude Code was started without the Ovis browser, so it uses its own browser tools. Start a new Claude Code from Ovis to give it this one.";
 
 beforeEach(() => {
   page = openPage();
+  transportBefore = getTransport();
+  pictures = 0;
+  opened.length = 0;
   jest.useFakeTimers();
 });
 
 afterEach(async () => {
   jest.useRealTimers();
+  setTransport(transportBefore);
   await page.close();
   jest.restoreAllMocks();
 });
@@ -88,17 +95,17 @@ test("follows main's changes, and keeps an off main sent over an older answer st
   await act(async () => { answer(view); });
   expect(page.container.childNodes).toHaveLength(0);
   await act(async () => { bridge.tell(view); });
-  expect([...page.container.querySelectorAll('[class="browser-side-card"]')]).toHaveLength(1);
+  expect(page.container.querySelectorAll('[class="browser-side-card"]')).toHaveLength(1);
 });
 
 test("lists agent tabs only, opens one large from its card, closes one with x and shows a kept file in its folder", async () => {
-  opened.length = 0;
   const bridge = stub(async () => view);
   install(bridge);
   await render();
-  const cards = [...page.container.querySelectorAll('[class="browser-side-card"]')];
-  expect(cards.map((card) => card.getAttribute("aria-label"))).toEqual(["Claude Code"]);
-  expect(page.one('[class="browser-side-card"] [class="browser-side-card-title"]').textContent).toBe("Claude Code");
+  expect([
+    [...page.container.querySelectorAll('[class="browser-side-card"]')].map((c) => c.getAttribute("aria-label")),
+    page.one('[class="browser-side-card"] [class="browser-side-card-title"]').textContent,
+  ]).toEqual([["Claude Code"], "Claude Code"]);
   await act(async () => { page.one('[class="browser-side-card"] [class="browser-side-card-open"]').click(); });
   expect(opened).toEqual([2]);
   await act(async () => { page.one('[class="browser-side-card"] [aria-label="Close tab"]').click(); });
@@ -107,8 +114,7 @@ test("lists agent tabs only, opens one large from its card, closes one with x an
   expect(bridge.reveal).toHaveBeenCalledWith("r1");
 });
 
-test("takes a card's picture again every few seconds while it is shown, and stops once it is gone", async () => {
-  pictures = 0;
+test("takes card pictures on a timer, stops on unmount, drops after 3 misses, and respects visibility", async () => {
   install(stub(async () => view));
   await render();
   const first = pictures;
@@ -117,75 +123,56 @@ test("takes a card's picture again every few seconds while it is shown, and stop
   await page.render(null);
   await act(async () => { jest.advanceTimersByTime(8_000); });
   expect(pictures).toBe(first + 2);
-});
 
-test("drops a card's picture once three in a row do not come", async () => {
   const bridge = stub(async () => view);
   let answer: string | null = "data:image/jpeg;base64,AAAA";
   bridge.thumbnail = async () => answer;
   install(bridge);
   await render();
-  const card = () => page.one('[class="browser-side-card-shot"]');
-  expect(card().querySelectorAll("img")).toHaveLength(1);
+  const imgs = () => page.one('[class="browser-side-card-shot"]').querySelectorAll("img").length;
+  expect(imgs()).toBe(1);
   answer = null;
   await act(async () => { jest.advanceTimersByTime(8_000); });
-  expect(card().querySelectorAll("img")).toHaveLength(1);
+  expect(imgs()).toBe(1);
   await act(async () => { jest.advanceTimersByTime(4_000); });
-  expect(card().querySelectorAll("img")).toHaveLength(0);
-});
+  expect(imgs()).toBe(0);
 
-test("takes no card picture while the app is hidden", async () => {
+  await page.render(null);
   pictures = 0;
   install(stub(async () => view));
-  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "hidden" });
+  await setVisibility("hidden");
   await render();
   await act(async () => { jest.advanceTimersByTime(8_000); });
   expect(pictures).toBe(0);
-});
-
-test("takes a card's picture at once when the app shows again", async () => {
-  pictures = 0;
-  install(stub(async () => view));
-  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "hidden" });
-  await render();
-  expect(pictures).toBe(0);
-  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-  await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")); });
+  await setVisibility("visible", true);
   expect(pictures).toBe(1);
 });
 
-test("asks a Claude pane for its pages once per status, never again while the answer is empty", async () => {
+test.each([
+  ["Claude pane asks once per status", { id: "w1:p1", agent: "claude", status: "working" as const }, 1],
+  ["non-Claude pane asks nothing", { id: "w1:p2", agent: "codex", status: "working" as const }, 0],
+])("artifacts fetch: %s", async (_name, pane, calls) => {
   const fetch = jest.spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ artifacts: [] }), globalThis.fetch));
   install(stub(async () => view));
-  await render({ id: "w1:p1", agent: "claude", status: "working" });
+  await render(pane);
+  if (calls === 0) expect(fetch.mock.calls.map(([input]) => String(input))).toEqual(["/api/browser/steps"]);
   // the cards' picture timer and the agents' steps run on; the pages are still asked for once, however long the panel stays
   await act(async () => { jest.advanceTimersByTime(600_000); });
-  expect(fetch.mock.calls.filter(([input]) => !String(input).includes("/browser/steps"))).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([input]) => !String(input).includes("/browser/steps"))).toHaveLength(calls);
 });
 
-test("asks no pages for a pane that does not run Claude Code", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ artifacts: [] }), globalThis.fetch));
-  install(stub(async () => view));
-  await render({ id: "w1:p2", agent: "codex", status: "working" });
-  expect(fetch.mock.calls.map(([input]) => String(input))).toEqual(["/api/browser/steps"]);
-});
-
-const emptyTabsLine = () => page.one(".browser-side-section:last-of-type .browser-side-empty").textContent;
-
-test("says where to choose this browser for an agent while no agent is told to use it", async () => {
-  install(stub(async () => ({ tabs: [], results: [] })));
+test.each([
+  ["no agent configured", null, "Settings → Browser", false],
+  ["Claude configured to browse here", { agentBrowserTools: { claude: "ovis", codex: "playwright" } }, "Claude Code browses here from its next start. Ask it to open a page.", true],
+])("empty tabs hint when %s", async (_name, settings, expected, exact) => {
+  if (settings) page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  install(stub(async () => emptyView));
   await render();
-  expect(emptyTabsLine()).toContain("Settings → Browser");
+  const line = page.one(".browser-side-section:last-of-type .browser-side-empty").textContent;
+  if (exact) expect(line).toBe(expected); else expect(line).toContain(expected);
 });
 
-test("names the agents told to browse here while none has a tab", async () => {
-  page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ agentBrowserTools: { claude: "ovis", codex: "playwright" } }));
-  install(stub(async () => ({ tabs: [], results: [] })));
-  await render();
-  expect(emptyTabsLine()).toBe("Claude Code browses here from its next start. Ask it to open a page.");
-});
-
-test("shows another PC's server browser tabs under its name, each with a picture from that PC and no control", async () => {
+test("shows another PC's server browser tabs with pictures, opens a tab large, and downloads results with relay errors", async () => {
   jest.useRealTimers();
   const asked: string[] = [];
   spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
@@ -193,64 +180,44 @@ test("shows another PC's server browser tabs under its name, each with a picture
     return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { headers: { "content-type": "image/jpeg" } });
   }, { preconnect: globalThis.fetch.preconnect }));
   const tabs = [{ id: "T1", title: "Ovis test shop", address: "http://shop.localhost:47812/", owner: "w1:p1", agent: "claude" }];
-  await page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server: { machineId: "p620", name: "P620", tabs }, pane: null, agentOf: () => null, onOpen: () => {} }) }));
-  // the picture is read from the answer (a FileReader) after it came: its <img> appears once that is done
+  await renderServer({ machineId: "p620", name: "P620", tabs });
   const shown = () => page.container.querySelector('article[aria-label="Claude Code"] img');
   await act(() => shown() !== null ? Promise.resolve() : new Promise<void>((done, failed) => {
     const timer = setTimeout(() => { watch.disconnect(); failed(new Error("no picture")); }, 5000);
     const watch = new page.window.MutationObserver(() => { if (shown() !== null) { clearTimeout(timer); watch.disconnect(); done(); } });
     watch.observe(page.container as unknown as Parameters<typeof watch.observe>[0], { childList: true, subtree: true });
   }));
-  expect(page.one("#browser-side-tabs").textContent).toContain("P620");
   const card = page.one('article[aria-label="Claude Code"]');
-  expect(card.textContent).toContain("Ovis test shop");
-  expect(card.querySelector(".browser-side-card-close")).toBeNull();
-  expect(card.querySelector("button")).toBeNull();
-  // what its agents did is asked of that PC too
-  expect([...asked].sort()).toEqual(["/api/machines/p620/browser/steps", "/api/machines/p620/browser/tabs/T1/picture"]);
+  expect([page.one("#browser-side-tabs").textContent?.includes("P620"), card.textContent?.includes("Ovis test shop"), card.querySelector(".browser-side-card-close"), card.querySelector("button"), [...asked].sort()])
+    .toEqual([true, true, null, null, ["/api/machines/p620/browser/steps", "/api/machines/p620/browser/tabs/T1/picture"]]);
   expect(card.querySelector("img")?.getAttribute("src")).toStartWith("data:image/jpeg;base64,");
-});
 
-test("opens another PC's tab large from its card", async () => {
-  jest.useRealTimers();
-  spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(null, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
-  const asked: string[] = [];
-  const tabs = [{ id: "T1", title: "Ovis test shop", address: "http://shop.localhost:47812/", owner: null, agent: "claude" }];
-  await page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server: { machineId: "p620", name: "P620", tabs }, pane: null, agentOf: () => null, onOpen: () => {}, onOpenServer: (id: string) => asked.push(id) }) }));
+  // opening server tab large
+  const openedServer: string[] = [];
+  await renderServer({ machineId: "p620", name: "P620", tabs: [{ ...tabs[0]!, owner: null }] }, { onOpenServer: (id) => openedServer.push(id) });
   await act(async () => { page.one<HTMLButtonElement>('article[aria-label="Claude Code"] .browser-side-card-open').click(); });
-  expect(asked).toEqual(["T1"]);
-  expect(page.container.querySelector('article[aria-label="Claude Code"] .browser-side-card-close')).toBeNull();
-});
+  expect([openedServer, page.container.querySelector('article[aria-label="Claude Code"] .browser-side-card-close')]).toEqual([["T1"], null]);
 
-test("lists another PC's downloads under Results, a finished one saved to this device when pressed", async () => {
-  jest.useRealTimers();
-  spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => new Response(null, { status: 404 }), { preconnect: globalThis.fetch.preconnect }));
+  // server downloads + relay errors
   const saved: string[] = [];
-  const click = spyOn(page.window.HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { saved.push(`${new URL(this.href).pathname} ${this.download}`); });
+  spyOn(page.window.HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { saved.push(`${new URL(this.href).pathname} ${this.download}`); });
   const results = [
     { id: "G1", name: "report.txt", at: 1_700_000_000_000, bytes: 19, done: true, agent: "claude" },
     { id: "G2", name: "big.zip", at: 1_700_000_000_000, bytes: null, done: false, agent: "claude" },
   ];
-  await page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server: { machineId: "p620", name: "P620", tabs: [], results }, pane: null, agentOf: () => null, onOpen: () => {} }) }));
+  await renderServer({ machineId: "p620", name: "P620", tabs: [], results });
   const rows = [...page.container.querySelectorAll<HTMLButtonElement>(".browser-side-result")];
-  expect(rows.map((row) => [row.textContent, row.disabled])).toEqual([["report.txt", false], ["big.zip", true]]);
+  expect(rows.map((r) => [r.textContent, r.disabled])).toEqual([["report.txt", false], ["big.zip", true]]);
   await act(async () => { rows[0]!.click(); });
-  expect(saved).toEqual(["/api/machines/p620/browser/results/G1 report.txt"]);
-  expect(page.container.querySelector('[role="alert"]')).toBeNull();
-  // through a carrier that cannot bring the file, the row says it could not save it
-  const before = getTransport();
-  setTransport({ ...before, kind: "relay", resourceUrl: async () => { throw new TypeError("no route"); } });
-  try {
-    await act(async () => { rows[0]!.click(); await Promise.resolve(); });
-    expect(page.one('[role="alert"]').textContent).toBe("Could not save it");
-    // one the relay can hand this page only whole, past what it holds: the row says so, and where it can be saved
-    setTransport({ ...before, kind: "relay", resourceUrl: async () => { throw new RelayResourceTooLargeError(); } });
-    await act(async () => { rows[0]!.click(); await Promise.resolve(); });
-    expect(page.one('[role="alert"]').textContent).toBe("Too large to save through the relay: save it on that PC");
-  } finally {
-    setTransport(before);
-  }
-  click.mockRestore();
+  expect([saved, page.container.querySelector('[role="alert"]')]).toEqual([["/api/machines/p620/browser/results/G1 report.txt"], null]);
+
+  setTransport({ ...transportBefore, kind: "relay", resourceUrl: async () => { throw new TypeError("no route"); } });
+  await act(async () => { rows[0]!.click(); await Promise.resolve(); });
+  expect(page.one('[role="alert"]').textContent).toBe("Could not save it");
+
+  setTransport({ ...transportBefore, kind: "relay", resourceUrl: async () => { throw new RelayResourceTooLargeError(); } });
+  await act(async () => { rows[0]!.click(); await Promise.resolve(); });
+  expect(page.one('[role="alert"]').textContent).toBe("Too large to save through the relay: save it on that PC");
 });
 
 /** the PC's steps answer (`panes`, or a status where it tells none) and no pages of a Claude pane */
@@ -258,7 +225,6 @@ const answerSteps = (panes: unknown[] | number) => spyOn(globalThis, "fetch").mo
   !String(input).includes("/browser/steps") ? Response.json({ artifacts: [] }) : typeof panes === "number" ? new Response(null, { status: panes }) : Response.json({ panes }), { preconnect: globalThis.fetch.preconnect }));
 
 test("gives each agent one card: the page of its newest step pictured, one line of what it does, its earlier steps folded behind it", async () => {
-  opened.length = 0;
   const now = Date.now();
   const news = { tabs: [
     { id: 2, profile: "agent", address: "https://news.example/item?id=1", title: "First post", loading: false, held: false, owner: "w1:p1" },
@@ -310,9 +276,9 @@ test("pictures the tab of the newest step by its id, two tabs at one address tol
     if (tab === "T2") await new Promise<void>((done) => { letGo = done; });
     return new Response(new Uint8Array([0xff, 0xd8, tab === "T1" ? 1 : 2, 0xff, 0xd9]), { headers: { "content-type": "image/jpeg" } });
   }, { preconnect: globalThis.fetch.preconnect }));
-  const opened: string[] = [];
+  const openedServer: string[] = [];
   const tabs = ["T1", "T2"].map((id) => ({ id, title: `Order ${id}`, address: "https://shop.test/order", owner: "w1:p1", agent: "claude" }));
-  await page.render(createElement(SettingsProvider, { children: createElement(BrowserSidePanel, { browser: null, server: { machineId: "p620", name: "P620", tabs }, pane: null, agentOf: () => null, onOpen: () => {}, onOpenServer: (id: string) => opened.push(id) }) }));
+  await renderServer({ machineId: "p620", name: "P620", tabs }, { onOpenServer: (id) => openedServer.push(id) });
   const picture = () => page.container.querySelector<HTMLImageElement>("article.browser-side-card img")?.getAttribute("src") ?? null;
   // the pictures and the steps come on their own, outside any act: the card is watched until it shows what is awaited
   const shows = (check: () => boolean) => check() ? Promise.resolve() : new Promise<void>((done, failed) => {
@@ -327,13 +293,12 @@ test("pictures the tab of the newest step by its id, two tabs at one address tol
   await shows(() => page.one(".browser-side-card-line").textContent === "Switching to Order T2");
   expect(picture()).toBeNull();
   await act(async () => { page.one<HTMLButtonElement>(".browser-side-card-open").click(); });
-  expect(opened).toEqual(["T2"]);
+  expect(openedServer).toEqual(["T2"]);
   letGo();
   await shows(() => picture() === "data:image/jpeg;base64,/9gC/9k=");
 });
 
 test("in the desktop app, whose tab numbers are not the ids its agents see, pictures and opens the tab of the newest step by its address and title", async () => {
-  opened.length = 0;
   const orders = { tabs: [11, 12].map((id) => ({ id, profile: "agent", address: `https://shop.test/orders?id=${id}`, title: `Order ${id}`, loading: false, held: false, owner: "w1:p1" })), results: [] };
   answerSteps([{ pane: "w1:p1", agent: "claude", steps: [{ at: Date.now(), call: "tab_select", target: null, title: "Order 12", address: "https://shop.test/orders", tab: "ovis-tab-12" }] }]);
   install(stub(async () => orders));
@@ -346,7 +311,6 @@ test("in the desktop app, whose tab numbers are not the ids its agents see, pict
 });
 
 test("pictures the tab the agent is on after it closed another", async () => {
-  opened.length = 0;
   const pages = { tabs: [1, 2, 3].map((id) => ({ id, profile: "agent", address: `https://p${id}.test/`, title: `P${id}`, loading: false, held: false, owner: "w1:p1" })), results: [] };
   answerSteps([{ pane: "w1:p1", agent: "claude", steps: [
     { at: Date.now(), call: "tab_close", target: null, title: "", address: "", tab: null },
@@ -370,39 +334,26 @@ test("tells a card's page where its PC tells no steps, as an older one", async (
   expect(card.querySelector("time")).toBeNull();
 });
 
-const started = "This Claude Code was started without the Ovis browser, so it uses its own browser tools. Start a new Claude Code from Ovis to give it this one.";
-const claudePane: BrowserSidePanelPane = { id: "w1:p1", agent: "claude", status: "idle" };
-
-test("tells that the selected agent told to browse here was started without the Ovis browser", async () => {
-  page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ agentBrowserTools: { claude: "ovis" } }));
-  install({ ...stub(async () => ({ tabs: [], results: [] })), agentPanes: async () => [{ pane: "w2-p1", kind: "claude" }] });
+test.each([
+  ["started without Ovis browser", "ovis", [{ pane: "w2-p1", kind: "claude" }], startedMsg],
+  ["started with Ovis browser", "ovis", [{ pane: "w1:p1", kind: "claude" }], null],
+  ["configured for playwright", "playwright", [{ pane: "w1:p1", kind: "claude" }], null],
+])("status notice when agent is %s", async (_name, tool, panes, expected) => {
+  page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ agentBrowserTools: { claude: tool } }));
+  install({ ...stub(async () => emptyView), agentPanes: async () => panes });
   await render(claudePane);
   await act(async () => {});
-  expect(page.one('[role="status"]').textContent).toBe(started);
-});
-
-test("says nothing of it for an agent started with the Ovis browser, or one not told to use it", async () => {
-  page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ agentBrowserTools: { claude: "ovis" } }));
-  install({ ...stub(async () => ({ tabs: [], results: [] })), agentPanes: async () => [{ pane: "w1:p1", kind: "claude" }] });
-  await render(claudePane);
-  await act(async () => {});
-  expect(page.container.querySelector('[role="status"]')).toBeNull();
-  await page.render(null);
-  page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ agentBrowserTools: { claude: "playwright" } }));
-  await render(claudePane);
-  await act(async () => {});
-  expect(page.container.querySelector('[role="status"]')).toBeNull();
+  expect(page.container.querySelector('[role="status"]')?.textContent ?? null).toBe(expected);
 });
 
 test("does not use the previous pane's browser lookup while the selected pane's lookup is pending", async () => {
   page.window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ agentBrowserTools: { codex: "ovis" } }));
   const next = Promise.withResolvers<{ pane: string; kind: string }[]>();
   let reply = Promise.resolve<{ pane: string; kind: string }[]>([]);
-  install({ ...stub(async () => ({ tabs: [], results: [] })), agentPanes: () => reply });
+  install({ ...stub(async () => emptyView), agentPanes: () => reply });
   const status = () => page.container.querySelector('[role="status"]')?.textContent ?? null;
   await render({ id: "p1", agent: "codex", status: "idle" });
   expect(status()).not.toBeNull();
-
   reply = next.promise;
   await render({ id: "p2", agent: "codex", status: "idle" });
   expect(status()).toBeNull();

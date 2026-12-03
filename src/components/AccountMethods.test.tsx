@@ -10,13 +10,11 @@ import { HostedAccountMethods } from "./AccountMethods.tsx";
 type Shell = Parameters<typeof HostedAccountMethods>[0]["signIn"];
 type Outcome = ReturnType<NonNullable<Shell["methodsChange"]>>;
 
-// Use local dates: the chip shows the local calendar day of the service's ISO instant.
-const at = (day: number): string => new Date(2026, 10, day, 12).toISOString();
+const at = (day: number) => new Date(2026, 10, day, 12).toISOString();
 const session: AccountSession = { account: "acct", provider: "github", service: "https://account.example", sign_in_id: "s", access_token: "a", refresh_token: "r", expires_at: Date.now() + 3_600_000 };
 const way = (provider: AccountProvider): AccountIdentity => ({ provider, added_at: at(1) });
 const changed = (kind: AccountIdentityChange["kind"], provider: AccountProvider, day: number, device_no: number | null): AccountIdentityChange => ({ kind, provider, at: at(day), device_no });
 const ways = (providers: readonly AccountProvider[], history: AccountIdentityChange[] = []): AccountIdentityList => ({ identities: providers.map(way), history });
-
 const shell = (extra: Partial<Shell> = {}): Shell => ({
   provider: "github", account: "acct", session,
   methods: async () => ways(["github", "google"]),
@@ -27,75 +25,57 @@ const shell = (extra: Partial<Shell> = {}): Shell => ({
 
 describe("the hosted Manage account's ways to sign in", () => {
   let page: Page;
-
   beforeEach(() => { page = openPage("https://app.ovis.sh/pc/abc"); });
-  afterEach(async () => {
-    await page.close();
-    jest.restoreAllMocks();
-  });
+  afterEach(async () => { await page.close(); jest.restoreAllMocks(); });
 
-  const show = async (signIn: Shell, key = "sheet"): Promise<void> => {
-    await page.render(<SettingsProvider><HostedAccountMethods key={key} signIn={signIn} /></SettingsProvider>);
-  };
-  const press = async (button: HTMLElement): Promise<void> => { await act(async () => { button.click(); }); };
-  const providerOf = (node: Element): string | null => node.getAttribute("data-provider");
-  const chips = (): Element[] => [...page.container.querySelectorAll("li.account-method")];
-  const linked = (): (string | null)[] => chips().map(providerOf);
-  const removable = (): (string | null)[] => chips().filter((chip) => chip.querySelector(".account-chip-remove") !== null).map(providerOf);
-  const addable = (): (string | null)[] => [...page.container.querySelectorAll("button.account-chip-add")].map(providerOf);
-  const add = (provider: AccountProvider): HTMLElement => page.one(`button.account-chip-add[data-provider="${provider}"]`);
-  const remove = (provider: AccountProvider): HTMLElement => page.one(`li.account-method[data-provider="${provider}"] .account-chip-remove`);
-  const recent = (): string[] => [...page.container.querySelectorAll('[data-testid="account-method-history"] li')].map((line) => line.textContent ?? "");
-  const alerts = (): Element[] => [...page.container.querySelectorAll('[role="alert"]')];
+  const show = (signIn: Shell, key = "sheet") => page.render(<SettingsProvider><HostedAccountMethods key={key} signIn={signIn} /></SettingsProvider>);
+  const press = (button: HTMLElement) => act(async () => { button.click(); });
+  const providerOf = (node: Element) => node.getAttribute("data-provider");
+  const chips = () => [...page.container.querySelectorAll("li.account-method")];
+  const linked = () => chips().map(providerOf);
+  const removable = () => chips().filter((c) => c.querySelector(".account-chip-remove") !== null).map(providerOf);
+  const addable = () => [...page.container.querySelectorAll("button.account-chip-add")].map(providerOf);
+  const add = (p: AccountProvider) => page.one(`button.account-chip-add[data-provider="${p}"]`);
+  const remove = (p: AccountProvider) => page.one(`li.account-method[data-provider="${p}"] .account-chip-remove`);
+  const recent = () => [...page.container.querySelectorAll('[data-testid="account-method-history"] li')].map((l) => l.textContent ?? "");
+  const alerts = () => [...page.container.querySelectorAll('[role="alert"]')];
 
   it.each([
     { offered: ["github", "google", "apple"] as const, adds: ["apple"] },
     { offered: ["github", "google"] as const, adds: [] },
     { offered: [] as const, adds: [] },
-  ])("shows the account's ways in as chips, and Add only for what the service offers ($offered) and the account lacks", async ({ offered, adds }) => {
+  ])("shows linked chips and Add only for offered ($offered) missing ways", async ({ offered, adds }) => {
     await show(shell({ offered: async () => offered }));
-    expect(linked()).toEqual(["github", "google"]);
-    expect(addable()).toEqual([...adds]);
+    expect([linked(), addable()]).toEqual([["github", "google"], [...adds]]);
   });
 
-  it("asks the shell to add the provider whose Add was pressed", async () => {
-    const addMethod = jest.fn(async (_provider: AccountProvider, _shown: AccountSession): Promise<void> => {});
-    await show(shell({ addMethod }));
+  it("asks the shell to add or remove a provider and re-reads after removal", async () => {
+    const addMethod = jest.fn(async (_p: AccountProvider, _s: AccountSession) => {});
+    let now = ways(["github", "google"]);
+    const removeMethod = jest.fn(async (_p: AccountProvider, _s: AccountSession) => { now = ways(["github"], [changed("remove", "google", 27, 2)]); });
+    await show(shell({ methods: async () => now, addMethod, removeMethod }));
     await press(add("apple"));
     expect(addMethod.mock.calls).toEqual([["apple", session]]);
+    await press(remove("google"));
+    expect([removeMethod.mock.calls, linked(), recent()]).toEqual([[["google", session]], ["github"], ["Nov 27 · Google removed · Device 2"]]);
   });
 
   it.each([
     { signedInWith: "github", has: ["github", "google", "apple"], removes: ["google", "apple"] },
     { signedInWith: "google", has: ["github", "google"], removes: ["github"] },
     { signedInWith: "google", has: ["github"], removes: [] },
-  ] as const)("offers Remove on $removes of $has for a device signed in with $signedInWith: never on its own way in or the only one", async ({ signedInWith, has, removes }) => {
+  ] as const)("offers Remove on $removes of $has when signed in with $signedInWith", async ({ signedInWith, has, removes }) => {
     await show(shell({ provider: signedInWith, methods: async () => ways(has) }));
-    expect(linked()).toEqual([...has]);
-    expect(removable()).toEqual([...removes]);
+    expect([linked(), removable()]).toEqual([[...has], [...removes]]);
   });
 
-  it("removes the way in whose Remove was pressed, then reads the ways in again", async () => {
-    let now = ways(["github", "google"]);
-    const removeMethod = jest.fn(async (_provider: AccountProvider, _shown: AccountSession): Promise<void> => { now = ways(["github"], [changed("remove", "google", 27, 2)]); });
-    await show(shell({ methods: async () => now, removeMethod }));
-    await press(remove("google"));
-    expect(removeMethod.mock.calls).toEqual([["google", session]]);
-    expect(linked()).toEqual(["github"]);
-    expect(recent()).toEqual(["Nov 27 · Google removed · Device 2"]);
-  });
-
-  it("shows the three latest changes under the chips, with the device only where the service numbers one", async () => {
+  it("shows up to three latest changes with optional device number, and hides Recent changes when empty", async () => {
+    await show(shell());
+    expect([linked(), page.container.querySelector('[data-testid="account-method-history"]')]).toEqual([["github", "google"], null]);
     await show(shell({ methods: async () => ways(["github", "google"], [
       changed("add", "google", 27, 3), changed("remove", "apple", 20, null), changed("merge_in", "github", 12, 1), changed("add", "apple", 3, 2),
-    ]) }));
+    ]) }), "with-history");
     expect(recent()).toEqual(["Nov 27 · Google added · Device 3", "Nov 20 · Apple removed", "Nov 12 · GitHub merged in · Device 1"]);
-  });
-
-  it("draws no Recent changes block for an account whose ways in never changed", async () => {
-    await show(shell());
-    expect(linked()).toEqual(["github", "google"]);
-    expect(page.container.querySelector('[data-testid="account-method-history"]')).toBeNull();
   });
 
   it.each([
@@ -104,37 +84,33 @@ describe("the hosted Manage account's ways to sign in", () => {
     { does: "add", provider: "apple", error: "failed", says: "The sign-in did not finish. Try again.", steps: false },
     { does: "remove", provider: "google", error: "last_identity", says: "Add another way to sign in before removing this one.", steps: false },
     { does: "remove", provider: "google", error: "failed", says: "The sign-in method could not be removed. Try again.", steps: false },
-  ] as const)("says under the row why the shell refused to $does a way in ($error), with the steps link only for a provider account another Ovis account holds", async ({ does, provider, error, says, steps }) => {
+  ] as const)("reports $does refusal ($error) with steps link=$steps", async ({ does, provider, error, says, steps }) => {
     let outcome: Outcome;
-    const refuse = async (asked: AccountProvider): Promise<void> => { outcome = { account: session.account, provider: asked, error }; };
+    const refuse = async (asked: AccountProvider) => { outcome = { account: session.account, provider: asked, error }; };
     await show(shell({ addMethod: refuse, removeMethod: refuse, methodsChange: () => outcome }));
     expect(alerts()).toHaveLength(0);
     await press(does === "add" ? add(provider) : remove(provider));
-    expect(alerts().map((alert) => alert.closest(".account-methods") !== null)).toEqual([true]);
-    expect(alerts()[0]?.firstChild?.textContent).toBe(says);
-    expect(alerts()[0]?.querySelector("a") != null).toBe(steps);
+    expect([alerts().map((a) => a.closest(".account-methods") !== null), alerts()[0]?.firstChild?.textContent, alerts()[0]?.querySelector("a") != null])
+      .toEqual([[true], says, steps]);
   });
 
-  it("says a link's refusal that came back with the page when the sheet opens, and not again in a sheet opened later", async () => {
+  it("shows a returned link's refusal once on the matching account only", async () => {
     const outcome = { account: session.account, provider: "apple", error: "in_use" } as const;
     const signIn = shell({ methodsChange: () => outcome });
     await show(signIn);
     expect(alerts()).toHaveLength(1);
     await show(signIn, "opened again");
-    expect(linked()).toEqual(["github", "google"]);
-    expect(alerts()).toHaveLength(0);
-  });
+    expect([linked(), alerts().length]).toEqual([["github", "google"], 0]);
 
-  it("shows a returned link's refusal only on the account that asked for it", async () => {
-    const outcome = { account: "acct", provider: "apple", error: "expired" } as const;
-    const signIn = shell({ account: "acct_other", methodsChange: () => outcome });
-    await show(signIn);
+    const expired = { account: "acct", provider: "apple", error: "expired" } as const;
+    const other = shell({ account: "acct_other", methodsChange: () => expired });
+    await show(other, "other");
     expect(alerts()).toHaveLength(0);
-    await show({ ...signIn, account: outcome.account }, "asking account");
+    await show({ ...other, account: expired.account }, "asking");
     expect(alerts()).toHaveLength(1);
   });
 
-  describe("when the service wants a fresh sign-in first", () => {
+  it("handles reauth_required via external reauth, in-place freshSignIn + retry, or alert alone", async () => {
     const stale = (): Pick<Shell, "addMethod" | "methodsChange"> & { readonly asked: AccountProvider[]; freshNow(): void } => {
       let outcome: Outcome;
       let fresh = false;
@@ -145,130 +121,96 @@ describe("the hosted Manage account's ways to sign in", () => {
         methodsChange: () => outcome,
       };
     };
-    const signInAgain = (): HTMLElement | null => page.container.querySelector<HTMLElement>(".account-reauth button");
+    const signInAgain = () => page.container.querySelector<HTMLElement>(".account-reauth button");
 
-    it("says to sign in again with the provider this device uses, and its button starts the shell's sign-in with it", async () => {
-      const leaves = jest.fn(async (_from: AccountSession, _add: AccountProvider | undefined): Promise<void> => {});
-      await show(shell({ ...stale(), signInAgainForMethod: leaves }));
-      await press(add("apple"));
-      expect(page.one(".account-reauth p").textContent).toBe("To change how you sign in, sign in again with GitHub first.");
-      await press(signInAgain()!);
-      expect(leaves.mock.calls).toEqual([[session, "apple"]]);
-    });
+    const leaves = jest.fn(async (_from: AccountSession, _add: AccountProvider | undefined) => {});
+    await show(shell({ ...stale(), signInAgainForMethod: leaves }));
+    await press(add("apple"));
+    expect(page.one(".account-reauth p").textContent).toBe("To change how you sign in, sign in again with GitHub first.");
+    await press(signInAgain()!);
+    expect(leaves.mock.calls).toEqual([[session, "apple"]]);
 
-    it("signs in again in place where the shell can, then makes the change that was asked", async () => {
-      const link = stale();
-      const freshSignIn = jest.fn(async (from: AccountSession): Promise<AccountSession | null> => { link.freshNow(); return from; });
-      await show(shell({ ...link, freshSignIn }));
-      await press(add("apple"));
-      await press(signInAgain()!);
-      expect(freshSignIn.mock.calls.map(([from]) => from)).toEqual([session]);
-      expect(link.asked).toEqual(["apple", "apple"]);
-      expect(alerts()).toHaveLength(0);
-    });
+    const link = stale();
+    const freshSignIn = jest.fn(async (from: AccountSession) => { link.freshNow(); return from; });
+    await show(shell({ ...link, freshSignIn }), "in-place");
+    await press(add("apple"));
+    await press(signInAgain()!);
+    expect([freshSignIn.mock.calls.map(([from]) => from), link.asked, alerts().length]).toEqual([[session], ["apple", "apple"], 0]);
 
-    it("only says so where the shell has no sign-in again to offer", async () => {
-      await show(shell(stale()));
-      await press(add("apple"));
-      expect(alerts()).toHaveLength(1);
-      expect(signInAgain()).toBeNull();
-    });
+    await show(shell(stale()), "no-reauth");
+    await press(add("apple"));
+    expect([alerts().length, signInAgain()]).toEqual([1, null]);
   });
 
   describe("a way in added because it has the same email", () => {
-    const hoursFromNow = (hours: number): string => new Date(Date.now() + hours * 3_600_000).toISOString();
+    const hoursFromNow = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
     const joined = (provider: AccountProvider, hours: number, how: "email" | "fold" = "email"): AccountIdentity => ({ provider, added_at: at(27), how, deniable_until: hoursFromNow(hours) });
-    const cards = (): Element[] => [...page.container.querySelectorAll('[data-testid="account-method-attached"]')];
-    const notMeButton = (): HTMLElement => page.one('[data-testid="account-method-attached"] button');
-    const settling = (): Element | null => page.container.querySelector('[data-testid="account-method-settling"]');
-
-    it.each(["email", "fold"] as const)("tells of a way in added by %s on the row, with Not me, while it can be taken back", async (how) => {
-      await show(shell({ methods: async () => ({ identities: [way("github"), joined("google", 5, how)], history: [] }) }));
-      expect(cards().map(providerOf)).toEqual(["google"]);
-      expect(cards()[0]?.firstChild?.textContent).toBe("Google was added to this account because it has the same email");
-      expect(notMeButton().textContent).toBe("Not me");
+    const cards = () => [...page.container.querySelectorAll('[data-testid="account-method-attached"]')];
+    const notMeButton = () => page.one('[data-testid="account-method-attached"] button');
+    const settling = () => page.container.querySelector('[data-testid="account-method-settling"]');
+    const ownSettling = (until: string): Partial<Shell> => ({
+      provider: "google", session: { ...session, provider: "google" },
+      methods: async () => ({ identities: [way("github"), { provider: "google", added_at: at(27), how: "email", deniable_until: until }], history: [] }),
     });
-
-    it("tells nothing once the way in has settled", async () => {
-      await show(shell({ methods: async () => ({ identities: [way("github"), joined("google", -1)], history: [] }) }));
-      expect(cards()).toEqual([]);
-      expect(removable()).toEqual(["google"]);
-    });
-
-    it("takes it back through the shell when Not me is pressed, then reads the ways in again", async () => {
-      let now: AccountIdentityList = { identities: [way("github"), joined("google", 5)], history: [] };
-      const notMe = jest.fn(async (_provider: AccountProvider, _shown: AccountSession): Promise<void> => { now = ways(["github"], [{ ...changed("remove", "google", 27, null), how: "not_me" }]); });
-      await show(shell({ methods: async () => now, notMe }));
-      await press(notMeButton());
-      expect(notMe.mock.calls).toEqual([["google", session]]);
-      expect(cards()).toEqual([]);
-      expect(linked()).toEqual(["github"]);
-    });
-
-    it("says in one line why Not me was refused", async () => {
-      let outcome: Outcome;
-      const notMe = async (provider: AccountProvider): Promise<void> => { outcome = { account: session.account, provider, error: "web_sign_in_required" }; };
-      await show(shell({ methods: async () => ({ identities: [way("github"), joined("google", 5)], history: [] }), notMe, methodsChange: () => outcome }));
-      await press(notMeButton());
-      expect(alerts().map((alert) => alert.firstChild?.textContent)).toEqual(["Use Not me in the Ovis app or at app.ovis.sh."]);
-    });
-
-    it("offers no change to the ways in while this device's own way in settles, and says from when", async () => {
-      await show(shell({ provider: "google", session: { ...session, provider: "google" }, methods: async () => ({ identities: [way("github"), joined("google", 5)], history: [] }) }));
-      expect(linked()).toEqual(["github", "google"]);
-      expect(addable()).toEqual([]);
-      expect(removable()).toEqual([]);
-      expect(cards()).toEqual([]);
-      expect(settling()).not.toBeNull();
-    });
-
-    const ownSettling = (until: string): Partial<Shell> => ({ provider: "google", session: { ...session, provider: "google" },
-      methods: async () => ({ identities: [way("github"), { provider: "google", added_at: at(27), how: "email", deniable_until: until }], history: [] }) });
-    const showTelling = async (signIn: Shell): Promise<(string | null)[]> => {
+    const showTelling = async (signIn: Shell) => {
       const told: (string | null)[] = [];
-      await page.render(<SettingsProvider><HostedAccountMethods signIn={signIn} onSettling={(until) => { told.push(until); }} /></SettingsProvider>);
+      await page.render(<SettingsProvider><HostedAccountMethods signIn={signIn} onSettling={(u) => { told.push(u); }} /></SettingsProvider>);
       return told;
     };
 
-    it("keeps what this device's settling way in may not do hidden when a read again fails", async () => {
+    it.each(["email", "fold"] as const)("tells of a way in added by %s with Not me while deniable", async (how) => {
+      await show(shell({ methods: async () => ({ identities: [way("github"), joined("google", 5, how)], history: [] }) }));
+      expect([cards().map(providerOf), cards()[0]?.firstChild?.textContent, notMeButton().textContent])
+        .toEqual([["google"], "Google was added to this account because it has the same email", "Not me"]);
+    });
+
+    it("handles settled ways, Not me actions/refusals/fallback copy, Recent changes labels, and focus reload", async () => {
+      await show(shell({ methods: async () => ({ identities: [way("github"), joined("google", -1)], history: [] }) }));
+      expect([cards(), removable()]).toEqual([[], ["google"]]);
+
+      let now: AccountIdentityList = { identities: [way("github"), joined("google", 5)], history: [] };
+      const notMe = jest.fn(async (_p: AccountProvider, _s: AccountSession) => { now = ways(["github"], [{ ...changed("remove", "google", 27, null), how: "not_me" }]); });
+      await show(shell({ methods: async () => now, notMe }), "take-back");
+      await press(notMeButton());
+      expect([notMe.mock.calls, cards(), linked()]).toEqual([[["google", session]], [], ["github"]]);
+
+      let outcome: Outcome;
+      await show(shell({
+        methods: async () => ({ identities: [way("github"), joined("google", 5)], history: [] }),
+        notMe: async (provider) => { outcome = { account: session.account, provider, error: "web_sign_in_required" }; },
+        methodsChange: () => outcome,
+      }), "refuse");
+      await press(notMeButton());
+      expect(alerts().map((a) => a.firstChild?.textContent)).toEqual(["Use Not me in the Ovis app or at app.ovis.sh."]);
+
+      await show(shell({ notMe: undefined, methods: async () => ({ identities: [way("github"), joined("google", 5)], history: [] }) }), "no-not-me");
+      expect([cards()[0]?.querySelector("button"), cards()[0]?.lastElementChild?.textContent]).toEqual([null, "Use Not me in the Ovis app or at app.ovis.sh."]);
+
+      let reads = 0;
+      await show(shell({ methods: async () => { reads++; return ways(["github"], [{ ...changed("remove", "google", 27, null), how: "not_me" }, { ...changed("add", "google", 26, null), how: "email" }]); } }), "recent-focus");
+      expect([recent(), reads]).toEqual([["Nov 27 · Google removed with Not me", "Nov 26 · Google added by email"], 1]);
+      await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
+      expect(reads).toBe(2);
+    });
+
+    it("hides changes while this device's own way in settles, keeps hidden on failed focus read, and restores once settled", async () => {
+      await show(shell(ownSettling(hoursFromNow(5))));
+      expect([linked(), addable(), removable(), cards(), settling() !== null]).toEqual([["github", "google"], [], [], [], true]);
+
       jest.spyOn(console, "warn").mockImplementation(() => {});
       let fails = false;
-      const { methods } = ownSettling(hoursFromNow(5));
-      const told = await showTelling(shell({ ...ownSettling(hoursFromNow(5)), methods: async (shown) => { if (fails) throw new Error("offline"); return methods!(shown); } }));
+      const base = ownSettling(hoursFromNow(5));
+      const toldFailed = await showTelling(shell({ ...base, methods: async (shown) => { if (fails) throw new Error("offline"); return base.methods!(shown); } }));
       expect(settling()).not.toBeNull();
       fails = true;
       await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
-      expect(settling()).not.toBeNull();
-      expect(removable()).toEqual([]);
-      expect(told.at(-1)).not.toBeNull();
-    });
+      expect([settling() !== null, removable(), toldFailed.at(-1) !== null]).toEqual([true, [], true]);
 
-    it("offers the changes again when this device's own way in settles while the sheet is open", async () => {
+      await page.render(null);
       const told = await showTelling(shell(ownSettling(new Date(Date.now() + 150).toISOString())));
       expect(settling()).not.toBeNull();
       for (let turn = 0; turn < 200 && settling() !== null; turn++) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
-      expect(settling()).toBeNull();
-      expect(removable()).toEqual(["github"]);
-      expect(told.at(-1)).toBeNull();
-    });
-
-    it("says where to use Not me where this sign-in has none to offer", async () => {
-      await show(shell({ notMe: undefined, methods: async () => ({ identities: [way("github"), joined("google", 5)], history: [] }) }));
-      expect(cards()[0]?.querySelector("button")).toBeNull();
-      expect(cards()[0]?.lastElementChild?.textContent).toBe("Use Not me in the Ovis app or at app.ovis.sh.");
-    });
-
-    it("names in Recent changes a way in added by email and one taken back with Not me", async () => {
-      await show(shell({ methods: async () => ways(["github"], [{ ...changed("remove", "google", 27, null), how: "not_me" }, { ...changed("add", "google", 26, null), how: "email" }]) }));
-      expect(recent()).toEqual(["Nov 27 · Google removed with Not me", "Nov 26 · Google added by email"]);
-    });
-
-    it("reads the ways in again when the app comes back to the front, as a ring about the account brings it", async () => {
-      let reads = 0;
-      await show(shell({ methods: async () => { reads++; return ways(["github"]); } }));
-      expect(reads).toBe(1);
-      await act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
-      expect(reads).toBe(2);
+      expect([settling(), removable(), told.at(-1)]).toEqual([null, ["github"], null]);
     });
   });
 });

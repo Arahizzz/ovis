@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act, useEffect } from "react";
-
-import { DeviceNotices } from "../components/DevicePairedNotice.tsx";
 import type { DeviceNotice, NoticeAnswer, NoticeSeen } from "../../shared/account-devices-api.ts";
 import type { ServerMessage } from "../../shared/protocol.ts";
+import { DeviceNotices } from "../components/DevicePairedNotice.tsx";
 import { DEVICE_NOTICE_FEATURE, DeviceNoticeWire, deviceNotice } from "./deviceNoticeWire.fixture.ts";
 import { openPage, type Page } from "./page.fixture.ts";
 import { SettingsProvider } from "./settings.ts";
+import { stubProperties } from "./test-helpers.ts";
 import { useDeviceNotices, type NoticeSocket } from "./useDeviceNotices.ts";
 import { HerdrSocket } from "./ws.ts";
 
@@ -17,7 +17,6 @@ const notice = (seq: number, open = true): DeviceNotice => ({
 
 describe("device notices on the real PC socket", () => {
   let page: Page;
-  let webSocket: PropertyDescriptor | undefined;
   const sockets: HerdrSocket[] = [];
   let result: ReturnType<typeof useDeviceNotices> | undefined;
 
@@ -29,199 +28,133 @@ describe("device notices on the real PC socket", () => {
 
   beforeEach(() => {
     page = openPage();
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-    Object.defineProperty(page.window.navigator, "languages", { configurable: true, value: ["en"] });
-    webSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+    stubProperties(page.window.document, { visibilityState: "visible" });
+    stubProperties(page.window.navigator, { languages: ["en"] });
   });
+  afterEach(async () => { await page.render(null); result = undefined; for (const s of sockets.splice(0)) s.close(); await page.close(); });
 
   async function connect(visible = true) {
+    await page.render(null);
     const wire = new DeviceNoticeWire("ws://localhost/ws");
-    Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: class { constructor() { return wire; } } });
+    page.stubGlobals({ WebSocket: class { constructor() { return wire; } } });
     const socket = new HerdrSocket(wire.url);
     sockets.push(socket);
     await page.render(<Probe socket={socket} visible={visible} />);
-    socket.connect();
-    wire.open();
+    socket.connect(); wire.open();
     return { wire, socket };
   }
 
-  afterEach(async () => {
-    await page.render(null);
-    result = undefined;
-    for (const socket of sockets.splice(0)) socket.close();
-    if (webSocket) Object.defineProperty(globalThis, "WebSocket", webSocket);
-    else Reflect.deleteProperty(globalThis, "WebSocket");
-    await page.close();
-  });
-
   const hintLines = (card: Element) => [...card.querySelectorAll('[class="settings-hint"]')]
-    .flatMap((line) => [...line.childNodes].filter((child) => child.nodeType === 3).map((child) => child.textContent ?? ""));
-
-  it("a notice with two-step missing, unknown, null or unrecognised says how it signed in and nothing of two-step (T57)", async () => {
-    const { wire } = await connect();
-    await act(async () => {
-      wire.snapshot();
-      for (const [index, twoStep] of [undefined, "unknown", null, "bogus"].entries()) {
-        // JSON omits undefined; both it and the unknown string enter through the PC socket decoder.
-        const seq = index + 1;
-        const payload = { ...notice(seq), label: `Phone ${seq}`, method: "google", two_step: twoStep };
-        wire.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "device-notice", notice: payload }) }));
-      }
-    });
-    const rendered = page.container.querySelectorAll('[data-testid="device-notice"]');
-    expect(rendered).toHaveLength(4);
-    for (const card of rendered) {
-      const lines = hintLines(card);
-      expect(lines.filter((line) => line.startsWith("Google sign-in"))).toEqual(["Google sign-in"]);
-      expect(lines.filter((line) => line.toLowerCase().includes("two-step"))).toEqual([]);
-    }
-  });
-
-  it("a list admission without a sign-in method speaks of two-step only when the account has it set (T34, T57)", async () => {
-    const { wire } = await connect();
-    const twoStepValues = ["unknown", null, "set", "verified", undefined, "bogus"] as const;
-    await act(async () => {
-      wire.snapshot();
-      for (const [index, two_step] of twoStepValues.entries()) {
-        const payload = { ...notice(index + 1), label: `Phone ${index + 1}`, method: null, two_step };
-        wire.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "device-notice", notice: payload }) }));
-      }
-    });
-    const rendered = [...page.container.querySelectorAll('[data-testid="device-notice"]')];
-    expect(rendered).toHaveLength(twoStepValues.length);
-    const labels = rendered.map((card) => hintLines(card).filter((line) => line.toLowerCase().includes("two-step sign-in")));
-    expect(labels).toEqual([[], [], ["Two-step sign-in set on the account"], [], [], []]);
-  });
-
+    .flatMap((line) => [...line.childNodes].filter((c) => c.nodeType === 3).map((c) => c.textContent ?? ""));
   const cards = () => result?.byPc.get("desk")?.notices ?? [];
   const method = deviceNotice({ id: "b".repeat(32), seq: 2, kind: "method", open: false });
+  const run = (fn: () => void) => act(async () => { fn(); });
 
-  it("T57, P15: a later decision replaces the open admission and makes it dismissible", async () => {
+  async function sendRawNotices(wire: DeviceNoticeWire, signInMethod: string | null, values: readonly unknown[]) {
+    await run(() => {
+      wire.snapshot();
+      for (const [i, two_step] of values.entries()) {
+        const payload = { ...notice(i + 1), label: `Phone ${i + 1}`, method: signInMethod, two_step };
+        wire.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "device-notice", notice: payload }) }));
+      }
+    });
+    return [...page.container.querySelectorAll('[data-testid="device-notice"]')];
+  }
+
+  it("renders two-step hints only when set on method-less admissions, never for unknown/bogus values (T34, T57)", async () => {
     const { wire } = await connect();
-    const admission = deviceNotice({ row: "row-1" });
-    const decided = { ...admission, open: false };
-    await act(async () => { wire.snapshot(); wire.read({ type: "device-notice", notice: admission }); });
-    await act(async () => { wire.read({ type: "device-notice", notice: decided }); });
-    expect(cards()).toEqual([decided]);
-    await act(async () => { result?.dismiss("desk", decided); });
-    expect(cards()).toEqual([]);
+    const withMethod = await sendRawNotices(wire, "google", [undefined, "unknown", null, "bogus"]);
+    expect(withMethod).toHaveLength(4);
+    for (const card of withMethod) {
+      const lines = hintLines(card);
+      expect([lines.filter((l) => l.startsWith("Google sign-in")), lines.filter((l) => l.toLowerCase().includes("two-step"))]).toEqual([["Google sign-in"], []]);
+    }
+    const { wire: w2 } = await connect();
+    const vals = ["unknown", null, "set", "verified", undefined, "bogus"] as const;
+    const withoutMethod = await sendRawNotices(w2, null, vals);
+    expect(withoutMethod.map((c) => hintLines(c).filter((l) => l.toLowerCase().includes("two-step sign-in"))))
+      .toEqual([[], [], ["Two-step sign-in set on the account"], [], [], []]);
   });
 
-  it("T57, P15: an acknowledged admission survives a reconnect that omits it", async () => {
+  it("T57, P15: handles decision replacement, reconnect survival, and non-resurrecting replay", async () => {
     const { wire, socket } = await connect();
-    const admission = deviceNotice();
-    await act(async () => { wire.snapshot(); wire.read({ type: "device-notice", notice: admission }); });
+    const admission = deviceNotice({ row: "row-1" }), decided = { ...admission, open: false };
+    await run(() => { wire.snapshot(); wire.read({ type: "device-notice", notice: admission }); });
     expect(wire.seen()).toEqual([{ type: "notice-seen", seq: 1 }]);
-    await act(async () => { wire.close(); });
+    await run(() => { wire.close(); });
     expect(cards()).toEqual([]);
-
-    await act(async () => { socket.connect(); wire.open(); });
+    await run(() => { socket.connect(); wire.open(); });
     expect(cards()).toEqual([]);
-    await act(async () => { wire.snapshot(); wire.read({ type: "device-notice-replay", replay: { notices: [], cut: 0 } }); });
-    expect(cards()).toEqual([admission]);
-    expect(wire.seen()).toEqual([{ type: "notice-seen", seq: 1 }]);
-
-    const decided = { ...admission, open: false };
-    await act(async () => { wire.read({ type: "device-notice", notice: decided }); });
+    await run(() => { wire.snapshot(); wire.read({ type: "device-notice-replay", replay: { notices: [], cut: 0 } }); });
+    expect([cards(), wire.seen()]).toEqual([[admission], [{ type: "notice-seen", seq: 1 }]]);
+    await run(() => { wire.read({ type: "device-notice", notice: decided }); });
     expect(cards()).toEqual([decided]);
+    await run(() => { result?.dismiss("desk", decided); });
+    expect(cards()).toEqual([]);
+
+    const { wire: w2 } = await connect();
+    const rowless = deviceNotice();
+    const replay = { type: "device-notice-replay", replay: { notices: [rowless, method], cut: 0 } } as const;
+    await run(() => { w2.snapshot(); w2.read(replay); });
+    await run(() => { result?.dismiss("desk", rowless); result?.dismiss("desk", method); });
+    expect(cards()).toEqual([rowless]);
+    await run(() => { w2.read(replay); });
+    expect(cards()).toEqual([rowless]);
   });
 
-  it("T57: replay cannot resurrect a dismissed method notice, and a rowless open admission stays", async () => {
-    const { wire } = await connect();
-    const admission = deviceNotice();
-    const replay = { type: "device-notice-replay", replay: { notices: [admission, method], cut: 0 } } as const;
-    await act(async () => { wire.snapshot(); wire.read(replay); });
-    await act(async () => { result?.dismiss("desk", admission); result?.dismiss("desk", method); });
-    expect(cards()).toEqual([admission]);
-    await act(async () => { wire.read(replay); });
-    expect(cards()).toEqual([admission]);
-  });
-
-  it("T57, G5: the capability snapshot acknowledges offered replay, never a subsequent dismiss", async () => {
+  it("T57, G5, P10: acknowledges replay on capability snapshot, orders live frames, and waits for card render", async () => {
     const { wire, socket } = await connect();
-    await act(async () => {
+    await run(() => {
       wire.read({ type: "features", herdr_lifetime: "new", connection: "desk-1", features: [DEVICE_NOTICE_FEATURE] });
       wire.read({ type: "device-notice-replay", replay: { notices: [deviceNotice(), method], cut: 0 } });
     });
-    expect(socket.accountOpensAll()).toBe(false);
-    expect(wire.seen()).toEqual([]);
-    const beforeSnapshot = cards();
-    await act(async () => { wire.snapshot(); });
-    const afterSnapshot = [...wire.seen()];
-    const beforeDismiss = [...wire.sent];
-    await act(async () => { result?.dismiss("desk", method); });
-    expect({ beforeSnapshot, afterSnapshot, dismissSent: wire.sent.slice(beforeDismiss.length) }).toEqual({
-      beforeSnapshot: [], afterSnapshot: [{ type: "notice-seen", seq: 2 }], dismissSent: [],
+    expect([socket.accountOpensAll(), wire.seen(), cards()]).toEqual([false, [], []]);
+    await run(() => { wire.snapshot(); });
+    const afterSnap = [...wire.seen()], beforeDismiss = wire.sent.length;
+    await run(() => { result?.dismiss("desk", method); });
+    expect([afterSnap, wire.sent.slice(beforeDismiss), cards()]).toEqual([[{ type: "notice-seen", seq: 2 }], [], [deviceNotice()]]);
+
+    const { wire: w2 } = await connect();
+    await run(() => {
+      w2.read({ type: "features", herdr_lifetime: "new", connection: "desk-1", features: [DEVICE_NOTICE_FEATURE] });
+      w2.read({ type: "device-notice-replay", replay: { notices: [deviceNotice({ seq: 4 })], cut: 0 } });
+      w2.read({ type: "device-notice", notice: { ...method, seq: 5 } });
     });
-    expect(cards()).toEqual([deviceNotice()]);
+    expect(w2.seen()).toEqual([]);
+    await run(() => { w2.snapshot(); });
+    const confirmed = page.container.textContent ?? "", ackAfter = w2.seen();
+    await run(() => { w2.read({ type: "device-notice", notice: deviceNotice({ id: "c".repeat(32), seq: 6 }) }); });
+    expect([confirmed.includes("A sign-in method was added"), ackAfter, w2.seen()])
+      .toEqual([true, [{ type: "notice-seen", seq: 5 }], [{ type: "notice-seen", seq: 5 }, { type: "notice-seen", seq: 6 }]]);
+
+    const { wire: w3, socket: s3 } = await connect(false);
+    await run(() => { w3.snapshot(); w3.read({ type: "device-notice", notice: method }); });
+    expect(w3.seen()).toEqual([]);
+    await page.render(<Probe socket={s3} />);
+    expect([page.container.textContent?.includes("A sign-in method was added"), w3.seen()]).toEqual([true, [{ type: "notice-seen", seq: 2 }]]);
   });
 
-  it("P10, T57: renders the live method received between replay and confirmation before acknowledging a later admission", async () => {
+  it("G5, P15: ignores unadvertised frames, hides on capability withdrawal, and exposes replay cut count", async () => {
     const { wire } = await connect();
-    const admission = deviceNotice({ seq: 4 });
-    const earlyMethod = { ...method, seq: 5 };
-    const laterAdmission = deviceNotice({ id: "c".repeat(32), seq: 6 });
-    await act(async () => {
-      wire.read({ type: "features", herdr_lifetime: "new", connection: "desk-1", features: [DEVICE_NOTICE_FEATURE] });
-      wire.read({ type: "device-notice-replay", replay: { notices: [admission], cut: 0 } });
-      wire.read({ type: "device-notice", notice: earlyMethod });
-    });
-    expect(wire.seen()).toEqual([]);
-    await act(async () => { wire.snapshot(); });
-    const confirmed = page.container.textContent ?? "";
-    const ackAfterConfirmation = wire.seen();
-    await act(async () => { wire.read({ type: "device-notice", notice: laterAdmission }); });
-    expect({ methodRendered: confirmed.includes("A sign-in method was added"), ackAfterConfirmation, allAcks: wire.seen() }).toEqual({
-      methodRendered: true, ackAfterConfirmation: [{ type: "notice-seen", seq: 5 }],
-      allAcks: [{ type: "notice-seen", seq: 5 }, { type: "notice-seen", seq: 6 }],
-    });
-  });
+    await run(() => { wire.read({ type: "device-notice-replay", replay: { notices: [deviceNotice()], cut: 7 } }); wire.snapshot([]); wire.read({ type: "device-notice", notice: method }); });
+    const before = result?.byPc.has("desk");
+    await run(() => { wire.snapshot(); });
+    expect([before, result?.byPc.has("desk"), wire.seen()]).toEqual([false, false, []]);
 
-  it("P10, T57: a confirmed notice is not acknowledged until its card is rendered", async () => {
-    const { wire, socket } = await connect(false);
-    await act(async () => { wire.snapshot(); wire.read({ type: "device-notice", notice: method }); });
-    expect(wire.seen()).toEqual([]);
-    await page.render(<Probe socket={socket} />);
-    expect(page.container.textContent).toContain("A sign-in method was added");
-    expect(wire.seen()).toEqual([{ type: "notice-seen", seq: 2 }]);
-  });
-
-  it("G5: ignores unadvertised notice frames even if the socket later offers the feature", async () => {
-    const { wire } = await connect();
-    await act(async () => {
-      wire.read({ type: "device-notice-replay", replay: { notices: [deviceNotice()], cut: 7 } });
-      wire.snapshot([]);
-      wire.read({ type: "device-notice", notice: method });
-    });
-    const beforeOffer = result?.byPc.has("desk");
-    await act(async () => { wire.snapshot(); });
-    expect({ beforeOffer, afterOffer: result?.byPc.has("desk"), acknowledged: wire.seen() }).toEqual({
-      beforeOffer: false, afterOffer: false, acknowledged: [],
-    });
-  });
-
-  it("G5, T57: withdrawing the capability hides cards and ignores later frames", async () => {
-    const { wire } = await connect();
-    await act(async () => { wire.snapshot(); wire.read({ type: "device-notice", notice: deviceNotice() }); });
+    const { wire: w2 } = await connect();
+    await run(() => { w2.snapshot(); w2.read({ type: "device-notice", notice: deviceNotice() }); });
     expect(cards()).toHaveLength(1);
-    await act(async () => { wire.snapshot([]); });
+    await run(() => { w2.snapshot([]); });
     const withdrawn = cards();
-    await act(async () => { wire.read({ type: "device-notice", notice: method }); wire.snapshot(); });
-    expect({ withdrawn, restored: cards(), acknowledged: wire.seen() }).toEqual({
-      withdrawn: [], restored: [deviceNotice()], acknowledged: [{ type: "notice-seen", seq: 1 }],
-    });
-  });
+    await run(() => { w2.read({ type: "device-notice", notice: method }); w2.snapshot(); });
+    expect([withdrawn, cards(), w2.seen()]).toEqual([[], [deviceNotice()], [{ type: "notice-seen", seq: 1 }]]);
 
-  it("P15: exposes the selected PC's trimmed replay count even with no surviving cards", async () => {
-    const { wire } = await connect();
-    await act(async () => {
-      wire.snapshot();
-      wire.read({ type: "device-notice-replay", replay: { notices: [], cut: 12 } });
-    });
+    const { wire: w3 } = await connect();
+    await run(() => { w3.snapshot(); w3.read({ type: "device-notice-replay", replay: { notices: [], cut: 12 } }); });
     expect(result).toHaveProperty("cut", 12);
-    await act(async () => { wire.read({ type: "device-notice", notice: method }); });
+    await run(() => { w3.read({ type: "device-notice", notice: method }); });
     expect(result).toHaveProperty("cut", 12);
-    await act(async () => { wire.snapshot([]); });
+    await run(() => { w3.snapshot([]); });
     expect(result).toHaveProperty("cut", 0);
   });
 });
@@ -230,81 +163,65 @@ class FakeSocket implements NoticeSocket {
   readonly sent: (NoticeSeen | NoticeAnswer)[] = [];
   offers = true;
   private readonly handlers = new Set<(message: ServerMessage) => void>();
-  on(handler: (message: ServerMessage) => void) { this.handlers.add(handler); return () => { this.handlers.delete(handler); }; }
+  on(h: (m: ServerMessage) => void) { this.handlers.add(h); return () => { this.handlers.delete(h); }; }
   onDisconnect() { return () => {}; }
   accountOpensAll() { return this.offers; }
-  sendNotice(message: NoticeSeen | NoticeAnswer) { if (!this.offers) return false; this.sent.push(message); return true; }
-  receive(message: ServerMessage) { for (const handler of this.handlers) handler(message); }
+  sendNotice(m: NoticeSeen | NoticeAnswer) { if (!this.offers) return false; this.sent.push(m); return true; }
+  receive(m: ServerMessage) { for (const h of this.handlers) h(m); }
 }
 
 describe("each PC's device notices in the app", () => {
   let page: Page;
   let seen: ReturnType<typeof useDeviceNotices> | undefined;
   beforeEach(() => { page = openPage(); });
-  afterEach(async () => {
-    await page.close();
-  });
+  afterEach(async () => { await page.close(); });
 
   function Probe({ sockets, onClose }: { sockets: readonly { id: string; socket: NoticeSocket }[]; onClose?: (pcId: string, noticeId: string) => void }) {
     const current = useDeviceNotices(sockets, "desk", onClose);
     seen = current;
-    const notices = current.byPc.get("desk")?.notices;
-    const newest = notices?.at(-1)?.seq;
-    const { acknowledgeShown } = current;
+    const notices = current.byPc.get("desk")?.notices, newest = notices?.at(-1)?.seq, { acknowledgeShown } = current;
     useEffect(() => { if (newest !== undefined) acknowledgeShown(newest); }, [acknowledgeShown, newest]);
     return <>{notices?.map((item) => <p key={item.id}>{item.label}</p>)}</>;
   }
 
-  it("T57: a PC's replay shows once and is acknowledged once, up to its newest notice", async () => {
+  const renderDesk = async (opts: { offers?: boolean; onClose?: (pcId: string, noticeId: string) => void } = {}) => {
     const desk = new FakeSocket();
-    await page.render(<Probe sockets={[{ id: "desk", socket: desk }]} />);
-    await act(async () => { desk.receive({ type: "device-notice-replay", replay: { notices: [notice(2), notice(3, false)], cut: 0 } }); });
-    await act(async () => { desk.receive({ type: "device-notice", notice: notice(3, false) }); });
-    expect(seen!.byPc.get("desk")?.notices.map((item) => item.seq)).toEqual([2, 3]);
-    expect(desk.sent).toEqual([{ type: "notice-seen", seq: 3 }]);
-  });
+    if (opts.offers === false) desk.offers = false;
+    await page.render(<Probe sockets={[{ id: "desk", socket: desk }]} onClose={opts.onClose} />);
+    return desk;
+  };
+  const deliver = (desk: FakeSocket, ...msgs: ServerMessage[]) => act(async () => { for (const m of msgs) desk.receive(m); });
 
-  it("S2P-9: onClose reports the PC and admission ID removed by a matching confirmation", async () => {
-    const desk = new FakeSocket();
-    const admission = notice(1);
-    const confirmed = deviceNotice({ ...admission, id: "b".repeat(32), seq: 2, kind: "confirm", how: "its_me", open: false });
-    const closed: [string, string][] = [];
-    await page.render(<Probe sockets={[{ id: "desk", socket: desk }]} onClose={(pc, id) => closed.push([pc, id])} />);
-    await act(async () => { desk.receive({ type: "device-notice", notice: admission }); });
-    expect(closed).toEqual([]);
-    await act(async () => { desk.receive({ type: "device-notice", notice: confirmed }); });
-    expect(closed).toEqual([["desk", admission.id]]);
-  });
-
-  it("S2P-11: replay of It's me and its same-ID close does not bring back the admission card", async () => {
-    const desk = new FakeSocket();
-    const admission = notice(1);
-    const confirmed = deviceNotice({ ...admission, id: "b".repeat(32), seq: 2, kind: "confirm", how: "its_me", open: false });
-    const close = { ...admission, seq: 3, open: false };
-    const unrelated = { ...notice(4), no: 5, open: false };
-    await page.render(<Probe sockets={[{ id: "desk", socket: desk }]} />);
-    await act(async () => { desk.receive({ type: "device-notice", notice: admission }); });
-    await act(async () => { desk.receive({ type: "device-notice-replay", replay: { notices: [confirmed, close, unrelated], cut: 0 } }); });
-    expect(seen?.byPc.get("desk")?.notices.map(item => item.id)).toEqual([confirmed.id, unrelated.id]);
-  });
-
-  it("T57: dismissing a told notice decides nothing on the PC, and an open admission stays", async () => {
-    const desk = new FakeSocket();
-    await page.render(<Probe sockets={[{ id: "desk", socket: desk }]} />);
-    await act(async () => { desk.receive({ type: "device-notice-replay", replay: { notices: [notice(2), notice(3, false)], cut: 0 } }); });
+  it("T57, G5: deduplicates replay acks, dismisses only non-open notices, and gates acks on capability", async () => {
+    const desk = await renderDesk();
+    await deliver(desk, { type: "device-notice-replay", replay: { notices: [notice(2), notice(3, false)], cut: 0 } });
+    await deliver(desk, { type: "device-notice", notice: notice(3, false) });
+    expect([seen!.byPc.get("desk")?.notices.map((i) => i.seq), desk.sent]).toEqual([[2, 3], [{ type: "notice-seen", seq: 3 }]]);
     await act(async () => { seen!.dismiss("desk", notice(3, false)); seen!.dismiss("desk", notice(2)); });
-    expect(seen!.byPc.get("desk")?.notices.map((item) => item.seq)).toEqual([2]);
-    expect(desk.sent.filter((message) => message.type === "notice-answer")).toEqual([]);
+    expect([seen!.byPc.get("desk")?.notices.map((i) => i.seq), desk.sent.filter((m) => m.type === "notice-answer")]).toEqual([[2], []]);
+
+    const d2 = await renderDesk({ offers: false });
+    await deliver(d2, { type: "device-notice-replay", replay: { notices: [notice(5)], cut: 0 } });
+    expect(d2.sent).toEqual([]);
+    d2.offers = true;
+    await deliver(d2, { type: "device-notice", notice: notice(6, false) });
+    expect(d2.sent).toEqual([{ type: "notice-seen", seq: 6 }]);
   });
 
-  it("G5: a PC that does not offer it gets no acknowledgment, and is asked again once it does", async () => {
-    const desk = new FakeSocket();
-    desk.offers = false;
-    await page.render(<Probe sockets={[{ id: "desk", socket: desk }]} />);
-    await act(async () => { desk.receive({ type: "device-notice-replay", replay: { notices: [notice(5)], cut: 0 } }); });
-    expect(desk.sent).toEqual([]);
-    desk.offers = true;
-    await act(async () => { desk.receive({ type: "device-notice", notice: notice(6, false) }); });
-    expect(desk.sent).toEqual([{ type: "notice-seen", seq: 6 }]);
+  it("S2P-9, S2P-11: reports closed admission ID on confirmation and never resurrects it from replay", async () => {
+    const closed: [string, string][] = [];
+    const desk = await renderDesk({ onClose: (pc, id) => closed.push([pc, id]) });
+    const admission = notice(1);
+    const confirmed = deviceNotice({ ...admission, id: "b".repeat(32), seq: 2, kind: "confirm", how: "its_me", open: false });
+    await deliver(desk, { type: "device-notice", notice: admission });
+    expect(closed).toEqual([]);
+    await deliver(desk, { type: "device-notice", notice: confirmed });
+    expect(closed).toEqual([["desk", admission.id]]);
+
+    const d2 = await renderDesk();
+    const close = { ...admission, seq: 3, open: false }, unrelated = { ...notice(4), no: 5, open: false };
+    await deliver(d2, { type: "device-notice", notice: admission });
+    await deliver(d2, { type: "device-notice-replay", replay: { notices: [confirmed, close, unrelated], cut: 0 } });
+    expect(seen?.byPc.get("desk")?.notices.map((i) => i.id)).toEqual([confirmed.id, unrelated.id]);
   });
 });
