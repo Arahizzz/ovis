@@ -7,8 +7,9 @@ import { parseProcessLine, refusedSocket, staleMarker } from "./herdr-marker.ts"
 import { startHeadlessWindowsHerdr, startInteractiveWindowsHerdr, windowsStartupStatus } from "./windows-herdr-start.ts";
 import { ShellAgentLocator } from "./shell-agent.ts";
 import { AgentDetector, catalogLocator, defaultLoginProbe } from "./agent-catalog-detect.ts";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { writeTextAtomic } from "./fs-json.ts";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { chosenHerdrSocketStatus, discoverHerdrSessions, validHerdrSocket } from "./herdr-discovery.ts";
@@ -83,7 +84,7 @@ try {
 const report = (code: "herdr_sessions_found" | "herdr_session_gone", sessions: Awaited<ReturnType<typeof discoverHerdrSessions>>, refusal?: string) => {
   const result = JSON.stringify({ code, sessions });
   const resultPath = process.env["HERDR_REMOTE_RESULT"];
-  if (resultPath) { writeFileSync(resultPath + ".tmp", result, { mode: 0o600 }); renameSync(resultPath + ".tmp", resultPath); }
+  if (resultPath) writeTextAtomic(resultPath, result, { mkdir: false });
   console.error(refusal ?? (code === "herdr_session_gone" ? "The chosen herdr session is no longer running or answering. Choose a running session on this PC again." : "A herdr session is already running on this PC. Choose it or start a new one."));
   process.exitCode = 2;
 };

@@ -628,12 +628,6 @@ export async function nextEpoch(given: { readonly list: string; readonly current
   const members = [...new Set<string>(given.members)];
   const epoch = newEpochKey(current.epoch + 1);
   const link = await linkOf(subtle, list, epoch, current);
-  const wraps: MemberWrap[] = [];
-  const unwrapped: string[] = [];
-  for (const member of members) {
-    const wrap = await wrapTo(subtle, list, epoch, member);
-    if (wrap === null) unwrapped.push(member);
-    else wraps.push({ member, wrap });
-  }
+  const { wraps, unwrapped } = await wrapEpochKeyFor({ list, epoch, members });
   return { epoch, commitment: epochKeyCommitment({ list, epoch }), link, wraps, unwrapped };
 }

@@ -15,7 +15,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
 import type { AgentCommandSource } from "./index.ts";
-import { ancestorsToRepoRoot, description, environRecord, MAX_WALK_FOLDERS, parseJsonc, readConfigText, readSkillText, walkSkills } from "./walk.ts";
+import { BARE_NONE, BARE_OTHER_TERMINAL, BARE_TERMINAL, BARE_TERMINAL_OTHER_UNKNOWN, ancestorsToRepoRoot, description, environRecord, formMap, MAX_WALK_FOLDERS, readJsoncObject, readSkillText, walkSkills } from "./walk.ts";
 
 const BUNDLED_DESCRIPTION = "Use ONLY when the user is editing or creating opencode's own configuration: opencode.json, opencode.jsonc, files under .opencode/, or files under ~/.config/opencode/. Also use when creating or fixing opencode agents, subagents, skills, plugins, MCP servers, or permission rules. Do not use for the user's own application code, or for any project that is not configuring opencode itself.";
 const DESCRIPTIONS = {
@@ -27,13 +27,13 @@ const DESCRIPTIONS = {
   sessions: "Switch session", skills: "Skills", status: "View status", themes: "Switch theme",
   undo: "Undo previous message", variants: "Switch model variant",
 } as const;
-const TERMINAL: CommandForm[] = [{ match: "bare", interaction: "terminal" }];
+const TERMINAL = BARE_TERMINAL;
 // status, debug and help are dialogs kept until Esc, and diff a route or a panel that takes focus (app.tsx at v1.19.3 and v2)
 const PICKERS = ["agents", "connect", "editor", "mcps", "models", "sessions", "skills", "themes", "variants", "status", "debug", "help", "diff"] as const;
 const FORMS: Record<string, CommandForm[]> = {
-  ...Object.fromEntries(PICKERS.map((name) => [name, TERMINAL])),
-  undo: [{ match: "bare", interaction: "none" }],
-  redo: [{ match: "bare", interaction: "none" }],
+  ...formMap(PICKERS, BARE_TERMINAL),
+  undo: BARE_NONE,
+  redo: BARE_NONE,
 };
 const V1_PIN = "1.19.3";
 const V2_PIN = "2.0.32";
@@ -59,7 +59,7 @@ const V1_BUILTINS: readonly Builtin[] = [
   { name: "workspaces", description: "Manage workspaces", forms: TERMINAL, visibility: "terminal" },
 ];
 const V2_BUILTINS: readonly Builtin[] = [
-  { name: "btw", description: "Ask a side question", forms: [...TERMINAL, { match: "other", interaction: "terminal" }] },
+  { name: "btw", description: "Ask a side question", forms: BARE_OTHER_TERMINAL },
   { name: "cd", description: "Change working directory" },
   { name: "clear", description: "Clear session" },
   // routes/session/index.tsx: dialogs and clipboard work the TUI alone shows; compact has no form the block gives
@@ -73,7 +73,7 @@ const V2_BUILTINS: readonly Builtin[] = [
   { name: "plugins", description: "Plugins", forms: TERMINAL, visibility: "terminal" },
   { name: "reload", description: "Reload configuration" },
   // bare opens the rename dialog; with a title (arguments: true) it renames in place
-  { name: "rename", description: "Rename session", forms: [...TERMINAL, { match: "other", interaction: "unknown" }] },
+  { name: "rename", description: "Rename session", forms: BARE_TERMINAL_OTHER_UNKNOWN },
   // /update and /restart register only when the TUI has an updater or a restartable service, which a
   // scan cannot see: they are listed, and the terminal says whether this session has them
   { name: "restart", description: "Restart service" },
@@ -104,17 +104,12 @@ const isV2 = (version: string | null | undefined): boolean => Number(/^(\d+)(?:\
 const canonical = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
 
 function configCommands(path: string, source: "user" | "project", key: string): SlashCommand[] {
-  try {
-    // bounded and regular files only: a FIFO or a huge file here would hold the server's one thread
-    const config: unknown = parseJsonc(readConfigText(path));
-    if (typeof config !== "object" || config === null || !(key in config)) return [];
-    const commands = (config as Record<string, unknown>)[key];
-    if (typeof commands !== "object" || commands === null || Array.isArray(commands)) return [];
-    return Object.entries(commands).flatMap(([name, value]): SlashCommand[] => {
-      if (typeof value !== "object" || value === null || !("template" in value) || typeof value.template !== "string") return [];
-      return [{ name, description: "description" in value && typeof value.description === "string" ? value.description : "", source }];
-    });
-  } catch { return []; }
+  const commands = readJsoncObject(path, true)[key];
+  if (typeof commands !== "object" || commands === null || Array.isArray(commands)) return [];
+  return Object.entries(commands).flatMap(([name, value]): SlashCommand[] => {
+    if (typeof value !== "object" || value === null || !("template" in value) || typeof value.template !== "string") return [];
+    return [{ name, description: "description" in value && typeof value.description === "string" ? value.description : "", source }];
+  });
 }
 
 export const MAX_COMMAND_FILES = 1024;

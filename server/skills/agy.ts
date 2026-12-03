@@ -1,8 +1,9 @@
-import { existsSync, realpathSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, realpathSync, readdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
 import type { AgentCommandSource } from "./index.ts";
-import { ancestorsToRepoRoot, readFrontmatter, walkSkills } from "./walk.ts";
+import { readJsonSync } from "../fs-json.ts";
+import { ancestorsToRepoRoot, BARE_TERMINAL, expandHome, formMap, readFrontmatter, walkSkills } from "./walk.ts";
 
 // agy 1.2.16's embedded migration guide, checked with
 // strings ~/.local/bin/agy | rg 'gemini/config/skills', names ~/.gemini/config/skills.
@@ -56,10 +57,7 @@ const terminalBound: ReadonlySet<string> = new Set([
   ...Object.keys(aliases).filter((name) => canonicalTerminalBound.has(canonicalName(name))),
 ]);
 const loadedBuiltinSkills: ReadonlySet<string> = new Set(["agy-customizations", "antigravity-guide"]);
-const terminalForm: CommandForm = { match: "bare", interaction: "terminal" };
-const canonicalForms: Record<string, CommandForm[]> = Object.fromEntries(
-  [...canonicalTerminalBound].map((name) => [name, [terminalForm]]),
-);
+const canonicalForms: Record<string, CommandForm[]> = formMap([...canonicalTerminalBound], BARE_TERMINAL);
 const aliasForms = Object.fromEntries(
   Object.entries(aliases).flatMap(([name, canonical]) => canonicalForms[canonical] ? [[name, canonicalForms[canonical]]] : []),
 );
@@ -87,15 +85,11 @@ export const source: AgentCommandSource = {
       }
     };
     const declared = (directory: string, origin: SlashCommand["origin"]): void => {
-      const path = join(directory, "skills.json");
-      if (!existsSync(path)) return;
-      let config: unknown;
-      try { config = JSON.parse(readFileSync(path, "utf8")); }
-      catch { return; }
-      if (!config || typeof config !== "object" || !("entries" in config) || !Array.isArray(config.entries)) return;
+      const config = readJsonSync<{ entries?: unknown }>(join(directory, "skills.json"));
+      if (!config || typeof config !== "object" || !Array.isArray(config.entries)) return;
       for (const entry of config.entries) {
         if (!entry || typeof entry !== "object" || typeof entry.path !== "string") continue;
-        const root = entry.path.startsWith("~/") ? join(home, entry.path.slice(2)) : resolve(repoRoot ?? directory, entry.path);
+        const root = resolve(repoRoot ?? directory, expandHome(entry.path, home));
         const excluded: unknown[] = Array.isArray(entry.exclude) ? entry.exclude : [];
         if (Array.isArray(entry.include_only)) {
           for (const name of entry.include_only) {

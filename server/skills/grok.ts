@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { AgentCommandSource } from "./index.ts";
-import { canonicalFile, description, environValue, readFrontmatter, walkSkills } from "./walk.ts";
+import { BARE_TERMINAL, canonicalFile, description, environValue, formMap, readFrontmatter, walkSkills } from "./walk.ts";
+import { readJsonSync } from "../fs-json.ts";
 import type { SlashCommand } from "../../shared/protocol.ts";
 
 /**
@@ -153,18 +154,14 @@ function pluginRoots(root: string, installed: boolean): Root[] {
     }
   } catch {}
   if (installed) {
-    try {
-      const plugins = (JSON.parse(readFileSync(join(root, "installed_plugins.json"), "utf8")) as {
-        plugins?: Record<string, Array<{ installPath?: unknown }>>;
-      }).plugins ?? {};
-      for (const [name, versions] of Object.entries(plugins)) {
-        for (const version of versions) {
-          if (typeof version.installPath === "string") result.push({
-            path: join(version.installPath, "skills"), origin: "plugin", scope: name.split("@")[0]!, commands: false,
-          });
-        }
+    const plugins = (readJsonSync<{ plugins?: Record<string, Array<{ installPath?: unknown }>> }>(join(root, "installed_plugins.json")))?.plugins ?? {};
+    for (const [name, versions] of Object.entries(plugins)) {
+      for (const version of versions) {
+        if (typeof version.installPath === "string") result.push({
+          path: join(version.installPath, "skills"), origin: "plugin", scope: name.split("@")[0]!, commands: false,
+        });
       }
-    } catch {}
+    }
   }
   return result;
 }
@@ -194,7 +191,7 @@ export const source: AgentCommandSource = {
   pin: "1.0.62",
   terminalBound: PAGER_NAMES,
   agentHidden: GROK_AGENT_HIDDEN,
-  forms: Object.fromEntries(PAGER_NAMES.map((name) => [name, [{ match: "bare" as const, interaction: "terminal" as const }]])),
+  forms: formMap(PAGER_NAMES, BARE_TERMINAL),
   discover({ home, cwd, repoRoot, env }) {
     const grokHome = absolute(environValue(env, "GROK_HOME"), home) ?? join(home, ".grok");
     const cursorEnabled = environValue(env, "GROK_CURSOR_SKILLS_ENABLED") !== "false";

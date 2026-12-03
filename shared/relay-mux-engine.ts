@@ -671,19 +671,14 @@ export class MuxEngine {
   }
   openHttp(request: Omit<HttpRequest, "device_id">): HttpStream {
     const metadata = { ...request, device_id: this.openDevice() };
-    const frame: MuxFrame = { type: FrameType.HTTP_OPEN, flags: 0, stream_id: 1, payload: metadata };
-    const bytes = encodeFrame(frame);
-    const stream = new HttpStream(this, metadata);
-    if (!this.admit(stream, bytes.length)) throw new MuxStreamError("refused");
-    this.enqueue(stream, frame);
-    return stream;
+    return this.openStream(new HttpStream(this, metadata), { type: FrameType.HTTP_OPEN, flags: 0, stream_id: 1, payload: metadata });
   }
   openWs(request: Omit<WsRequest, "device_id">): WsStream {
     const metadata = { ...request, device_id: this.openDevice() };
-    const frame: MuxFrame = { type: FrameType.WS_OPEN, flags: 0, stream_id: 1, payload: metadata };
-    const bytes = encodeFrame(frame);
-    const stream = new WsStream(this, metadata);
-    if (!this.admit(stream, bytes.length)) throw new MuxStreamError("refused");
+    return this.openStream(new WsStream(this, metadata), { type: FrameType.WS_OPEN, flags: 0, stream_id: 1, payload: metadata });
+  }
+  private openStream<T extends MuxStream>(stream: T, frame: MuxFrame): T {
+    if (!this.admit(stream, encodeFrame(frame).length)) throw new MuxStreamError("refused");
     this.enqueue(stream, frame);
     return stream;
   }

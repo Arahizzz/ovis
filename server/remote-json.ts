@@ -32,15 +32,12 @@ export async function discard(response: Response): Promise<void> {
 }
 
 /**
- * The answer's bytes, at most `limit` of them. A Content-Length past the limit is refused
- * before reading; otherwise the bytes are counted as they stream in (after any decompression),
- * whatever the header says, and the stream is cancelled as soon as they pass the limit.
+ * Reads a byte stream up to `limit` bytes; returns `null` (and cancels the stream) as soon as
+ * a chunk pushes the total over `limit`.
  */
-export async function readCapped(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
-  const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > limit) { await discard(response); throw new RemoteResponseTooLarge(); }
-  if (!response.body) return new Uint8Array(0);
-  const reader = response.body.getReader();
+export async function readBoundedStream(stream: ReadableStream<Uint8Array> | null, limit: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (!stream) return new Uint8Array(0);
+  const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
@@ -48,13 +45,26 @@ export async function readCapped(response: Response, limit: number): Promise<Uin
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > limit) { await reader.cancel().catch(() => {}); throw new RemoteResponseTooLarge(); }
+      if (size > limit) { await reader.cancel().catch(() => {}); return null; }
       chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
   return Buffer.concat(chunks);
+}
+
+/**
+ * The answer's bytes, at most `limit` of them. A Content-Length past the limit is refused
+ * before reading; otherwise the bytes are counted as they stream in (after any decompression),
+ * whatever the header says, and the stream is cancelled as soon as they pass the limit.
+ */
+export async function readCapped(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) { await discard(response); throw new RemoteResponseTooLarge(); }
+  const bytes = await readBoundedStream(response.body, limit);
+  if (bytes === null) throw new RemoteResponseTooLarge();
+  return bytes;
 }
 
 /** Parses capped bytes; a parse failure says so without echoing them. */

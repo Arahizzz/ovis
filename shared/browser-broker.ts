@@ -32,8 +32,6 @@ export const BROWSER_TOOLS: readonly BrowserToolDef[] = [
   { name: "browser_close", description: "Close one of your tabs.", inputSchema: { type: "object", properties: { tab: TAB }, required: ["tab"] } },
 ];
 
-export type BrowserToolName = (typeof BROWSER_TOOLS)[number]["name"];
-
 export interface BrowserRequest {
   id: number;
   token: string;

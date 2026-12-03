@@ -1,8 +1,7 @@
 import type { DialogReader } from "./registry.ts";
-import { pickerPlan } from "./interaction-plan.ts";
 import { type InteractivePromptAnswer, type InteractivePromptStep } from "../../shared/protocol.ts";
 import { piActiveTab } from "./pi-ask-tabs.ts";
-import { ANSI_RE, onePerPass, type CardWords, KEY, NUMBERED_OPTION_RE, type NumberedRow, type ParsedPrompt, SELECTED_RE, SOLID_RULE_RE, cleanLine, editorRowsMatch, englishOf, findLastIndex, finishPrompt, own, isDivider, joinWrapped, keySteps, listNames, listRows, menuRows, navigationKeys, nearestQuestion, normalizeText, parseNumberedRows, screenWidth, sequentialRows, sliderKeys, wrapped } from "./shared.ts";
+import { ANSI_RE, dialogReader, onePerPass, plainLines, stepsPickerInteraction, type CardWords, KEY, NUMBERED_OPTION_RE, type NumberedRow, type ParsedPrompt, SELECTED_RE, SOLID_RULE_RE, cleanLine, editorRowsMatch, englishOf, findLastIndex, finishPrompt, own, isDivider, joinWrapped, keySteps, listNames, listRows, menuRows, navigationKeys, nearestQuestion, normalizeText, parseNumberedRows, screenWidth, sequentialRows, sliderKeys, wrapped } from "./shared.ts";
 
 // several questions navigate between tabs: "Tab/Arrow keys to navigate"
 export const CLAUDE_ASK_HINT_RE = /enter to select.*(?:↑\/↓|tab\/arrow keys) to navigate.*esc to cancel/i;
@@ -81,7 +80,7 @@ function indexAtColumn(line: string, column: number): number {
 const CLAUDE_SIDE_PANEL_MIN_COLUMN = 40;
 const CLAUDE_SIDE_PANEL_MIN_ROWS = 8;
 export function withoutClaudeSidePanel(screen: string): string {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const edges = (line: string): number[] => {
     const columns: number[] = [];
     let width = 0;
@@ -205,7 +204,7 @@ function withoutPreview(lines: string[], from: number, to: number): string[] {
 
 function parseClaudeQuestion(screen: string): ParsedPrompt | null {
   const colored = screen.split(/\r?\n/);
-  const raw = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const raw = plainLines(screen);
   const hintIndex = findLastIndex(raw, (_, index) => CLAUDE_ASK_HINT_RE.test(wrapped(raw, index)));
   if (hintIndex < 0) return null;
   const preview = CLAUDE_PREVIEW_HINT_RE.test(wrapped(raw, hintIndex));
@@ -264,7 +263,7 @@ function parseClaudeQuestion(screen: string): ParsedPrompt | null {
     menuLabels: submit ? [...rows.slice(0, -1).map((row) => row.label), "Submit", rows.at(-1)!.label] : rows.map((row) => row.label),
     selectedIndex,
     checkedOptionIndices: optionRows.flatMap((row, index) => row.checked ? [index] : []),
-    customMenuIndex: preview ? null : customIndex, rejectWithEscapeIndex: null,
+    customMenuIndex: preview ? null : customIndex,
     // an answer typed into the draft would join it, so once the cursor is in the row it is
     // emptied first, after the cursor and before it (ctrl+k, ctrl+u; measured on 2.1.295)
     ...(drafted ? {
@@ -515,7 +514,7 @@ function claudeReviewAnswers(panel: string[], width: number): { answers: Interac
  * screen's first line starts it, and only Claude's own answers (`→ …`) and rows make it the review.
  */
 function parseClaudeSubmit(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const questionIndex = findLastIndex(lines, (line) => /^Ready to submit your answers\?$/i.test(cleanLine(line)));
   if (questionIndex < 0) return null;
   const tabsIndex = findLastIndex(lines.slice(0, questionIndex), (line) => CLAUDE_TABS_RE.test(cleanLine(line)));
@@ -540,13 +539,12 @@ function parseClaudeSubmit(screen: string): ParsedPrompt | null {
     ...(nav ? { steps: nav.steps, can_step_back: true } : {}),
   }, {
     responder: "claude-submit", menuLabels: rows.map((row) => row.label), selectedIndex: rows.findIndex((row) => row.selected),
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
     ...(nav ? { claudeTabs: { identity: nav.identity, index: nav.index } } : {}),
   }, { steps: undefined, can_step_back: undefined });
 }
 
 function parseClaudeApproval(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const planIndex = findLastIndex(lines, (_, index) => /Claude has written up a plan and is ready to execute\. Would you like to proceed\?/i.test(wrapped(lines, index)));
   if (planIndex >= 0) {
     const rows = parseNumberedRows(lines, planIndex + 1, lines.length);
@@ -560,7 +558,7 @@ function parseClaudeApproval(screen: string): ParsedPrompt | null {
       custom_option_index: customIndex >= 0 ? customIndex : null,
     }, {
       responder: "claude-plan", menuLabels: rows.map((row) => row.label), selectedIndex: rows.findIndex((row) => row.selected),
-      checkedOptionIndices: [], customMenuIndex: customIndex >= 0 ? customIndex : null, rejectWithEscapeIndex: null,
+      customMenuIndex: customIndex >= 0 ? customIndex : null,
     });
   }
 
@@ -654,7 +652,6 @@ function parseClaudeApproval(screen: string): ParsedPrompt | null {
     multi_select: false, custom_option_index: null,
   }, {
     responder: "claude-approval", menuLabels: rows.map((row) => row.label), selectedIndex: rows.findIndex((row) => row.selected),
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
     ...(bashCommand === undefined ? {} : { approvalCommand: bashCommand }),
   });
 }
@@ -734,7 +731,7 @@ function heldApprovalRows(lines: string[], start: number, end: number): Numbered
  * until the turn ends; Enter under a turn queues the message as it does from the terminal.
  */
 function parseClaudeHeld(screen: string, sent: string | null, working: boolean): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   // the input box: the last rule with only Claude's footer under it, the rule above it, and a ❯ line first
   const bottom = findLastIndex(lines, (line) => isDivider(line));
   if (bottom < 0) return null;
@@ -762,7 +759,6 @@ function parseClaudeHeld(screen: string, sent: string | null, working: boolean):
     multi_select: false, custom_option_index: null,
   }, {
     responder: "claude-held", menuLabels: choices.map(({ label }) => englishOf(label)), selectedIndex: -1,
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
     optionSteps: choices.map(({ steps }) => steps),
   });
 }
@@ -787,7 +783,7 @@ function parseClaudeHeld(screen: string, sent: string | null, working: boolean):
 const CLAUDE_GOAL_STATUS_RE = /^running \d+[dhms](?: \d+[dhms])* · \d[\d,.]*[kKmM]? tokens$/;
 
 function parseClaudeGoal(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const rule = findLastIndex(lines, (line) => cleanLine(line).startsWith("▔"));
   if (rule < 0) return null;
   const blocks: string[][] = [[]];
@@ -815,13 +811,12 @@ function goalCard(title: CardWords, question: CardWords, status: string | null):
     options: [{ label: own("Close"), description: null }], multi_select: false, custom_option_index: null,
   }, {
     responder: "claude-goal", menuLabels: ["Close"], selectedIndex: -1,
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
     optionSteps: [keySteps([KEY.escape])],
   }, { body: null });
 }
 
 function claudeRewindPanelAt(screen: string): { blocks: string[][]; below: string } | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/).map((line) => line.trimEnd());
+  const lines = plainLines(screen, true);
   // the session's rule, or the end of it where a tip takes its start (" tmux detected · scroll… ▔", recorded at 40 columns)
   const rule = findLastIndex(lines, (line) => cleanLine(line).startsWith("▔") || cleanLine(line).endsWith("▔"));
   if (rule < 0) return null;
@@ -871,7 +866,7 @@ export function removedInvisible(sent: string, shown: string): number {
  * line or a rule, exactly one of them `❯`; numbered rows are left to the menus above.
  */
 function parseClaudeConfirm(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (_, index) => CLAUDE_CONFIRM_HINT_RE.test(wrapped(lines, index)));
   if (hintIndex < 0) return null;
   let end = hintIndex - 1;
@@ -918,7 +913,6 @@ function parseClaudeConfirm(screen: string): ParsedPrompt | null {
     options: rows.map((row) => ({ label: row.label, description: null })), multi_select: false, custom_option_index: null,
   }, {
     responder: "claude-confirm", menuLabels: rows.map((row) => row.label), selectedIndex: rows.findIndex((row) => row.selected),
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
   });
 }
 
@@ -967,7 +961,7 @@ const CLAUDE_MODEL_UNDER_LINES = 3;
  * instead, whose Enter saves a default the same way.
  */
 export function claudeModelListWaits(screen: string, hint: RegExp = CLAUDE_MODEL_GUARD_RE): boolean {
-  const visible = screen.replace(ANSI_RE, "").split(/\r?\n/).map(cleanLine).filter((line) => line && !isDivider(line));
+  const visible = plainLines(screen).map(cleanLine).filter((line) => line && !isDivider(line));
   // The hint is read with its spaces taken out over as many lines as a narrow pane wraps it to,
   // also inside a word. The shortest run of lines holding it must begin with it, so the same
   // words quoted in Claude's output (`\u23fa Example: Enter to set\u2026`) are no list, and run into
@@ -986,7 +980,7 @@ export function claudeModelListWaits(screen: string, hint: RegExp = CLAUDE_MODEL
 }
 
 function parseClaudeModel(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/).map((line) => line.trimEnd());
+  const lines = plainLines(screen, true);
   const hintIndex = findLastIndex(lines, (_, index) => hintAt(lines, index, CLAUDE_MODEL_GUARD_RE));
   if (hintIndex < 0) return null;
   const { rows, below, last, unread } = listRows(lines, hintIndex, CLAUDE_MODEL_ROW_RE, CLAUDE_MODEL_MORE_RE);
@@ -1015,7 +1009,6 @@ function parseClaudeModel(screen: string): ParsedPrompt | null {
     // a row by its number in the whole list and by what it says too: the window moves, two rows
     // may share a name, and a list by family names the model itself only in what the row says
     responder: "claude-model", menuLabels: rows.map((row, index) => `${row.number}. ${options[index]!.label}  ${options[index]!.description ?? ""}`), selectedIndex,
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
     // `s`, never Enter: the pick stays in this session, and the default for new ones is left alone
     optionSteps: rows.map((_, index) => [...keySteps(navigationKeys(index - selectedIndex)), { text: "s" }]),
   });
@@ -1109,7 +1102,7 @@ function claudeUltracodeSwitch(lines: string[], labelsIndex: number, hintIndex: 
 }
 
 function parseClaudeEffort(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/).map((line) => line.trimEnd());
+  const lines = plainLines(screen, true);
   const hintIndex = findLastIndex(lines, (_, index) => CLAUDE_EFFORT_HINT_RE.test(wrapped(lines, index)));
   if (hintIndex < 0) return null;
   // the names: the nearest line of them above the hint right under the ▲ track, which passes over
@@ -1155,7 +1148,6 @@ function parseClaudeEffort(screen: string): ParsedPrompt | null {
     custom_option_index: null,
   }, {
     responder: "claude-effort", menuLabels: names, selectedIndex,
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
     // `s`, never Enter: the level stays in this session, and the default for new ones is left
     // alone. The switch flips with Tab, and `s` applies it with the level ▲ is over
     optionSteps: [
@@ -1212,81 +1204,21 @@ export function withoutClaudeTasks(shown: string[], hintEnds: (lines: string[], 
 const approvalRead = onePerPass((screen) => parseClaudeApproval(screen));
 
 export const readers: readonly DialogReader[] = [
-  {
-    id: "claude-goal", agents: ["claude"], priority: 5,
-    reread: "before-commit", list: "none",
-    parse: (screen) => {
-      const parsed = parseClaudeGoal(screen);
-      return parsed?.responder === "claude-goal" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-question", agents: ["claude"], priority: 10,
-    reread: "none", list: "none",
-    parse: (screen) => {
-      const parsed = parseClaudeQuestion(screen);
-      return parsed?.responder === "claude-question" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-submit", agents: ["claude"], priority: 20,
-    reread: "none", list: "none",
-    parse: (screen) => {
-      const parsed = parseClaudeSubmit(screen);
-      return parsed?.responder === "claude-submit" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-approval", agents: ["claude"], priority: 30,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = approvalRead(screen, ctx);
-      return parsed?.responder === "claude-approval" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-plan", agents: ["claude"], priority: 30,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = approvalRead(screen, ctx);
-      return parsed?.responder === "claude-plan" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-confirm", agents: ["claude"], priority: 40,
-    reread: "before-commit", list: "none",
-    parse: (screen) => {
-      const parsed = parseClaudeConfirm(screen);
-      return parsed?.responder === "claude-confirm" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-model", agents: ["claude"], priority: 50,
-    reread: "before-commit", list: "letter-window",
-    interaction: (parsed) => pickerPlan(parsed, parseClaudeModel, parsed.optionSteps ?? [], (shown, cursor) => shown.menuLabels[cursor]),
-    parse: (screen) => {
-      const parsed = parseClaudeModel(screen);
-      return parsed?.responder === "claude-model" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-effort", agents: ["claude"], priority: 60,
+  dialogReader("claude-goal", ["claude"], 5, parseClaudeGoal, { reread: "before-commit" }),
+  dialogReader("claude-question", ["claude"], 10, parseClaudeQuestion),
+  dialogReader("claude-submit", ["claude"], 20, parseClaudeSubmit),
+  dialogReader("claude-approval", ["claude"], 30, approvalRead),
+  dialogReader("claude-plan", ["claude"], 30, approvalRead),
+  dialogReader("claude-confirm", ["claude"], 40, parseClaudeConfirm, { reread: "before-commit" }),
+  dialogReader("claude-model", ["claude"], 50, parseClaudeModel, {
+    reread: "before-commit", list: "letter-window", interaction: stepsPickerInteraction(parseClaudeModel),
+  }),
+  dialogReader("claude-effort", ["claude"], 60, parseClaudeEffort, {
     reread: "before-commit", list: "slider",
-    interaction: (parsed) => pickerPlan(parsed, parseClaudeEffort, parsed.optionSteps ?? [], (shown, cursor, toggles) => {
+    interaction: stepsPickerInteraction(parseClaudeEffort, (shown, cursor, toggles) => {
       const drawn = shown.claudeUltracode ?? null;
       return `${shown.menuLabels[cursor]} ${drawn === null ? "no switch" : drawn !== (toggles % 2 === 1) ? "on" : "off"}`;
     }),
-    parse: (screen) => {
-      const parsed = parseClaudeEffort(screen);
-      return parsed?.responder === "claude-effort" ? parsed : null;
-    },
-  },
-  {
-    id: "claude-held", agents: ["claude"], priority: 70,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = parseClaudeHeld(screen, ctx.sent, ctx.working);
-      return parsed?.responder === "claude-held" ? parsed : null;
-    },
-  },
+  }),
+  dialogReader("claude-held", ["claude"], 70, (screen, ctx) => parseClaudeHeld(screen, ctx.sent, ctx.working)),
 ];

@@ -120,38 +120,33 @@ export function lineNotifications(line: string): TaskNotification[] {
   return entry === null ? [] : blocksIn(entry).flatMap((block) => taskNotification(block) ?? []);
 }
 
+function parseRow(line: string): Row | null {
+  try { return row(JSON.parse(line)); } catch { return null; }
+}
+
 export function readLines(path: string, from: number, file: { size: number; exact: string }, limit: number, each: (line: string, end: number) => void, skipping: boolean): { offset: number; skipping: boolean; more: boolean; failed?: true } {
   const size = file.size;
-  const fd = openPlain(path, file.exact)?.fd;
-  if (fd === undefined) return { offset: from, skipping, more: true, failed: true };
-  try {
-    const length = Math.min(size - from, limit);
-    const buffer = Buffer.alloc(length);
-    let got = 0;
-    while (got < length) {
-      const n = readSync(fd, buffer, got, length - got, from + got);
-      if (n === 0) break;
-      got += n;
-    }
-    const more = from + got < size;
-    let start = 0;
-    if (skipping) {
-      const newline = buffer.subarray(0, got).indexOf(0x0a);
-      if (newline === -1) return { offset: from + got, skipping: true, more };
-      start = newline + 1;
-    }
-    const end = buffer.subarray(0, got).lastIndexOf(0x0a) + 1;
-    if (end <= start) {
-      if (skipping) return { offset: from + start, skipping: false, more };
-      return more && limit >= READ_BUDGET ? { offset: from + got, skipping: true, more } : { offset: from + start, skipping: false, more };
-    }
-    let offset = from + start;
-    for (const line of buffer.subarray(start, end).toString("utf8").split("\n")) {
-      offset += Buffer.byteLength(line) + 1;
-      if (line.length > 0) each(line, offset);
-    }
-    return { offset: from + end, skipping: false, more };
-  } catch { return { offset: from, skipping, more: true, failed: true }; } finally { closeSync(fd); }
+  const buffer = readBytes(path, file.exact, from, Math.min(size - from, limit));
+  if (buffer === null) return { offset: from, skipping, more: true, failed: true };
+  const got = buffer.length;
+  const more = from + got < size;
+  let start = 0;
+  if (skipping) {
+    const newline = buffer.indexOf(0x0a);
+    if (newline === -1) return { offset: from + got, skipping: true, more };
+    start = newline + 1;
+  }
+  const end = buffer.lastIndexOf(0x0a) + 1;
+  if (end <= start) {
+    if (skipping) return { offset: from + start, skipping: false, more };
+    return more && limit >= READ_BUDGET ? { offset: from + got, skipping: true, more } : { offset: from + start, skipping: false, more };
+  }
+  let offset = from + start;
+  for (const line of buffer.subarray(start, end).toString("utf8").split("\n")) {
+    offset += Buffer.byteLength(line) + 1;
+    if (line.length > 0) each(line, offset);
+  }
+  return { offset: from + end, skipping: false, more };
 }
 
 /**
@@ -511,30 +506,26 @@ function scanParentLine(parent: Parent, line: string, end: number): void {
     }
   } else if (line.includes('"subtype":"turn_duration"')) {
     parent.echo = null;
-    try {
-      const entry = row(JSON.parse(line));
-      if (entry?.["type"] === "system" && entry["isSidechain"] !== true) {
-        if (parent.answered) parent.hooked = false;
-        parent.answered = false;
-        parent.stopping = false;
-        rests(parent, stamp(entry["timestamp"]), end);
-      }
-    } catch {}
+    const entry = parseRow(line);
+    if (entry?.["type"] === "system" && entry["isSidechain"] !== true) {
+      if (parent.answered) parent.hooked = false;
+      parent.answered = false;
+      parent.stopping = false;
+      rests(parent, stamp(entry["timestamp"]), end);
+    }
   } else if (line.includes('"subtype":"stop_hook_summary"')) {
     // a hook that blocked the stop wrote its feedback as a prompt before this summary, which took the answer back, and
     // one that gave the model context has the turn go on with it, unless a hook stopped it outright
-    try {
-      const entry = row(JSON.parse(line));
-      if (entry?.["type"] === "system" && entry["isSidechain"] !== true) {
-        const context = entry["hookAdditionalContext"];
-        const stopped = entry["preventedContinuation"] === true;
-        parent.hooked = true;
-        if (!stopped && Array.isArray(context) && context.length > 0) parent.restAt = null;
-        else if (parent.answered || (stopped && parent.stopping)) rests(parent, stamp(entry["timestamp"]), end);
-        parent.answered = false;
-        parent.stopping = false;
-      }
-    } catch {}
+    const entry = parseRow(line);
+    if (entry?.["type"] === "system" && entry["isSidechain"] !== true) {
+      const context = entry["hookAdditionalContext"];
+      const stopped = entry["preventedContinuation"] === true;
+      parent.hooked = true;
+      if (!stopped && Array.isArray(context) && context.length > 0) parent.restAt = null;
+      else if (parent.answered || (stopped && parent.stopping)) rests(parent, stamp(entry["timestamp"]), end);
+      parent.answered = false;
+      parent.stopping = false;
+    }
   } else if (line.includes('"subtype":"scheduled_task_fire"') && !line.includes('"isSidechain":true')) {
     // a /loop wakeup's fire begins the turn it resumes, before that turn writes its prompt: the rest before it is gone
     try {
@@ -590,8 +581,7 @@ function scanParentLine(parent: Parent, line: string, end: number): void {
   // a tool's answer always names its call: a prompt is a user entry that does not
   const prompting = line.includes('"type":"user"') && !line.includes('"tool_use_id"');
   if (!mentioned && !calling && !answering && !commanding && !prompting) return;
-  let entry: Row | null;
-  try { entry = row(JSON.parse(line)); } catch { return; }
+  const entry = parseRow(line);
   if (entry === null) return;
   const at = stamp(entry["timestamp"]);
   if (prompting && !local && (prompted(entry) || echoed(entry, line))) {

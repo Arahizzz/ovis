@@ -345,17 +345,39 @@ function toolGroupEnd(rows: readonly Pick<HermesMessageRow, "role" | "tool_call_
   }
 }
 
+const TEXT_BYTES_SQL = `COALESCE(
+  CASE WHEN role = 'tool' THEN length(CAST(substr(content, 1, ?) AS BLOB)) ELSE length(CAST(content AS BLOB)) END, 0
+) + COALESCE(length(CAST(tool_calls AS BLOB)), 0) + COALESCE(length(CAST(reasoning AS BLOB)), 0) + COALESCE(length(CAST(role AS BLOB)), 0) + COALESCE(length(CAST(tool_name AS BLOB)), 0) + COALESCE(length(CAST(tool_call_id AS BLOB)), 0) AS text_bytes`;
+
+function fetchHermesWindow(db: Database, sessionId: string, start: number, endOp: "<" | "<=", end: number, limit: number): HermesMessageRow[] {
+  const maxReasoning = reasoningChars();
+  const rows = db.query<HermesMessageRow, [number, number, number, number, string, number, number, number]>(
+    `SELECT id, role,
+       CASE WHEN role = 'tool' THEN substr(content, 1, ?) ELSE substr(content, 1, ?) END AS content,
+       tool_call_id, CASE WHEN length(CAST(tool_calls AS BLOB)) <= ? THEN tool_calls ELSE NULL END AS tool_calls,
+       length(CAST(tool_calls AS BLOB)) AS tool_calls_bytes,
+       tool_name, substr(reasoning, 1, ?) AS reasoning, length(reasoning) AS reasoning_chars, timestamp,
+       CASE WHEN role = 'tool' THEN length(content) ELSE NULL END AS output_size,
+       CASE WHEN role != 'tool' THEN length(CAST(content AS BLOB)) ELSE NULL END AS content_bytes
+     FROM messages
+     WHERE session_id = ? AND (active = 1 OR compacted = 1) AND id >= ? AND id ${endOp} ?
+     ORDER BY id ASC LIMIT ?`,
+  ).all(TOOL_OUTPUT_CHARS, TRANSCRIPT_WINDOW_BYTES + 1, PAGE_TOOL_CALLS_BYTES, maxReasoning, sessionId, start, end, limit);
+  for (const row of rows) {
+    if (row.role !== "tool" && typeof row.content === "string") {
+      const bytes = row.content_bytes ?? Buffer.byteLength(row.content, "utf8");
+      if (bytes > TRANSCRIPT_WINDOW_BYTES) row.content = clipOversizedNonTool(row.content, TRANSCRIPT_WINDOW_BYTES);
+    }
+    if (typeof row.reasoning === "string" && (row.reasoning_chars ?? 0) > maxReasoning) row.reasoning += "\n… trimmed";
+  }
+  return rows;
+}
+
 function hermesRowsBefore(db: Database, sessionId: string, before: number, floor: number): HermesMessageRow[] {
   const boundary = db.query<Pick<HermesMessageRow, "id" | "role" | "tool_call_id" | "tool_calls"> & { text_bytes: number }, [number, number, string, number, number, number]>(
     `SELECT id, role, tool_call_id,
        CASE WHEN length(CAST(tool_calls AS BLOB)) <= ? THEN tool_calls ELSE NULL END AS tool_calls,
-       COALESCE(
-         CASE
-           WHEN role = 'tool' THEN length(CAST(substr(content, 1, ?) AS BLOB))
-           ELSE length(CAST(content AS BLOB))
-         END,
-         0
-       ) + COALESCE(length(CAST(tool_calls AS BLOB)), 0) + COALESCE(length(CAST(reasoning AS BLOB)), 0) + COALESCE(length(CAST(role AS BLOB)), 0) + COALESCE(length(CAST(tool_name AS BLOB)), 0) + COALESCE(length(CAST(tool_call_id AS BLOB)), 0) AS text_bytes
+       ${TEXT_BYTES_SQL}
      FROM messages
      WHERE session_id = ? AND (active = 1 OR compacted = 1) AND id >= ? AND id < ?
      ORDER BY id DESC LIMIT ?`,
@@ -366,8 +388,7 @@ function hermesRowsBefore(db: Database, sessionId: string, before: number, floor
   let rowCount = 0;
   let selected = boundary.length;
   for (let i = boundary.length - 1; i >= 0; i--) {
-    const row = boundary[i]!;
-    const rowBytes = row.text_bytes;
+    const rowBytes = boundary[i]!.text_bytes;
     if (rowCount === 0) {
       selected = i;
       rowCount = 1;
@@ -393,43 +414,12 @@ function hermesRowsBefore(db: Database, sessionId: string, before: number, floor
     }
   }
 
-  const start = boundary[selected]?.id ?? before;
-  const rows = db.query<HermesMessageRow, [number, number, number, number, string, number, number, number]>(
-    `SELECT id, role,
-       CASE WHEN role = 'tool' THEN substr(content, 1, ?) ELSE substr(content, 1, ?) END AS content,
-       tool_call_id, CASE WHEN length(CAST(tool_calls AS BLOB)) <= ? THEN tool_calls ELSE NULL END AS tool_calls,
-       length(CAST(tool_calls AS BLOB)) AS tool_calls_bytes,
-       tool_name, substr(reasoning, 1, ?) AS reasoning, length(reasoning) AS reasoning_chars, timestamp,
-       CASE WHEN role = 'tool' THEN length(content) ELSE NULL END AS output_size,
-       CASE WHEN role != 'tool' THEN length(CAST(content AS BLOB)) ELSE NULL END AS content_bytes
-     FROM messages
-     WHERE session_id = ? AND (active = 1 OR compacted = 1) AND id >= ? AND id < ?
-     ORDER BY id ASC LIMIT ?`,
-  ).all(TOOL_OUTPUT_CHARS, TRANSCRIPT_WINDOW_BYTES + 1, PAGE_TOOL_CALLS_BYTES, reasoningChars(), sessionId, start, before, PAGE_SIZE);
-
-  for (const row of rows) {
-    if (row.role !== "tool" && typeof row.content === "string") {
-      const bytes = row.content_bytes ?? Buffer.byteLength(row.content, "utf8");
-      if (bytes > TRANSCRIPT_WINDOW_BYTES) {
-        row.content = clipOversizedNonTool(row.content, TRANSCRIPT_WINDOW_BYTES);
-      }
-    }
-    if (typeof row.reasoning === "string" && (row.reasoning_chars ?? 0) > reasoningChars()) row.reasoning += "\n… trimmed";
-  }
-
-  return rows;
+  return fetchHermesWindow(db, sessionId, boundary[selected]?.id ?? before, "<", before, PAGE_SIZE);
 }
 
 function hermesRowsFrom(db: Database, sessionId: string, start: number): HermesMessageRow[] {
   const boundary = db.query<Pick<HermesMessageRow, "id" | "role" | "tool_call_id" | "tool_calls"> & { text_bytes: number }, [number, string, number, number]>(
-    `SELECT id, role, tool_call_id, NULL AS tool_calls,
-       COALESCE(
-         CASE
-           WHEN role = 'tool' THEN length(CAST(substr(content, 1, ?) AS BLOB))
-           ELSE length(CAST(content AS BLOB))
-         END,
-         0
-       ) + COALESCE(length(CAST(tool_calls AS BLOB)), 0) + COALESCE(length(CAST(reasoning AS BLOB)), 0) + COALESCE(length(CAST(role AS BLOB)), 0) + COALESCE(length(CAST(tool_name AS BLOB)), 0) + COALESCE(length(CAST(tool_call_id AS BLOB)), 0) AS text_bytes
+    `SELECT id, role, tool_call_id, NULL AS tool_calls, ${TEXT_BYTES_SQL}
      FROM messages
      WHERE session_id = ? AND (active = 1 OR compacted = 1) AND id >= ?
      ORDER BY id ASC LIMIT ?`,
@@ -452,32 +442,7 @@ function hermesRowsFrom(db: Database, sessionId: string, start: number): HermesM
     }
   }
 
-  if (endId === null) return [];
-
-  const rows = db.query<HermesMessageRow, [number, number, number, number, string, number, number, number]>(
-    `SELECT id, role,
-       CASE WHEN role = 'tool' THEN substr(content, 1, ?) ELSE substr(content, 1, ?) END AS content,
-       tool_call_id, CASE WHEN length(CAST(tool_calls AS BLOB)) <= ? THEN tool_calls ELSE NULL END AS tool_calls,
-       length(CAST(tool_calls AS BLOB)) AS tool_calls_bytes,
-       tool_name, substr(reasoning, 1, ?) AS reasoning, length(reasoning) AS reasoning_chars, timestamp,
-       CASE WHEN role = 'tool' THEN length(content) ELSE NULL END AS output_size,
-       CASE WHEN role != 'tool' THEN length(CAST(content AS BLOB)) ELSE NULL END AS content_bytes
-     FROM messages
-     WHERE session_id = ? AND (active = 1 OR compacted = 1) AND id >= ? AND id <= ?
-     ORDER BY id ASC LIMIT ?`,
-  ).all(TOOL_OUTPUT_CHARS, TRANSCRIPT_WINDOW_BYTES + 1, PAGE_TOOL_CALLS_BYTES, reasoningChars(), sessionId, start, endId, count);
-
-  for (const row of rows) {
-    if (row.role !== "tool" && typeof row.content === "string") {
-      const bytes = row.content_bytes ?? Buffer.byteLength(row.content, "utf8");
-      if (bytes > TRANSCRIPT_WINDOW_BYTES) {
-        row.content = clipOversizedNonTool(row.content, TRANSCRIPT_WINDOW_BYTES);
-      }
-    }
-    if (typeof row.reasoning === "string" && (row.reasoning_chars ?? 0) > reasoningChars()) row.reasoning += "\n… trimmed";
-  }
-
-  return rows;
+  return endId === null ? [] : fetchHermesWindow(db, sessionId, start, "<=", endId, count);
 }
 
 function hermesMetadata(session: { model?: string | null; model_config?: string | null } | null): ConversationMetadata {

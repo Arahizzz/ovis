@@ -17,8 +17,9 @@
  * never interleave a change.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { writeTextAtomic } from "../fs-json.ts";
 
 import { MEMORY_INBOX_DAYS, projectLabel, type MemoryDraft, type MemoryEdit, type MemoryErrorCode, type MemoryFlag, type MemoryItem, type MemoryProject, type MemoryScope, type MemoryState, type MemoryView } from "../../shared/memory.ts";
 import { writePrivateState } from "../private-state.ts";
@@ -241,10 +242,8 @@ export class MemoryStore {
     // a file there that this version did not read (a newer format's, say) is never written over
     if (path !== replacing && lstatSync(path, { throwIfNoEntry: false }) !== undefined) throw new MemoryError("memory_conflict", 409, "Another file of this note is in the way; nothing was changed");
     const text = formatEntry(entry);
-    const staged = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, text, { mode: 0o600, flag: "wx" });
     // the file first, its proof after: a failure in between leaves the old note as it was, or the new one waiting for a person
-    try { renameSync(staged, path); } catch (error) { rmSync(staged, { force: true }); throw error; }
+    writeTextAtomic(path, text, { mkdir: false, exclusive: true });
     const moving = replacing !== null && replacing !== path;
     try { writePrivateState(join(this.dir, "verified.json"), { v: LEDGER_VERSION, notes: { ...ledger.notes, [entry.id]: { rev: entry.rev, hash: sha256(text) } } } satisfies Ledger); }
     catch (error) {

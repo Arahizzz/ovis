@@ -1,9 +1,9 @@
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
 import { hermesHome as resolveHermesHome, platformHermesHome } from "../hermes-home.ts";
 import type { AgentCommandContext, AgentCommandSource } from "./index.ts";
-import { canonicalFile as canonical, environRecord, plainObject, readFrontmatter, readSkillText } from "./walk.ts";
+import { canonicalFile as canonical, environRecord, plainObject, readSkillText, readYamlObject, walkSkills } from "./walk.ts";
 
 // Hermes 0.21.5 CommandDefs at 354724fb085162678964c116ceb4c40fc57c717c; CLI aliases are included.
 // Gateway-only commands are never CLI rows. Runtime-only plugin commands are not listed.
@@ -161,38 +161,10 @@ const SUPPORT_DIRS = new Set(["references", "templates", "assets", "scripts"]);
 
 /** Hermes continues beneath a skill root, pruning only its support directories. */
 function skillFiles(root: string): { path: string; fields: Readonly<Record<string, unknown>> }[] {
-  const result: { path: string; fields: Readonly<Record<string, unknown>> }[] = [];
-  const ancestors = new Set<string>();
-  const visit = (directory: string): void => {
-    let canonical: string;
-    let entries: string[];
-    try {
-      canonical = realpathSync(directory);
-      if (ancestors.has(canonical)) return;
-      entries = readdirSync(directory).sort();
-    } catch { return; }
-    ancestors.add(canonical);
-    const hasSkill = entries.includes("SKILL.md");
-    if (hasSkill) {
-      const path = join(directory, "SKILL.md");
-      try {
-        if (statSync(path).isFile()) result.push({ path, fields: readFrontmatter(path) ?? {} });
-      } catch {}
-    }
-    for (const name of entries) {
-      if (SKIP_DIRS.has(name) || (hasSkill && SUPPORT_DIRS.has(name))) continue;
-      const path = join(directory, name);
-      try { if (statSync(path).isDirectory()) visit(path); } catch {}
-    }
-    ancestors.delete(canonical);
-  };
-  visit(root);
-  return result.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
-}
-
-function yaml(path: string): Record<string, unknown> {
-  try { return plainObject(Bun.YAML.parse(readFileSync(path, "utf8"))); }
-  catch { return {}; }
+  return walkSkills(root, {
+    depth: "recursive", looseMarkdown: "none", ignoreFiles: false, requireDescription: false,
+    belowSkills: true, includeDotDirs: true, skipNames: (name) => SKIP_DIRS.has(name), skipBelowSkill: SUPPORT_DIRS,
+  }).sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
 }
 function strings(value: unknown): string[] {
   if (typeof value === "string") {
@@ -231,7 +203,7 @@ function discover(ctx: AgentCommandContext): SlashCommand[] {
   const expand = (entry: string): string => entry.replace(/\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (token, braced: string | undefined, bare: string | undefined) => env.get(braced ?? bare ?? "") ?? token).replace(/^~(?=\/|$)/, ctx.home);
   const path = (entry: string): string => canonical(resolve(hermesHome, expand(entry)));
   // Only skills and quick_commands are consumed; no credentials or unrelated settings escape.
-  const config = yaml(join(hermesHome, "config.yaml"));
+  const config = readYamlObject(join(hermesHome, "config.yaml"));
   const settings = plainObject(config.skills);
   const root = projectRoot(ctx.cwd, ctx.home);
   const roots: { path: string; tier: number; origin: "project" | "user" }[] = [];
@@ -291,7 +263,7 @@ function discover(ctx: AgentCommandContext): SlashCommand[] {
   if (existsSync(bundlesDir)) {
     const files = readdirSync(bundlesDir).sort();
     for (const extension of [".yaml", ".yml"]) for (const file of files.filter((file) => file.endsWith(extension))) {
-      const bundle = yaml(join(bundlesDir, file));
+      const bundle = readYamlObject(join(bundlesDir, file));
       if (!Array.isArray(bundle.skills)) continue;
       const members = strings(bundle.skills);
       const name = slug(typeof bundle.name === "string" && bundle.name.trim() ? bundle.name : file.slice(0, -extension.length));

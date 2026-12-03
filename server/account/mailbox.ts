@@ -575,9 +575,14 @@ export class AccountMailbox {
    * proof is made (a request of its own), right before the route's request goes out: what it throws stops that
    * request, so what the caller checks there holds at the moment its body leaves this PC.
    */
-  async listRoute(path: string, body: Record<string, unknown>, ready?: () => void): Promise<Record<string, unknown>> {
+  private requireIdentity(): RelayIdentity {
     const identity = this.options.identity();
     if (!identity) throw new Error("This PC has no relay identity");
+    return identity;
+  }
+
+  async listRoute(path: string, body: Record<string, unknown>, ready?: () => void): Promise<Record<string, unknown>> {
+    const identity = this.requireIdentity();
     if (this.options.service instanceof Error) throw this.options.service;
     const proof = await this.prove(identity);
     ready?.();
@@ -620,8 +625,7 @@ export class AccountMailbox {
    */
   async listNamed(account: string, now = Date.now()): Promise<string | null> {
     if (this.options.list === undefined) return null;
-    const identity = this.options.identity();
-    if (!identity) throw new Error("This PC has no relay identity");
+    const identity = this.requireIdentity();
     const scope = `${identity.server_id} ${account}`;
     const kept = this.listNames.get(scope);
     if (kept !== undefined && now - kept.at >= 0 && now - kept.at < LIST_NAMED_MS) return kept.list;
@@ -721,8 +725,7 @@ export class AccountMailbox {
    * this PC within the last ten minutes. The admission is spent by this read. Null when there is none (404).
    */
   async admission(account: string): Promise<{ readonly account: string; readonly new_until: string; readonly listing_id?: string } | null> {
-    const identity = this.options.identity();
-    if (!identity) throw new Error("This PC has no relay identity");
+    const identity = this.requireIdentity();
     try {
       // the listing it was admitted in: the completion receipt after the bind names it (an older service names none)
       const answer = (await this.proved(identity, "/v1/pc/admission", { account, with_listing_id: true }))!;
@@ -1239,8 +1242,7 @@ export class AccountMailbox {
    * (POST /api/account/pc-proof), which sends it at once: it is spent by that PUT and lapses after a minute.
    */
   async listingProof(): Promise<{ server_id: string; challenge_id: string; proof: string }> {
-    const identity = this.options.identity();
-    if (!identity) throw new Error("This PC has no relay identity");
+    const identity = this.requireIdentity();
     return { server_id: identity.server_id, ...await this.prove(identity) };
   }
 
@@ -1249,8 +1251,7 @@ export class AccountMailbox {
    * every later page names the first page's id. The page is checked by readSnapshot, never here.
    */
   async snapshotPage(account: string, cursor: { snapshot: string | null; page: number }, used?: UsedReport): Promise<PageAnswer> {
-    const identity = this.options.identity();
-    if (!identity) throw new Error("This PC has no relay identity");
+    const identity = this.requireIdentity();
     const page = await this.proved(identity, "/v1/pc/snapshot", { account, page: cursor.page, ...(cursor.snapshot === null ? {} : { snapshot: cursor.snapshot }), ...(cursor.page === 0 && used !== undefined ? { used } : {}) }, true);
     return page === null ? { snapshot_gone: true } : { page };
   }

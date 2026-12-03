@@ -2,7 +2,8 @@
  * A read that fails counts as none working: the app must never
  * hold the computer awake on a count nobody can confirm.
  */
-import { renameSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync } from "node:fs";
+import { writeJsonAtomic } from "./fs-json.ts";
 import type { HerdrPane } from "../shared/protocol.ts";
 
 export const DESKTOP_ACTIVITY_FILE = "desktop-activity.json";
@@ -40,9 +41,7 @@ export function trackDesktopActivity({ path, working }: { path: string; working:
     }
     if (stopped || count === written) return;
     try {
-      const temporary = `${path}.${process.pid}.tmp`;
-      writeFileSync(temporary, JSON.stringify({ working: count }));
-      renameSync(temporary, path);
+      writeJsonAtomic(path, { working: count }, { mkdir: false });
       written = count;
     } catch (error) {
       console.warn(`desktop activity: ${path} could not be written (${error instanceof Error ? error.message : String(error)})`);

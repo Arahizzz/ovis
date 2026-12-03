@@ -1270,17 +1270,8 @@ export class ListFollow implements ListAuthority {
         return this.unsaved ? { waiting: "in" } : { joined: this.status() };
       }
       const { scope, keys, copy } = read;
-      const stands = standing(copy);
-      if (stands !== "in") {
-        // the keys and the card a member adds this PC from, while it waits
-        if (stands === "waiting" && post) await this.post(copy, keys, scope);
-        return { waiting: stands };
-      }
-      if (by !== null && addedBy(copy) !== by) return { refused: "other_adder" };
-      // the entry a key the act named signed carries exactly the keys this PC posted for it, at its own relay key
-      if (by !== null && !holdsOwnKeys(copy, keys)) return { refused: "other_keys" };
-      // the line named this list: the list must hold the line's invite, or the line was for no list at all
-      if (invite !== undefined && (copy.state === null || !Object.hasOwn(copy.state.invites, invite))) return { refused: "invite_unknown" };
+      const blocked = await this.checkJoinEntry(copy, keys, scope, given, post, invite);
+      if (blocked !== null) return blocked;
       // still in no account, the same PC, and a follower that runs: whatever happened while the list was read
       const now = this.sync();
       if (this.stopped || now === null || now.serverId !== scope.serverId || now.bindId !== null) return { refused: "unavailable" };
@@ -1314,6 +1305,21 @@ export class ListFollow implements ListAuthority {
     }
   }
 
+  private async checkJoinEntry(copy: FollowerCopy, keys: PcListKeys, scope: Scope, given: JoinGiven, post: boolean, invite?: string): Promise<JoinOutcome | null> {
+    const stands = standing(copy);
+    if (stands !== "in") {
+      // the keys and the card a member adds this PC from, while it waits
+      if (stands === "waiting" && post) await this.post(copy, keys, scope);
+      return { waiting: stands };
+    }
+    if (given.by !== null && addedBy(copy) !== given.by) return { refused: "other_adder" };
+    // the entry a key the act named signed carries exactly the keys this PC posted for it, at its own relay key
+    if (given.by !== null && !holdsOwnKeys(copy, keys)) return { refused: "other_keys" };
+    // the line named this list: the list must hold the line's invite, or the line was for no list at all
+    if (invite !== undefined && (copy.state === null || !Object.hasOwn(copy.state.invites, invite))) return { refused: "invite_unknown" };
+    return null;
+  }
+
   /**
    * A join by the list on a PC that is in its account already and pinned to no list (an app's link brought it in, on
    * the account service's word, while the add ran): the PC reads the list as it would to bind, and pins it only for
@@ -1322,7 +1328,7 @@ export class ListFollow implements ListAuthority {
    * minutes or a refusal leave this PC wanting nothing.
    */
   private async pinBound(scope: Bound, given: JoinGiven, post: boolean, invite?: string): Promise<JoinOutcome> {
-    const { account, list, by } = given;
+    const { account, list } = given;
     if (this.removedFrom(account)) return { refused: "removed" };
     await this.ready;
     if (this.problem !== null) return { refused: "unavailable" };
@@ -1336,15 +1342,8 @@ export class ListFollow implements ListAuthority {
     // the copy it holds too; this read changes nothing of it
     const pinned = this.deps.binding()?.list ?? null;
     if (pinned !== null) return pinned === list ? { waiting: this.copy?.list === list ? standing(this.copy) : "waiting" } : { refused: "pinned" };
-    const stands = standing(copy);
-    if (stands !== "in") {
-      if (stands === "waiting" && post) await this.post(copy, keys, scope);
-      return { waiting: stands };
-    }
-    if (by !== null && addedBy(copy) !== by) return { refused: "other_adder" };
-    // the entry a key the act named signed carries exactly the keys this PC posted for it, at its own relay key
-    if (by !== null && !holdsOwnKeys(copy, keys)) return { refused: "other_keys" };
-    if (invite !== undefined && (copy.state === null || !Object.hasOwn(copy.state.invites, invite))) return { refused: "invite_unknown" };
+    const blocked = await this.checkJoinEntry(copy, keys, scope, given, post, invite);
+    if (blocked !== null) return blocked;
     if (given.live?.() === false) return { refused: "ended" };
     // pinned with the copy that showed it in, as any pin is (settle): the want lives for this turn alone
     const before = { want: this.want, copy: this.copy };
@@ -1920,8 +1919,8 @@ export class ListFollow implements ListAuthority {
     }
   }
 
-  /** The `device` entry of an Allow on the copy's footing, with the wrap of the names' key for the newcomer when this PC holds that key. */
-  private async writeAllow(copy: FollowerCopy, state: ListState, device: AllowedDevice, keys: PcListKeys) {
+  /** Seals the member's name fields and wraps the current epoch key for `memberEnc`, using this PC's own clock held against list time. */
+  private async sealMemberEntry(copy: FollowerCopy, state: ListState, rawLabel: string, fallbackLabel: string, memberEnc: string, keys: PcListKeys) {
     // By this PC's own clock as it reads now, never the account service's: the list's own time moves with what a
     // member signs, so a service that says tomorrow must not make this PC sign tomorrow, which would end every borrowed
     // device at once and could not be undone. The hour this PC saved is for letting in and refusing only: it signs
@@ -1933,11 +1932,17 @@ export class ListFollow implements ListAuthority {
     let sealed: Sealed | null = null;
     const wraps: { epoch: number; member: string; wrap: string }[] = [];
     if (seal !== null && epochKey !== null) {
-      const label = isListLabel(device.label) ? device.label : LIST_DEVICE_LABEL;
+      const label = isListLabel(rawLabel) ? rawLabel : fallbackLabel;
       sealed = { epoch: seal.epoch, bytes: await sealFields({ place: { list: copy.list, seq: state.footing.seq + 1 }, epoch: epochKey, commitment: seal.opens, fields: namesFields({ label, os: null }) }) };
-      const wrap = await wrapEpochKey({ list: copy.list, epoch: epochKey, member: device.enc });
-      if (wrap !== null) wraps.push({ epoch: seal.epoch, member: device.enc, wrap: wrapToText(wrap) });
+      const wrap = await wrapEpochKey({ list: copy.list, epoch: epochKey, member: memberEnc });
+      if (wrap !== null) wraps.push({ epoch: seal.epoch, member: memberEnc, wrap: wrapToText(wrap) });
     }
+    return { now, sealed, wraps };
+  }
+
+  /** The `device` entry of an Allow on the copy's footing, with the wrap of the names' key for the newcomer when this PC holds that key. */
+  private async writeAllow(copy: FollowerCopy, state: ListState, device: AllowedDevice, keys: PcListKeys) {
+    const { now, sealed, wraps } = await this.sealMemberEntry(copy, state, device.label, LIST_DEVICE_LABEL, device.enc, keys);
     const written = await signListEntry(state, { kind: "device", key: device.key, power: "full", role: "drive", until: null, enc: device.enc, card: device.card, sealed, rotates: false },
       { key: keys.key, privateKey: keys.privateKey }, now);
     return { entries: [written.text], wraps };
@@ -1945,18 +1950,7 @@ export class ListFollow implements ListAuthority {
 
   /** The `pc` entry of an add over SSH on the copy's footing, with the wrap of the names' key for that PC when this PC holds that key. */
   private async writePc(copy: FollowerCopy, state: ListState, pc: AddedPc, keys: PcListKeys) {
-    // by this PC's own clock held against the list's own time, as an Allow is signed (writeAllow)
-    const now = listClock(state, this.seconds(), null);
-    const seal = sealEpoch(state, now);
-    const epochKey = seal === null ? null : await this.epochKey(copy, state, seal.epoch, keys);
-    let sealed: Sealed | null = null;
-    const wraps: { epoch: number; member: string; wrap: string }[] = [];
-    if (seal !== null && epochKey !== null) {
-      const label = isListLabel(pc.label) ? pc.label : LIST_PC_LABEL;
-      sealed = { epoch: seal.epoch, bytes: await sealFields({ place: { list: copy.list, seq: state.footing.seq + 1 }, epoch: epochKey, commitment: seal.opens, fields: namesFields({ label, os: null }) }) };
-      const wrap = await wrapEpochKey({ list: copy.list, epoch: epochKey, member: pc.enc });
-      if (wrap !== null) wraps.push({ epoch: seal.epoch, member: pc.enc, wrap: wrapToText(wrap) });
-    }
+    const { now, sealed, wraps } = await this.sealMemberEntry(copy, state, pc.label, LIST_PC_LABEL, pc.enc, keys);
     const written = await signListEntry(state, { kind: "pc", key: pc.key, endpoint: pc.endpoint, enc: pc.enc, card: pc.card, sealed }, { key: keys.key, privateKey: keys.privateKey }, now);
     return { entries: [written.text], wraps };
   }
