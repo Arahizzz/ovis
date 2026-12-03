@@ -84,8 +84,8 @@ A preview deploy serves it too, so a pull request can check `/demo/` on its prev
   from Google's Partner Marketing Hub, unmodified), with a quarter of its height clear around it
   and Google's trademark line under the page, as Google's badge guidelines ask. Its Mac tile downloads the desktop app's beta
   (`Ovis-mac-arm64.dmg` of the `desktop-beta` prerelease, Apple silicon only, as
-  `.github/workflows/beta.yml` builds it). Its Windows tile downloads the older
-  `Ovis.exe`, the app the page's setup steps are written for, with the install command as a second
+  `.github/workflows/beta.yml` builds it). Its Windows tile downloads the desktop
+  app (`Ovis-win-x64.exe` of the newest release), with the install command as a second
   way; the home page's download button (`assets/platform.js`) gives the desktop app instead.
   On a Mac and on Linux that button downloads the desktop app for the visitor's CPU
   (`Ovis-mac-<arm64|x64>.dmg`, `Ovis-linux-<x64|arm64>.deb`), handed to the newest release by
