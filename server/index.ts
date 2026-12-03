@@ -520,8 +520,9 @@ export function createServer(
     if (browserStopped || on === serverBrowserOn) return;
     serverBrowserOn = on;
     if (on) serverBrowser.start().catch((error: unknown) => console.error(`The server's browser endpoint did not open: ${error instanceof Error ? error.message : String(error)}`));
-    // turned off: the endpoint closes, and every launch's token with it
-    else void serverBrowser.stop(false);
+    // turned off: the endpoint closes, and every launch's token with it, but where the desktop app's built-in browser
+    // answers the same tokens (its door, while the person's own browser is no longer chosen)
+    else void serverBrowser.stop(!runsOvisBrowser);
   };
   followBrowserSetting();
   const stopFollowingBrowserSetting = preferences.subscribe(followBrowserSetting);
