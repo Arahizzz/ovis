@@ -13,20 +13,54 @@ import * as herdr from "./herdr/client.ts";
 import * as omo from "./omo.ts";
 import * as processStart from "./process-start.ts";
 import * as processOwner from "./process-owner.ts";
+import { withTempDir, writeFiles } from "./server-test-helpers.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 
+const linuxIt = it.skipIf(process.platform !== "linux");
 const session = "12aa83d8-48bc-41f2-a498-7055c5c44a01";
 const other = "12aa83d8-48bc-41f2-a498-7055c5c44a02";
+const CLI_STARTED = "1970-01-01T00:00:00.104Z [INFO] CLI started\n";
+const LATER_LINE = "1970-01-01T00:00:06.000Z [INFO] later output\n";
 const line = (type: string, data: object, agentId?: string) =>
   JSON.stringify({ type, data, id: crypto.randomUUID(), timestamp: "2026-10-21T00:00:00Z", parentId: null, ...(agentId ? { agentId } : {}) }) + "\n";
 const start = line("session.start", { sessionId: session, copilotVersion: "1.0.102-1" });
 const prompt = (text: string) => line("user.message", { content: text, transformedContent: "model-only text", turnId: crypto.randomUUID() });
 const answer = (text: string, phase = "final_answer") => line("assistant.message", { content: text, phase, model: "fixture-model", turnId: crypto.randomUUID() });
-const copilotTranscriptFile = (session: unknown, ...args: Parameters<typeof copilotProcessSession>) =>
-  selectedTranscriptFile(session, copilotProcessSession(...args));
+const copilotTranscriptFile = (id: unknown, ...args: Parameters<typeof copilotProcessSession>) =>
+  selectedTranscriptFile(id, copilotProcessSession(...args));
 const copilotUnwrittenSession = (...args: Parameters<typeof copilotProcessSession>) =>
   selectedUnwrittenSession(copilotProcessSession(...args), args[1]);
 const register = (id: string, action = "Registering") => `2026-10-24T00:00:00.000Z [INFO] ${action} foreground session: ${id}\n`;
+const pageOf = (path: string, opts?: Parameters<typeof transcriptPage>[2]) => transcriptPage("copilot-transcript", path, opts);
+const outputOf = (path: string, ref: string) => transcriptToolOutput("copilot-transcript", path, ref);
+const metaOf = (text: string) => parseConversationMetadata(text, "copilot-transcript");
+const toolReq = (id: string, name = "shell", extra: Record<string, unknown> = {}) =>
+  line("assistant.message", { toolRequests: [{ toolCallId: id, name, ...extra }] });
+const toolDone = (id: string, content: string, success?: boolean) =>
+  line("tool.execution_complete", { toolCallId: id, ...(success !== undefined ? { success } : {}), result: { content } });
+
+type Scope = { defer(fn: () => void | Promise<void>): void; spy<T extends { mockRestore(): void }>(s: T): T };
+async function withScope<T>(fn: (s: Scope) => Promise<T> | T): Promise<T> {
+  const undo: (() => void | Promise<void>)[] = [];
+  const scope: Scope = {
+    defer: (f) => { undo.push(f); },
+    spy: (s) => { undo.push(() => s.mockRestore()); return s; },
+  };
+  try { return await fn(scope); } finally { while (undo.length) await undo.pop()!(); }
+}
+
+function withTranscript<T>(prefix: string, fn: (path: string, dir: string) => Promise<T>): Promise<T>;
+function withTranscript<T>(prefix: string, fn: (path: string, dir: string) => T): T;
+function withTranscript<T>(prefix: string, fn: (path: string, dir: string) => T | Promise<T>): T | Promise<T> {
+  return withTempDir(prefix, (dir) => {
+    let isAsync = false;
+    try {
+      const res = fn(join(dir, "events.jsonl"), dir);
+      if (res instanceof Promise) { isAsync = true; return res.finally(() => forgetTranscriptState()); }
+      return res;
+    } finally { if (!isAsync) forgetTranscriptState(); }
+  });
+}
 
 async function logFixture(held: readonly string[]) {
   const root = mkdtempSync(join(tmpdir(), "copilot-log-"));
@@ -49,20 +83,37 @@ async function logFixture(held: readonly string[]) {
     });
   `, root, ...held], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
   const reader = child.stdout.getReader();
-  const close = async () => {
-    child.kill();
-    await child.exited;
-    rmSync(root, { recursive: true, force: true });
-  };
-  try {
-    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
-  } catch (error) { await close(); throw error; }
+  const close = async () => { child.kill(); await child.exited; rmSync(root, { recursive: true, force: true }); };
+  try { expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready"); } catch (error) { await close(); throw error; }
   const environment = [`COPILOT_HOME=${root}`];
+  const pid = child.pid;
+  const log = join(root, "logs", `process-100-${pid}.log`);
+  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
+  const moveUp = (max = 3) => { for (let i = max; i >= 1; i--) if (fs.existsSync(copy(i))) fs.renameSync(copy(i), copy(i + 1)); };
   return {
-    root, environment, pid: child.pid, log: join(root, "logs", `process-100-${child.pid}.log`), close,
-    binding: () => {
-      const selected = copilotProcessSession(environment, ["copilot"], child.pid);
-      return selected?.logged ? selected : null;
+    root, environment, pid, log, copy, moveUp, close,
+    transcriptPath: (id = session) => join(root, "session-state", id, "events.jsonl"),
+    append: (text: string) => appendFileSync(log, text),
+    rewrite: (text: string) => writeFileSync(log, text),
+    truncate: (len = 0) => fs.truncateSync(log, len),
+    binding: () => { const selected = copilotProcessSession(environment, ["copilot"], pid); return selected?.logged ? selected : null; },
+    proc: (mode?: Parameters<typeof copilotProcessSession>[3], argv = ["copilot"]) => copilotProcessSession(environment, argv, pid, mode),
+    read: (mode?: Parameters<typeof readCopilotProcessSession>[3], argv = ["copilot"]) => readCopilotProcessSession(environment, argv, pid, mode),
+    file: (reported: unknown, argv = ["copilot"]) => copilotTranscriptFile(reported, environment, argv, pid),
+    rotate: (max = 3, copyMode: "copy" | "write" = "copy") => {
+      moveUp(max);
+      if (copyMode === "copy") fs.copyFileSync(log, copy(1)); else writeFileSync(copy(1), readFileSync(log));
+      fs.truncateSync(log, 0);
+    },
+    stageCopy: (index = 1) => {
+      writeFileSync(`${copy(index)}.rotation-staging`, readFileSync(log));
+      fs.renameSync(`${copy(index)}.rotation-staging`, copy(index));
+      fs.truncateSync(log, 0);
+    },
+    touch: (deltaMs: number, setAtime = false) => {
+      const stat = statSync(log);
+      const next = new Date(stat.mtimeMs + deltaMs);
+      fs.utimesSync(log, setAtime ? next : stat.atime, next);
     },
     command: async (value: string) => {
       child.stdin.write(`${value}\n`);
@@ -70,822 +121,595 @@ async function logFixture(held: readonly string[]) {
     },
   };
 }
+type LogFixture = Awaited<ReturnType<typeof logFixture>>;
 
-it.skipIf(process.platform !== "linux")("reads a log Copilot opens a second time to copy it as the one log", async () => {
-  const fixture = await logFixture([]);
-  const { environment, log, pid } = fixture;
-  try {
+const withLogFixture = (held: readonly string[], fn: (f: LogFixture, s: Scope) => Promise<void> | void) =>
+  withScope(async (s) => {
+    const f = await logFixture(held);
+    s.defer(() => f.close());
+    await fn(f, s);
+  });
+
+// --- Shared fs spy helpers ---
+
+function spyFstatFor(file: string, patch: (stat: fs.Stats | fs.BigIntStats, id: fs.BigIntStats) => void) {
+  const id = fs.statSync(file, { bigint: true });
+  const realFstat = fs.fstatSync;
+  return spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatOptions) => {
+    const stat = realFstat(fd, options);
+    if (BigInt(stat.dev) === id.dev && BigInt(stat.ino) === id.ino) patch(stat, id);
+    return stat;
+  }) as typeof fs.fstatSync);
+}
+
+const foreignOwner = (file: string) =>
+  spyFstatFor(file, (stat) => Object.assign(stat, { uid: typeof stat.uid === "bigint" ? stat.uid + 1n : stat.uid + 1 }));
+
+/** Reports every later change to `file` with the times it has now (simulating coarse file timestamps). */
+const oneFileClockTick = (file: string) =>
+  spyFstatFor(file, (stat, now) => Object.assign(stat, typeof stat.mtimeMs === "bigint"
+    ? { mtimeMs: now.mtimeMs, ctimeMs: now.ctimeMs, mtimeNs: now.mtimeNs, ctimeNs: now.ctimeNs }
+    : { mtimeMs: Number(now.mtimeMs), ctimeMs: Number(now.ctimeMs) }));
+
+const fixedLogTimestamps = (log: string, mtime: number, ctime = mtime) =>
+  spyFstatFor(log, (stat) => Object.assign(stat, {
+    mtimeNs: BigInt(mtime) * 1_000_000n, ctimeNs: BigInt(ctime) * 1_000_000n,
+    mtimeMs: BigInt(mtime), ctimeMs: BigInt(ctime), mtime: new Date(mtime), ctime: new Date(ctime),
+  }));
+
+function freezeLogClock(s: Scope, log: string, mtimeOffset: number, ctimeOffset = mtimeOffset) {
+  const now = Date.now();
+  const clock = s.spy(spyOn(Date, "now").mockReturnValue(now));
+  s.spy(fixedLogTimestamps(log, now + mtimeOffset, now + ctimeOffset));
+  return { now, clock };
+}
+
+function spyReadSync(onRead: (info: { fd: number; count: number; length?: number; position?: fs.ReadPosition | null; before?: boolean }) => void, before = false) {
+  const realRead = fs.readSync;
+  return spyOn(fs, "readSync").mockImplementation(((fd: number, buffer: NodeJS.ArrayBufferView, offset?: number | fs.ReadSyncOptions, length?: number, position?: fs.ReadPosition | null) => {
+    const pos = typeof offset === "number" ? (position ?? null) : (offset?.position ?? null);
+    const len = typeof offset === "number" ? length : offset?.length;
+    if (before) onRead({ fd, count: 0, length: len, position: pos, before: true });
+    const count = typeof offset === "number" ? realRead(fd, buffer, offset, length!, position ?? null) : realRead(fd, buffer, offset);
+    if (!before) onRead({ fd, count, length: len, position: pos });
+    return count;
+  }) as typeof fs.readSync);
+}
+
+const spyLogRead = (log: string, onRead: (position: fs.ReadPosition | null) => void, realLink = fs.readlinkSync) =>
+  spyReadSync(({ fd, position }) => { if (realLink(`/proc/self/fd/${fd}`) === log) onRead(position ?? null); });
+
+function spyReadlink(fn: (path: string, target: string | Buffer<ArrayBuffer>) => string | Buffer<ArrayBuffer> | void) {
+  const realLink = fs.readlinkSync;
+  return spyOn(fs, "readlinkSync").mockImplementation(((path: fs.PathLike, options?: fs.EncodingOption | fs.BufferEncodingOption) => {
+    const encoding = typeof options === "object" ? options?.encoding : options;
+    const target = encoding === "buffer" ? realLink(path, "buffer") : realLink(path, encoding);
+    return fn(String(path), target) ?? target;
+  }) as typeof fs.readlinkSync);
+}
+
+function spyStatFail(log: string, shouldFail: () => boolean, code: string) {
+  const realStat = fs.statSync;
+  return spyOn(fs, "statSync").mockImplementation(((path: fs.PathLike, options?: fs.StatOptions) => {
+    if (shouldFail() && path === log) throw Object.assign(new Error("fixture temporary stat failure"), { code });
+    const stat = realStat(path, options);
+    if (!stat) throw new Error("fixture stat unexpectedly missing");
+    return stat;
+  }) as typeof fs.statSync);
+}
+
+// --- Pane conversation test environments ---
+
+async function withSelfPaneEnv(
+  prefix: string,
+  opts: { panes?: string[]; sessions?: Record<string, string>; rpc?: "herdr" | "omo"; onPaneInfo?: (paneId: string) => Promise<{ pane_id: string; foreground_processes: { pid: number; name: string; argv: string[] }[] }> },
+  fn: (ctx: {
+    s: Scope; root: string; log: string; transcript: (id?: string) => string;
+    snapshots: ReturnType<typeof spyOn<typeof herdr, "sessionSnapshot">>;
+    info: ReturnType<typeof spyOn<typeof herdr, "paneProcessInfo">>;
+  }) => Promise<void>,
+) {
+  await withScope(async (s) => {
+    const root = mkdtempSync(join(tmpdir(), prefix));
+    s.defer(() => { forgetTranscriptState(); rmSync(root, { recursive: true, force: true }); });
+    const files: Record<string, string> = {};
+    for (const [id, content] of Object.entries(opts.sessions ?? { [session]: start + prompt("first") + answer("one") })) {
+      files[`session-state/${id}/events.jsonl`] = content;
+    }
+    writeFiles(root, files);
+    mkdirSync(join(root, "logs"), { recursive: true });
+    const log = join(root, "logs", `process-100-${process.pid}.log`);
+    const held = fs.openSync(log, "a");
+    s.defer(() => fs.closeSync(held));
     appendFileSync(log, register(session));
-    const before = fixture.binding();
+    s.spy((opts.rpc ?? "herdr") === "herdr"
+      ? spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } })
+      : spyOn(omo, "processInfo").mockResolvedValue({ process_info: { foreground_processes: [] } }));
+    const info = s.spy(spyOn(herdr, "paneProcessInfo").mockImplementation(opts.onPaneInfo ?? (async (paneId) => ({
+      pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }],
+    }))));
+    s.spy(spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]));
+    const snapshots = s.spy(spyOn(herdr, "sessionSnapshot").mockResolvedValue({
+      panes: (opts.panes ?? ["own"]).map((pane_id) => ({ pane_id, agent: "copilot", cwd: root })), agents: [],
+    } as unknown as SessionSnapshot));
+    await fn({ s, root, log, transcript: (id = session) => join(root, "session-state", id, "events.jsonl"), snapshots, info });
+  });
+}
+
+async function withFixturePanes(
+  opts: { ownHeld?: readonly string[]; peerHeld?: readonly string[]; ownPane?: string; peerPane?: string | null; rpc?: "herdr" | "omo" },
+  fn: (ctx: {
+    s: Scope; own: LogFixture; peer: LogFixture | null; snapshot: SessionSnapshot;
+    info: ReturnType<typeof spyOn<typeof herdr, "paneProcessInfo">>;
+  }) => Promise<void>,
+) {
+  await withScope(async (s) => {
+    const own = await logFixture(opts.ownHeld ?? []);
+    s.defer(() => own.close());
+    const peer = opts.peerPane === null ? null : await logFixture(opts.peerHeld ?? []);
+    if (peer) s.defer(() => peer.close());
+    s.defer(() => { readToldSessions(null); forgetTranscriptState(); });
+    const ownPane = opts.ownPane ?? "own";
+    const peerPane = opts.peerPane === null ? null : (opts.peerPane ?? "peer");
+    const paneIds = peerPane ? [ownPane, peerPane] : [ownPane];
+    const snapshot = { panes: paneIds.map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })), agents: [] } as unknown as SessionSnapshot;
+    s.spy(spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot));
+    s.spy((opts.rpc ?? "herdr") === "herdr"
+      ? spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } })
+      : spyOn(omo, "processInfo").mockResolvedValue({ process_info: { foreground_processes: [] } }));
+    s.spy(spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer!.environment));
+    const info = s.spy(spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({
+      pane_id: paneId, foreground_processes: [{ pid: paneId === ownPane ? own.pid : peer!.pid, name: "copilot", argv: ["copilot"] }],
+    })));
+    await fn({ s, own, peer, snapshot, info });
+  });
+}
+
+// --- Process log discovery, rotation, and ownership ---
+
+linuxIt("reads a log Copilot opens a second time to copy it as the one log", () =>
+  withLogFixture([], async (f) => {
+    f.append(register(session));
+    const before = f.binding();
     expect(before?.sessionId).toBe(session);
     // Copilot 1.0 reads its open log on a second descriptor while it copies it for a rotation
-    await fixture.command("reread");
-    expect(fixture.binding()).toEqual(before);
-    appendFileSync(log, register(other));
-    expect(fixture.binding()?.sessionId).toBe(other);
-    await fixture.command("extra");
-    const realLink = fs.readlinkSync;
-    const links = spyOn(fs, "readlinkSync").mockImplementation(((path: fs.PathLike) => {
-      const target = realLink(path, "utf8");
-      return target.endsWith(`/process-200-${pid}.log`) ? log : target;
-    }) as typeof fs.readlinkSync);
-    try { expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_ambiguous"); }
-    finally { links.mockRestore(); }
-    expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_ambiguous");
-  } finally { await fixture.close(); }
-});
+    await f.command("reread");
+    expect(f.binding()).toEqual(before);
+    f.append(register(other));
+    expect(f.binding()?.sessionId).toBe(other);
+    await f.command("extra");
+    const links = spyReadlink((_p, target) => String(target).endsWith(`/process-200-${f.pid}.log`) ? f.log : target);
+    try { expect(f.read().diagnostic).toBe("copilot_log_ambiguous"); } finally { links.mockRestore(); }
+    expect(f.read().diagnostic).toBe("copilot_log_ambiguous");
+  }));
 
-for (const revoked of [false, true]) {
-  it.skipIf(process.platform !== "linux")(`keeps ${revoked ? "denied" : "registered"} Copilot ownership when epoch start time changes`, async () => {
-    const fixture = await logFixture([session]);
-    const { environment, log, pid, binding } = fixture;
+linuxIt.each([false, true])("keeps %s Copilot ownership when epoch start time changes", (revoked) =>
+  withLogFixture([session], (f, s) => {
     const realStarted = processStart.processStartedAt;
-    const started = realStarted(pid)!;
+    const started = realStarted(f.pid)!;
     let correction = 0;
-    const epoch = spyOn(processStart, "processStartedAt").mockImplementation((current) =>
-      current === pid ? started + correction : realStarted(current));
-    try {
-      appendFileSync(log, register(session));
-      const original = binding();
-      expect(original?.sessionId).toBe(session);
-      if (revoked) {
-        appendFileSync(log, register(session, "Unregistering"));
-        expect(binding()).toBeNull();
-        writeFileSync(log, "ordinary replacement without lifecycle evidence\n");
-        expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-      }
-      for (correction of [-2000, 3000, -1000]) {
-        if (revoked) expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-        else expect(binding()?.generation).toBe(original?.generation);
-      }
-    } finally { epoch.mockRestore(); await fixture.close(); }
-  });
-}
+    s.spy(spyOn(processStart, "processStartedAt").mockImplementation((cur) => cur === f.pid ? started + correction : realStarted(cur)));
+    f.append(register(session));
+    const original = f.binding();
+    expect(original?.sessionId).toBe(session);
+    if (revoked) {
+      f.append(register(session, "Unregistering"));
+      expect(f.binding()).toBeNull();
+      f.rewrite("ordinary replacement without lifecycle evidence\n");
+      expect(f.proc()).toBeNull();
+    }
+    for (correction of [-2000, 3000, -1000]) {
+      if (revoked) expect(f.proc()).toBeNull();
+      else expect(f.binding()?.generation).toBe(original?.generation);
+    }
+  }));
 
-it.skipIf(process.platform !== "linux")("retains denial on unknown birth but recognizes a genuinely replaced Copilot process", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  const realBirth = processOwner.readProcessBirth;
-  const original = realBirth(pid);
-  let birth = original;
-  const reading = spyOn(processOwner, "readProcessBirth").mockImplementation((current) =>
-    current === pid ? birth : realBirth(current));
-  const read = () => copilotProcessSession(environment, ["copilot"], pid);
-  try {
+linuxIt("retains denial on unknown birth but recognizes a genuinely replaced Copilot process", () =>
+  withLogFixture([session], (f, s) => {
+    const realBirth = processOwner.readProcessBirth;
+    const original = realBirth(f.pid);
+    let birth = original;
+    s.spy(spyOn(processOwner, "readProcessBirth").mockImplementation((cur) => cur === f.pid ? birth : realBirth(cur)));
     expect(original.state).toBe("identified");
     if (original.state !== "identified") throw new Error("Fixture process birth unavailable");
-    appendFileSync(log, "CLI started\n");
-    expect(read()?.sessionId).toBe(session);
-    appendFileSync(log, register(session, "Unregistering"));
-    expect(read()).toBeNull();
-    writeFileSync(log, "replacement CLI started\n");
-    expect(read()).toBeNull();
-    birth = { state: "unknown" };
-    expect(read()).toBeNull();
-    birth = original;
-    expect(read()).toBeNull();
+    f.append("CLI started\n"); expect(f.proc()?.sessionId).toBe(session);
+    f.append(register(session, "Unregistering")); expect(f.proc()).toBeNull();
+    f.rewrite("replacement CLI started\n"); expect(f.proc()).toBeNull();
+    birth = { state: "unknown" }; expect(f.proc()).toBeNull();
+    birth = original; expect(f.proc()).toBeNull();
     birth = { state: "identified", birth: { platform: "linux", value: original.birth.value + "0" } };
-    expect(read()?.sessionId).toBe(session);
-  } finally { reading.mockRestore(); await fixture.close(); }
-});
+    expect(f.proc()?.sessionId).toBe(session);
+  }));
 
-it.skipIf(process.platform !== "linux")("never reuses cached handoff unregister evidence when the process identity lookup fails", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  const read = () => copilotProcessSession(environment, ["copilot"], pid, "unregistered");
-  const realBirth = processOwner.readProcessBirth;
-  try {
-    appendFileSync(log, register(session) + register(session, "Unregistering"));
-    expect(read()?.sessionId).toBe(session);
-    fs.truncateSync(log, 0);
-    const missing = spyOn(processOwner, "readProcessBirth").mockImplementation((current) => current === pid ? { state: "unknown" } : realBirth(current));
-    try { expect(read()).toBeNull(); } finally { missing.mockRestore(); }
-    expect(read()).toBeNull();
-    appendFileSync(log, register(other));
-    expect(copilotProcessSession(environment, ["copilot"], pid)?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("never reuses cached handoff unregister evidence when the process identity lookup fails", () =>
+  withLogFixture([session], (f) => {
+    const realBirth = processOwner.readProcessBirth;
+    f.append(register(session) + register(session, "Unregistering"));
+    expect(f.proc("unregistered")?.sessionId).toBe(session);
+    f.truncate();
+    const missing = spyOn(processOwner, "readProcessBirth").mockImplementation((cur) => cur === f.pid ? { state: "unknown" } : realBirth(cur));
+    try { expect(f.proc("unregistered")).toBeNull(); } finally { missing.mockRestore(); }
+    expect(f.proc("unregistered")).toBeNull();
+    f.append(register(other));
+    expect(f.proc()?.sessionId).toBe(other);
+  }));
 
-for (const observed of [false, true]) {
-  it.skipIf(process.platform !== "linux")(`records legacy unregister proof from ${observed ? "continuous" : "initial"} log evidence without authorizing parent history`, async () => {
-    const fixture = await logFixture([session]);
-    const { environment, log, pid } = fixture;
-    const ended = () => copilotProcessSession(environment, ["copilot"], pid, "unregistered");
-    try {
-      appendFileSync(log, "CLI started\n");
-      if (observed) expect(copilotProcessSession(environment, ["copilot"], pid)?.logged).toBe(false);
-      appendFileSync(log, register(session, "Unregistering").trimEnd());
-      expect(ended()).toBeNull();
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-      appendFileSync(log, "\n");
-      const released = ended();
-      expect(released).toMatchObject({ sessionId: session, logged: true });
-      if (!released?.logged) throw new Error("Fixture unregister proof missing");
-      expect(ended()).toEqual(released);
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-      appendFileSync(log, register(session, "Unregistering"));
-      expect(ended()).toBeNull();
-      appendFileSync(log, register(other));
-      expect(ended()).toBeNull();
-      expect(copilotProcessSession(environment, ["copilot"], pid)?.sessionId).toBe(other);
-      appendFileSync(log, register(session, "Unregistering"));
-      expect(ended()).toBeNull();
-    } finally { await fixture.close(); }
-  });
-}
+linuxIt.each([false, true])("records legacy unregister proof from continuous=%p log evidence without authorizing parent history", (observed) =>
+  withLogFixture([session], (f) => {
+    f.append("CLI started\n");
+    if (observed) expect(f.proc()?.logged).toBe(false);
+    f.append(register(session, "Unregistering").trimEnd());
+    expect(f.proc("unregistered")).toBeNull();
+    expect(f.proc()).toBeNull();
+    f.append("\n");
+    const released = f.proc("unregistered");
+    expect(released).toMatchObject({ sessionId: session, logged: true });
+    if (!released?.logged) throw new Error("Fixture unregister proof missing");
+    expect(f.proc("unregistered")).toEqual(released);
+    expect(f.proc()).toBeNull();
+    f.append(register(session, "Unregistering")); expect(f.proc("unregistered")).toBeNull();
+    f.append(register(other)); expect(f.proc("unregistered")).toBeNull();
+    expect(f.proc()?.sessionId).toBe(other);
+    f.append(register(session, "Unregistering")); expect(f.proc("unregistered")).toBeNull();
+  }));
 
-for (const loss of ["rewrite", "descriptor gap"] as const) {
-  it.skipIf(process.platform !== "linux")(`does not bootstrap legacy unregister proof after a log ${loss}`, async () => {
-    const fixture = await logFixture([session]);
-    const { environment, log, pid } = fixture;
-    try {
-      appendFileSync(log, "CLI started with an ordinary complete log\n");
-      expect(copilotProcessSession(environment, ["copilot"], pid)?.logged).toBe(false);
-      if (loss === "rewrite") writeFileSync(log, "replacement\n");
-      else await fixture.command("close");
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-      if (loss === "descriptor gap") await fixture.command("open");
-      appendFileSync(log, register(session, "Unregistering"));
-      expect(copilotProcessSession(environment, ["copilot"], pid, "unregistered")).toBeNull();
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-    } finally { await fixture.close(); }
-  });
-}
+linuxIt.each(["rewrite", "descriptor gap"] as const)("does not bootstrap legacy unregister proof after a log %s", (loss) =>
+  withLogFixture([session], async (f) => {
+    f.append("CLI started with an ordinary complete log\n");
+    expect(f.proc()?.logged).toBe(false);
+    if (loss === "rewrite") f.rewrite("replacement\n"); else await f.command("close");
+    expect(f.proc()).toBeNull();
+    if (loss === "descriptor gap") await f.command("open");
+    f.append(register(session, "Unregistering"));
+    expect(f.proc("unregistered")).toBeNull();
+    expect(f.proc()).toBeNull();
+  }));
 
-for (const archive of ["continued", "continued past large older copies", "unregistered in copy", "pruned", "missing"] as const) {
-  it.skipIf(process.platform !== "linux")(`follows a copy-and-truncate log rotation when its copy is ${archive}`, async () => {
-    const fixture = await logFixture([session]);
-    const { environment, log, pid } = fixture;
-    try {
-      appendFileSync(log, register(session));
-      const before = fixture.binding();
+linuxIt.each(["continued", "continued past large older copies", "unregistered in copy", "pruned", "missing"] as const)(
+  "follows a copy-and-truncate log rotation when its copy is %s", (archive) =>
+    withLogFixture([session], (f) => {
+      f.append(register(session));
+      const before = f.binding();
       expect(before?.sessionId).toBe(session);
-      appendFileSync(log, archive === "unregistered in copy" ? register(session, "Unregistering") : "later output\n");
-      const copy = log.replace(/\.log$/, ".1.log");
-      if (archive === "pruned") writeFileSync(copy, "only the newest copy\n");
-      else if (archive !== "missing") writeFileSync(copy, readFileSync(log));
+      f.append(archive === "unregistered in copy" ? register(session, "Unregistering") : "later output\n");
+      if (archive === "pruned") writeFileSync(f.copy(1), "only the newest copy\n");
+      else if (archive !== "missing") writeFileSync(f.copy(1), readFileSync(f.log));
       if (archive === "continued past large older copies") {
-        for (let index = 2; index <= 8; index++) {
-          const older = log.replace(/\.log$/, `.${index}.log`);
-          writeFileSync(older, "");
-          fs.truncateSync(older, 11 * 1024 * 1024);
-        }
+        for (let i = 2; i <= 8; i++) { writeFileSync(f.copy(i), ""); fs.truncateSync(f.copy(i), 11 * 1024 * 1024); }
       }
-      fs.truncateSync(log, 0);
-      appendFileSync(log, "after rotation\n");
-      const after = copilotProcessSession(environment, ["copilot"], pid);
-      if (archive.startsWith("continued")) expect(after).toEqual(before);
-      else expect(after).toBeNull();
-    } finally { await fixture.close(); }
-  });
-}
+      f.truncate(); f.append("after rotation\n");
+      const after = f.proc();
+      if (archive.startsWith("continued")) expect(after).toEqual(before); else expect(after).toBeNull();
+    }));
 
-function foreignOwner(file: string) {
-  const identity = fs.statSync(file, { bigint: true });
-  const realFstat = fs.fstatSync;
-  function ownerStat(fd: number, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
-  function ownerStat(fd: number, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
-  function ownerStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
-  function ownerStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
-    const stat = realFstat(fd, options);
-    if (BigInt(stat.dev) === identity.dev && BigInt(stat.ino) === identity.ino) {
-      Object.assign(stat, { uid: typeof stat.uid === "bigint" ? stat.uid + 1n : stat.uid + 1 });
-    }
-    return stat;
-  }
-  return spyOn(fs, "fstatSync").mockImplementation(ownerStat);
-}
-
-for (const chain of ["proven", "pruned", "unterminated", "linked", "foreign"] as const) {
-  it.skipIf(process.platform !== "linux")(`replays a ${chain} rotated log for a fresh reader only from what it can prove`, async () => {
-    const fixture = await logFixture([]);
-    const { environment, log, pid } = fixture;
-    const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-    let stats: ReturnType<typeof foreignOwner> | undefined;
-    try {
-      const first = chain === "pruned" ? "1970-01-01T00:00:06.000Z [INFO] later output\n" : "1970-01-01T00:00:00.104Z [INFO] CLI started\n";
-      writeFileSync(copy(2), first + register(other));
+linuxIt.each(["proven", "pruned", "unterminated", "linked", "foreign"] as const)(
+  "replays a %s rotated log for a fresh reader only from what it can prove", (chain) =>
+    withLogFixture([], (f, s) => {
+      writeFileSync(f.copy(2), (chain === "pruned" ? LATER_LINE : CLI_STARTED) + register(other));
       const newest = register(session) + (chain === "unterminated" ? "cut halfway" : "later output\n");
-      if (chain === "linked") {
-        writeFileSync(join(fixture.root, "elsewhere.log"), newest);
-        symlinkSync(join(fixture.root, "elsewhere.log"), copy(1));
-      } else writeFileSync(copy(1), newest);
-      if (chain === "foreign") stats = foreignOwner(copy(1));
-      appendFileSync(log, "after rotation\n");
-      const read = readCopilotProcessSession(environment, ["copilot"], pid);
+      if (chain === "linked") { writeFileSync(join(f.root, "elsewhere.log"), newest); symlinkSync(join(f.root, "elsewhere.log"), f.copy(1)); }
+      else writeFileSync(f.copy(1), newest);
+      if (chain === "foreign") s.spy(foreignOwner(f.copy(1)));
+      f.append("after rotation\n");
+      const read = f.read();
       if (chain === "proven" || chain === "pruned") {
         expect(read.session).toMatchObject({ sessionId: session, logged: true });
-        const before = fixture.binding();
-        appendFileSync(log, "more output\n");
-        expect(fixture.binding()).toEqual(before);
-        appendFileSync(log, register(session, "Unregistering"));
-        expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_session_unregistered");
+        const before = f.binding();
+        f.append("more output\n"); expect(f.binding()).toEqual(before);
+        f.append(register(session, "Unregistering"));
+        expect(f.read().diagnostic).toBe("copilot_session_unregistered");
       } else {
         expect(read).toEqual({ session: null, diagnostic: "copilot_marker_missing" });
-        appendFileSync(log, register(session));
-        expect(readCopilotProcessSession(environment, ["copilot"], pid).session).toMatchObject({ sessionId: session, logged: true });
+        f.append(register(session));
+        expect(f.read().session).toMatchObject({ sessionId: session, logged: true });
       }
-    } finally {
-      stats?.mockRestore();
-      await fixture.close();
-    }
-  });
-}
+    }));
 
-it.skipIf(process.platform !== "linux")("never carries a binding on through another user's copy after a rotation", async () => {
-  const fixture = await logFixture([]);
-  const { environment, log, pid } = fixture;
-  const copy = log.replace(/\.log$/, ".1.log");
-  let stats: ReturnType<typeof foreignOwner> | undefined;
-  try {
-    appendFileSync(log, register(session));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    writeFileSync(copy, readFileSync(log, "utf8") + register(other));
-    stats = foreignOwner(copy);
-    fs.truncateSync(log, 0);
-    expect(readCopilotProcessSession(environment, ["copilot"], pid)).toEqual({ session: null, diagnostic: "copilot_log_truncated" });
-  } finally {
-    stats?.mockRestore();
-    await fixture.close();
-  }
-});
+linuxIt("never carries a binding on through another user's copy after a rotation", () =>
+  withLogFixture([], (f, s) => {
+    f.append(register(session));
+    expect(f.binding()?.sessionId).toBe(session);
+    writeFileSync(f.copy(1), readFileSync(f.log, "utf8") + register(other));
+    s.spy(foreignOwner(f.copy(1)));
+    f.truncate();
+    expect(f.read()).toEqual({ session: null, diagnostic: "copilot_log_truncated" });
+  }));
 
-for (const [tail, copied] of ["empty", "written", "in the same bytes"].flatMap((tail) => ["to new files", "over the old copies"].map((copied) => [tail, copied] as const))) {
-  it.skipIf(process.platform !== "linux")(`follows a rotation ${copied} after a binding read from the copies, with the open log ${tail}`, async () => {
-    const fixture = await logFixture([]);
-    const { log } = fixture;
-    const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-    try {
+linuxIt.each(["empty", "written", "in the same bytes"].flatMap((tail) =>
+  ["to new files", "over the old copies"].map((copied) => ({ tail, copied }))))(
+  "follows a rotation $copied after a binding read from the copies, with the open log $tail", ({ tail, copied }) =>
+    withLogFixture([], (f) => {
       const output = tail === "in the same bytes" ? "earlier output\n" : "";
-      writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-      appendFileSync(log, output);
-      expect(fixture.binding()?.sessionId).toBe(session);
-      appendFileSync(log, register(other));
-      if (copied === "to new files") fs.renameSync(copy(1), copy(2));
-      else fs.copyFileSync(copy(1), copy(2));
-      fs.copyFileSync(log, copy(1));
-      fs.truncateSync(log, 0);
-      appendFileSync(log, tail === "written" ? "later output\n" : output);
-      expect(fixture.binding()?.sessionId).toBe(other);
-    } finally { await fixture.close(); }
-  });
-}
+      writeFileSync(f.copy(1), CLI_STARTED + register(session));
+      f.append(output);
+      expect(f.binding()?.sessionId).toBe(session);
+      f.append(register(other));
+      if (copied === "to new files") fs.renameSync(f.copy(1), f.copy(2)); else fs.copyFileSync(f.copy(1), f.copy(2));
+      fs.copyFileSync(f.log, f.copy(1)); f.truncate();
+      f.append(tail === "written" ? "later output\n" : output);
+      expect(f.binding()?.sessionId).toBe(other);
+    }));
 
-it.skipIf(process.platform !== "linux")("never keeps the earlier session when two rotations bring the open log back to the bytes read", async () => {
-  const fixture = await logFixture([]);
-  const { log } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  const rotate = () => {
-    for (let index = 3; index >= 1; index--) if (fs.existsSync(copy(index))) fs.renameSync(copy(index), copy(index + 1));
-    fs.copyFileSync(log, copy(1));
-    fs.truncateSync(log, 0);
-  };
-  const output = "earlier output\n";
-  try {
-    writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    appendFileSync(log, output);
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other));
-    rotate();
-    appendFileSync(log, output);
-    rotate();
-    appendFileSync(log, output);
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt.each([
+  { name: "never keeps the earlier session when two rotations bring the open log back to the bytes read", afterSecond: "earlier output\n" },
+  { name: "never follows the newest of two copies that start with the bytes read", afterSecond: "different output\n" },
+])("$name", ({ afterSecond }) =>
+  withLogFixture([], (f) => {
+    const output = "earlier output\n";
+    writeFileSync(f.copy(1), CLI_STARTED + register(session));
+    f.append(output); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(other)); f.rotate();
+    f.append(output); f.rotate();
+    f.append(afterSecond);
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("keeps a binding the copies carried on when Copilot touches its rotated log", async () => {
-  const fixture = await logFixture([session]);
-  const { log } = fixture;
-  const copy = log.replace(/\.log$/, ".1.log");
-  try {
-    appendFileSync(log, register(session));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    writeFileSync(`${copy}.rotation-staging`, readFileSync(log));
-    fs.renameSync(`${copy}.rotation-staging`, copy);
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "later output\n");
-    const before = fixture.binding();
-    expect(before?.sessionId).toBe(session);
-    // then refreshes the log's timestamps, as it does every 15 minutes
-    const stat = statSync(log);
-    fs.utimesSync(log, stat.atime, new Date(stat.mtimeMs + 1000));
-    expect(fixture.binding()).toEqual(before);
-    appendFileSync(log, register(other));
-    fs.renameSync(copy, log.replace(/\.log$/, ".2.log"));
-    writeFileSync(copy, readFileSync(log, "utf8"));
-    writeFileSync(log, "later output\n");
-    fs.utimesSync(log, stat.atime, new Date(stat.mtimeMs + 2000));
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("keeps a binding the copies carried on when Copilot touches its rotated log", () =>
+  withLogFixture([session], (f) => {
+    f.append(register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.stageCopy(); f.append("later output\n");
+    const before = f.binding(); expect(before?.sessionId).toBe(session);
+    f.touch(1000); expect(f.binding()).toEqual(before);
+    f.append(register(other));
+    fs.renameSync(f.copy(1), f.copy(2));
+    writeFileSync(f.copy(1), readFileSync(f.log, "utf8"));
+    f.rewrite("later output\n"); f.touch(2000);
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("never keeps a binding when the log is emptied and rewritten to the same bytes", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  const copy = log.replace(/\.log$/, ".1.log");
-  try {
-    appendFileSync(log, register(session));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    writeFileSync(`${copy}.rotation-staging`, readFileSync(log));
-    fs.renameSync(`${copy}.rotation-staging`, copy);
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "later output\n");
-    const stat = statSync(log);
-    fs.utimesSync(log, stat.atime, new Date(stat.mtimeMs - 10_000));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other));
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "later output\n");
-    expect(readCopilotProcessSession(environment, ["copilot"], pid)).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
-  } finally { await fixture.close(); }
-});
+linuxIt.each([
+  {
+    name: "never keeps a binding when the log is emptied and rewritten to the same bytes",
+    held: [session], checkBefore: true,
+    mutate: (f: LogFixture) => { f.touch(-10_000); expect(f.binding()?.sessionId).toBe(session); f.append(register(other)); f.truncate(); f.append("later output\n"); },
+  },
+  {
+    name: "never keeps a binding when a switch lost to a rewrite is followed by Copilot's timestamp refresh",
+    held: [session, other], checkBefore: false,
+    mutate: (f: LogFixture) => { expect(f.binding()?.sessionId).toBe(session); f.append(register(session, "Unregistering") + register(other)); f.truncate(); f.append("later output\n"); f.touch(1000, true); },
+  },
+  {
+    name: "leaves a timestamp refresh unproven while Copilot holds more than one session",
+    held: [session, other], checkBefore: false,
+    mutate: (f: LogFixture) => { expect(f.binding()?.sessionId).toBe(session); f.touch(1000, true); },
+  },
+])("$name", ({ held, checkBefore, mutate }) =>
+  withLogFixture(held, (f) => {
+    f.append(register(session));
+    if (checkBefore) expect(f.binding()?.sessionId).toBe(session);
+    f.stageCopy(); f.append("later output\n");
+    mutate(f);
+    expect(f.read()).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
+  }));
 
-it.skipIf(process.platform !== "linux")("never keeps a binding when a switch lost to a rewrite is followed by Copilot's timestamp refresh", async () => {
-  // Copilot keeps holding the previous session's marker after a switch
-  const fixture = await logFixture([session, other]);
-  const { environment, log, pid } = fixture;
-  const copy = log.replace(/\.log$/, ".1.log");
-  try {
-    appendFileSync(log, register(session));
-    writeFileSync(`${copy}.rotation-staging`, readFileSync(log));
-    fs.renameSync(`${copy}.rotation-staging`, copy);
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "ordinary output\n");
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(session, "Unregistering") + register(other));
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "ordinary output\n");
-    const refreshed = new Date(statSync(log).mtimeMs + 1000);
-    fs.utimesSync(log, refreshed, refreshed);
-    expect(readCopilotProcessSession(environment, ["copilot"], pid)).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
-  } finally { await fixture.close(); }
-});
-
-it.skipIf(process.platform !== "linux")("leaves a timestamp refresh unproven while Copilot holds more than one session", async () => {
-  const fixture = await logFixture([session, other]);
-  const { environment, log, pid } = fixture;
-  const copy = log.replace(/\.log$/, ".1.log");
-  try {
-    appendFileSync(log, register(session));
-    writeFileSync(`${copy}.rotation-staging`, readFileSync(log));
-    fs.renameSync(`${copy}.rotation-staging`, copy);
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "later output\n");
-    expect(fixture.binding()?.sessionId).toBe(session);
-    const refreshed = new Date(statSync(log).mtimeMs + 1000);
-    fs.utimesSync(log, refreshed, refreshed);
-    expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_metadata_changed");
-  } finally { await fixture.close(); }
-});
-
-it.skipIf(process.platform !== "linux")("reads a timestamp refresh again when the scan of held sessions cannot say", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  const copy = log.replace(/\.log$/, ".1.log");
-  const realOpendir = fs.opendirSync;
-  try {
-    appendFileSync(log, register(session));
-    writeFileSync(`${copy}.rotation-staging`, readFileSync(log));
-    fs.renameSync(`${copy}.rotation-staging`, copy);
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "later output\n");
-    const before = fixture.binding();
-    expect(before?.sessionId).toBe(session);
-    const refreshed = new Date(statSync(log).mtimeMs + 1000);
-    fs.utimesSync(log, refreshed, refreshed);
+linuxIt("reads a timestamp refresh again when the scan of held sessions cannot say", () =>
+  withLogFixture([session], (f) => {
+    const realOpendir = fs.opendirSync;
+    f.append(register(session)); f.stageCopy(); f.append("later output\n");
+    const before = f.binding(); expect(before?.sessionId).toBe(session);
+    f.touch(1000, true);
     let looks = 0;
     const dirs = spyOn(fs, "opendirSync").mockImplementation(((path: fs.PathLike, ...rest: [fs.OpenDirOptions?]) => {
-      if (path === `/proc/${pid}/fd` && ++looks % 2 === 0) throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+      if (path === `/proc/${f.pid}/fd` && ++looks % 2 === 0) throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
       return realOpendir(path, ...rest);
     }) as typeof fs.opendirSync);
-    try { expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_read_raced"); }
-    finally { dirs.mockRestore(); }
-    expect(fixture.binding()).toEqual(before);
-  } finally { await fixture.close(); }
-});
+    try { expect(f.read().diagnostic).toBe("copilot_log_read_raced"); } finally { dirs.mockRestore(); }
+    expect(f.binding()).toEqual(before);
+  }));
 
-it.skipIf(process.platform !== "linux")("keeps a released session for its handoff through Copilot's timestamp refresh", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  const copy = log.replace(/\.log$/, ".1.log");
-  const released = () => readCopilotProcessSession(environment, ["copilot"], pid, "unregistered").session?.sessionId;
-  try {
-    appendFileSync(log, register(session) + register(session, "Unregistering"));
-    expect(released()).toBe(session);
-    writeFileSync(`${copy}.rotation-staging`, readFileSync(log));
-    fs.renameSync(`${copy}.rotation-staging`, copy);
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "later output\n");
-    expect(released()).toBe(session);
-    const refreshed = new Date(statSync(log).mtimeMs + 1000);
-    fs.utimesSync(log, refreshed, refreshed);
-    expect(released()).toBe(session);
-  } finally { await fixture.close(); }
-});
+linuxIt("keeps a released session for its handoff through Copilot's timestamp refresh", () =>
+  withLogFixture([session], (f) => {
+    const released = () => f.read("unregistered").session?.sessionId;
+    f.append(register(session) + register(session, "Unregistering")); expect(released()).toBe(session);
+    f.stageCopy(); f.append("later output\n"); expect(released()).toBe(session);
+    f.touch(1000, true); expect(released()).toBe(session);
+  }));
 
-it.skipIf(process.platform !== "linux")("replays a large rotated copy for a fresh reader without splitting it into every line", async () => {
-  const fixture = await logFixture([]);
-  const { log } = fixture;
-  const realSplit = String.prototype.split;
-  let longest = 0;
-  const splits = spyOn(String.prototype, "split").mockImplementation(function (this: string, ...args: Parameters<string["split"]>) {
-    const parts = realSplit.apply(this, args);
-    longest = Math.max(longest, parts.length);
-    return parts;
-  } as typeof String.prototype.split);
-  try {
-    writeFileSync(log.replace(/\.log$/, ".1.log"), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session) + "\n".repeat(32 * 1024 * 1024));
-    appendFileSync(log, "later output\n");
-    expect(fixture.binding()?.sessionId).toBe(session);
+linuxIt("replays a large rotated copy for a fresh reader without splitting it into every line", () =>
+  withLogFixture([], (f, s) => {
+    const realSplit = String.prototype.split;
+    let longest = 0;
+    s.spy(spyOn(String.prototype, "split").mockImplementation(function (this: string, ...args: Parameters<string["split"]>) {
+      const parts = realSplit.apply(this, args);
+      longest = Math.max(longest, parts.length);
+      return parts;
+    } as typeof String.prototype.split));
+    writeFileSync(f.copy(1), CLI_STARTED + register(session) + "\n".repeat(32 * 1024 * 1024));
+    f.append("later output\n");
+    expect(f.binding()?.sessionId).toBe(session);
     expect(longest).toBeLessThan(1000);
-  } finally {
-    splits.mockRestore();
-    await fixture.close();
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("never takes a log that still starts with the bytes read for an append across a rotation", async () => {
-  const fixture = await logFixture([]);
-  const { log } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  const output = "earlier output\n";
-  try {
-    writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    appendFileSync(log, output);
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other));
-    fs.renameSync(copy(1), copy(2));
-    fs.copyFileSync(log, copy(1));
-    writeFileSync(log, output + "more output\n");
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("never takes a log that still starts with the bytes read for an append across a rotation", () =>
+  withLogFixture([], (f) => {
+    const output = "earlier output\n";
+    writeFileSync(f.copy(1), CLI_STARTED + register(session));
+    f.append(output); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(other));
+    fs.renameSync(f.copy(1), f.copy(2)); fs.copyFileSync(f.log, f.copy(1));
+    f.rewrite(output + "more output\n");
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("never trusts the same bytes again across a lookup inside Copilot's copy shift", async () => {
-  const fixture = await logFixture([]);
-  const { log } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  const output = "earlier output\n";
-  try {
-    writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    appendFileSync(log, output);
-    expect(fixture.binding()?.sessionId).toBe(session);
-    fs.renameSync(copy(1), copy(2));
-    appendFileSync(log, "ordinary output\n");
-    fixture.binding();
-    appendFileSync(log, register(other));
-    fs.copyFileSync(log, copy(1));
-    writeFileSync(log, output + "ordinary output\n");
-    fs.renameSync(copy(2), copy(3));
-    fs.renameSync(copy(1), copy(2));
-    expect(fixture.binding()?.sessionId).not.toBe(session);
-  } finally { await fixture.close(); }
-});
+linuxIt("never trusts the same bytes again across a lookup inside Copilot's copy shift", () =>
+  withLogFixture([], (f) => {
+    const output = "earlier output\n";
+    writeFileSync(f.copy(1), CLI_STARTED + register(session));
+    f.append(output); expect(f.binding()?.sessionId).toBe(session);
+    fs.renameSync(f.copy(1), f.copy(2)); f.append("ordinary output\n"); f.binding();
+    f.append(register(other)); fs.copyFileSync(f.log, f.copy(1));
+    f.rewrite(output + "ordinary output\n");
+    fs.renameSync(f.copy(2), f.copy(3)); fs.renameSync(f.copy(1), f.copy(2));
+    expect(f.binding()?.sessionId).not.toBe(session);
+  }));
 
-it.skipIf(process.platform !== "linux")("never follows the newest of two copies that start with the bytes read", async () => {
-  const fixture = await logFixture([]);
-  const { log } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  const output = "earlier output\n";
-  const rotate = () => {
-    for (let index = 3; index >= 1; index--) if (fs.existsSync(copy(index))) fs.renameSync(copy(index), copy(index + 1));
-    fs.copyFileSync(log, copy(1));
-    fs.truncateSync(log, 0);
-  };
-  try {
-    writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    appendFileSync(log, output);
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other));
-    rotate();
-    appendFileSync(log, output);
-    rotate();
-    appendFileSync(log, "different output\n");
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("lets a pruned log's latest copied registration outrank an older held marker", () =>
+  withLogFixture([session], (f) => {
+    writeFileSync(f.copy(1), LATER_LINE + register(other));
+    f.append("ordinary output\n");
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("lets a pruned log's latest copied registration outrank an older held marker", async () => {
-  const fixture = await logFixture([session]);
-  const { log } = fixture;
-  try {
-    writeFileSync(log.replace(/\.log$/, ".1.log"), "1970-01-01T00:00:06.000Z [INFO] later output\n" + register(other));
-    appendFileSync(log, "ordinary output\n");
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("does not take a lone held marker when the log starts after launch and records no session", () =>
+  withLogFixture([session], (f) => {
+    for (let i = 1; i <= 4; i++) writeFileSync(f.copy(i), LATER_LINE);
+    f.append("ordinary output\n");
+    expect(f.read()).toEqual({ session: null, diagnostic: "copilot_log_gap" });
+    f.append(register(other));
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("does not take a lone held marker when the log starts after launch and records no session", async () => {
-  const fixture = await logFixture([session]);
-  const { log, environment, pid } = fixture;
-  try {
-    for (let index = 1; index <= 4; index++) {
-      writeFileSync(log.replace(/\.log$/, `.${index}.log`), "1970-01-01T00:00:06.000Z [INFO] later output\n");
-    }
-    appendFileSync(log, "ordinary output\n");
-    expect(readCopilotProcessSession(environment, ["copilot"], pid)).toEqual({ session: null, diagnostic: "copilot_log_gap" });
-    appendFileSync(log, register(other));
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
-
-it.skipIf(process.platform !== "linux")("does not replay an older registration after a shorter same-inode log loses an observed switch", async () => {
-  const fixture = await logFixture([session]);
-  const { log, environment, pid } = fixture;
-  try {
+linuxIt("does not replay an older registration after a shorter same-inode log loses an observed switch", () =>
+  withLogFixture([session], (f) => {
     const old = register(session);
-    appendFileSync(log, old);
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other));
-    expect(fixture.binding()?.sessionId).toBe(other);
-    writeFileSync(log, old);
-    expect(readCopilotProcessSession(environment, ["copilot"], pid)).toEqual({ session: null, diagnostic: "copilot_log_truncated" });
-    appendFileSync(log, register(other));
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+    f.append(old); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(other)); expect(f.binding()?.sessionId).toBe(other);
+    f.rewrite(old);
+    expect(f.read()).toEqual({ session: null, diagnostic: "copilot_log_truncated" });
+    f.append(register(other)); expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-for (const variant of ["release", "rotation gap"] as const) {
-  it.skipIf(process.platform !== "linux")(`does not replay an older registration after a cut with a ${variant}`, async () => {
-    const fixture = await logFixture([session]);
-    const { log, environment, pid } = fixture;
-    const read = () => readCopilotProcessSession(environment, ["copilot"], pid);
-    try {
-      const old = register(session);
-      appendFileSync(log, old + register(other));
-      expect(read().session?.sessionId).toBe(other);
-      if (variant === "release") {
-        appendFileSync(log, register(other, "Unregistering"));
-        expect(read().diagnostic).toBe("copilot_session_unregistered");
-      } else {
-        writeFileSync(log.replace(/\.log$/, ".2.log"), "older archive\n");
-      }
-      writeFileSync(log, old);
-      expect(read().session).toBeNull();
-      if (variant === "rotation gap") fs.unlinkSync(log.replace(/\.log$/, ".2.log"));
-      appendFileSync(log, register(other));
-      expect(read().session?.sessionId).toBe(other);
-    } finally { await fixture.close(); }
-  });
-}
+linuxIt.each(["release", "rotation gap"] as const)("does not replay an older registration after a cut with a %s", (variant) =>
+  withLogFixture([session], (f) => {
+    const old = register(session);
+    f.append(old + register(other)); expect(f.read().session?.sessionId).toBe(other);
+    if (variant === "release") { f.append(register(other, "Unregistering")); expect(f.read().diagnostic).toBe("copilot_session_unregistered"); }
+    else writeFileSync(f.copy(2), "older archive\n");
+    f.rewrite(old); expect(f.read().session).toBeNull();
+    if (variant === "rotation gap") fs.unlinkSync(f.copy(2));
+    f.append(register(other)); expect(f.read().session?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("proves the copies again while the open log is empty, so two rotations never leave the earlier session", async () => {
-  const fixture = await logFixture([]);
-  const { log } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  try {
-    writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other));
-    fs.renameSync(copy(1), copy(2));
-    fs.copyFileSync(log, copy(1));
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "ordinary output\n");
-    fs.renameSync(copy(2), copy(3));
-    fs.renameSync(copy(1), copy(2));
-    fs.copyFileSync(log, copy(1));
-    fs.truncateSync(log, 0);
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("proves the copies again while the open log is empty, so two rotations never leave the earlier session", () =>
+  withLogFixture([], (f) => {
+    writeFileSync(f.copy(1), CLI_STARTED + register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(other)); f.rotate();
+    f.append("ordinary output\n"); f.rotate();
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("never binds a fresh reader to a session in the copies while the newest is missing", async () => {
-  const fixture = await logFixture([]);
-  const { environment, log, pid } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  try {
-    writeFileSync(copy(2), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    appendFileSync(log, "ordinary output\n");
-    expect(readCopilotProcessSession(environment, ["copilot"], pid)).toEqual({ session: null, diagnostic: "copilot_log_read_raced" });
-    writeFileSync(copy(1), register(other));
-    fs.truncateSync(log, 0);
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("never binds a fresh reader to a session in the copies while the newest is missing", () =>
+  withLogFixture([], (f) => {
+    writeFileSync(f.copy(2), CLI_STARTED + register(session)); f.append("ordinary output\n");
+    expect(f.read()).toEqual({ session: null, diagnostic: "copilot_log_read_raced" });
+    writeFileSync(f.copy(1), register(other)); f.truncate();
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-for (const rotations of [1, 2]) {
-  it.skipIf(process.platform !== "linux")(`never shows a session left in the copies when a lookup lands inside rotation ${rotations}`, async () => {
-    const fixture = await logFixture([]);
-    const { log } = fixture;
-    const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-    // as Copilot 1.0 rotates: the copies move up by rename, and for a moment there is no newest copy;
-    // then the new one is written beside them, renamed into place, and the open log is emptied
-    const moveUp = () => { for (let index = 3; index >= 1; index--) if (fs.existsSync(copy(index))) fs.renameSync(copy(index), copy(index + 1)); };
-    const placeNewest = () => {
-      writeFileSync(`${copy(1)}.rotation-staging`, readFileSync(log));
-      fs.renameSync(`${copy(1)}.rotation-staging`, copy(1));
-      fs.truncateSync(log, 0);
-    };
-    try {
-      writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-      expect(fixture.binding()?.sessionId).toBe(session);
-      appendFileSync(log, register(other));
-      if (rotations === 2) {
-        moveUp();
-        placeNewest();
-        appendFileSync(log, "ordinary output\n");
-      }
-      moveUp();
-      expect(fixture.binding()?.sessionId).toBe(rotations === 1 ? other : undefined);
-      placeNewest();
-      appendFileSync(log, register(other));
-      expect(fixture.binding()?.sessionId).toBe(other);
-    } finally { await fixture.close(); }
-  });
-}
+linuxIt.each([1, 2])("never shows a session left in the copies when a lookup lands inside rotation %d", (rotations) =>
+  withLogFixture([], (f) => {
+    writeFileSync(f.copy(1), CLI_STARTED + register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(other));
+    if (rotations === 2) { f.moveUp(); f.stageCopy(); f.append("ordinary output\n"); }
+    f.moveUp();
+    expect(f.binding()?.sessionId).toBe(rotations === 1 ? other : undefined);
+    f.stageCopy(); f.append(register(other));
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("never lets the copies stand in for a log emptied while it was read", async () => {
-  const fixture = await logFixture([]);
-  const { environment, log, pid } = fixture;
-  const realRead = fs.readSync;
-  let emptied = false;
-  try {
-    writeFileSync(log.replace(/\.log$/, ".1.log"), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    appendFileSync(log, register(other));
-    const identity = fs.statSync(log, { bigint: true });
-    const reads = spyOn(fs, "readSync").mockImplementation(((fd: number, ...rest: [NodeJS.ArrayBufferView, number, number, number | null]) => {
-      const read = realRead(fd, ...rest);
+linuxIt("never lets the copies stand in for a log emptied while it was read", () =>
+  withLogFixture([], (f) => {
+    let emptied = false;
+    writeFileSync(f.copy(1), CLI_STARTED + register(session));
+    f.append(register(other));
+    const id = fs.statSync(f.log, { bigint: true });
+    const reads = spyReadSync(({ fd, count }) => {
       const stat = fs.fstatSync(fd, { bigint: true });
-      if (!emptied && stat.dev === identity.dev && stat.ino === identity.ino && read > 0) {
-        emptied = true;
-        fs.truncateSync(log, 0);
-      }
-      return read;
-    }) as typeof fs.readSync);
-    try { expect(readCopilotProcessSession(environment, ["copilot"], pid).session).toBeNull(); }
-    finally { reads.mockRestore(); }
+      if (!emptied && stat.dev === id.dev && stat.ino === id.ino && count > 0) { emptied = true; f.truncate(); }
+    });
+    try { expect(f.read().session).toBeNull(); } finally { reads.mockRestore(); }
     expect(emptied).toBe(true);
-  } finally { await fixture.close(); }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("reads the log again when it rotates while it is read", async () => {
-  const fixture = await logFixture([]);
-  const { log } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  const output = "earlier output\n";
-  const realLstat = fs.lstatSync;
-  let samples = 0;
-  const stats = spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
-    if (args[0] === copy(1) && ++samples === 2) {
-      appendFileSync(log, register(other));
-      fs.renameSync(copy(1), copy(2));
-      fs.copyFileSync(log, copy(1));
-      fs.truncateSync(log, 0);
-      appendFileSync(log, output);
-    }
-    return realLstat(...args);
-  }) as typeof fs.lstatSync);
-  try {
-    writeFileSync(copy(1), "1970-01-01T00:00:00.104Z [INFO] CLI started\n" + register(session));
-    appendFileSync(log, output);
-    expect(fixture.binding()?.sessionId).toBe(other);
-  } finally {
-    stats.mockRestore();
-    await fixture.close();
-  }
-});
+linuxIt("reads the log again when it rotates while it is read", () =>
+  withLogFixture([], (f, s) => {
+    const output = "earlier output\n";
+    const realLstat = fs.lstatSync;
+    let samples = 0;
+    s.spy(spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+      if (args[0] === f.copy(1) && ++samples === 2) { f.append(register(other)); f.rotate(); f.append(output); }
+      return realLstat(...args);
+    }) as typeof fs.lstatSync));
+    writeFileSync(f.copy(1), CLI_STARTED + register(session));
+    f.append(output);
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-/**
- * Reports every later change to `file` with the times it has now, as a kernel without fine-grained file timestamps
- * (Linux before 6.13) stamps every change within one tick of its file clock.
- */
-function oneFileClockTick(file: string) {
-  const now = fs.statSync(file, { bigint: true });
-  const realFstat = fs.fstatSync;
-  function tickStat(fd: number, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
-  function tickStat(fd: number, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
-  function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
-  function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
-    const stat = realFstat(fd, options);
-    if (BigInt(stat.dev) === now.dev && BigInt(stat.ino) === now.ino) {
-      Object.assign(stat, typeof stat.mtimeMs === "bigint"
-        ? { mtimeMs: now.mtimeMs, ctimeMs: now.ctimeMs, mtimeNs: now.mtimeNs, ctimeNs: now.ctimeNs }
-        : { mtimeMs: Number(now.mtimeMs), ctimeMs: Number(now.ctimeMs) });
-    }
-    return stat;
-  }
-  return spyOn(fs, "fstatSync").mockImplementation(tickStat);
-}
-
-it.skipIf(process.platform !== "linux")("keeps a logged binding when only the log's timestamps change", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  try {
-    appendFileSync(log, register(session));
-    const before = fixture.binding();
-    expect(before?.sessionId).toBe(session);
-    const stat = statSync(log);
-    fs.utimesSync(log, stat.atime, new Date(stat.mtimeMs + 1000));
-    expect(fixture.binding()).toEqual(before);
-    appendFileSync(log, register(other).slice(0, 60));
-    const tick = oneFileClockTick(log);
+linuxIt("keeps a logged binding when only the log's timestamps change", () =>
+  withLogFixture([session], (f) => {
+    f.append(register(session));
+    const before = f.binding(); expect(before?.sessionId).toBe(session);
+    f.touch(1000); expect(f.binding()).toEqual(before);
+    f.append(register(other).slice(0, 60));
+    const tick = oneFileClockTick(f.log);
     try {
-      expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_partial");
-      fs.truncateSync(log, register(session).length);
-      const reread = fixture.binding();
+      expect(f.read().diagnostic).toBe("copilot_log_partial");
+      f.truncate(register(session).length);
+      const reread = f.binding();
       expect(reread?.sessionId).toBe(session);
       expect(reread?.generation).not.toBe(before?.generation);
     } finally { tick.mockRestore(); }
-    writeFileSync(log, "x".repeat(register(session).length - 1) + "\n");
-    expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_rewritten");
-  } finally { await fixture.close(); }
-});
+    f.rewrite("x".repeat(register(session).length - 1) + "\n");
+    expect(f.read().diagnostic).toBe("copilot_log_rewritten");
+  }));
 
-it.skipIf(process.platform !== "linux")("never replays a log copy older than the bytes already read", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  try {
-    writeFileSync(log.replace(/\.log$/, ".1.log"), register(other));
-    appendFileSync(log, register(session));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "after an uncopied truncation\n");
-    expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-    appendFileSync(log, register(session));
-    expect(copilotProcessSession(environment, ["copilot"], pid)).toMatchObject({ sessionId: session, logged: true });
-  } finally { await fixture.close(); }
-});
+linuxIt("never replays a log copy older than the bytes already read", () =>
+  withLogFixture([session], (f) => {
+    writeFileSync(f.copy(1), register(other));
+    f.append(register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.truncate(); f.append("after an uncopied truncation\n");
+    expect(f.proc()).toBeNull();
+    f.append(register(session));
+    expect(f.proc()).toMatchObject({ sessionId: session, logged: true });
+  }));
 
-it.skipIf(process.platform !== "linux")("keeps an observed release through a truncation no copy continues", async () => {
-  const fixture = await logFixture([session]);
-  const { environment, log, pid } = fixture;
-  const read = () => readCopilotProcessSession(environment, ["copilot"], pid);
-  try {
-    appendFileSync(log, register(session) + register(session, "Unregistering"));
-    expect(read().diagnostic).toBe("copilot_session_unregistered");
-    fs.truncateSync(log, 0);
-    appendFileSync(log, "after an uncopied truncation\n");
-    expect(read().diagnostic).toBe("copilot_session_unregistered");
-    expect(copilotProcessSession(environment, ["copilot"], pid, "unregistered")).toBeNull();
-    appendFileSync(log, register(session));
-    expect(read().session).toMatchObject({ sessionId: session, logged: true });
-  } finally { await fixture.close(); }
-});
+linuxIt("keeps an observed release through a truncation no copy continues", () =>
+  withLogFixture([session], (f) => {
+    f.append(register(session) + register(session, "Unregistering"));
+    expect(f.read().diagnostic).toBe("copilot_session_unregistered");
+    f.truncate(); f.append("after an uncopied truncation\n");
+    expect(f.read().diagnostic).toBe("copilot_session_unregistered");
+    expect(f.proc("unregistered")).toBeNull();
+    f.append(register(session));
+    expect(f.read().session).toMatchObject({ sessionId: session, logged: true });
+  }));
 
-it.skipIf(process.platform !== "linux")("follows a second rotation that comes before the rotated log holds a line", async () => {
-  const fixture = await logFixture([session, other]);
-  const { log } = fixture;
-  const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-  const rotate = () => {
-    if (fs.existsSync(copy(1))) fs.renameSync(copy(1), copy(2));
-    writeFileSync(copy(1), readFileSync(log));
-    fs.truncateSync(log, 0);
-  };
-  try {
-    appendFileSync(log, register(session));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other));
-    rotate();
-    const switched = fixture.binding();
+linuxIt("follows a second rotation that comes before the rotated log holds a line", () =>
+  withLogFixture([session, other], (f) => {
+    f.append(register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(other)); f.rotate(1, "write");
+    const switched = f.binding();
     expect(switched?.sessionId).toBe(other);
-    expect(fixture.binding()).toEqual(switched);
-    appendFileSync(log, register(session));
-    rotate();
-    appendFileSync(log, "after the second rotation\n");
-    expect(fixture.binding()?.sessionId).toBe(session);
-  } finally { await fixture.close(); }
-});
+    expect(f.binding()).toEqual(switched);
+    f.append(register(session)); f.rotate(1, "write");
+    f.append("after the second rotation\n");
+    expect(f.binding()?.sessionId).toBe(session);
+  }));
 
-for (const between of ["output", "another registration"] as const) {
-  it.skipIf(process.platform !== "linux")(`waits out a rotation moving its copies up after ${between}, then follows it`, async () => {
-    const fixture = await logFixture([session, other]);
-    const { environment, log, pid } = fixture;
-    const copy = (index: number) => log.replace(/\.log$/, `.${index}.log`);
-    const read = () => readCopilotProcessSession(environment, ["copilot"], pid);
-    try {
-      appendFileSync(log, register(session));
-      const before = fixture.binding();
-      expect(before?.sessionId).toBe(session);
-      appendFileSync(log, between === "output" ? "later output\n" : register(other));
-      writeFileSync(copy(1), readFileSync(log));
-      fs.truncateSync(log, 0);
-      appendFileSync(log, "after the first rotation\n");
-      // Copilot 1.0 moves the copies up before it renames the new one into place
-      fs.renameSync(copy(1), copy(2));
-      expect(read().diagnostic).toBe("copilot_log_read_raced");
-      expect(read().diagnostic).toBe("copilot_log_read_raced");
-      writeFileSync(copy(1), readFileSync(log));
-      fs.truncateSync(log, 0);
-      appendFileSync(log, "after the second rotation\n");
-      if (between === "output") expect(fixture.binding()).toEqual(before);
-      else expect(fixture.binding()?.sessionId).toBe(other);
-    } finally { await fixture.close(); }
-  });
-}
+linuxIt.each(["output", "another registration"] as const)("waits out a rotation moving its copies up after %s, then follows it", (between) =>
+  withLogFixture([session, other], (f) => {
+    f.append(register(session));
+    const before = f.binding(); expect(before?.sessionId).toBe(session);
+    f.append(between === "output" ? "later output\n" : register(other));
+    writeFileSync(f.copy(1), readFileSync(f.log)); f.truncate();
+    f.append("after the first rotation\n");
+    fs.renameSync(f.copy(1), f.copy(2));
+    expect(f.read().diagnostic).toBe("copilot_log_read_raced");
+    expect(f.read().diagnostic).toBe("copilot_log_read_raced");
+    writeFileSync(f.copy(1), readFileSync(f.log)); f.truncate();
+    f.append("after the second rotation\n");
+    if (between === "output") expect(f.binding()).toEqual(before); else expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("binds a registration in the open log while a log copy stays missing", async () => {
-  const fixture = await logFixture([session, other]);
-  const { environment, log, pid } = fixture;
-  try {
-    appendFileSync(log, register(session));
-    expect(fixture.binding()?.sessionId).toBe(session);
-    writeFileSync(log.replace(/\.log$/, ".2.log"), readFileSync(log));
-    fs.truncateSync(log, 0);
-    appendFileSync(log, register(other));
-    expect(readCopilotProcessSession(environment, ["copilot"], pid).session?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("binds a registration in the open log while a log copy stays missing", () =>
+  withLogFixture([session, other], (f) => {
+    f.append(register(session)); expect(f.binding()?.sessionId).toBe(session);
+    writeFileSync(f.copy(2), readFileSync(f.log)); f.truncate();
+    f.append(register(other));
+    expect(f.read().session?.sessionId).toBe(other);
+  }));
+
+// --- Transcript parsing, metadata, pagination, and tool outputs ---
 
 it("parses persisted Copilot messages and tool rounds once, with failures and recorded metadata", () => {
   const text = start + prompt("Visible prompt")
@@ -920,17 +744,16 @@ it("reads a redacted recorded CLI session with root task ancestry and a tool-onl
   expect(parseConversationMetadata(recorded, "copilot-transcript").model).toBe("fixture-model");
 });
 
-it("names the pictures a recorded 1.0.105 session interned, attached and tool-read, and reads each back by its digest", async () => {
-  const recorded = readFileSync(new URL("./fixtures/copilot-pictures-1.0.105-events.jsonl", import.meta.url), "utf8");
-  const red = "copilot:db47bba5fe6470a832370fa0ca3cbfd9194dd1e36eaa3d67fdd33bea01d4b66a";
-  const blue = "copilot:c75fe07b33afb7b182fa53cd500727a7cfa1699443a17d87d053d6536ad65438";
-  const turns = parseCopilotTranscript(recorded);
-  expect(turns.map(({ role }) => role)).toEqual(["user", "assistant"]);
-  expect(turns[0]?.parts.slice(1)).toEqual([{ kind: "image", media_type: "image/png", ref: red }]);
-  expect(turns[1]?.parts[0]).toMatchObject({ kind: "tool", name: "view", images: [{ media_type: "image/png", ref: blue }] });
-  const dir = mkdtempSync(join(tmpdir(), "copilot-pictures-"));
-  const path = join(dir, "events.jsonl");
-  try {
+it("names the pictures a recorded 1.0.105 session interned, attached and tool-read, and reads each back by its digest", () =>
+  withTempDir("copilot-pictures-", async (dir) => {
+    const recorded = readFileSync(new URL("./fixtures/copilot-pictures-1.0.105-events.jsonl", import.meta.url), "utf8");
+    const red = "copilot:db47bba5fe6470a832370fa0ca3cbfd9194dd1e36eaa3d67fdd33bea01d4b66a";
+    const blue = "copilot:c75fe07b33afb7b182fa53cd500727a7cfa1699443a17d87d053d6536ad65438";
+    const turns = parseCopilotTranscript(recorded);
+    expect(turns.map(({ role }) => role)).toEqual(["user", "assistant"]);
+    expect(turns[0]?.parts.slice(1)).toEqual([{ kind: "image", media_type: "image/png", ref: red }]);
+    expect(turns[1]?.parts[0]).toMatchObject({ kind: "tool", name: "view", images: [{ media_type: "image/png", ref: blue }] });
+    const path = join(dir, "events.jsonl");
     writeFileSync(path, recorded);
     for (const ref of [red, blue]) {
       const image = await copilotImage(path, ref);
@@ -944,56 +767,46 @@ it("names the pictures a recorded 1.0.105 session interned, attached and tool-re
     expect((await copilotImage(path, red))?.mediaType).toBe("image/png");
     writeFileSync(path, recorded.replace("iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAAU0lEQVR4", "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAAU0lEQVR5"));
     expect(await copilotImage(path, red)).toBeNull();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+  }));
 
-it.each(["assistant.message", "tool.execution_start"])("preserves string arguments from %s with bounded display and verified tool output", (type) => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-string-arguments-"));
-  const path = join(dir, "events.jsonl");
-  const inputs = ['{ "command": "pwd" }', "{not valid JSON", '"freeform"', "x".repeat(16_001)];
-  try {
-    writeFileSync(path, start + prompt("Check") + inputs.map((input, index) => {
-      const request = { toolCallId: `string-${index}`, arguments: input };
-      return line(type, type === "assistant.message"
-        ? { toolRequests: [{ ...request, name: "shell" }] }
-        : { ...request, toolName: "shell" })
-        + line("tool.execution_complete", { toolCallId: request.toolCallId, success: false, result: { content: `output ${index} `.repeat(1000) } });
+it.each(["assistant.message", "tool.execution_start"])("preserves string arguments from %s with bounded display and verified tool output", (type) =>
+  withTranscript("copilot-string-arguments-", (path) => {
+    const inputs = ['{ "command": "pwd" }', "{not valid JSON", '"freeform"', "x".repeat(16_001)];
+    writeFileSync(path, start + prompt("Check") + inputs.map((input, i) => {
+      const req = { toolCallId: `string-${i}`, arguments: input };
+      return line(type, type === "assistant.message" ? { toolRequests: [{ ...req, name: "shell" }] } : { ...req, toolName: "shell" })
+        + line("tool.execution_complete", { toolCallId: req.toolCallId, success: false, result: { content: `output ${i} `.repeat(1000) } });
     }).join("") + answer("Finished."));
-    const page = transcriptPage("copilot-transcript", path);
+    const page = pageOf(path);
     const tools = page.turns.flatMap((turn) => turn.parts).filter((part) => part.kind === "tool");
     expect(tools).toHaveLength(inputs.length);
-    for (const [index, tool] of tools.entries()) {
-      expect(tool.input).toBe(inputs[index]!.slice(0, 16_000));
+    for (const [i, tool] of tools.entries()) {
+      expect(tool.input).toBe(inputs[i]!.slice(0, 16_000));
       expect(tool.error).toBe(true);
       expect(tool.output_ref).toMatch(/^string-\d+@/);
-      expect(transcriptToolOutput("copilot-transcript", path, tool.output_ref!)).toBe(`output ${index} `.repeat(1000));
+      expect(outputOf(path, tool.output_ref!)).toBe(`output ${i} `.repeat(1000));
     }
     expect(tools[0]?.summary).toBe("pwd");
     expect(page.turns.at(-1)?.parts.at(-1)).toEqual({ kind: "text", text: "Finished.", phase: "final_answer" });
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+  }));
 
-it("keeps root prompts carrying parentAgentTaskId and pages at those prompts", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-root-page-"));
-  const path = join(dir, "events.jsonl");
-  try {
-    const root = (i: number) => line("user.message", { content: `root ${i}`, parentAgentTaskId: `task-${i}` });
-    writeFileSync(path, start + Array.from({ length: 65 }, (_, i) => root(i) + answer(`response ${i}`)
+it("keeps root prompts carrying parentAgentTaskId and pages at those prompts", () =>
+  withTranscript("copilot-root-page-", (path) => {
+    writeFileSync(path, start + Array.from({ length: 65 }, (_, i) =>
+      line("user.message", { content: `root ${i}`, parentAgentTaskId: `task-${i}` }) + answer(`response ${i}`)
       + line("user.message", { content: `child ${i}`, parentAgentTaskId: `task-${i}`, agentId: "child" }, "child")).join(""));
-    const latest = transcriptPage("copilot-transcript", path);
-    expect(latest.turns.filter((turn) => turn.role === "user").map((turn) => turn.parts[0])).toContainEqual({ kind: "text", text: "root 64" });
+    const latest = pageOf(path);
+    expect(latest.turns.filter((t) => t.role === "user").map((t) => t.parts[0])).toContainEqual({ kind: "text", text: "root 64" });
     expect(latest.cursor).not.toBeNull();
-    const older = transcriptPage("copilot-transcript", path, { before: latest.cursor! });
+    const older = pageOf(path, { before: latest.cursor! });
     expect(older.turns[0]?.parts[0]).toEqual({ kind: "text", text: "root 0" });
-    expect([...latest.turns, ...older.turns].some((turn) => turn.parts.some((part) => part.kind === "text" && part.text.startsWith("child")))).toBe(false);
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+    expect([...latest.turns, ...older.turns].some((t) => t.parts.some((p) => p.kind === "text" && p.text.startsWith("child")))).toBe(false);
+  }));
 
 it("reads initial model and effort then folds native changes in order", () => {
   const header = line("session.start", { sessionId: session, selectedModel: "initial-model", reasoningEffort: "high" });
-  expect(parseConversationMetadata(header, "copilot-transcript")).toEqual({ model: "initial-model", reasoning_effort: "high" });
-  expect(parseConversationMetadata(header + line("session.model_change", { newModel: "next-model", reasoningEffort: "low" })
-    + line("session.resume", { selectedModel: "resumed-model", reasoningEffort: "medium" }), "copilot-transcript"))
+  expect(metaOf(header)).toEqual({ model: "initial-model", reasoning_effort: "high" });
+  expect(metaOf(header + line("session.model_change", { newModel: "next-model", reasoningEffort: "low" }) + line("session.resume", { selectedModel: "resumed-model", reasoningEffort: "medium" })))
     .toEqual({ model: "resumed-model", reasoning_effort: "medium" });
 });
 
@@ -1005,29 +818,18 @@ it("keeps unphased completed prose available as an answer, and explicit commenta
 
 it.each(["assistant.message", "tool.execution_start"])("renders Autopilot summaries from %s without duplicating an explicit answer or a child completion", (type) => {
   const completion = (id: string, summary: string) =>
-    line(type, type === "assistant.message"
-      ? { toolRequests: [{ toolCallId: id, name: "task_complete", arguments: { summary } }] }
-      : { toolCallId: id, toolName: "task_complete", arguments: { summary } })
+    line(type, type === "assistant.message" ? { toolRequests: [{ toolCallId: id, name: "task_complete", arguments: { summary } }] } : { toolCallId: id, toolName: "task_complete", arguments: { summary } })
     + line("tool.execution_complete", { toolCallId: id, success: true, result: { content: "Task complete." } });
-  const transcript = start + prompt("first") + answer("Working", "commentary")
-    + completion("done-1", "Completed first task.")
-    + line("session.task_complete", { summary: "Completed first task." })
-    + prompt("second") + completion("done-2", "Tool fallback.")
-    + line("session.task_complete", { summary: "Authoritative second summary." })
-    + answer("Actual final reply.")
-    + line("session.task_complete", { summary: "Do not repeat the final reply." })
+  const turns = parseCopilotTranscript(start + prompt("first") + answer("Working", "commentary")
+    + completion("done-1", "Completed first task.") + line("session.task_complete", { summary: "Completed first task." })
+    + prompt("second") + completion("done-2", "Tool fallback.") + line("session.task_complete", { summary: "Authoritative second summary." })
+    + answer("Actual final reply.") + line("session.task_complete", { summary: "Do not repeat the final reply." })
     + prompt("third") + line("assistant.message", { content: "child", phase: "commentary" }, "child")
     + line("session.task_complete", { summary: "child secret", agentId: "child" }, "child")
     + line("assistant.message", { toolRequests: [{ toolCallId: "failed", name: "task_complete", arguments: { summary: "failed" } }] })
-    + line("tool.execution_complete", { toolCallId: "failed", success: false, result: { content: "failed" } });
-  const turns = parseCopilotTranscript(transcript);
-  expect(turns[1]?.parts.filter((part) => part.kind === "text")).toEqual([
-    { kind: "text", text: "Working", phase: "commentary" },
-    { kind: "text", text: "Completed first task.", phase: "final_answer" },
-  ]);
-  expect(turns[3]?.parts.filter((part) => part.kind === "text")).toEqual([
-    { kind: "text", text: "Actual final reply.", phase: "final_answer" },
-  ]);
+    + line("tool.execution_complete", { toolCallId: "failed", success: false, result: { content: "failed" } }));
+  expect(turns[1]?.parts.filter((p) => p.kind === "text")).toEqual([{ kind: "text", text: "Working", phase: "commentary" }, { kind: "text", text: "Completed first task.", phase: "final_answer" }]);
+  expect(turns[3]?.parts.filter((p) => p.kind === "text")).toEqual([{ kind: "text", text: "Actual final reply.", phase: "final_answer" }]);
   expect(JSON.stringify(turns)).not.toContain("child secret");
   expect(JSON.stringify(turns)).not.toContain('"text":"failed"');
 });
@@ -1036,244 +838,187 @@ it.each(["commentary", "final_answer", undefined])("tracks the latest assistant 
   const stamp = "2026-10-21T00:00:05Z";
   const transcript = start + prompt("question") + answer("Working.", "commentary")
     + JSON.stringify({ type: "assistant.message", timestamp: stamp, data: { content: "Latest message.", phase } }) + "\n";
-  expect(parseCopilotTranscript(transcript).at(-1)).toMatchObject({
-    ts: "2026-10-21T00:00:00Z", end_ts: stamp,
-  });
-  const missingTimestamp = JSON.stringify({ type: "assistant.turn_end", data: {}, timestamp: null }) + "\n";
-  expect(parseCopilotTranscript(transcript + missingTimestamp).at(-1)?.end_ts).toBe(stamp);
+  expect(parseCopilotTranscript(transcript).at(-1)).toMatchObject({ ts: "2026-10-21T00:00:00Z", end_ts: stamp });
+  expect(parseCopilotTranscript(transcript + JSON.stringify({ type: "assistant.turn_end", data: {}, timestamp: null }) + "\n").at(-1)?.end_ts).toBe(stamp);
 });
 
 it("does not repeat a completion summary already present in the last unphased reply", () => {
   for (const phase of [undefined, "commentary"]) {
     for (const ending of ["", prompt("next question")]) {
-      const turns = parseCopilotTranscript(start + prompt("finish")
-        + line("assistant.message", { content: "All done.", phase })
+      const turns = parseCopilotTranscript(start + prompt("finish") + line("assistant.message", { content: "All done.", phase })
         + line("session.task_complete", { summary: "All done." }) + ending);
       expect(turns[1]?.parts).toEqual([{ kind: "text", text: "All done.", phase: "final_answer" }]);
     }
   }
-  const distinct = parseCopilotTranscript(start + prompt("finish")
-    + line("assistant.message", { content: "Working." })
-    + line("session.task_complete", { summary: "All done." }));
-  expect(distinct[1]?.parts).toHaveLength(2);
+  expect(parseCopilotTranscript(start + prompt("finish") + line("assistant.message", { content: "Working." })
+    + line("session.task_complete", { summary: "All done." }))[1]?.parts).toHaveLength(2);
 });
 
 it("advances activity time past intermediate tool rounds and the final answer without changing turn boundaries", () => {
-  const at = (type: string, data: object, second: number) =>
-    JSON.stringify({ type, data, timestamp: `2026-10-21T00:00:0${second}Z` }) + "\n";
-  const work = start + prompt("question") + at("assistant.message", { content: "Working.", phase: "commentary" }, 1)
-    + at("assistant.turn_end", {}, 2);
-  const final = work + at("assistant.message", { content: "Done.", phase: "final_answer" }, 3);
-  const completed = final + at("assistant.turn_end", {}, 4);
+  const atSec = (type: string, data: object, second: number) => JSON.stringify({ type, data, timestamp: `2026-10-21T00:00:0${second}Z` }) + "\n";
+  const work = start + prompt("question") + atSec("assistant.message", { content: "Working.", phase: "commentary" }, 1) + atSec("assistant.turn_end", {}, 2);
+  const final = work + atSec("assistant.message", { content: "Done.", phase: "final_answer" }, 3);
+  const completed = final + atSec("assistant.turn_end", {}, 4);
   expect(parseCopilotTranscript(work).at(-1)?.end_ts).toBe("2026-10-21T00:00:02Z");
   expect(parseCopilotTranscript(final).at(-1)?.end_ts).toBe("2026-10-21T00:00:03Z");
   expect(parseCopilotTranscript(completed).at(-1)?.end_ts).toBe("2026-10-21T00:00:04Z");
-  const turns = parseCopilotTranscript(completed + at("user.message", { content: "Next question." }, 5)
-    + at("assistant.turn_end", {}, 6));
+  const turns = parseCopilotTranscript(completed + atSec("user.message", { content: "Next question." }, 5) + atSec("assistant.turn_end", {}, 6));
   expect(turns.map(({ role }) => role)).toEqual(["user", "assistant", "user"]);
   expect(turns[1]?.end_ts).toBe("2026-10-21T00:00:04Z");
   expect(turns[2]?.end_ts).toBeUndefined();
 });
 
-it("pages bounded native turns and observes append, torn lines, and same-file resume without reset", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-page-"));
-  const path = join(dir, "events.jsonl");
-  try {
+it("pages bounded native turns and observes append, torn lines, and same-file resume without reset", () =>
+  withTranscript("copilot-page-", (path) => {
     writeFileSync(path, start + Array.from({ length: 65 }, (_, i) => prompt(`prompt ${i}`) + answer(`answer ${i}`)).join(""));
-    const first = transcriptPage("copilot-transcript", path);
+    const first = pageOf(path);
     expect(first.turns.at(-1)?.parts[0]).toEqual({ kind: "text", text: "answer 64", phase: "final_answer" });
     expect(first.cursor).not.toBeNull();
-    const older = transcriptPage("copilot-transcript", path, { before: first.cursor! });
+    const older = pageOf(path, { before: first.cursor! });
     expect(older.turns[0]?.parts[0]).toEqual({ kind: "text", text: "prompt 0" });
     appendFileSync(path, '{"type":"user.message","data":');
-    expect(transcriptPage("copilot-transcript", path).turns).toEqual(first.turns);
+    expect(pageOf(path).turns).toEqual(first.turns);
     appendFileSync(path, '{"content":"completed partial prompt"}}\n' + line("session.resume", { selectedModel: "fixture-model" }) + prompt("after resume") + answer("still here"));
-    const resumed = transcriptPage("copilot-transcript", path);
+    const resumed = pageOf(path);
     expect(resumed.history_id).toBe(first.history_id);
     expect(resumed.turns.at(-1)?.parts[0]).toEqual({ kind: "text", text: "still here", phase: "final_answer" });
-    expect(transcriptPage("copilot-transcript", path, { before: first.cursor! }).turns).toEqual(older.turns);
+    expect(pageOf(path, { before: first.cursor! }).turns).toEqual(older.turns);
     writeFileSync(path, start + prompt("replacement"));
-    expect(() => transcriptPage("copilot-transcript", path, { before: first.cursor! })).toThrow(HistoryChanged);
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+    expect(() => pageOf(path, { before: first.cursor! })).toThrow(HistoryChanged);
+  }));
 
-it("fetches only a bounded complete output for the selected native call ID", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-output-"));
-  const path = join(dir, "events.jsonl");
-  try {
-    writeFileSync(path, start + prompt("tool")
-      + line("assistant.message", { content: "", toolRequests: [{ toolCallId: "call-1", name: "shell", arguments: {} }] })
-      + line("tool.execution_complete", { toolCallId: "call-1", success: true, result: { content: "x".repeat(5000) } })
-      + line("tool.execution_complete", { toolCallId: "unrelated", success: true, result: { content: "hidden" } }));
-    const part = transcriptPage("copilot-transcript", path).turns.at(-1)?.parts[0];
+it("fetches only a bounded complete output for the selected native call ID", () =>
+  withTranscript("copilot-output-", (path, dir) => {
+    writeFileSync(path, start + prompt("tool") + toolReq("call-1", "shell", { arguments: {} }) + toolDone("call-1", "x".repeat(5000), true) + toolDone("unrelated", "hidden", true));
+    const part = pageOf(path).turns.at(-1)?.parts[0];
     const ref = part?.kind === "tool" ? part.output_ref : undefined;
     expect(ref).toMatch(/^call-1@[0-9a-z]+@[0-9a-z]+@[0-9a-f]{32}$/);
-    expect(transcriptToolOutput("copilot-transcript", path, ref!)).toBe("x".repeat(5000));
-    expect(transcriptToolOutput("copilot-transcript", path, "call-1")).toBe("x".repeat(5000));
-    expect(transcriptToolOutput("copilot-transcript", path, "../secret")).toBeNull();
-    expect(transcriptToolOutput("copilot-transcript", path, "unrelated")).toBeNull();
+    expect(outputOf(path, ref!)).toBe("x".repeat(5000));
+    expect(outputOf(path, "call-1")).toBe("x".repeat(5000));
+    expect(outputOf(path, "../secret")).toBeNull();
+    expect(outputOf(path, "unrelated")).toBeNull();
     const alias = join(dir, "alias.jsonl");
     symlinkSync(path, alias);
-    expect(() => transcriptPage("copilot-transcript", alias)).toThrow(ConversationUnavailable);
-    expect(transcriptToolOutput("copilot-transcript", alias, "call-1")).toBeNull();
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+    expect(() => pageOf(alias)).toThrow(ConversationUnavailable);
+    expect(outputOf(alias, "call-1")).toBeNull();
+  }));
 
-it("reads a complete Copilot tool result at EOF across read chunks, but refuses malformed or oversized EOF records", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-output-eof-"));
-  const path = join(dir, "events.jsonl");
-  try {
-    const request = start + line("assistant.message", { toolRequests: [{ toolCallId: "eof-call", name: "shell" }] });
-    const complete = line("tool.execution_complete", { toolCallId: "eof-call", success: true, result: { content: "z".repeat(70_000) } }).trimEnd();
-    writeFileSync(path, request + complete);
-    const part = transcriptPage("copilot-transcript", path).turns.at(-1)?.parts[0];
+it("reads a complete Copilot tool result at EOF across read chunks, but refuses malformed or oversized EOF records", () =>
+  withTranscript("copilot-output-eof-", (path) => {
+    const req = start + toolReq("eof-call");
+    const complete = toolDone("eof-call", "z".repeat(70_000), true).trimEnd();
+    writeFileSync(path, req + complete);
+    const part = pageOf(path).turns.at(-1)?.parts[0];
     const ref = part?.kind === "tool" ? part.output_ref : undefined;
     expect(ref).toMatch(/^eof-call@[0-9a-z]+@[0-9a-z]+@[0-9a-f]{32}$/);
-    expect(transcriptToolOutput("copilot-transcript", path, ref!)).toBe("z".repeat(70_000));
-    expect(transcriptToolOutput("copilot-transcript", path, "eof-call")).toBe("z".repeat(70_000));
-    writeFileSync(path, request + complete.slice(0, -1));
-    expect(transcriptToolOutput("copilot-transcript", path, "eof-call")).toBeNull();
-    writeFileSync(path, request + line("tool.execution_complete", { toolCallId: "eof-call", result: { content: "z".repeat(9_000_000) } }).trimEnd());
-    expect(transcriptToolOutput("copilot-transcript", path, "eof-call")).toBeNull();
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+    expect(outputOf(path, ref!)).toBe("z".repeat(70_000));
+    expect(outputOf(path, "eof-call")).toBe("z".repeat(70_000));
+    writeFileSync(path, req + complete.slice(0, -1));
+    expect(outputOf(path, "eof-call")).toBeNull();
+    writeFileSync(path, req + toolDone("eof-call", "z".repeat(9_000_000)).trimEnd());
+    expect(outputOf(path, "eof-call")).toBeNull();
+  }));
 
-it("retains root Copilot model and effort controls across the head and cold latest-page gap in order", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-cold-metadata-"));
-  const path = join(dir, "events.jsonl");
-  const fillGap = () => {
-    const turn = prompt("filler") + line("assistant.message", { content: "f".repeat(32_000), phase: "final_answer" });
-    appendFileSync(path, turn.repeat(540));
-  };
-  try {
+it("retains root Copilot model and effort controls across the head and cold latest-page gap in order", () =>
+  withTranscript("copilot-cold-metadata-", (path) => {
+    const fillGap = () => appendFileSync(path, (prompt("filler") + line("assistant.message", { content: "f".repeat(32_000), phase: "final_answer" })).repeat(540));
     writeFileSync(path, line("session.start", { sessionId: session, selectedModel: "initial", reasoningEffort: "high" })
       + line("system.message", { content: "padding".repeat(10_000) })
       + line("session.model_change", { newModel: "child-model", reasoningEffort: "high", agentId: "child" }, "child")
       + line("session.model_change", { newModel: "low-model", reasoningEffort: "low" })
       + line("session.model_change", { newModel: "latest-model" }));
-    fillGap();
-    forgetTranscriptState();
-    expect(transcriptPage("copilot-transcript", path).metadata).toEqual({ model: "latest-model", reasoning_effort: "low" });
+    fillGap(); forgetTranscriptState();
+    expect(pageOf(path).metadata).toEqual({ model: "latest-model", reasoning_effort: "low" });
     appendFileSync(path, line("session.resume", { selectedModel: "child-model", reasoningEffort: "high", agentId: "child" }, "child")
       + line("session.resume", { selectedModel: "resumed-model", reasoningEffort: "medium" })
       + line("session.resume", { selectedModel: "latest-resumed-model" }));
-    fillGap();
-    forgetTranscriptState();
-    expect(transcriptPage("copilot-transcript", path).metadata).toEqual({ model: "latest-resumed-model", reasoning_effort: "medium" });
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+    fillGap(); forgetTranscriptState();
+    expect(pageOf(path).metadata).toEqual({ model: "latest-resumed-model", reasoning_effort: "medium" });
+  }));
 
-it("skips oversized unrelated records and bounds selected output before parsing", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-large-output-"));
-  const path = join(dir, "events.jsonl");
-  try {
-    const request = line("assistant.message", { toolRequests: [{ toolCallId: "chosen", name: "shell" }] });
-    writeFileSync(path, start + request
-      + line("tool.execution_complete", { toolCallId: "other", result: { content: "u".repeat(10_000_000) } })
-      + line("tool.execution_complete", { toolCallId: "chosen", result: { content: "v".repeat(2_100_000) } }));
-    expect(transcriptToolOutput("copilot-transcript", path, "chosen")).toBe(`${"v".repeat(2_000_000)}\n… trimmed`);
-    expect(transcriptToolOutput("copilot-transcript", path, "../invalid")).toBeNull();
-    writeFileSync(path, start + request + line("tool.execution_complete", { toolCallId: "chosen", result: { content: "w".repeat(10_000_000) } })
-      + line("tool.execution_complete", { toolCallId: "chosen", result: { content: "incorrect fallback" } }));
-    expect(transcriptToolOutput("copilot-transcript", path, "chosen")).toBeNull();
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+it("skips oversized unrelated records and bounds selected output before parsing", () =>
+  withTranscript("copilot-large-output-", (path) => {
+    const req = toolReq("chosen");
+    writeFileSync(path, start + req + toolDone("other", "u".repeat(10_000_000)) + toolDone("chosen", "v".repeat(2_100_000)));
+    expect(outputOf(path, "chosen")).toBe(`${"v".repeat(2_000_000)}\n… trimmed`);
+    expect(outputOf(path, "../invalid")).toBeNull();
+    writeFileSync(path, start + req + toolDone("chosen", "w".repeat(10_000_000)) + toolDone("chosen", "incorrect fallback"));
+    expect(outputOf(path, "chosen")).toBeNull();
+  }));
 
-it("bounds total tool-output scans even when a reference is missing or beyond the limit", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-output-scan-"));
-  const path = join(dir, "events.jsonl");
-  try {
-    const request = line("tool.execution_start", { toolCallId: "chosen", toolName: "shell" });
-    const output = line("tool.execution_complete", { toolCallId: "chosen", result: { content: "found" } });
-    writeFileSync(path, start + request + output);
-    expect(transcriptToolOutput("copilot-transcript", path, "chosen")).toBe("found");
-    writeFileSync(path, start + line("system.message", { content: "padding".repeat(1024 * 1024) }).repeat(6) + request + output);
-    expect(transcriptToolOutput("copilot-transcript", path, "chosen")).toBeNull();
-    expect(transcriptToolOutput("copilot-transcript", path, "missing")).toBeNull();
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+it("bounds total tool-output scans even when a reference is missing or beyond the limit", () =>
+  withTranscript("copilot-output-scan-", (path) => {
+    const req = line("tool.execution_start", { toolCallId: "chosen", toolName: "shell" });
+    const out = toolDone("chosen", "found");
+    writeFileSync(path, start + req + out);
+    expect(outputOf(path, "chosen")).toBe("found");
+    writeFileSync(path, start + line("system.message", { content: "padding".repeat(1024 * 1024) }).repeat(6) + req + out);
+    expect(outputOf(path, "chosen")).toBeNull();
+    expect(outputOf(path, "missing")).toBeNull();
+  }));
 
-it("reads old paginated and recent Copilot outputs across a large append without scanning the gap", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-offsets-"));
-  const path = join(dir, "events.jsonl");
-  const request = (id: string) => line("assistant.message", { toolRequests: [{ toolCallId: id, name: "shell" }] });
-  const result = (id: string, content: string) => line("tool.execution_complete", { toolCallId: id, result: { content } });
-  try {
-    writeFileSync(path, start + prompt("old") + request("old-call") + result("old-call", "old ".repeat(1300))
+it("reads old paginated and recent Copilot outputs across a large append without scanning the gap", () =>
+  withTranscript("copilot-offsets-", (path) => {
+    writeFileSync(path, start + prompt("old") + toolReq("old-call") + toolDone("old-call", "old ".repeat(1300))
       + Array.from({ length: 55 }, (_, i) => prompt(`later ${i}`) + answer(`reply ${i}`)).join(""));
-    const latest = transcriptPage("copilot-transcript", path);
-    const older = transcriptPage("copilot-transcript", path, { before: latest.cursor! });
-    const oldRef = older.turns.flatMap((turn) => turn.parts).find((part) => part.kind === "tool")?.output_ref;
+    const latest = pageOf(path);
+    const older = pageOf(path, { before: latest.cursor! });
+    const oldRef = older.turns.flatMap((t) => t.parts).find((p) => p.kind === "tool")?.output_ref;
     expect(oldRef).toMatch(/^old-call@[0-9a-z]+@[0-9a-z]+@[0-9a-f]{32}$/);
-    appendFileSync(path, (line("system.message", { content: "f".repeat(32_000) })).repeat(1100)
-      + prompt("recent") + request("recent-call") + result("recent-call", "recent ".repeat(900)));
+    appendFileSync(path, line("system.message", { content: "f".repeat(32_000) }).repeat(1100) + prompt("recent") + toolReq("recent-call") + toolDone("recent-call", "recent ".repeat(900)));
     expect(statSync(path).size).toBeGreaterThan(32 * 1024 * 1024);
-    const recent = transcriptPage("copilot-transcript", path);
-    const recentRef = recent.turns.flatMap((turn) => turn.parts).find((part) => part.kind === "tool")?.output_ref;
+    const recentRef = pageOf(path).turns.flatMap((t) => t.parts).find((p) => p.kind === "tool")?.output_ref;
     expect(recentRef).toMatch(/^recent-call@[0-9a-z]+@[0-9a-z]+@[0-9a-f]{32}$/);
-    expect(transcriptToolOutput("copilot-transcript", path, oldRef!)).toBe("old ".repeat(1300));
-    expect(transcriptToolOutput("copilot-transcript", path, recentRef!)).toBe("recent ".repeat(900));
-    expect(transcriptToolOutput("copilot-transcript", path, "recent-call")).toBeNull();
-    expect(transcriptPage("copilot-transcript", path, { before: latest.cursor! }).turns).toEqual(older.turns);
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+    expect(outputOf(path, oldRef!)).toBe("old ".repeat(1300));
+    expect(outputOf(path, recentRef!)).toBe("recent ".repeat(900));
+    expect(outputOf(path, "recent-call")).toBeNull();
+    expect(pageOf(path, { before: latest.cursor! }).turns).toEqual(older.turns);
+  }));
 
-it("rejects offset refs after rewrite-and-growth, malformed records, and forged or orphan results", () => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-offset-integrity-"));
-  const path = join(dir, "events.jsonl");
-  const request = line("tool.execution_start", { toolCallId: "picked", toolName: "shell" });
-  const result = (content: string) => line("tool.execution_complete", { toolCallId: "picked", result: { content } });
-  try {
-    writeFileSync(path, start + prompt("request") + request + result("first ".repeat(900)));
-    const part = transcriptPage("copilot-transcript", path).turns.at(-1)?.parts[0];
+it("rejects offset refs after rewrite-and-growth, malformed records, and forged or orphan results", () =>
+  withTranscript("copilot-offset-integrity-", (path) => {
+    const req = line("tool.execution_start", { toolCallId: "picked", toolName: "shell" });
+    writeFileSync(path, start + prompt("request") + req + toolDone("picked", "first ".repeat(900)));
+    const part = pageOf(path).turns.at(-1)?.parts[0];
     if (part?.kind !== "tool" || !part.output_ref) throw new Error("missing tool ref");
     const oldRef = part.output_ref;
-    expect(transcriptToolOutput("copilot-transcript", path, oldRef)).toBe("first ".repeat(900));
-    expect(transcriptToolOutput("copilot-transcript", path, oldRef.replace(/.$/, (last) => last === "0" ? "1" : "0"))).toBeNull();
-    writeFileSync(path, start + prompt("request") + request + result("other ".repeat(900)) + prompt("more"));
-    expect(transcriptToolOutput("copilot-transcript", path, oldRef)).toBeNull();
-    writeFileSync(path, start + prompt("request") + request + result("first ".repeat(900)).slice(0, -5) + "\n");
-    expect(transcriptToolOutput("copilot-transcript", path, oldRef)).toBeNull();
-    writeFileSync(path, start + prompt("request") + line("tool.execution_complete", { toolCallId: "picked", result: { content: "hidden".repeat(900) } }));
-    expect(transcriptPage("copilot-transcript", path).turns.some((turn) => turn.parts.some((item) => item.kind === "tool"))).toBe(false);
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+    expect(outputOf(path, oldRef)).toBe("first ".repeat(900));
+    expect(outputOf(path, oldRef.replace(/.$/, (c) => c === "0" ? "1" : "0"))).toBeNull();
+    writeFileSync(path, start + prompt("request") + req + toolDone("picked", "other ".repeat(900)) + prompt("more"));
+    expect(outputOf(path, oldRef)).toBeNull();
+    writeFileSync(path, start + prompt("request") + req + toolDone("picked", "first ".repeat(900)).slice(0, -5) + "\n");
+    expect(outputOf(path, oldRef)).toBeNull();
+    writeFileSync(path, start + prompt("request") + toolDone("picked", "hidden".repeat(900)));
+    expect(pageOf(path).turns.some((t) => t.parts.some((p) => p.kind === "tool"))).toBe(false);
+  }));
 
-it.skipIf(process.platform !== "linux")("reuses peer claims across conversation and tool reads while rechecking the pane process", async () => {
-  const own = await logFixture([]);
-  const peer = await logFixture([]);
-  const ownPane = "copilot-own";
-  const peerPane = "copilot-peer";
-  const calls: string[] = [];
-  const rpc = spyOn(omo, "processInfo").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => {
-    calls.push(paneId);
-    return { pane_id: paneId, foreground_processes: [{ pid: paneId === ownPane ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] };
-  });
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
-  const snapshot = {
-    panes: [ownPane, peerPane].map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })),
-    agents: [],
-  } as unknown as SessionSnapshot;
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
-  try {
-    appendFileSync(own.log, register(session));
-    appendFileSync(peer.log, register(other));
-    const transcript = join(own.root, "session-state", session, "events.jsonl");
+// --- Multi-pane conversation reads, rechecks, and hooks ---
+
+linuxIt("reuses peer claims across conversation and tool reads while rechecking the pane process", () =>
+  withFixturePanes({ ownPane: "copilot-own", peerPane: "copilot-peer", rpc: "omo" }, async ({ own, peer, info }) => {
+    const ownPane = "copilot-own";
+    const peerPane = "copilot-peer";
+    const calls: string[] = [];
+    info.mockImplementation(async (paneId) => {
+      calls.push(paneId);
+      return { pane_id: paneId, foreground_processes: [{ pid: paneId === ownPane ? own.pid : peer!.pid, name: "copilot", argv: ["copilot"] }] };
+    });
+    own.append(register(session)); peer!.append(register(other));
+    const transcript = own.transcriptPath();
     const contents = start + prompt("own history")
       + line("tool.execution_start", { toolCallId: "chosen", toolName: "shell" })
       + line("tool.execution_complete", { toolCallId: "chosen", result: { content: "output ".repeat(1000) } });
     writeFileSync(transcript, contents);
-    const conversation = await paneConversation(ownPane);
-    expect(conversation.source).toBe("copilot-transcript");
-    expect(calls.filter((pane) => pane === peerPane)).toHaveLength(1);
-    expect(calls.filter((pane) => pane === ownPane)).toHaveLength(2);
-    const part = conversation.turns.at(-1)?.parts.at(-1);
+    const conv = await paneConversation(ownPane);
+    expect(conv.source).toBe("copilot-transcript");
+    expect(calls.filter((p) => p === peerPane)).toHaveLength(1);
+    expect(calls.filter((p) => p === ownPane)).toHaveLength(2);
+    const part = conv.turns.at(-1)?.parts.at(-1);
     if (part?.kind !== "tool" || !part.output_ref) throw new Error("tool output ref missing");
     calls.length = 0;
     expect(await toolOutput(ownPane, part.output_ref)).toBe("output ".repeat(1000));
-    expect(calls.filter((pane) => pane === peerPane)).toHaveLength(1);
-    expect(calls.filter((pane) => pane === ownPane)).toHaveLength(2);
+    expect(calls.filter((p) => p === peerPane)).toHaveLength(1);
+    expect(calls.filter((p) => p === ownPane)).toHaveLength(2);
     const selectFile = copilotStore.copilotTranscriptFile;
     for (const eraseAfter of [1, 2]) {
       let selections = 0;
@@ -1285,92 +1030,52 @@ it.skipIf(process.platform !== "linux")("reuses peer claims across conversation 
       try {
         await expect(paneConversation(ownPane)).rejects.toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
         expect(selections).toBe(eraseAfter);
-      } finally {
-        disappearing.mockRestore();
-        writeFileSync(transcript, contents);
-      }
+      } finally { disappearing.mockRestore(); writeFileSync(transcript, contents); }
     }
     calls.length = 0;
     await own.command("close");
-    await expect(paneConversation(ownPane)).rejects.toMatchObject({
-      name: "ConversationUnavailable", diagnostic: "copilot_log_missing",
-    });
-    await own.command("open");
-    appendFileSync(own.log, register(session));
-    calls.length = 0;
+    await expect(paneConversation(ownPane)).rejects.toMatchObject({ name: "ConversationUnavailable", diagnostic: "copilot_log_missing" });
+    await own.command("open"); own.append(register(session)); calls.length = 0;
     info.mockImplementation(async (paneId) => {
       calls.push(paneId);
-      if (paneId === ownPane && calls.filter((pane) => pane === ownPane).length === 2) return { pane_id: paneId, foreground_processes: [] };
-      return { pane_id: paneId, foreground_processes: [{ pid: paneId === ownPane ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] };
+      if (paneId === ownPane && calls.filter((p) => p === ownPane).length === 2) return { pane_id: paneId, foreground_processes: [] };
+      return { pane_id: paneId, foreground_processes: [{ pid: paneId === ownPane ? own.pid : peer!.pid, name: "copilot", argv: ["copilot"] }] };
     });
     await expect(paneConversation(ownPane)).rejects.toThrow(ConversationUnavailable);
-  } finally {
-    snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    forgetTranscriptState();
-    await own.close(); await peer.close();
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("retries a failed Copilot process lookup without retaining revoked or peer-conflicting history", async () => {
-  const own = await logFixture([]);
-  const peer = await logFixture([]);
-  const transcript = join(own.root, "session-state", session, "events.jsonl");
-  const snapshot = {
-    panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })),
-    agents: [],
-  } as unknown as SessionSnapshot;
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
-  const rpc = spyOn(omo, "processInfo").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
-  let failure: (() => void) | null = null;
-  let ownCalls = 0;
-  let empty = false;
-  let unavailable = false;
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => {
-    if (paneId === "own") {
-      ownCalls++;
-      if (unavailable) throw new Error("synthetic ongoing process lookup failure");
-      if (failure !== null) {
-        const change = failure;
-        failure = null;
-        change();
-        throw new Error("synthetic process lookup failure");
+linuxIt("retries a failed Copilot process lookup without retaining revoked or peer-conflicting history", () =>
+  withFixturePanes({ rpc: "omo" }, async ({ own, peer, snapshot, info }) => {
+    let failure: (() => void) | null = null;
+    let ownCalls = 0; let empty = false; let unavailable = false;
+    info.mockImplementation(async (paneId) => {
+      if (paneId === "own") {
+        ownCalls++;
+        if (unavailable) throw new Error("synthetic ongoing process lookup failure");
+        if (failure !== null) { const change = failure; failure = null; change(); throw new Error("synthetic process lookup failure"); }
+        if (empty) return { pane_id: paneId, foreground_processes: [] };
       }
-      if (empty) return { pane_id: paneId, foreground_processes: [] };
-    }
-    return { pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] };
-  });
-  try {
-    appendFileSync(own.log, register(session));
-    appendFileSync(peer.log, register(other));
-    writeFileSync(transcript, start + prompt("current history"));
+      return { pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? own.pid : peer!.pid, name: "copilot", argv: ["copilot"] }] };
+    });
+    own.append(register(session)); peer!.append(register(other));
+    writeFileSync(own.transcriptPath(), start + prompt("current history"));
     const shown = await paneConversation("own");
-    ownCalls = 0;
-    failure = () => {};
+    ownCalls = 0; failure = () => {};
     const recovered = await paneConversation("own", undefined, { history_id: shown.history_id });
     expect(recovered.history_id).toBe(shown.history_id);
     expect(recovered.turns).toEqual(shown.turns);
     expect(ownCalls).toBe(3);
-    for (const change of [
-      () => { empty = true; },
-      () => { appendFileSync(own.log, register(session, "Unregistering")); },
-      () => { appendFileSync(peer.log, register(session)); },
-    ]) {
-      empty = false;
-      appendFileSync(own.log, register(session));
-      appendFileSync(peer.log, register(other));
-      failure = change;
+    for (const change of [() => { empty = true; }, () => own.append(register(session, "Unregistering")), () => peer!.append(register(session))]) {
+      empty = false; own.append(register(session)); peer!.append(register(other)); failure = change;
       await expect(paneConversation("own", undefined, { history_id: shown.history_id })).rejects.toBeInstanceOf(ConversationUnavailable);
     }
-    empty = false;
-    appendFileSync(peer.log, register(session));
-    writeFileSync(join(own.root, "session-state", other, "events.jsonl"), line("session.start", { sessionId: other }) + prompt("changed history"));
-    failure = () => { appendFileSync(own.log, register(other)); };
+    empty = false; peer!.append(register(session));
+    writeFileSync(own.transcriptPath(other), line("session.start", { sessionId: other }) + prompt("changed history"));
+    failure = () => own.append(register(other));
     const changed = await paneConversation("own", undefined, { history_id: shown.history_id });
     expect(changed.history_id).not.toBe(shown.history_id);
     expect(changed.turns[0]?.parts[0]).toEqual({ kind: "text", text: "changed history" });
-    unavailable = true;
-    ownCalls = 0;
+    unavailable = true; ownCalls = 0;
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_process_lookup_failed", message: "no_session_path" });
     expect(ownCalls).toBe(2);
     await expect(paneConversation("own", undefined, { from: "held", history_id: changed.history_id })).rejects.toMatchObject({ diagnostic: "copilot_process_lookup_failed" });
@@ -1381,112 +1086,60 @@ it.skipIf(process.platform !== "linux")("retries a failed Copilot process lookup
     await expect(paneConversation("own", undefined, { from: "held", history_id: changed.history_id })).rejects.toBeInstanceOf(HistoryChanged);
     await expect(paneConversation("own", undefined, { history_id: changed.history_id })).rejects.toMatchObject({ diagnostic: "copilot_report_mismatch" });
     delete (snapshot.panes[0] as { agent_session?: unknown }).agent_session;
-    unavailable = false;
-    empty = true;
-    ownCalls = 0;
+    unavailable = false; empty = true; ownCalls = 0;
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_process_set_unproved", message: "no_session_path" });
     expect(ownCalls).toBe(1);
-  } finally {
-    info.mockRestore(); environment.mockRestore(); rpc.mockRestore(); snapshots.mockRestore();
-    forgetTranscriptState();
-    await own.close(); await peer.close();
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("reads a Copilot pane at the page size the chat asks for", async () => {
-  const own = await logFixture([]);
-  const snapshot = { panes: [{ pane_id: "sized", agent: "copilot", cwd: own.root }], agents: [] } as unknown as SessionSnapshot;
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
-  const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const environment = spyOn(omo, "processEnviron").mockImplementation(() => own.environment);
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: own.pid, name: "copilot", argv: ["copilot"] }] }));
-  const asked = (conversation: { turns: { role: string; parts: unknown[] }[] }) =>
-    conversation.turns.filter((turn) => turn.role === "user").map((turn) => turn.parts[0]);
-  try {
-    appendFileSync(own.log, register(session));
-    writeFileSync(join(own.root, "session-state", session, "events.jsonl"), start
-      + prompt("first") + answer("one") + prompt("second") + answer("two") + prompt("third") + answer("three"));
+linuxIt("reads a Copilot pane at the page size the chat asks for", () =>
+  withFixturePanes({ ownPane: "sized", peerPane: null }, async ({ own }) => {
+    const asked = (conv: { turns: { role: string; parts: unknown[] }[] }) => conv.turns.filter((t) => t.role === "user").map((t) => t.parts[0]);
+    own.append(register(session));
+    writeFileSync(own.transcriptPath(), start + prompt("first") + answer("one") + prompt("second") + answer("two") + prompt("third") + answer("three"));
     expect(asked(await paneConversation("sized"))).toHaveLength(3);
     const newest = await paneConversation("sized", undefined, { prompts: 1 });
     expect(asked(newest)).toEqual([{ kind: "text", text: "third" }]);
-    const older = await paneConversation("sized", undefined, { before: newest.cursor!, prompts: 1 });
-    expect(asked(older)).toEqual([{ kind: "text", text: "second" }]);
-  } finally {
-    info.mockRestore(); environment.mockRestore(); rpc.mockRestore(); snapshots.mockRestore();
-    forgetTranscriptState();
-    await own.close();
-  }
-});
+    expect(asked(await paneConversation("sized", undefined, { before: newest.cursor!, prompts: 1 }))).toEqual([{ kind: "text", text: "second" }]);
+  }));
 
-it.skipIf(process.platform !== "linux")("answers a changed history, not a missing transcript, to a Copilot read whose transcript is replaced by rename while it settles", async () => {
-  const root = mkdtempSync(join(tmpdir(), "copilot-replaced-"));
-  const transcript = join(root, "session-state", session, "events.jsonl");
-  mkdirSync(join(root, "session-state", session), { recursive: true });
-  writeFileSync(transcript, start + prompt("first") + answer("one"));
-  mkdirSync(join(root, "logs"));
-  const log = join(root, "logs", `process-100-${process.pid}.log`);
-  const held = fs.openSync(log, "a");
-  appendFileSync(log, register(session));
-  const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
-    panes: [{ pane_id: "own", agent: "copilot", cwd: root }], agents: [],
-  } as unknown as SessionSnapshot);
-  const { open } = fsp;
-  let replace = false;
-  const opens = spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
-    const handle = await open(...args);
-    if (replace && args[0] === transcript) {
-      replace = false;
-      writeFileSync(`${transcript}.next`, start + prompt("first") + answer("one") + prompt("second"));
-      fs.renameSync(`${transcript}.next`, transcript);
-    }
-    return handle;
-  }) as typeof fsp.open);
-  try {
+linuxIt("answers a changed history, not a missing transcript, to a Copilot read whose transcript is replaced by rename while it settles", () =>
+  withSelfPaneEnv("copilot-replaced-", {}, async ({ s, transcript }) => {
+    const file = transcript();
+    const { open } = fsp;
+    let replace = false;
+    s.spy(spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
+      const handle = await open(...args);
+      if (replace && args[0] === file) {
+        replace = false;
+        writeFileSync(`${file}.next`, start + prompt("first") + answer("one") + prompt("second"));
+        fs.renameSync(`${file}.next`, file);
+      }
+      return handle;
+    }) as typeof fsp.open));
     const shown = await paneConversation("own");
     expect(shown.source).toBe("copilot-transcript");
     replace = true;
     await expect(paneConversation("own", undefined, { history_id: shown.history_id })).rejects.toBeInstanceOf(HistoryChanged);
     expect(replace).toBe(false);
-  } finally {
-    opens.mockRestore(); snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    fs.closeSync(held); forgetTranscriptState();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("answers a pending read, with no recovery that digests it on the event loop, to a Copilot read whose transcript keeps growing through every settle", async () => {
-  const root = mkdtempSync(join(tmpdir(), "copilot-growing-"));
-  const transcript = join(root, "session-state", session, "events.jsonl");
-  mkdirSync(join(root, "session-state", session), { recursive: true });
-  writeFileSync(transcript, start + prompt("first") + answer("one"));
-  mkdirSync(join(root, "logs"));
-  const log = join(root, "logs", `process-100-${process.pid}.log`);
-  const held = fs.openSync(log, "a");
-  appendFileSync(log, register(session));
-  const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
-    panes: [{ pane_id: "own", agent: "copilot", cwd: root }], agents: [],
-  } as unknown as SessionSnapshot);
-  const { open } = fsp;
-  let writing = false;
-  const opens = spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
-    const handle = await open(...args);
-    if (args[0] !== transcript) return handle;
-    const stat = handle.stat.bind(handle);
-    let stats = 0;
-    handle.stat = (async (...rest: Parameters<typeof stat>) => {
-      const taken = await stat(...rest);
-      if (++stats === 2 && writing) appendFileSync(transcript, answer("more", "commentary"));
-      return taken;
-    }) as typeof handle.stat;
-    return handle;
-  }) as typeof fsp.open);
-  try {
+linuxIt("answers a pending read, with no recovery that digests it on the event loop, to a Copilot read whose transcript keeps growing through every settle", () =>
+  withSelfPaneEnv("copilot-growing-", {}, async ({ s, transcript, snapshots }) => {
+    const file = transcript();
+    const { open } = fsp;
+    let writing = false;
+    s.spy(spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
+      const handle = await open(...args);
+      if (args[0] !== file) return handle;
+      const stat = handle.stat.bind(handle);
+      let stats = 0;
+      handle.stat = (async (...rest: Parameters<typeof stat>) => {
+        const taken = await stat(...rest);
+        if (++stats === 2 && writing) appendFileSync(file, answer("more", "commentary"));
+        return taken;
+      }) as typeof handle.stat;
+      return handle;
+    }) as typeof fsp.open));
     const shown = await paneConversation("own");
     expect(shown.source).toBe("copilot-transcript");
     writing = true;
@@ -1495,936 +1148,508 @@ it.skipIf(process.platform !== "linux")("answers a pending read, with no recover
     let before = snapshots.mock.calls.length;
     const settled = await paneConversation("own", undefined, { history_id: shown.history_id });
     const ordinary = snapshots.mock.calls.length - before;
-    writing = true;
-    before = snapshots.mock.calls.length;
+    writing = true; before = snapshots.mock.calls.length;
     await expect(paneConversation("own", undefined, { history_id: settled.history_id })).rejects.toMatchObject({ name: "ConversationReadPending" });
     expect(snapshots.mock.calls.length - before).toBe(ordinary);
-  } finally {
-    opens.mockRestore(); snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    fs.closeSync(held); forgetTranscriptState();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("answers nothing from another session's file that a folder swap holds at the path through each pinned Copilot open after the verified one", async () => {
-  const root = mkdtempSync(join(tmpdir(), "copilot-swapped-"));
-  const folder = join(root, "session-state", session);
-  const transcript = join(folder, "events.jsonl");
-  mkdirSync(folder, { recursive: true });
-  writeFileSync(transcript, start + prompt("first") + answer("the pane's own answer"));
-  const elsewhere = join(root, "elsewhere");
-  mkdirSync(elsewhere);
-  writeFileSync(join(elsewhere, "events.jsonl"), start + prompt("first") + answer("FOREIGN SECRET"));
-  mkdirSync(join(root, "logs"));
-  const log = join(root, "logs", `process-100-${process.pid}.log`);
-  const held = fs.openSync(log, "a");
-  appendFileSync(log, register(session));
-  const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
-    panes: [{ pane_id: "own", agent: "copilot", cwd: root }], agents: [],
-  } as unknown as SessionSnapshot);
-  // Each pinned open (O_NOFOLLOW, as openCopilotFile opens) finds the other folder in place, held there
-  // until that descriptor closes, so its own checks against the path pass; the page's verified open, which
-  // follows a link, and the identity checks around the read see the pane's own.
-  let armed = false;
-  const swapped = new Set<number>();
-  const away = join(root, "away");
-  const { openSync, closeSync } = fs;
-  const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
-    const pinned = typeof args[1] === "number" && (args[1] & fs.constants.O_NOFOLLOW) !== 0;
-    if (!armed || args[0] !== transcript || !pinned) return openSync(...args);
-    if (swapped.size === 0) { fs.renameSync(folder, away); fs.renameSync(elsewhere, folder); }
-    const fd = openSync(...args);
-    swapped.add(fd);
-    return fd;
-  }) as typeof fs.openSync);
-  const closes = spyOn(fs, "closeSync").mockImplementation(((fd: number) => {
-    closeSync(fd);
-    if (swapped.delete(fd) && swapped.size === 0) { fs.renameSync(folder, elsewhere); fs.renameSync(away, folder); }
-  }) as typeof fs.closeSync);
-  try {
+linuxIt("answers nothing from another session's file that a folder swap holds at the path through each pinned Copilot open after the verified one", () =>
+  withSelfPaneEnv("copilot-swapped-", { sessions: { [session]: start + prompt("first") + answer("the pane's own answer") } }, async ({ s, root, transcript }) => {
+    const folder = join(root, "session-state", session);
+    const file = transcript();
+    const elsewhere = join(root, "elsewhere");
+    writeFiles(elsewhere, { "events.jsonl": start + prompt("first") + answer("FOREIGN SECRET") });
+    let armed = false;
+    const swapped = new Set<number>();
+    const away = join(root, "away");
+    const { openSync, closeSync } = fs;
+    s.defer(() => { armed = false; });
+    s.spy(spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
+      const pinned = typeof args[1] === "number" && (args[1] & fs.constants.O_NOFOLLOW) !== 0;
+      if (!armed || args[0] !== file || !pinned) return openSync(...args);
+      if (swapped.size === 0) { fs.renameSync(folder, away); fs.renameSync(elsewhere, folder); }
+      const fd = openSync(...args); swapped.add(fd); return fd;
+    }) as typeof fs.openSync));
+    s.spy(spyOn(fs, "closeSync").mockImplementation(((fd: number) => {
+      closeSync(fd);
+      if (swapped.delete(fd) && swapped.size === 0) { fs.renameSync(folder, elsewhere); fs.renameSync(away, folder); }
+    }) as typeof fs.closeSync));
     expect((await paneConversation("own")).source).toBe("copilot-transcript");
-    forgetTranscriptState();
-    armed = true;
+    forgetTranscriptState(); armed = true;
     const answered: unknown = await paneConversation("own").catch((error: unknown) => error);
     armed = false;
     expect(JSON.stringify(answered)).not.toContain("FOREIGN");
     expect(answered).toMatchObject({ name: "ConversationReadPending" });
-  } finally {
-    armed = false;
-    opens.mockRestore(); closes.mockRestore(); snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    fs.closeSync(held); forgetTranscriptState();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("does not retain the old history when the session switches while a failed read rechecks its peers", async () => {
-  const root = mkdtempSync(join(tmpdir(), "copilot-recheck-"));
-  const transcript = (id: string) => join(root, "session-state", id, "events.jsonl");
-  for (const id of [session, other]) {
-    mkdirSync(join(root, "session-state", id), { recursive: true });
-    writeFileSync(transcript(id), start + prompt(id));
-  }
-  mkdirSync(join(root, "logs"));
-  const log = join(root, "logs", `process-100-${process.pid}.log`);
-  const held = fs.openSync(log, "a");
-  appendFileSync(log, register(session));
-  let failing = false;
-  let failed = false;
-  let switched = false;
-  const rpc = spyOn(omo, "processInfo").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => {
-    if (paneId === "peer") {
-      if (failed && !switched) { appendFileSync(log, register(other)); switched = true; }
-      return { pane_id: paneId, foreground_processes: [] };
-    }
-    return { pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] };
-  });
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
-    panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: root })), agents: [],
-  } as unknown as SessionSnapshot);
-  const readSync = fs.readSync;
-  const reads = spyOn(fs, "readSync").mockImplementation(((fd: number, ...rest: [NodeJS.ArrayBufferView, number, number, number | null]) => {
-    if (failing && rest[2] > 65536 && fs.readlinkSync(`/proc/self/fd/${fd}`) === transcript(session)) {
-      failed = true;
+function failLargeRead(s: Scope, file: string, shouldFail: () => boolean, onFail: () => void) {
+  s.spy(spyReadSync(({ fd, length }) => {
+    if (shouldFail() && (length ?? 0) > 65536 && fs.readlinkSync(`/proc/self/fd/${fd}`) === file) {
+      onFail();
       throw Object.assign(new Error("EIO"), { code: "EIO" });
     }
-    return readSync(fd, ...rest);
-  }) as typeof fs.readSync);
-  try {
+  }, true));
+}
+
+linuxIt("does not retain the old history when the session switches while a failed read rechecks its peers", () =>
+  withSelfPaneEnv("copilot-recheck-", {
+    panes: ["own", "peer"], rpc: "omo",
+    sessions: { [session]: start + prompt(session), [other]: start + prompt(other) },
+  }, async ({ s, log, transcript, snapshots, info }) => {
+    let failing = false; let failed = false; let switched = false;
+    info.mockImplementation(async (paneId) => {
+      if (paneId === "peer") {
+        if (failed && !switched) { appendFileSync(log, register(other)); switched = true; }
+        return { pane_id: paneId, foreground_processes: [] };
+      }
+      return { pane_id: paneId, foreground_processes: [{ pid: process.pid, name: "copilot", argv: ["copilot"] }] };
+    });
+    failLargeRead(s, transcript(), () => failing, () => { failed = true; });
     const shown = await paneConversation("own");
     expect(shown.source).toBe("copilot-transcript");
-    appendFileSync(transcript(session), answer("long ".repeat(15000)));
+    appendFileSync(transcript(), answer("long ".repeat(15000)));
     failing = true;
     const answered = await herdr.sessionSnapshot();
     snapshots.mockImplementation(async () => { throw new Error("herdr is busy"); });
     snapshots.mockResolvedValueOnce(answered);
     await expect(paneConversation("own")).rejects.toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
     expect(switched).toBe(false);
-    snapshots.mockResolvedValue(answered);
-    failed = false;
+    snapshots.mockResolvedValue(answered); failed = false;
     await expect(paneConversation("own", undefined, { history_id: shown.history_id })).rejects.toMatchObject({ name: "ConversationUnavailable" });
     expect(switched).toBe(true);
-  } finally {
-    reads.mockRestore(); snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    fs.closeSync(held); forgetTranscriptState();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux").each([false, true])("does not retain the old history when a peer claims its session during the failed read's recheck (peer replaced: %p)", async (replaced) => {
-  const root = mkdtempSync(join(tmpdir(), "copilot-peer-recheck-"));
-  const transcript = join(root, "session-state", session, "events.jsonl");
-  mkdirSync(join(root, "session-state", session), { recursive: true });
-  mkdirSync(join(root, "logs"));
-  writeFileSync(transcript, start + prompt("history"));
-  const ownLog = join(root, "logs", `process-100-${process.pid}.log`);
-  const held = fs.openSync(ownLog, "a");
-  appendFileSync(ownLog, register(session));
-  const copilot = async () => {
-    const child = Bun.spawn([process.execPath, "-e", `require("node:fs").openSync(process.argv[1] + "/logs/process-100-" + process.pid + ".log", "a"); console.log("ready"); process.stdin.resume();`, root], { stdin: "pipe", stdout: "pipe" });
-    expect(new TextDecoder().decode((await child.stdout.getReader().read()).value)).toContain("ready");
-    const log = join(root, "logs", `process-100-${child.pid}.log`);
-    appendFileSync(log, register(other));
-    return { child, log };
-  };
-  const peer = await copilot();
-  const successor = await copilot();
-  let active = peer;
-  let failing = false;
-  let failed = false;
-  let ownChecks = 0;
-  let switched = false;
-  const rpc = spyOn(omo, "processInfo").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => {
-    if (failed && paneId === "own" && ++ownChecks === 2) {
-      if (replaced) { peer.child.kill(); await peer.child.exited; active = successor; }
-      appendFileSync(active.log, register(session));
-      switched = true;
-    }
-    return { pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? process.pid : active.child.pid, name: "copilot", argv: ["copilot"] }] };
-  });
-  const environment = spyOn(omo, "processEnviron").mockReturnValue([`COPILOT_HOME=${root}`]);
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
-    panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: root })), agents: [],
-  } as unknown as SessionSnapshot);
-  const readSync = fs.readSync;
-  const reads = spyOn(fs, "readSync").mockImplementation(((fd: number, ...rest: [NodeJS.ArrayBufferView, number, number, number | null]) => {
-    if (failing && rest[2] > 65536 && fs.readlinkSync(`/proc/self/fd/${fd}`) === transcript) {
-      failed = true;
-      throw Object.assign(new Error("EIO"), { code: "EIO" });
-    }
-    return readSync(fd, ...rest);
-  }) as typeof fs.readSync);
-  try {
+linuxIt.each([false, true])("does not retain the old history when a peer claims its session during the failed read's recheck (peer replaced: %p)", (replaced) =>
+  withSelfPaneEnv("copilot-peer-recheck-", { panes: ["own", "peer"], rpc: "omo", sessions: { [session]: start + prompt("history") } }, async ({ s, root, transcript, info }) => {
+    const spawnPeer = async () => {
+      const child = Bun.spawn([process.execPath, "-e", `require("node:fs").openSync(process.argv[1] + "/logs/process-100-" + process.pid + ".log", "a"); console.log("ready"); process.stdin.resume();`, root], { stdin: "pipe", stdout: "pipe" });
+      s.defer(async () => { child.kill(); await child.exited; });
+      expect(new TextDecoder().decode((await child.stdout.getReader().read()).value)).toContain("ready");
+      const log = join(root, "logs", `process-100-${child.pid}.log`);
+      appendFileSync(log, register(other));
+      return { child, log };
+    };
+    const peer = await spawnPeer();
+    const successor = await spawnPeer();
+    let active = peer; let failing = false; let failed = false; let ownChecks = 0; let switched = false;
+    info.mockImplementation(async (paneId) => {
+      if (failed && paneId === "own" && ++ownChecks === 2) {
+        if (replaced) { peer.child.kill(); await peer.child.exited; active = successor; }
+        appendFileSync(active.log, register(session)); switched = true;
+      }
+      return { pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? process.pid : active.child.pid, name: "copilot", argv: ["copilot"] }] };
+    });
+    failLargeRead(s, transcript(), () => failing, () => { failed = true; });
     const shown = await paneConversation("own");
     expect(shown.source).toBe("copilot-transcript");
-    appendFileSync(transcript, answer("long ".repeat(15000)));
+    appendFileSync(transcript(), answer("long ".repeat(15000)));
     failing = true;
     await expect(paneConversation("own", undefined, { history_id: shown.history_id })).rejects.toMatchObject({ name: "ConversationUnavailable" });
     expect(switched).toBe(true);
-  } finally {
-    reads.mockRestore(); snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    fs.closeSync(held);
-    for (const { child } of [peer, successor]) { child.kill(); await child.exited; }
-    forgetTranscriptState();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("uses only the process home and a canonical regular file with the matching native header", async () => {
-  const root = mkdtempSync(join(tmpdir(), "copilot-store-"));
-  const custom = join(root, "custom");
-  const defaultHome = join(root, "user");
-  const legacy = join(root, "legacy");
-  const fixture = (home: string) => {
-    const directory = join(home, "session-state", session);
-    mkdirSync(directory, { recursive: true });
-    writeFileSync(join(directory, "events.jsonl"), start + prompt("safe"));
-    return join(directory, "events.jsonl");
-  };
-  let stop: (() => Promise<number>) | undefined;
-  try {
-    const chosen = fixture(custom);
-    const defaultFile = fixture(join(defaultHome, ".copilot"));
-    const legacyFile = fixture(legacy);
+linuxIt("uses only the process home and a canonical regular file with the matching native header", () =>
+  withTempDir("copilot-store-", async (root) => {
+    const custom = join(root, "custom");
+    const defaultHome = join(root, "user");
+    const legacy = join(root, "legacy");
+    const setupHome = (home: string) => {
+      writeFiles(home, { [`session-state/${session}/events.jsonl`]: start + prompt("safe") });
+      return join(home, "session-state", session, "events.jsonl");
+    };
+    const chosen = setupHome(custom);
+    const defaultFile = setupHome(join(defaultHome, ".copilot"));
+    const legacyFile = setupHome(legacy);
     const child = Bun.spawn(["node", "-e", `
       const { openSync, closeSync } = require("node:fs");
       const { join } = require("node:path");
       const homes = process.argv.slice(1);
       for (const home of homes) openSync(join(home, "session-state", "${session}", "inuse." + process.pid + ".hold"), "w");
-      let extra;
-      let input = "";
+      let extra; let input = "";
       process.stdin.on("data", (chunk) => {
         input += chunk;
         for (let at; (at = input.indexOf("\\n")) !== -1;) {
           const command = input.slice(0, at); input = input.slice(at + 1);
-          if (command === "extra") extra = openSync(join(homes[0], "session-state", "${session.slice(0, -2)}02", "inuse." + process.pid + ".hold"), "w");
+          if (command === "extra") extra = openSync(join(homes[0], "session-state", "${other}", "inuse." + process.pid + ".hold"), "w");
           if (command === "close") closeSync(extra);
           console.log("ok");
         }
       });
-
       console.log("ready");
     `, custom, join(defaultHome, ".copilot"), legacy], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
-    stop = () => { child.kill(); return child.exited; };
-    const reader = child.stdout.getReader();
-    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
-    const pid = child.pid;
-    const command = async (value: string) => {
-      child.stdin.write(`${value}\n`);
-      expect(new TextDecoder().decode((await reader.read()).value)).toContain("ok");
-    };
-    expect([...heldSessions(pid, join(custom, "session-state"))!]).toEqual([session]);
-    expect(copilotTranscriptFile(session, [`HOME=${defaultHome}`, `COPILOT_HOME=${custom}`], ["copilot"], pid)).toBe(chosen);
-    expect(copilotTranscriptFile(session, null, ["copilot"], pid)).toBeNull();
-    expect(copilotTranscriptFile("../bad", [`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    expect(copilotTranscriptFile(session, [`COPILOT_HOME=relative`], ["copilot"], pid)).toBeNull();
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    writeFileSync(chosen, start.replace(session, "12aa83d8-48bc-41f2-a498-7055c5c44a02"));
-    expect(copilotTranscriptFile(session, [`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    rmSync(chosen);
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toEqual({ sessionId: session, path: chosen });
-    expect(copilotUnwrittenSession(null, ["copilot"], pid)).toBeNull();
-    expect(copilotUnwrittenSession([`COPILOT_HOME=relative`], ["copilot"], pid)).toBeNull();
-    for (const args of [["--resume", session], [`--resume=${session}`], ["--continue"], ["-r", session]]) {
-      expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot", ...args], pid)).toBeNull();
-    }
-    symlinkSync(join(root, "missing.jsonl"), chosen);
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    rmSync(chosen);
-    symlinkSync(legacyFile, chosen);
-    expect(copilotTranscriptFile(session, [`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    rmSync(chosen);
-    mkdirSync(chosen);
-    expect(copilotTranscriptFile(session, [`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    rmSync(chosen, { recursive: true });
-    expect(await Bun.spawn(["mkfifo", chosen], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
-    expect(copilotTranscriptFile(session, [`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    rmSync(chosen);
-    writeFileSync(chosen, start);
-    const extra = "12aa83d8-48bc-41f2-a498-7055c5c44a02";
-    mkdirSync(join(custom, "session-state", extra));
-    await command("extra");
-    expect(copilotTranscriptFile(session, [`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    rmSync(chosen);
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    await command("close");
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toEqual({ sessionId: session, path: chosen });
-    writeFileSync(chosen, "");
-    expect(copilotUnwrittenSession([`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBeNull();
-    writeFileSync(chosen, start);
-    expect(copilotTranscriptFile(session, [`COPILOT_HOME=${custom}`], ["copilot"], pid)).toBe(chosen);
-    expect(copilotTranscriptFile(session, [`HOME=${defaultHome}`], ["copilot"], pid)).toBe(defaultFile);
-    expect(copilotTranscriptFile(session, [`HOME=${defaultHome}`, `COPILOT_HOME=${custom}`], ["copilot", "--config-dir", legacy], pid)).toBe(legacyFile);
-  } finally {
-    if (stop) await stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+    try {
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+      const pid = child.pid;
+      const cmd = async (v: string) => { child.stdin.write(`${v}\n`); expect(new TextDecoder().decode((await reader.read()).value)).toContain("ok"); };
+      const env = [`COPILOT_HOME=${custom}`];
+      const file = (id: unknown, e: string[] | null = env, argv = ["copilot"]) => copilotTranscriptFile(id, e, argv, pid);
+      const unwritten = (e: string[] | null = env, argv = ["copilot"]) => copilotUnwrittenSession(e, argv, pid);
+      expect([...heldSessions(pid, join(custom, "session-state"))!]).toEqual([session]);
+      expect(file(session, [`HOME=${defaultHome}`, ...env])).toBe(chosen);
+      expect(file(session, null)).toBeNull();
+      expect(file("../bad")).toBeNull();
+      expect(file(session, ["COPILOT_HOME=relative"])).toBeNull();
+      expect(unwritten()).toBeNull();
+      writeFileSync(chosen, start.replace(session, other));
+      expect(file(session)).toBeNull(); expect(unwritten()).toBeNull();
+      rmSync(chosen);
+      expect(unwritten()).toEqual({ sessionId: session, path: chosen });
+      expect(unwritten(null)).toBeNull(); expect(unwritten(["COPILOT_HOME=relative"])).toBeNull();
+      for (const args of [["--resume", session], [`--resume=${session}`], ["--continue"], ["-r", session]]) {
+        expect(unwritten(env, ["copilot", ...args])).toBeNull();
+      }
+      symlinkSync(join(root, "missing.jsonl"), chosen); expect(unwritten()).toBeNull();
+      for (const makeBad of [() => symlinkSync(legacyFile, chosen), () => mkdirSync(chosen)]) {
+        rmSync(chosen, { recursive: true }); makeBad();
+        expect(file(session)).toBeNull(); expect(unwritten()).toBeNull();
+      }
+      rmSync(chosen, { recursive: true });
+      expect(await Bun.spawn(["mkfifo", chosen], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+      expect(file(session)).toBeNull();
+      rmSync(chosen); writeFileSync(chosen, start);
+      mkdirSync(join(custom, "session-state", other));
+      await cmd("extra"); expect(file(session)).toBeNull();
+      rmSync(chosen); expect(unwritten()).toBeNull();
+      await cmd("close"); expect(unwritten()).toEqual({ sessionId: session, path: chosen });
+      writeFileSync(chosen, ""); expect(unwritten()).toBeNull();
+      writeFileSync(chosen, start);
+      expect(file(session)).toBe(chosen);
+      expect(file(session, [`HOME=${defaultHome}`])).toBe(defaultFile);
+      expect(file(session, [`HOME=${defaultHome}`, ...env], ["copilot", "--config-dir", legacy])).toBe(legacyFile);
+    } finally { child.kill(); await child.exited; }
+  }));
 
-it.skipIf(process.platform !== "linux")("keeps report-and-marker fallback for a complete CLI log without lifecycle events", async () => {
-  const fixture = await logFixture([session]);
-  const { root, log, pid, environment, binding } = fixture;
-  const path = join(root, "session-state", session, "events.jsonl");
-  try {
+linuxIt("keeps report-and-marker fallback for a complete CLI log without lifecycle events", () =>
+  withLogFixture([session], async (f) => {
+    const path = f.transcriptPath();
     writeFileSync(path, start + prompt("existing conversation"));
     const argv = ["copilot", `--resume=${session}`];
     for (const content of ["", "2026-10-23T00:00:00.000Z [INFO] CLI started\n"]) {
-      writeFileSync(log, content);
-      expect(binding()).toBeNull();
-      expect(copilotTranscriptFile(session, environment, argv, pid)).toBe(path);
-      expect(copilotTranscriptFile(null, environment, argv, pid)).toBeNull();
-      expect(copilotTranscriptFile(other, environment, argv, pid)).toBeNull();
+      f.rewrite(content);
+      expect(f.binding()).toBeNull();
+      expect(f.file(session, argv)).toBe(path);
+      expect(f.file(null, argv)).toBeNull();
+      expect(f.file(other, argv)).toBeNull();
     }
-    writeFileSync(log, register(session, "Unregistering"));
-    expect(copilotTranscriptFile(session, environment, argv, pid)).toBeNull();
-    writeFileSync(log, "x".repeat(16 * 1024 * 1024) + "\n");
-    expect(copilotTranscriptFile(session, environment, argv, pid)).toBeNull();
-    writeFileSync(log, "2026-10-23T00:00:00.000Z [INFO] CLI started");
-    expect(copilotTranscriptFile(session, environment, argv, pid)).toBeNull();
-    writeFileSync(log, register(session));
-    expect(binding()?.sessionId).toBe(session);
-    writeFileSync(log, "2026-10-23T00:00:00.000Z [INFO] CLI restarted\n");
-    expect(copilotTranscriptFile(session, environment, argv, pid)).toBeNull();
-    expect(copilotTranscriptFile(session, environment, argv, pid)).toBeNull();
-    await fixture.command("extra");
-    expect(copilotTranscriptFile(session, environment, argv, pid)).toBeNull();
-  } finally { await fixture.close(); }
-});
+    for (const content of [register(session, "Unregistering"), "x".repeat(16 * 1024 * 1024) + "\n", "2026-10-23T00:00:00.000Z [INFO] CLI started"]) {
+      f.rewrite(content); expect(f.file(session, argv)).toBeNull();
+    }
+    f.rewrite(register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.rewrite("2026-10-23T00:00:00.000Z [INFO] CLI restarted\n");
+    expect(f.file(session, argv)).toBeNull();
+    expect(f.file(session, argv)).toBeNull();
+    await f.command("extra");
+    expect(f.file(session, argv)).toBeNull();
+  }));
 
-it.skipIf(process.platform !== "linux")("suggests --ui-server for any failure of a single Copilot started without it", async () => {
-  const own = await logFixture([session]);
-  const peer = await logFixture([]);
-  const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) =>
-    ({ pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
-  const snapshot = { panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })), agents: [] } as unknown as SessionSnapshot;
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
-  try {
-    writeFileSync(join(own.root, "session-state", session, "events.jsonl"), start + prompt("held history"));
-    writeFileSync(own.log, "2026-10-23T00:00:00.000Z [INFO] CLI started\n");
-    appendFileSync(peer.log, register(other));
+linuxIt("suggests --ui-server for any failure of a single Copilot started without it", () =>
+  withFixturePanes({ ownHeld: [session] }, async ({ own, peer, snapshot }) => {
+    writeFileSync(own.transcriptPath(), start + prompt("held history"));
+    own.rewrite("2026-10-23T00:00:00.000Z [INFO] CLI started\n");
+    peer!.append(register(other));
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_report_missing", hint: "copilot_ui_server" });
     await expect(paneConversation("own", undefined, { history_id: "moved" })).rejects.toMatchObject({ diagnostic: "copilot_report_mismatch", hint: "copilot_ui_server" });
-    appendFileSync(peer.log, register(session));
-    forgetTranscriptState();
+    peer!.append(register(session)); forgetTranscriptState();
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_report_missing", hint: "copilot_ui_server" });
     (snapshot.panes[0] as { agent_session?: unknown }).agent_session = { agent: "copilot", kind: "id", source: "herdr:copilot", value: session };
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_peer_conflict", hint: "copilot_ui_server" });
-  } finally {
-    snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    forgetTranscriptState();
-    await own.close(); await peer.close();
-  }
-});
+  }));
 
 // server/approvals/copilot.ts: the hook Ovis gives a Copilot it starts tells its session, from the Copilot process itself
-it.skipIf(process.platform !== "linux")("shows the session the hook of the Copilot in front told, and only while that very process runs it", async () => {
-  const own = await logFixture([session]);
-  const peer = await logFixture([]);
-  const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) =>
-    ({ pane_id: paneId, foreground_processes: [{ pid: paneId === "own" ? own.pid : peer.pid, name: "copilot", argv: ["copilot"] }] }));
-  const environment = spyOn(omo, "processEnviron").mockImplementation((pid) => pid === own.pid ? own.environment : peer.environment);
-  const snapshot = { panes: ["own", "peer"].map((pane_id) => ({ pane_id, agent: "copilot", cwd: own.root })), agents: [] } as unknown as SessionSnapshot;
-  const snapshots = spyOn(herdr, "sessionSnapshot").mockResolvedValue(snapshot);
-  const birth = processOwner.readProcessBirth(own.pid);
-  const told = { session, pid: own.pid, birth: birth.state === "identified" ? birth.birth.value : null };
-  try {
+linuxIt("shows the session the hook of the Copilot in front told, and only while that very process runs it", () =>
+  withFixturePanes({ ownHeld: [session] }, async ({ own, peer }) => {
+    const birthOf = (pid: number) => { const b = processOwner.readProcessBirth(pid); return b.state === "identified" ? b.birth.value : null; };
+    const told = { session, pid: own.pid, birth: birthOf(own.pid) };
     expect(told.birth).not.toBeNull();
-    writeFileSync(join(own.root, "session-state", session, "events.jsonl"), start + prompt("held history"));
-    // a log with no lifecycle line and no session report: nothing else proves which session it shows
-    writeFileSync(own.log, "2026-10-23T00:00:00.000Z [INFO] CLI started\n");
+    writeFileSync(own.transcriptPath(), start + prompt("held history"));
+    own.rewrite("2026-10-23T00:00:00.000Z [INFO] CLI started\n");
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_report_missing" });
-    readToldSessions((paneId) => paneId === "own" ? told : null);
-    forgetTranscriptState();
+    readToldSessions((paneId) => paneId === "own" ? told : null); forgetTranscriptState();
     const shown = await paneConversation("own");
     expect(shown.source).toBe("copilot-transcript");
     expect(JSON.stringify(shown.turns)).toContain("held history");
-    // told by another process, or by an earlier one under the same pid: not this Copilot's session
-    for (const other of [{ ...told, pid: peer.pid }, { ...told, birth: `${told.birth}0` }]) {
-      readToldSessions((paneId) => paneId === "own" ? other : null);
-      forgetTranscriptState();
+    for (const wrong of [{ ...told, pid: peer!.pid }, { ...told, birth: `${told.birth}0` }]) {
+      readToldSessions((paneId) => paneId === "own" ? wrong : null); forgetTranscriptState();
       await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_report_missing" });
     }
-    // a session another pane's Copilot holds, by its own hook or its log, is not shown here
-    const peerBirth = processOwner.readProcessBirth(peer.pid);
-    const peerTold = { session, pid: peer.pid, birth: peerBirth.state === "identified" ? peerBirth.birth.value : null };
-    readToldSessions((paneId) => paneId === "own" ? told : paneId === "peer" ? peerTold : null);
-    forgetTranscriptState();
+    const peerTold = { session, pid: peer!.pid, birth: birthOf(peer!.pid) };
+    readToldSessions((paneId) => paneId === "own" ? told : paneId === "peer" ? peerTold : null); forgetTranscriptState();
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_peer_conflict" });
-    readToldSessions((paneId) => paneId === "own" ? told : null);
-    appendFileSync(peer.log, register(session));
-    forgetTranscriptState();
+    readToldSessions((paneId) => paneId === "own" ? told : null); peer!.append(register(session)); forgetTranscriptState();
     await expect(paneConversation("own")).rejects.toMatchObject({ diagnostic: "copilot_peer_conflict" });
-    // the lifecycle line the Copilot in front writes is its current session, over what its hook told before
-    writeFileSync(join(own.root, "session-state", other, "events.jsonl"), line("session.start", { sessionId: other, copilotVersion: "1.0.109" }) + prompt("switched history"));
-    appendFileSync(own.log, register(other));
-    forgetTranscriptState();
+    writeFileSync(own.transcriptPath(other), line("session.start", { sessionId: other, copilotVersion: "1.0.109" }) + prompt("switched history"));
+    own.append(register(other)); forgetTranscriptState();
     expect(JSON.stringify((await paneConversation("own")).turns)).toContain("switched history");
-    // nor is a log that names a session it cannot prove: the hook's older session does not stand in for it
     const real = join(own.root, "session-state", `${other}-real`);
     fs.renameSync(join(own.root, "session-state", other), real);
     symlinkSync(real, join(own.root, "session-state", other));
-    appendFileSync(peer.log, register(session, "Unregistering"));
-    forgetTranscriptState();
+    peer!.append(register(session, "Unregistering")); forgetTranscriptState();
     const unproved: unknown = await paneConversation("own").catch((error: unknown) => error);
     expect(unproved).toBeInstanceOf(ConversationUnavailable);
     expect(JSON.stringify(unproved)).not.toContain("held history");
-  } finally {
-    readToldSessions(null);
-    snapshots.mockRestore(); environment.mockRestore(); info.mockRestore(); rpc.mockRestore();
-    forgetTranscriptState();
-    await own.close(); await peer.close();
-  }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("keeps marker fallback through ordinary partial lines but rejects pending and completed revocation", async () => {
-  const fixture = await logFixture([session]);
-  const { root, log, environment, pid } = fixture;
-  const path = join(root, "session-state", session, "events.jsonl");
-  const read = () => copilotTranscriptFile(session, environment, ["copilot"], pid);
-  try {
+// --- Marker fallback, concurrent reads, and failure revalidation ---
+
+linuxIt("keeps marker fallback through ordinary partial lines but rejects pending and completed revocation", () =>
+  withLogFixture([session], (f) => {
+    const path = f.transcriptPath();
     writeFileSync(path, start + prompt("existing conversation"));
-    appendFileSync(log, "CLI started\n");
-    expect(read()).toBe(path);
+    f.append("CLI started\n"); expect(f.file(session)).toBe(path);
     for (const tail of ["ordinary partial line", "2026-10-24T00:00:00.000Z [INFO] Writing session"]) {
-      appendFileSync(log, tail);
-      expect(read()).toBe(path);
-      expect(read()).toBe(path);
-      appendFileSync(log, "\n");
-      expect(read()).toBe(path);
+      f.append(tail); expect(f.file(session)).toBe(path); expect(f.file(session)).toBe(path);
+      f.append("\n"); expect(f.file(session)).toBe(path);
     }
-    appendFileSync(log, register(session, "Unregistering").trimEnd());
-    expect(read()).toBeNull();
-    expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_partial");
-    appendFileSync(log, "\nordinary complete line\n");
-    expect(read()).toBeNull();
-    expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_session_unregistered");
-    appendFileSync(log, "ordinary partial line");
-    expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_session_unregistered");
-  } finally { await fixture.close(); }
-});
+    f.append(register(session, "Unregistering").trimEnd());
+    expect(f.file(session)).toBeNull();
+    expect(f.read().diagnostic).toBe("copilot_log_partial");
+    f.append("\nordinary complete line\n");
+    expect(f.file(session)).toBeNull();
+    expect(f.read().diagnostic).toBe("copilot_session_unregistered");
+    f.append("ordinary partial line");
+    expect(f.read().diagnostic).toBe("copilot_session_unregistered");
+  }));
 
-it.skipIf(process.platform !== "linux")("retains the reason a warm reader lost marker fallback until a new registration", async () => {
-  const fixture = await logFixture([session]);
-  const { log, environment, pid } = fixture;
-  const read = () => readCopilotProcessSession(environment, ["copilot", `--resume=${session}`], pid);
-  try {
-    appendFileSync(log, "CLI started\n");
-    expect(read().session).toMatchObject({ sessionId: session, logged: false });
-    const stat = statSync(log);
-    fs.utimesSync(log, stat.atime, new Date(stat.mtimeMs + 1000));
-    expect(read()).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
-    appendFileSync(log, "ordinary partial line");
-    expect(read()).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
-    expect(read()).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
-    appendFileSync(log, "\n");
-    expect(read()).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
-    expect(read()).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
-    appendFileSync(log, register(session));
-    expect(read().session).toMatchObject({ sessionId: session, logged: true });
-    await fixture.command("close");
-    expect(read()).toEqual({ session: null, diagnostic: "copilot_log_missing" });
-  } finally { await fixture.close(); }
-});
+linuxIt("retains the reason a warm reader lost marker fallback until a new registration", () =>
+  withLogFixture([session], async (f) => {
+    const argv = ["copilot", `--resume=${session}`];
+    f.append("CLI started\n");
+    expect(f.read(undefined, argv).session).toMatchObject({ sessionId: session, logged: false });
+    f.touch(1000);
+    expect(f.read(undefined, argv)).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
+    for (const part of ["ordinary partial line", "\n"]) {
+      f.append(part);
+      expect(f.read(undefined, argv)).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
+      expect(f.read(undefined, argv)).toEqual({ session: null, diagnostic: "copilot_log_metadata_changed" });
+    }
+    f.append(register(session));
+    expect(f.read(undefined, argv).session).toMatchObject({ sessionId: session, logged: true });
+    await f.command("close");
+    expect(f.read(undefined, argv)).toEqual({ session: null, diagnostic: "copilot_log_missing" });
+  }));
 
-it.skipIf(process.platform !== "linux")("distinguishes no session hold from multiple session holds without using a resume argument", async () => {
+linuxIt("distinguishes no session hold from multiple session holds without using a resume argument", async () => {
   for (const held of [[], [session, other]]) {
-    const fixture = await logFixture(held);
-    try {
-      appendFileSync(fixture.log, "CLI started\n");
-      expect(readCopilotProcessSession(fixture.environment, ["copilot", `--resume=${session}`], fixture.pid)).toEqual({
+    await withLogFixture(held, (f) => {
+      f.append("CLI started\n");
+      expect(f.read(undefined, ["copilot", `--resume=${session}`])).toEqual({
         session: null, diagnostic: held.length === 0 ? "copilot_marker_missing" : "copilot_marker_ambiguous",
       });
-    } finally { await fixture.close(); }
-  }
-});
-
-for (const scenario of ["one append", "two appends", "rewrite"] as const) {
-  it.skipIf(process.platform !== "linux")(`revalidates marker fallback after ${scenario} during the first log read`, async () => {
-    const fixture = await logFixture([session]);
-    const { log, environment, pid } = fixture;
-    const realRead = fs.readSync;
-    let remaining = scenario === "one append" ? 1 : 2;
-    function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null): number;
-    function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, options?: fs.ReadSyncOptions): number;
-    function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset?: number | fs.ReadSyncOptions, length?: number, position?: fs.ReadPosition | null): number {
-      const count = typeof offset === "number" ? realRead(fd, buffer, offset, length!, position ?? null) : realRead(fd, buffer, offset);
-      if (remaining > 0 && fs.readlinkSync(`/proc/self/fd/${fd}`) === log) {
-        remaining--;
-        appendFileSync(log, "concurrent ordinary append\n");
-      }
-      return count;
-    }
-    let reads: ReturnType<typeof spyOn<typeof fs, "readSync">> | undefined;
-    try {
-      appendFileSync(log, "CLI started\n");
-      reads = spyOn(fs, "readSync").mockImplementation(concurrentRead);
-      const raced = copilotProcessSession(environment, ["copilot"], pid);
-      expect(remaining).toBe(0);
-      if (scenario === "one append") expect(raced).toMatchObject({ sessionId: session, logged: false });
-      else expect(raced).toBeNull();
-      reads.mockRestore();
-      if (scenario === "rewrite") {
-        writeFileSync(log, "replaced initial log\n");
-        expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-        appendFileSync(log, register(session));
-      }
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toMatchObject({ sessionId: session, logged: scenario === "rewrite" });
-      appendFileSync(log, register(session, "Unregistering"));
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-    } finally { reads?.mockRestore(); await fixture.close(); }
-  });
-}
-
-for (const seen of ["an unregister", "another session's register"] as const) {
-  it.skipIf(process.platform !== "linux")(`keeps ${seen} seen during a raced first read when the log is rewritten to its first prefix`, async () => {
-    const fixture = await logFixture([session]);
-    const { log, environment, pid } = fixture;
-    const realRead = fs.readSync;
-    const appends = [seen === "an unregister" ? register(session, "Unregistering") : register(crypto.randomUUID()), "concurrent ordinary append\n"];
-    function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null): number;
-    function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, options?: fs.ReadSyncOptions): number;
-    function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset?: number | fs.ReadSyncOptions, length?: number, position?: fs.ReadPosition | null): number {
-      const count = typeof offset === "number" ? realRead(fd, buffer, offset, length!, position ?? null) : realRead(fd, buffer, offset);
-      const next = appends[0];
-      if (next !== undefined && fs.readlinkSync(`/proc/self/fd/${fd}`) === log) {
-        appends.shift();
-        appendFileSync(log, next);
-      }
-      return count;
-    }
-    let reads: ReturnType<typeof spyOn<typeof fs, "readSync">> | undefined;
-    try {
-      appendFileSync(log, "CLI started\n");
-      reads = spyOn(fs, "readSync").mockImplementation(concurrentRead);
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-      expect(appends).toHaveLength(0);
-      reads.mockRestore();
-      writeFileSync(log, "CLI started\nrewritten line\n");
-      expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-    } finally { reads?.mockRestore(); await fixture.close(); }
-  });
-}
-
-it.skipIf(process.platform !== "linux")("does not take a log rewritten during a raced bootstrap's next read as its continuation", async () => {
-  const fixture = await logFixture([session]);
-  const { log, environment, pid } = fixture;
-  const realRead = fs.readSync;
-  const appends = [register(session, "Unregistering"), "concurrent ordinary append\n"];
-  let rewrite = false;
-  function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null): number;
-  function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, options?: fs.ReadSyncOptions): number;
-  function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset?: number | fs.ReadSyncOptions, length?: number, position?: fs.ReadPosition | null): number {
-    const count = typeof offset === "number" ? realRead(fd, buffer, offset, length!, position ?? null) : realRead(fd, buffer, offset);
-    if (fs.readlinkSync(`/proc/self/fd/${fd}`) === log) {
-      const next = appends.shift();
-      if (next !== undefined) appendFileSync(log, next);
-      else if (rewrite) {
-        rewrite = false;
-        writeFileSync(log, "rewritten\n" + "o".repeat(200) + "\n");
-      }
-    }
-    return count;
-  }
-  let reads: ReturnType<typeof spyOn<typeof fs, "readSync">> | undefined;
-  try {
-    appendFileSync(log, "CLI started\n");
-    reads = spyOn(fs, "readSync").mockImplementation(concurrentRead);
-    expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-    expect(appends).toHaveLength(0);
-    rewrite = true;
-    expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-    expect(rewrite).toBe(false);
-    reads.mockRestore();
-    expect(copilotProcessSession(environment, ["copilot"], pid)).toBeNull();
-  } finally { reads?.mockRestore(); await fixture.close(); }
-});
-
-for (const registered of [false, true]) {
-  it.skipIf(process.platform !== "linux")(`revalidates ${registered ? "registered" : "marker"} evidence after temporary descriptor read failure`, async () => {
-    const fixture = await logFixture([session]);
-    const { log, environment, pid } = fixture;
-    const read = () => copilotProcessSession(environment, ["copilot"], pid);
-    const realLink = fs.readlinkSync;
-    let fail = false;
-    function currentLink(path: fs.PathLike, options?: fs.EncodingOption): string;
-    function currentLink(path: fs.PathLike, options: fs.BufferEncodingOption): Buffer<ArrayBuffer>;
-    function currentLink(path: fs.PathLike, options?: fs.EncodingOption | fs.BufferEncodingOption): string | Buffer<ArrayBuffer>;
-    function currentLink(path: fs.PathLike, options?: fs.EncodingOption | fs.BufferEncodingOption): string | Buffer<ArrayBuffer> {
-      const encoding = typeof options === "object" ? options?.encoding : options;
-      const target = encoding === "buffer" ? realLink(path, "buffer") : realLink(path, encoding);
-      if (fail && String(path).startsWith(`/proc/${pid}/fd/`) && target.toString() === log) {
-        throw Object.assign(new Error("fixture temporary descriptor read failure"), { code: "EIO" });
-      }
-      return target;
-    }
-    let links: ReturnType<typeof spyOn<typeof fs, "readlinkSync">> | undefined;
-    try {
-      appendFileSync(log, registered ? register(session) : "CLI started\n");
-      const original = read();
-      expect(original?.sessionId).toBe(session);
-      links = spyOn(fs, "readlinkSync").mockImplementation(currentLink);
-      fail = true;
-      expect(read()).toBeNull();
-      expect(readCopilotProcessSession(environment, ["copilot"], pid).diagnostic).toBe("copilot_log_read_raced");
-      fail = false;
-      const recovered = read();
-      expect(recovered?.sessionId).toBe(session);
-      expect(recovered?.logged).toBe(registered);
-      if (original?.logged && recovered?.logged) expect(recovered.generation).toBe(original.generation);
-      fail = true;
-      appendFileSync(log, register(session, "Unregistering"));
-      expect(read()).toBeNull();
-      fail = false;
-      expect(read()).toBeNull();
-      writeFileSync(log, "rewritten ordinary log\n");
-      expect(read()).toBeNull();
-    } finally { links?.mockRestore(); await fixture.close(); }
-  });
-
-  it.skipIf(process.platform !== "linux")(`revalidates ${registered ? "registered" : "marker"} evidence after temporary stat failure`, async () => {
-    const fixture = await logFixture([session]);
-    const { log, environment, pid } = fixture;
-    const read = () => copilotProcessSession(environment, ["copilot"], pid);
-    const realStat = fs.statSync;
-    const clock = spyOn(Date, "now");
-    let fail = false;
-    function currentStat(path: fs.PathLike, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
-    function currentStat(path: fs.PathLike, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
-    function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
-    function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
-      if (fail && path === log) throw Object.assign(new Error("fixture temporary stat failure"), { code: "ENOENT" });
-      const stat = realStat(path, options);
-      if (!stat) throw new Error("fixture stat unexpectedly missing");
-      return stat;
-    }
-    let stats: ReturnType<typeof spyOn<typeof fs, "statSync">> | undefined;
-    try {
-      appendFileSync(log, registered ? register(session) : "CLI started\n");
-      const stat = realStat(log);
-      clock.mockReturnValue(Math.ceil(Math.max(stat.mtimeMs, stat.ctimeMs)) + 5000);
-      const original = read();
-      expect(original?.sessionId).toBe(session);
-      stats = spyOn(fs, "statSync").mockImplementation(currentStat);
-      fail = true;
-      expect(read()).toBeNull();
-      fail = false;
-      const recovered = read();
-      expect(recovered?.sessionId).toBe(session);
-      expect(recovered?.logged).toBe(registered);
-      if (original?.logged && recovered?.logged) expect(recovered.generation).toBe(original.generation);
-      appendFileSync(log, register(session, "Unregistering"));
-      fail = true;
-      expect(read()).toBeNull();
-      fail = false;
-      expect(read()).toBeNull();
-      appendFileSync(log, "ordinary append after unregister\n");
-      expect(read()).toBeNull();
-    } finally { stats?.mockRestore(); clock.mockRestore(); await fixture.close(); }
-  });
-
-  for (const writes of [1, 2]) {
-    it.skipIf(process.platform !== "linux")(`recovers ${registered ? "registered" : "marker"} continuity after ${writes} concurrent log appends`, async () => {
-      const fixture = await logFixture([session]);
-      const { root, log, environment, pid } = fixture;
-      const path = join(root, "session-state", session, "events.jsonl");
-      const read = () => copilotProcessSession(environment, ["copilot"], pid);
-      const realRead = fs.readSync;
-      let remaining = writes;
-      function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null): number;
-      function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, options?: fs.ReadSyncOptions): number;
-      function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset?: number | fs.ReadSyncOptions, length?: number, position?: fs.ReadPosition | null): number {
-        const count = typeof offset === "number" ? realRead(fd, buffer, offset, length!, position ?? null) : realRead(fd, buffer, offset);
-        if (position === 0 && remaining > 0 && fs.readlinkSync(`/proc/self/fd/${fd}`) === log) {
-          remaining--;
-          appendFileSync(log, "concurrent ordinary append\n");
-        }
-        return count;
-      }
-      let reads: ReturnType<typeof spyOn<typeof fs, "readSync">> | undefined;
-      try {
-        writeFileSync(path, start + prompt("existing conversation"));
-        appendFileSync(log, registered ? register(session) : "CLI started\n");
-        const original = read();
-        expect(original?.sessionId).toBe(session);
-        reads = spyOn(fs, "readSync").mockImplementation(concurrentRead);
-        const raced = read();
-        expect(remaining).toBe(0);
-        if (writes === 1) expect(raced?.sessionId).toBe(session);
-        else expect(raced).toBeNull();
-        const recovered = read();
-        expect(recovered?.sessionId).toBe(session);
-        expect(recovered?.logged).toBe(registered);
-        if (original?.logged && recovered?.logged) expect(recovered.generation).toBe(original.generation);
-        appendFileSync(log, register(session, "Unregistering"));
-        expect(read()).toBeNull();
-        appendFileSync(log, "ordinary append after unregister\n");
-        expect(read()).toBeNull();
-      } finally { reads?.mockRestore(); await fixture.close(); }
     });
   }
-}
+});
 
-it.skipIf(process.platform !== "linux")("does not fall back to a stale marker when the first log read races and its descriptor disappears", async () => {
-  const fixture = await logFixture([session]);
-  const { root, log, environment, pid } = fixture;
-  const path = join(root, "session-state", session, "events.jsonl");
-  const read = () => copilotTranscriptFile(session, environment, ["copilot"], pid);
-  const realRead = fs.readSync;
-  const realLink = fs.readlinkSync;
-  let missing = false;
-  function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null): number;
-  function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, options?: fs.ReadSyncOptions): number;
-  function concurrentRead(fd: number, buffer: NodeJS.ArrayBufferView, offset?: number | fs.ReadSyncOptions, length?: number, position?: fs.ReadPosition | null): number {
-    const count = typeof offset === "number" ? realRead(fd, buffer, offset, length!, position ?? null) : realRead(fd, buffer, offset);
-    if (!missing && position === 0 && realLink(`/proc/self/fd/${fd}`) === log) {
-      appendFileSync(log, "concurrent ordinary append\n");
-      missing = true;
-    }
-    return count;
-  }
-  function currentLink(path: fs.PathLike, options?: fs.EncodingOption): string;
-  function currentLink(path: fs.PathLike, options: fs.BufferEncodingOption): Buffer<ArrayBuffer>;
-  function currentLink(path: fs.PathLike, options?: fs.EncodingOption | fs.BufferEncodingOption): string | Buffer<ArrayBuffer>;
-  function currentLink(path: fs.PathLike, options?: fs.EncodingOption | fs.BufferEncodingOption): string | Buffer<ArrayBuffer> {
-    const encoding = typeof options === "object" ? options?.encoding : options;
-    const target = encoding === "buffer" ? realLink(path, "buffer") : realLink(path, encoding);
-    if (missing && String(path).startsWith(`/proc/${pid}/fd/`) && target.toString() === log) {
-      throw Object.assign(new Error("fixture log descriptor closed"), { code: "ENOENT" });
-    }
-    return target;
-  }
-  let reads: ReturnType<typeof spyOn<typeof fs, "readSync">> | undefined;
-  let links: ReturnType<typeof spyOn<typeof fs, "readlinkSync">> | undefined;
-  try {
-    writeFileSync(path, start + prompt("stale held conversation"));
-    appendFileSync(log, register(other));
-    reads = spyOn(fs, "readSync").mockImplementation(concurrentRead);
-    links = spyOn(fs, "readlinkSync").mockImplementation(currentLink);
-    expect(read()).toBeNull();
-    expect(missing).toBe(true);
+linuxIt.each(["one append", "two appends", "rewrite"] as const)("revalidates marker fallback after %s during the first log read", (scenario) =>
+  withLogFixture([session], (f, s) => {
+    let remaining = scenario === "one append" ? 1 : 2;
+    f.append("CLI started\n");
+    const reads = s.spy(spyLogRead(f.log, () => { if (remaining > 0) { remaining--; f.append("concurrent ordinary append\n"); } }));
+    const raced = f.proc();
+    expect(remaining).toBe(0);
+    if (scenario === "one append") expect(raced).toMatchObject({ sessionId: session, logged: false }); else expect(raced).toBeNull();
     reads.mockRestore();
-    links.mockRestore();
-    await fixture.command("close");
-    expect(read()).toBeNull();
-    await fixture.command("open");
-    writeFileSync(log, "ordinary complete line\n");
-    expect(read()).toBeNull();
-    appendFileSync(log, register(session));
-    expect(read()).toBe(path);
-  } finally { reads?.mockRestore(); links?.mockRestore(); await fixture.close(); }
-});
+    if (scenario === "rewrite") { f.rewrite("replaced initial log\n"); expect(f.proc()).toBeNull(); f.append(register(session)); }
+    expect(f.proc()).toMatchObject({ sessionId: session, logged: scenario === "rewrite" });
+    f.append(register(session, "Unregistering")); expect(f.proc()).toBeNull();
+  }));
 
-it.skipIf(process.platform !== "linux")("bypasses unchanged metadata after a failed read and revalidates the full prefix", async () => {
-  const fixture = await logFixture([]);
-  const { log, binding } = fixture;
-  const now = Date.now();
-  const clock = spyOn(Date, "now").mockReturnValue(now);
-  const timestamps = fixedLogTimestamps(log, now - 5000);
-  const realStat = fs.statSync;
-  let fail = false;
-  function currentStat(path: fs.PathLike, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
-  function currentStat(path: fs.PathLike, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
-  function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
-  function currentStat(path: fs.PathLike, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
-    if (fail && path === log) throw Object.assign(new Error("fixture temporary stat failure"), { code: "EIO" });
-    const stat = realStat(path, options);
-    if (!stat) throw new Error("fixture stat unexpectedly missing");
-    return stat;
-  }
-  const stats = spyOn(fs, "statSync").mockImplementation(currentStat);
-  try {
-    writeFileSync(log, register(session));
-    const original = binding();
-    expect(original?.sessionId).toBe(session);
-    fail = true;
-    expect(binding()).toBeNull();
-    fail = false;
-    writeFileSync(log, register(other));
-    expect(binding()?.sessionId).toBe(other);
-    expect(binding()?.generation).not.toBe(original?.generation);
-  } finally { stats.mockRestore(); timestamps.mockRestore(); clock.mockRestore(); await fixture.close(); }
-});
+linuxIt.each(["an unregister", "another session's register"] as const)("keeps %s seen during a raced first read when the log is rewritten to its first prefix", (seen) =>
+  withLogFixture([session], (f, s) => {
+    const appends = [seen === "an unregister" ? register(session, "Unregistering") : register(crypto.randomUUID()), "concurrent ordinary append\n"];
+    f.append("CLI started\n");
+    const reads = s.spy(spyLogRead(f.log, () => { if (appends.length > 0) f.append(appends.shift()!); }));
+    expect(f.proc()).toBeNull(); expect(appends).toHaveLength(0);
+    reads.mockRestore();
+    f.rewrite("CLI started\nrewritten line\n"); expect(f.proc()).toBeNull();
+  }));
 
-for (const scenario of ["rewrite", "gap"] as const) {
-  it.skipIf(process.platform !== "linux")(`recovers foreground discovery after a log ${scenario}`, async () => {
-    const fixture = await logFixture([]);
-    const { log, binding } = fixture;
-    let modifiedAt = Date.now();
-    const rewrite = (content: string) => {
-      writeFileSync(log, content);
-      modifiedAt += 1000;
-      fs.utimesSync(log, modifiedAt / 1000, modifiedAt / 1000);
-    };
-    try {
-      appendFileSync(log, register(session));
-      const original = binding();
-      expect(original?.sessionId).toBe(session);
-      if (scenario === "rewrite") {
-        rewrite(register(other));
-        expect(binding()?.sessionId).toBe(other);
-        rewrite(register(session));
-        expect(binding()?.sessionId).toBe(session);
-        expect(binding()?.generation).not.toBe(original?.generation);
-        rewrite(register(other) + "unrelated\n");
-        expect(binding()?.sessionId).toBe(other);
-        const replaced = binding();
-        appendFileSync(log, "ordinary append\n");
-        expect(binding()?.generation).toBe(replaced?.generation);
-      } else {
-        appendFileSync(log, "unrelated\n".repeat(2 * 1024 * 1024));
-        expect(binding()).toBeNull();
-        appendFileSync(log, register(session).replace("Registering", "Unregistering") + register(other));
-        expect(binding()?.sessionId).toBe(other);
-        appendFileSync(log, "unrelated\n".repeat(2 * 1024 * 1024) + register(session));
-        expect(binding()?.sessionId).toBe(session);
-        expect(binding()?.generation).not.toBe(original?.generation);
+linuxIt("does not take a log rewritten during a raced bootstrap's next read as its continuation", () =>
+  withLogFixture([session], (f, s) => {
+    const appends = [register(session, "Unregistering"), "concurrent ordinary append\n"];
+    let rewrite = false;
+    f.append("CLI started\n");
+    const reads = s.spy(spyLogRead(f.log, () => {
+      const next = appends.shift();
+      if (next !== undefined) f.append(next);
+      else if (rewrite) { rewrite = false; f.rewrite("rewritten\n" + "o".repeat(200) + "\n"); }
+    }));
+    expect(f.proc()).toBeNull(); expect(appends).toHaveLength(0);
+    rewrite = true; expect(f.proc()).toBeNull(); expect(rewrite).toBe(false);
+    reads.mockRestore(); expect(f.proc()).toBeNull();
+  }));
+
+linuxIt.each([false, true].flatMap((registered) => (["descriptor read", "stat"] as const).map((kind) => ({ registered, kind }))))(
+  "revalidates registered=$registered evidence after temporary $kind failure", ({ registered, kind }) =>
+    withLogFixture([session], (f, s) => {
+      let fail = false;
+      f.append(registered ? register(session) : "CLI started\n");
+      if (kind === "stat") {
+        const stat = fs.statSync(f.log);
+        s.spy(spyOn(Date, "now").mockReturnValue(Math.ceil(Math.max(stat.mtimeMs, stat.ctimeMs)) + 5000));
       }
-    } finally { await fixture.close(); }
-  });
-}
+      const original = f.proc();
+      expect(original?.sessionId).toBe(session);
+      s.spy(kind === "descriptor read"
+        ? spyReadlink((p, target) => { if (fail && p.startsWith(`/proc/${f.pid}/fd/`) && target.toString() === f.log) throw Object.assign(new Error("fixture temporary descriptor read failure"), { code: "EIO" }); })
+        : spyStatFail(f.log, () => fail, "ENOENT"));
+      fail = true;
+      expect(f.proc()).toBeNull();
+      if (kind === "descriptor read") expect(f.read().diagnostic).toBe("copilot_log_read_raced");
+      fail = false;
+      const recovered = f.proc();
+      expect(recovered?.sessionId).toBe(session);
+      expect(recovered?.logged).toBe(registered);
+      if (original?.logged && recovered?.logged) expect(recovered.generation).toBe(original.generation);
+      if (kind === "descriptor read") {
+        fail = true; f.append(register(session, "Unregistering")); expect(f.proc()).toBeNull();
+        fail = false; expect(f.proc()).toBeNull();
+        f.rewrite("rewritten ordinary log\n"); expect(f.proc()).toBeNull();
+      } else {
+        f.append(register(session, "Unregistering")); fail = true; expect(f.proc()).toBeNull();
+        fail = false; expect(f.proc()).toBeNull();
+        f.append("ordinary append after unregister\n"); expect(f.proc()).toBeNull();
+      }
+    }));
 
-it.skipIf(process.platform !== "linux")("detects a growing mid-log rewrite with unchanged boundary bytes", async () => {
-  const fixture = await logFixture([]);
-  const { log, binding } = fixture;
-  try {
-    const padding = "ordinary line\n".repeat(6000);
-    writeFileSync(log, padding + register(session) + padding);
-    const original = binding();
-    expect(original?.sessionId).toBe(session);
-    writeFileSync(log, padding + register(other) + padding + "append\n");
-    expect(binding()?.sessionId).toBe(other);
-    expect(binding()?.generation).not.toBe(original?.generation);
-  } finally { await fixture.close(); }
-});
+linuxIt.each([false, true].flatMap((registered) => [1, 2].map((writes) => ({ registered, writes }))))(
+  "recovers registered=$registered continuity after $writes concurrent log appends", ({ registered, writes }) =>
+    withLogFixture([session], (f, s) => {
+      let remaining = writes;
+      writeFileSync(f.transcriptPath(), start + prompt("existing conversation"));
+      f.append(registered ? register(session) : "CLI started\n");
+      const original = f.proc(); expect(original?.sessionId).toBe(session);
+      s.spy(spyLogRead(f.log, (pos) => { if (pos === 0 && remaining > 0) { remaining--; f.append("concurrent ordinary append\n"); } }));
+      const raced = f.proc();
+      expect(remaining).toBe(0);
+      if (writes === 1) expect(raced?.sessionId).toBe(session); else expect(raced).toBeNull();
+      const recovered = f.proc();
+      expect(recovered?.sessionId).toBe(session);
+      expect(recovered?.logged).toBe(registered);
+      if (original?.logged && recovered?.logged) expect(recovered.generation).toBe(original.generation);
+      f.append(register(session, "Unregistering")); expect(f.proc()).toBeNull();
+      f.append("ordinary append after unregister\n"); expect(f.proc()).toBeNull();
+    }));
 
-it.skipIf(process.platform !== "linux")("reuses unchanged lifecycle log checks without reading the prefix again", async () => {
-  const fixture = await logFixture([]);
-  const { log, binding } = fixture;
-  const reads = spyOn(fs, "readSync");
-  const clock = spyOn(Date, "now");
-  const ageLog = () => {
-    const stat = fs.statSync(log);
-    clock.mockReturnValue(Math.ceil(Math.max(stat.mtimeMs, stat.ctimeMs)) + 5000);
-  };
-  try {
-    appendFileSync(log, register(session));
-    ageLog();
-    const original = binding();
-    expect(original?.sessionId).toBe(session);
-    reads.mockClear();
-    expect(binding()?.generation).toBe(original?.generation);
-    expect(reads.mock.calls).toHaveLength(0);
-    clock.mockReturnValue(Date.now() - 1000);
-    expect(binding()?.sessionId).toBe(session);
-    expect(reads.mock.calls.length).toBeGreaterThan(0);
-    reads.mockClear();
-    expect(binding()?.sessionId).toBe(session);
-    expect(reads.mock.calls).toHaveLength(0);
+linuxIt("does not fall back to a stale marker when the first log read races and its descriptor disappears", () =>
+  withLogFixture([session], async (f, s) => {
+    const path = f.transcriptPath();
+    const realLink = fs.readlinkSync;
+    let missing = false;
+    writeFileSync(path, start + prompt("stale held conversation"));
+    f.append(register(other));
+    const reads = s.spy(spyLogRead(f.log, (pos) => { if (!missing && pos === 0) { f.append("concurrent ordinary append\n"); missing = true; } }, realLink));
+    const links = s.spy(spyReadlink((p, target) => {
+      if (missing && p.startsWith(`/proc/${f.pid}/fd/`) && target.toString() === f.log) throw Object.assign(new Error("fixture log descriptor closed"), { code: "ENOENT" });
+    }));
+    expect(f.file(session)).toBeNull(); expect(missing).toBe(true);
+    reads.mockRestore(); links.mockRestore();
+    await f.command("close"); expect(f.file(session)).toBeNull();
+    await f.command("open"); f.rewrite("ordinary complete line\n"); expect(f.file(session)).toBeNull();
+    f.append(register(session)); expect(f.file(session)).toBe(path);
+  }));
+
+linuxIt("bypasses unchanged metadata after a failed read and revalidates the full prefix", () =>
+  withLogFixture([], (f, s) => {
+    freezeLogClock(s, f.log, -5000);
+    let fail = false;
+    s.spy(spyStatFail(f.log, () => fail, "EIO"));
+    f.rewrite(register(session));
+    const original = f.binding(); expect(original?.sessionId).toBe(session);
+    fail = true; expect(f.binding()).toBeNull();
+    fail = false; f.rewrite(register(other));
+    expect(f.binding()?.sessionId).toBe(other);
+    expect(f.binding()?.generation).not.toBe(original?.generation);
+  }));
+
+linuxIt.each(["rewrite", "gap"] as const)("recovers foreground discovery after a log %s", (scenario) =>
+  withLogFixture([], (f) => {
+    let modifiedAt = Date.now();
+    const rewriteTimed = (content: string) => { f.rewrite(content); modifiedAt += 1000; fs.utimesSync(f.log, modifiedAt / 1000, modifiedAt / 1000); };
+    f.append(register(session));
+    const original = f.binding(); expect(original?.sessionId).toBe(session);
+    if (scenario === "rewrite") {
+      rewriteTimed(register(other)); expect(f.binding()?.sessionId).toBe(other);
+      rewriteTimed(register(session)); expect(f.binding()?.sessionId).toBe(session); expect(f.binding()?.generation).not.toBe(original?.generation);
+      rewriteTimed(register(other) + "unrelated\n"); expect(f.binding()?.sessionId).toBe(other);
+      const replaced = f.binding();
+      f.append("ordinary append\n"); expect(f.binding()?.generation).toBe(replaced?.generation);
+    } else {
+      f.append("unrelated\n".repeat(2 * 1024 * 1024)); expect(f.binding()).toBeNull();
+      f.append(register(session, "Unregistering") + register(other)); expect(f.binding()?.sessionId).toBe(other);
+      f.append("unrelated\n".repeat(2 * 1024 * 1024) + register(session));
+      expect(f.binding()?.sessionId).toBe(session); expect(f.binding()?.generation).not.toBe(original?.generation);
+    }
+  }));
+
+linuxIt("detects a growing mid-log rewrite with unchanged boundary bytes", () =>
+  withLogFixture([], (f) => {
+    const pad = "ordinary line\n".repeat(6000);
+    f.rewrite(pad + register(session) + pad);
+    const original = f.binding(); expect(original?.sessionId).toBe(session);
+    f.rewrite(pad + register(other) + pad + "append\n");
+    expect(f.binding()?.sessionId).toBe(other);
+    expect(f.binding()?.generation).not.toBe(original?.generation);
+  }));
+
+linuxIt("reuses unchanged lifecycle log checks without reading the prefix again", () =>
+  withLogFixture([], (f, s) => {
+    const reads = s.spy(spyOn(fs, "readSync"));
+    const clock = s.spy(spyOn(Date, "now"));
+    const ageLog = () => { const stat = fs.statSync(f.log); clock.mockReturnValue(Math.ceil(Math.max(stat.mtimeMs, stat.ctimeMs)) + 5000); };
+    f.append(register(session)); ageLog();
+    const original = f.binding(); expect(original?.sessionId).toBe(session);
+    reads.mockClear(); expect(f.binding()?.generation).toBe(original?.generation); expect(reads.mock.calls).toHaveLength(0);
+    clock.mockReturnValue(Date.now() - 1000); expect(f.binding()?.sessionId).toBe(session); expect(reads.mock.calls.length).toBeGreaterThan(0);
+    reads.mockClear(); expect(f.binding()?.sessionId).toBe(session); expect(reads.mock.calls).toHaveLength(0);
     for (const tail of ["ordinary partial line", register(other).trimEnd()]) {
-      appendFileSync(log, tail);
-      ageLog();
-      const partial = binding();
+      f.append(tail); ageLog();
+      const partial = f.binding();
       expect(partial?.sessionId).toBe(tail.startsWith("ordinary") ? session : undefined);
-      reads.mockClear();
-      expect(binding()?.generation).toBe(partial?.generation);
-      expect(reads.mock.calls).toHaveLength(0);
-      appendFileSync(log, "\n");
+      reads.mockClear(); expect(f.binding()?.generation).toBe(partial?.generation); expect(reads.mock.calls).toHaveLength(0);
+      f.append("\n");
     }
-    expect(binding()?.sessionId).toBe(other);
-  } finally { clock.mockRestore(); reads.mockRestore(); await fixture.close(); }
-});
+    expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-function fixedLogTimestamps(log: string, mtime: number, ctime = mtime) {
-  const identity = fs.statSync(log, { bigint: true });
-  const realFstat = fs.fstatSync;
-  function tickStat(fd: number, options?: fs.StatOptions & { bigint?: false }): fs.Stats;
-  function tickStat(fd: number, options: fs.StatOptions & { bigint: true }): fs.BigIntStats;
-  function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats;
-  function tickStat(fd: number, options?: fs.StatOptions): fs.Stats | fs.BigIntStats {
-    const stat = realFstat(fd, options);
-    if (stat.dev === identity.dev && stat.ino === identity.ino) {
-      Object.assign(stat, {
-        mtimeNs: BigInt(mtime) * 1_000_000n, ctimeNs: BigInt(ctime) * 1_000_000n,
-        mtimeMs: BigInt(mtime), ctimeMs: BigInt(ctime), mtime: new Date(mtime), ctime: new Date(ctime),
-      });
-    }
-    return stat;
-  }
-  return spyOn(fs, "fstatSync").mockImplementation(tickStat);
-}
+linuxIt.each([2000, 3000])("checks the unchanged-log timestamp boundary at exactly %dms", (age) =>
+  withLogFixture([], (f, s) => {
+    freezeLogClock(s, f.log, -age);
+    const reads = s.spy(spyOn(fs, "readSync"));
+    f.rewrite(register(session));
+    const original = f.binding(); expect(original?.sessionId).toBe(session);
+    reads.mockClear(); expect(f.binding()?.generation).toBe(original?.generation);
+    if (age === 2000) expect(reads.mock.calls.length).toBeGreaterThan(0); else expect(reads.mock.calls).toHaveLength(0);
+  }));
 
-for (const age of [2000, 3000]) {
-  it.skipIf(process.platform !== "linux")(`checks the unchanged-log timestamp boundary at exactly ${age}ms`, async () => {
-    const fixture = await logFixture([]);
-    const { log, binding } = fixture;
-    const now = Date.now();
-    const clock = spyOn(Date, "now").mockReturnValue(now);
-    const stats = fixedLogTimestamps(log, now - age);
-    const reads = spyOn(fs, "readSync");
-    try {
-      writeFileSync(log, register(session));
-      const original = binding();
-      expect(original?.sessionId).toBe(session);
-      reads.mockClear();
-      expect(binding()?.generation).toBe(original?.generation);
-      if (age === 2000) expect(reads.mock.calls.length).toBeGreaterThan(0);
-      else expect(reads.mock.calls).toHaveLength(0);
-    } finally { reads.mockRestore(); stats.mockRestore(); clock.mockRestore(); await fixture.close(); }
-  });
-}
+linuxIt.each(["mtime", "ctime", "both"] as const)("rechecks an immediate same-size rewrite with racy %s without utimes", (recent) =>
+  withLogFixture([], (f, s) => {
+    const { now, clock } = freezeLogClock(s, f.log, recent === "ctime" ? -5000 : 0, recent === "mtime" ? -5000 : 0);
+    f.rewrite(register(session));
+    const original = f.binding(); expect(original?.sessionId).toBe(session);
+    f.rewrite(register(other)); clock.mockReturnValue(now + 5000);
+    const replacement = f.binding();
+    expect(replacement?.sessionId).toBe(other);
+    expect(replacement?.generation).not.toBe(original?.generation);
+    for (let i = 0; i < 100; i += 1) expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-for (const recent of ["mtime", "ctime", "both"] as const) {
-  it.skipIf(process.platform !== "linux")(`rechecks an immediate same-size rewrite with racy ${recent} without utimes`, async () => {
-    const fixture = await logFixture([]);
-    const { log, binding } = fixture;
-    const now = Date.now();
-    const clock = spyOn(Date, "now").mockReturnValue(now);
-    const stats = fixedLogTimestamps(log, recent === "ctime" ? now - 5000 : now, recent === "mtime" ? now - 5000 : now);
-    try {
-      writeFileSync(log, register(session));
-      const original = binding();
-      expect(original?.sessionId).toBe(session);
-      writeFileSync(log, register(other));
-      clock.mockReturnValue(now + 5000);
-      const replacement = binding();
-      expect(replacement?.sessionId).toBe(other);
-      expect(replacement?.generation).not.toBe(original?.generation);
-      for (let request = 0; request < 100; request += 1) expect(binding()?.sessionId).toBe(other);
-    } finally { stats.mockRestore(); clock.mockRestore(); await fixture.close(); }
-  });
-}
-
-it.skipIf(process.platform !== "linux")("refuses lifecycle logs past the hash cap without reading them or falling back to a held marker", async () => {
-  const fixture = await logFixture([session]);
-  const { log, binding, environment, pid, root } = fixture;
-  const reads = spyOn(fs, "readSync");
-  try {
-    const path = join(root, "session-state", session, "events.jsonl");
-    writeFileSync(path, start + prompt("old session"));
-    appendFileSync(log, register(session));
-    expect(binding()?.sessionId).toBe(session);
-    const fd = fs.openSync(log, "r+");
+linuxIt("refuses lifecycle logs past the hash cap without reading them or falling back to a held marker", () =>
+  withLogFixture([session], (f, s) => {
+    const reads = s.spy(spyOn(fs, "readSync"));
+    writeFileSync(f.transcriptPath(), start + prompt("old session"));
+    f.append(register(session)); expect(f.binding()?.sessionId).toBe(session);
+    const fd = fs.openSync(f.log, "r+");
     try { fs.ftruncateSync(fd, 64 * 1024 * 1024); } finally { fs.closeSync(fd); }
-    appendFileSync(log, "\n" + register(other));
+    f.append("\n" + register(other));
     reads.mockClear();
-    expect(binding()).toBeNull();
-    expect(copilotTranscriptFile(session, environment, ["copilot"], pid)).toBeNull();
+    expect(f.binding()).toBeNull();
+    expect(f.file(session)).toBeNull();
     expect(reads.mock.calls).toHaveLength(0);
-    writeFileSync(log, register(other));
-    expect(binding()?.sessionId).toBe(other);
-  } finally { reads.mockRestore(); await fixture.close(); }
-});
+    f.rewrite(register(other)); expect(f.binding()?.sessionId).toBe(other);
+  }));
+
+// --- Malformed transcript rejection & partial/ambiguous/multi-hold logs ---
 
 it.each([
   { toolRequests: ["unreadable request"] },
@@ -2435,14 +1660,11 @@ it.each([
   { toolRequests: [{ toolCallId: "../invalid", name: "shell" }] },
   { toolRequests: [{ toolCallId: "call", name: 123 }] },
   { toolRequests: [{ toolCallId: "call", name: "shell", arguments: [] }] },
-])("rejects unsupported tool request containers and entries: %j", (data) => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-unreadable-tool-"));
-  const path = join(dir, "events.jsonl");
-  try {
+])("rejects unsupported tool request containers and entries: %j", (data) =>
+  withTranscript("copilot-unreadable-tool-", (path) => {
     writeFileSync(path, start + line("assistant.message", data));
     expect(() => transcriptPage("copilot-transcript", path)).toThrow(ConversationUnavailable);
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+  }));
 
 it.each([
   line("user.message", { content: [{ type: "text", text: "unsupported" }] }),
@@ -2450,134 +1672,90 @@ it.each([
   line("user.message", {}),
   JSON.stringify({ type: "assistant.message", data: [] }) + "\n",
   "malformed complete record\n",
-])("rejects unreadable history instead of returning an empty native chat: %s", (record) => {
-  const dir = mkdtempSync(join(tmpdir(), "copilot-unreadable-"));
-  const path = join(dir, "events.jsonl");
-  try {
+])("rejects unreadable history instead of returning an empty native chat: %s", (record) =>
+  withTranscript("copilot-unreadable-", (path) => {
     writeFileSync(path, start);
     expect(transcriptPage("copilot-transcript", path).turns).toEqual([]);
     appendFileSync(path, record);
     expect(() => transcriptPage("copilot-transcript", path)).toThrow("transcript_unreadable");
-  } finally { forgetTranscriptState(); rmSync(dir, { recursive: true, force: true }); }
-});
+  }));
 
-it.skipIf(process.platform !== "linux")("keeps complete bindings through safe partial lines but blocks unfinished switches", async () => {
-  const fixture = await logFixture([]);
-  const { log, binding } = fixture;
-  try {
-    appendFileSync(log, register(session));
-    const original = binding();
+linuxIt("keeps complete bindings through safe partial lines but blocks unfinished switches", () =>
+  withLogFixture([], (f) => {
+    f.append(register(session));
+    const original = f.binding();
     for (const tail of ["ordinary partial line", "2026-10-24T00:00:00.000Z [INFO] Writing session"]) {
-      appendFileSync(log, tail);
-      expect(binding()?.generation).toBe(original?.generation);
-      expect(binding()?.sessionId).toBe(session);
-      appendFileSync(log, "\n");
-      expect(binding()?.sessionId).toBe(session);
+      f.append(tail);
+      expect(f.binding()?.generation).toBe(original?.generation);
+      expect(f.binding()?.sessionId).toBe(session);
+      f.append("\n"); expect(f.binding()?.sessionId).toBe(session);
     }
-    appendFileSync(log, register(other).trimEnd());
-    expect(binding()).toBeNull();
-    appendFileSync(log, "\n");
-    expect(binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+    f.append(register(other).trimEnd()); expect(f.binding()).toBeNull();
+    f.append("\n"); expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("recovers from an ambiguous unregister only after a fresh registration", async () => {
-  const fixture = await logFixture([]);
-  const { log, binding } = fixture;
-  try {
-    appendFileSync(log, register(session) + register(other) + register(session, "Unregistering"));
-    expect(binding()).toBeNull();
-    expect(binding()).toBeNull();
-    appendFileSync(log, "ordinary append\n");
-    expect(binding()).toBeNull();
-    appendFileSync(log, register(session));
-    expect(binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(session, "Unregistering"));
-    expect(binding()).toBeNull();
-    appendFileSync(log, register(other));
-    expect(binding()?.sessionId).toBe(other);
-  } finally { await fixture.close(); }
-});
+linuxIt("recovers from an ambiguous unregister only after a fresh registration", () =>
+  withLogFixture([], (f) => {
+    f.append(register(session) + register(other) + register(session, "Unregistering"));
+    expect(f.binding()).toBeNull(); expect(f.binding()).toBeNull();
+    f.append("ordinary append\n"); expect(f.binding()).toBeNull();
+    f.append(register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(session, "Unregistering")); expect(f.binding()).toBeNull();
+    f.append(register(other)); expect(f.binding()?.sessionId).toBe(other);
+  }));
 
-it.skipIf(process.platform !== "linux")("keeps an initially incomplete log unavailable after its descriptor closes", async () => {
-  const fixture = await logFixture([session]);
-  const { root, log, environment, pid } = fixture;
-  const path = join(root, "session-state", session, "events.jsonl");
-  try {
+linuxIt("keeps an initially incomplete log unavailable after its descriptor closes", () =>
+  withLogFixture([session], async (f) => {
+    const path = f.transcriptPath();
     writeFileSync(path, start + prompt("existing conversation"));
-    const read = () => copilotTranscriptFile(session, environment, ["copilot"], pid);
-    writeFileSync(log, register(session, "Unregistering").trimEnd());
-    expect(read()).toBeNull();
-    await fixture.command("close");
-    expect(read()).toBeNull();
-    await fixture.command("open");
-    writeFileSync(log, "ordinary complete line\n");
-    expect(read()).toBeNull();
-    expect(read()).toBeNull();
-    appendFileSync(log, register(session));
-    expect(read()).toBe(path);
-  } finally { await fixture.close(); }
-});
+    f.rewrite(register(session, "Unregistering").trimEnd()); expect(f.file(session)).toBeNull();
+    await f.command("close"); expect(f.file(session)).toBeNull();
+    await f.command("open"); f.rewrite("ordinary complete line\n");
+    expect(f.file(session)).toBeNull(); expect(f.file(session)).toBeNull();
+    f.append(register(session)); expect(f.file(session)).toBe(path);
+  }));
 
-it.skipIf(process.platform !== "linux")("follows process-owned foreground evidence through fork and switch-back with multiple holds", async () => {
-  const fixture = await logFixture([session, other]);
-  const { root, log, environment: options, pid, binding } = fixture;
-  const args = ["copilot", "--resume", session];
-  try {
-    for (const id of [session, other]) writeFileSync(join(root, "session-state", id, "events.jsonl"), line("session.start", { sessionId: id }) + prompt(id));
-    appendFileSync(log, register(session));
-    expect(heldSessions(pid, join(root, "session-state"))?.size).toBe(2);
-    expect(binding()?.sessionId).toBe(session);
-    expect(copilotTranscriptFile(null, options, args, pid)).toBe(join(root, "session-state", session, "events.jsonl"));
-    for (let n = 0; n < 17; n++) {
-      appendFileSync(log, `unrelated ${".".repeat(1024 * 1024)}\n`);
-      expect(binding()?.sessionId).toBe(session);
-    }
-    expect(binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(session, "Unregistering") + register(other));
-    expect(binding()?.sessionId).toBe(other);
-    expect(copilotTranscriptFile(session, options, args, pid)).toBeNull();
-    expect(copilotTranscriptFile(other, options, args, pid)).toBe(join(root, "session-state", other, "events.jsonl"));
-    appendFileSync(log, register(other, "Unregistering") + register(session));
-    expect(binding()?.sessionId).toBe(session);
-    appendFileSync(log, "ordinary partial line");
-    expect(binding()?.sessionId).toBe(session);
-    appendFileSync(log, "\n");
-    expect(binding()?.sessionId).toBe(session);
-    appendFileSync(log, register(other).trimEnd());
-    expect(binding()).toBeNull();
-    expect(copilotTranscriptFile(session, options, args, pid)).toBeNull();
-  } finally { await fixture.close(); }
-});
+linuxIt("follows process-owned foreground evidence through fork and switch-back with multiple holds", () =>
+  withLogFixture([session, other], (f) => {
+    const args = ["copilot", "--resume", session];
+    for (const id of [session, other]) writeFileSync(f.transcriptPath(id), line("session.start", { sessionId: id }) + prompt(id));
+    f.append(register(session));
+    expect(heldSessions(f.pid, join(f.root, "session-state"))?.size).toBe(2);
+    expect(f.binding()?.sessionId).toBe(session);
+    expect(f.file(null, args)).toBe(f.transcriptPath(session));
+    for (let n = 0; n < 17; n++) { f.append(`unrelated ${".".repeat(1024 * 1024)}\n`); expect(f.binding()?.sessionId).toBe(session); }
+    expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(session, "Unregistering") + register(other));
+    expect(f.binding()?.sessionId).toBe(other);
+    expect(f.file(session, args)).toBeNull();
+    expect(f.file(other, args)).toBe(f.transcriptPath(other));
+    f.append(register(other, "Unregistering") + register(session)); expect(f.binding()?.sessionId).toBe(session);
+    f.append("ordinary partial line"); expect(f.binding()?.sessionId).toBe(session);
+    f.append("\n"); expect(f.binding()?.sessionId).toBe(session);
+    f.append(register(other).trimEnd()); expect(f.binding()).toBeNull();
+    expect(f.file(session, args)).toBeNull();
+  }));
 
-it("keeps a recorded turn whole when the pictures Copilot interned in it pass the page window (#2478)", () => {
-  const recorded = readFileSync(new URL("./fixtures/copilot-recorded.jsonl", import.meta.url), "utf8").split("\n").filter(Boolean);
-  const complete = recorded.findIndex((record) => record.includes('"tool.execution_complete"'));
-  const picture = (n: number) => JSON.stringify({ type: "session.binary_asset", data: { assetId: `sha256:${String(n).repeat(64)}`, type: "image", mimeType: "image/png", byteLength: 6_700_000, data: "A".repeat(9 * 1024 * 1024) }, id: crypto.randomUUID(), timestamp: "2026-01-01T00:00:00.000Z", parentId: null });
-  const dir = mkdtempSync(join(tmpdir(), "copilot-page-split-"));
-  const path = join(dir, "events.jsonl");
-  try {
-    const earlier = recorded.filter((record) => /"type":"(user\.message|assistant\.message)"/.test(record) && !record.includes("toolRequests\":[{"))
-      .map((record) => record.replace("Recorded fixture text.", "Earlier turn."));
+it("keeps a recorded turn whole when the pictures Copilot interned in it pass the page window (#2478)", () =>
+  withTempDir("copilot-page-split-", (dir) => {
+    const recorded = readFileSync(new URL("./fixtures/copilot-recorded.jsonl", import.meta.url), "utf8").split("\n").filter(Boolean);
+    const complete = recorded.findIndex((record) => record.includes('"tool.execution_complete"'));
+    const picture = (n: number) => JSON.stringify({ type: "session.binary_asset", data: { assetId: `sha256:${String(n).repeat(64)}`, type: "image", mimeType: "image/png", byteLength: 6_700_000, data: "A".repeat(9 * 1024 * 1024) }, id: crypto.randomUUID(), timestamp: "2026-01-01T00:00:00.000Z", parentId: null });
+    const path = join(dir, "events.jsonl");
+    const earlier = recorded.filter((r) => /"type":"(user\.message|assistant\.message)"/.test(r) && !r.includes('toolRequests":[{'))
+      .map((r) => r.replace("Recorded fixture text.", "Earlier turn."));
     writeFileSync(path, [recorded[0]!, ...earlier, ...recorded.slice(1, complete), picture(1), picture(2), ...recorded.slice(complete)].join("\n") + "\n");
     expect(statSync(path).size).toBeGreaterThan(16 * 1024 * 1024);
     const whole = parseCopilotTranscript(readFileSync(path, "utf8"));
-    expect(whole.map((turn) => turn.role)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(whole.map((t) => t.role)).toEqual(["user", "assistant", "user", "assistant"]);
     const latest = transcriptPage("copilot-transcript", path, { prompts: 1 });
     expect(latest.turns).toEqual(whole.slice(2));
     expect(latest.turns[1]?.parts[0]).toMatchObject({ kind: "tool", name: "shell", output: "Recorded fixture text." });
     expect(latest.cursor).not.toBeNull();
-    const older = transcriptPage("copilot-transcript", path, { before: latest.cursor!, prompts: 1 });
-    expect(older.turns).toEqual(whole.slice(0, 2));
-    const appended = JSON.stringify({ type: "assistant.message", data: { content: "Appended answer.", toolRequests: [], phase: "final_answer" }, id: crypto.randomUUID(), timestamp: "2026-01-01T00:00:01.000Z", parentId: null }) + "\n";
-    appendFileSync(path, appended);
+    expect(transcriptPage("copilot-transcript", path, { before: latest.cursor!, prompts: 1 }).turns).toEqual(whole.slice(0, 2));
+    appendFileSync(path, JSON.stringify({ type: "assistant.message", data: { content: "Appended answer.", toolRequests: [], phase: "final_answer" }, id: crypto.randomUUID(), timestamp: "2026-01-01T00:00:01.000Z", parentId: null }) + "\n");
     let read = 0;
-    const realRead = fs.readSync;
-    const counting = spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
-      const count = (realRead as (...args: Parameters<typeof fs.readSync>) => number)(...args);
-      read += count;
-      return count;
-    }) as typeof fs.readSync);
+    const counting = spyReadSync(({ count }) => { read += count; });
     let grown: ReturnType<typeof transcriptPage>;
     try { grown = transcriptPage("copilot-transcript", path, { prompts: 1 }); } finally { counting.mockRestore(); }
     expect(read).toBeGreaterThan(0);
@@ -2587,10 +1765,8 @@ it("keeps a recorded turn whole when the pictures Copilot interned in it pass th
     const rewritten = readFileSync(path, "utf8").replace("Appended answer.", "Rewritten answer");
     writeFileSync(path, rewritten);
     expect(transcriptPage("copilot-transcript", path, { prompts: 1 }).turns).toEqual(parseCopilotTranscript(rewritten).slice(2));
-    const later = recorded.find((record) => record.includes('"user.message"'))!.replace("Recorded fixture text.", "Later prompt.");
+    const later = recorded.find((r) => r.includes('"user.message"'))!.replace("Recorded fixture text.", "Later prompt.");
     appendFileSync(path, [later, picture(3), picture(4)].join("\n") + "\n");
-    const afterLater = parseCopilotTranscript(readFileSync(path, "utf8"));
-    expect(transcriptPage("copilot-transcript", path, { prompts: 1 }).turns).toEqual(afterLater.slice(-1));
+    expect(transcriptPage("copilot-transcript", path, { prompts: 1 }).turns).toEqual(parseCopilotTranscript(readFileSync(path, "utf8")).slice(-1));
     expect(() => parseCopilotTranscript(`\u0000copilot-set-aside:12\n${recorded[1]}\n`)).toThrow();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+  }));

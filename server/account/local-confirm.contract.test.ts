@@ -1,7 +1,5 @@
 /**
- * The PC's server and its screen proof (device-row-states rows R8, Q20, N4, N6, and T47 for the proof): with the
- * release flag on, an act waiting for the PC's screen is answered only by the desktop-owner channel or the local
- * confirm listener; no request the server's routes take answers it. With the flag off neither exists.
+ * The PC's server and its screen proof (device-row-states rows R8, Q20, N4, N6, and T47).
  */
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
@@ -14,6 +12,9 @@ const pcs: Pc[] = [];
 afterEach(async () => { for (const pc of pcs.splice(0)) await pc.close(); });
 
 const BRIDGE_TOKEN = "b".repeat(64);
+const UNLOCK: ScreenAction = { kind: "unlock", lock: "lock-1" };
+const confirmsOf = (made: Pc): LocalConfirms => made.app.context.services.localConfirms!;
+const confirmPort = (made: Pc) => (JSON.parse(readFileSync(join(made.stateDir, LOCAL_CONFIRM_FILE), "utf8")) as { port: number }).port;
 
 async function pc(accountOpensAll: boolean, desktop?: { input: ReadableStream<Uint8Array>; write(line: string): void }, openBrowser?: (url: string) => boolean) {
   const member = await memberRow("acct_1");
@@ -22,9 +23,6 @@ async function pc(accountOpensAll: boolean, desktop?: { input: ReadableStream<Ui
   return made;
 }
 
-const confirmsOf = (made: Pc): LocalConfirms => made.app.context.services.localConfirms!;
-const UNLOCK: ScreenAction = { kind: "unlock", lock: "lock-1" };
-
 test("T47: a relay session, a bare loopback window, a forwarded window or the bridge credential cannot answer a screen confirmation", async () => {
   const made = await pc(true);
   made.account.opensAll = true;
@@ -32,28 +30,25 @@ test("T47: a relay session, a bare loopback window, a forwarded window or the br
   expect(await made.app.context.services.accountMailbox.readSnapshot()).toMatchObject({ committed: true });
   const confirms = confirmsOf(made);
   const { id } = confirms.request(UNLOCK, { title: "Unlock this PC", lines: [] });
-  const path = `/api/account/local-confirm/${id}`;
-  const body = { answer: "approve" };
+  const path = `/api/account/local-confirm/${id}`, body = { answer: "approve" };
+  const signed = await signIn(made, made.member.row.id, made.member.key);
+  if ("error" in signed) throw new Error(`The sign-in was refused: ${signed.error}`);
   const tries = [
     await made.local(path, { method: "POST", headers: { "x-herdr-machine": "1" }, body }),
     await made.local(path, { method: "POST", headers: { "x-herdr-machine": "1", "x-forwarded-for": "100.64.0.9" }, body }),
     await made.local(path, { method: "POST", headers: { "x-herdr-machine": "1", authorization: `Bearer ${BRIDGE_TOKEN}` }, body }),
-    await (async () => {
-      const signed = await signIn(made, made.member.row.id, made.member.key);
-      if ("error" in signed) throw new Error(`The sign-in was refused: ${signed.error}`);
-      return ask(signed.link, path, { method: "POST", body });
-    })(),
+    await ask(signed.link, path, { method: "POST", body }),
   ];
   for (const tried of tries) expect([tried.status, tried.body.error?.code]).toEqual([403, "local_required"]);
-  expect(confirms.pending().map((open) => open.id)).toEqual([id]);
+  expect(confirms.pending().map(o => o.id)).toEqual([id]);
   expect(confirms.consume(id, UNLOCK)).toBe(false);
 });
 
 test("R8: the desktop-owner channel and the local confirm listener are the server's screen proof paths", async () => {
   let push!: (line: string) => void;
   const told: string[] = [];
-  const input = new ReadableStream<Uint8Array>({ start(controller) { push = (line) => controller.enqueue(new TextEncoder().encode(line)); } });
-  const made = await pc(true, { input, write: (line) => { told.push(line); } });
+  const input = new ReadableStream<Uint8Array>({ start(controller) { push = line => controller.enqueue(new TextEncoder().encode(line)); } });
+  const made = await pc(true, { input, write: line => { told.push(line); } });
   const confirms = confirmsOf(made);
   const first = confirms.request(UNLOCK, { title: "Unlock this PC", lines: [] });
   expect(told.length).toBeGreaterThan(0);
@@ -61,8 +56,7 @@ test("R8: the desktop-owner channel and the local confirm listener are the serve
   expect(await bounded(confirms.answer(first.id))).toBe("approved");
   expect(confirms.consume(first.id, UNLOCK)).toBe(true);
   if (process.platform !== "linux") return;
-  const { port } = JSON.parse(readFileSync(join(made.stateDir, LOCAL_CONFIRM_FILE), "utf8")) as { port: number };
-  const origin = `http://127.0.0.1:${port}`;
+  const origin = `http://127.0.0.1:${confirmPort(made)}`;
   const second = confirms.request({ kind: "lock" }, { title: "Lock this PC", lines: [] });
   const nonce = /name="nonce" value="([^"]+)"/.exec(await (await fetch(`${origin}/confirm/${second.id}`)).text())?.[1];
   const answered = await fetch(`${origin}/confirm/${second.id}`, { method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ nonce: nonce!, answer: "approve" }) });
@@ -73,32 +67,27 @@ test("R8: the desktop-owner channel and the local confirm listener are the serve
 test("R8: the local confirm listener's port is in no answer of the server's routes", async () => {
   const made = await pc(true);
   if (process.platform !== "linux") return;
-  const { port } = JSON.parse(readFileSync(join(made.stateDir, LOCAL_CONFIRM_FILE), "utf8")) as { port: number };
+  const port = String(confirmPort(made));
   for (const path of ["/api/account/status", "/api/devices", "/api/health", "/api/relay"]) {
-    expect(JSON.stringify((await made.local(path)).body)).not.toContain(String(port));
+    expect(JSON.stringify((await made.local(path)).body)).not.toContain(port);
   }
 });
 
 test("R8: this PC's own window has the confirm page opened on its desktop, never told its port; no other window can, and no route answers a confirm", async () => {
   const opened: string[] = [];
   let desktop = true;
-  const made = await pc(true, undefined, (url) => { if (desktop) opened.push(url); return desktop; });
+  const made = await pc(true, undefined, url => { if (desktop) opened.push(url); return desktop; });
   const open = (headers: Record<string, string> = {}) => made.local("/api/account/confirm-page", { method: "POST", headers: { "x-herdr-machine": "1", ...headers } });
   const forwarded = await open({ "x-forwarded-for": "100.64.0.9" });
   expect([forwarded.status, forwarded.body.error?.code]).toEqual([403, "local_required"]);
   expect((await open({ "x-herdr-machine": "0" })).status).toBe(403);
   expect(opened).toEqual([]);
   const own = await open();
-  expect(own.status).toBe(204);
-  expect(JSON.stringify(own.body)).toBe("{}");
-  if (process.platform === "linux") {
-    const { port } = JSON.parse(readFileSync(join(made.stateDir, LOCAL_CONFIRM_FILE), "utf8")) as { port: number };
-    expect(opened).toEqual([`http://127.0.0.1:${port}/`]);
-  }
+  expect([own.status, JSON.stringify(own.body)]).toEqual([204, "{}"]);
+  if (process.platform === "linux") expect(opened).toEqual([`http://127.0.0.1:${confirmPort(made)}/`]);
   desktop = false;
   const none = await open();
   expect([none.status, none.body.error?.code]).toEqual([409, "confirm_page_unavailable"]);
-  // a key's approval stays on the page: no route of the server answers it
   expect((await made.local("/api/devices/pending/approve", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { id: "a".repeat(32) } })).status).not.toBe(200);
 });
 

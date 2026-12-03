@@ -1,44 +1,34 @@
 import { expect, jest, test } from "bun:test";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import { newRecordId, signSafetyRecord } from "../../shared/account-records.ts";
 import { FakeAccountService } from "../../shared/account-service-fake.ts";
-import { importPublicKey } from "../../shared/relay-e2ee.ts";
-import { rotateRelayIdentity } from "../relay/identity.ts";
 import { bounded, relayAccountFixture, relayDevice } from "../relay/test-helpers.ts";
+import { ACCOUNT, registerSnapshotPc } from "./listed-pc.test-helpers.ts";
 
 test("T51/T60/T65: an idle bound PC applies a snapshot block at its five-minute check", async () => {
-  const account = "acct_1";
   const service = new FakeAccountService();
   service.opensAll = true;
   jest.useFakeTimers();
   let close: (() => void) | undefined;
   try {
-    const { fixture, member } = await relayAccountFixture("drive", account, {
+    const { fixture, member } = await relayAccountFixture("drive", ACCOUNT, {
       accountOpensAll: true, accountService: { url: "https://account.test", fetch: service.fetch },
     });
     close = fixture.close;
-    const { devices, relay, accountMailbox, safetyLog } = fixture.app.context.services;
-    rotateRelayIdentity(fixture.stateDir);
-    const identity = relay.currentIdentity();
-    if (identity === undefined) throw new Error("Missing relay identity");
-    const headers = { authorization: `Bearer ${service.issueToken(account)}` };
-    expect((await service.fetch(new Request(`https://account.test/v1/pcs/${identity.server_id}`, {
-      method: "PUT", headers,
-      body: JSON.stringify({ label: "PC", public_key: bytesToHex(importPublicKey(identity.public_key)), relay: "wss://relay.ovis.sh" }),
-    }))).ok).toBe(true);
+    const serverId = await registerSnapshotPc(service, fixture);
+    const { devices, accountMailbox, safetyLog } = fixture.app.context.services;
     const target = await relayDevice(fixture);
-    const signerNo = service.registerDevice(account, member.publicKey, "Signer");
-    const targetNo = service.registerDevice(account, target.publicKey, "Target");
+    const signerNo = service.registerDevice(ACCOUNT, member.publicKey, "Signer");
+    const targetNo = service.registerDevice(ACCOUNT, target.publicKey, "Target");
     await accountMailbox.pull();
-    const block = await signSafetyRecord({ v: 1, kind: "block", account, target: target.publicKey, target_no: targetNo,
+    const block = await signSafetyRecord({ v: 1, kind: "block", account: ACCOUNT, target: target.publicKey, target_no: targetNo,
       signer: member.publicKey, signer_no: signerNo, signed_at: new Date().toISOString(), nonce: newRecordId() }, member.keys.privateKey);
     expect((await service.fetch("https://account.test/v1/safety-records", {
-      method: "POST", headers, body: JSON.stringify({ record: block }),
+      method: "POST", headers: { authorization: `Bearer ${service.issueToken(ACCOUNT)}` }, body: JSON.stringify({ record: block }),
     })).ok).toBe(true);
-    expect(service.mailbox(identity.server_id, account)).toEqual([]);
+    expect(service.mailbox(serverId, ACCOUNT)).toEqual([]);
     expect(devices.has(target.id)).toBe(true);
     const removed = Promise.withResolvers<void>();
-    const off = devices.onRemoved(event => { if (event.device_id === target.id) removed.resolve(); });
+    const off = devices.onRemoved(e => { if (e.device_id === target.id) removed.resolve(); });
     const before = service.requests.length;
     try {
       jest.advanceTimersByTime(5 * 60_000);

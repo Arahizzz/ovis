@@ -2,6 +2,10 @@
  * A test account's signed list at the fake account service: members that sign real entries and place them through
  * the service's own routes, so a PC under test reads what a real account would hold.
  */
+import { expect, spyOn } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { entryFromText, entryHash, entryToText, signEntry, type EntryBody } from "../../shared/account-list-entry.ts";
 import { epochKeyCommitment, generateStoredEncryptionKey, LIST_EPOCH_LINK_BYTES, newEpochKey, nextEpoch, readStoredEncryptionKey, sealFields, wrapEpochKey, wrapToText, type EpochKey, type MemberEncryptionKey } from "../../shared/account-list-seal.ts";
 import { newInvite } from "../../shared/account-list-join.ts";
@@ -9,7 +13,10 @@ import { cardBinding, kindBody, namesFields, signCard, type ListKind, type ListN
 import type { ListPlace } from "../../shared/account-list-signers.ts";
 import { exportAccountKey } from "../../shared/account-records.ts";
 import type { FakeAccountService } from "../../shared/account-service-fake.ts";
+import { importPublicKey } from "../../shared/relay-e2ee.ts";
 import { fromBase64Url, pairCommitment, pairDigits, randomPairNonce, toBase64Url } from "../../shared/relay-pair-sas.ts";
+import { TestClock } from "../relay/test-helpers.ts";
+import { pairingPc, type Body } from "./pairing.test-helpers.ts";
 
 const SERVICE = "https://account.test";
 
@@ -206,3 +213,137 @@ export class TestList {
     return text;
   }
 }
+
+/** Shared controllable clock pairing `Date.now()` with a `TestClock` for wait/hold timers. */
+export function testTime(onClose: (close: () => void) => void) {
+  let now = Date.now();
+  const spy = spyOn(Date, "now").mockImplementation(() => now);
+  onClose(() => spy.mockRestore());
+  const waits = new TestClock();
+  return {
+    waits,
+    advance(ms: number) { now += ms; waits.advance(ms); },
+    wall(ms: number) { now += ms; },
+    seconds: () => Math.floor(now / 1000),
+  };
+}
+
+export type FetchHook = (request: Request, forward: () => Promise<Response>) => Promise<Response>;
+
+/** Lists a PC in `account` and admits it with a two-step sign-in token. */
+export async function listAndAdmit(
+  service: FakeAccountService,
+  fields: { server_id: string; public_key: string },
+  account = "acct_1",
+  label = "PC",
+): Promise<void> {
+  const token = service.issueToken(account, { twoStep: true });
+  const call = (path: string, method: string, body: unknown) =>
+    service.fetch(new Request(`${SERVICE}${path}`, { method, headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
+  const listed = await call(`/v1/pcs/${fields.server_id}`, "PUT", { label, public_key: bytesToHex(importPublicKey(fields.public_key)), relay: "wss://relay.ovis.sh" });
+  if (!listed.ok) throw new Error(`Not listed: ${listed.status} ${await listed.text()}`);
+  const admitted = await call(`/v1/pcs/${fields.server_id}/admit`, "POST", {});
+  if (!admitted.ok) throw new Error(`Not admitted: ${admitted.status} ${await admitted.text()}`);
+}
+
+/** A PC in no account, named for `account` and listed in it by a sign-in, ready for `ovis add` / list join tests. */
+export async function joinPcFixture(
+  onClose: (close: () => Promise<void>) => void,
+  options: { account?: string; token?: string; platform?: NodeJS.Platform } = {},
+) {
+  const account = options.account ?? "acct_1";
+  const token = options.token ?? "list-join-token";
+  const own = { authorization: `Bearer ${token}` };
+  const hook: { on: FetchHook | null } = { on: null };
+  const made = await pairingPc({
+    server: { accountOpensAll: true, platform: options.platform ?? "linux", token, accountListAddPollMs: 0 },
+    startRelay: false,
+    accountFetch: (request, service) => hook.on ? hook.on(request, () => service.fetch(request)) : service.fetch(request),
+  });
+  made.account.opensAll = true;
+  made.account.listAccounts = "*";
+  made.account.completions = true;
+  onClose(() => made.close());
+  const post = (path: string, body: unknown = {}, header = "x-herdr-machine") => made.local(path, { method: "POST", headers: { ...own, [header]: "1" }, body });
+  if ((await post("/api/relay/start", undefined, "x-herdr-update")).status !== 200) throw new Error("The relay did not start");
+  const { services } = made.app.context;
+  const identity = services.relay.currentIdentity()!;
+  const endpoint = bytesToHex(importPublicKey(identity.public_key));
+  if ((await post("/api/account/relay-account", { account })).status !== 204) throw new Error("The account was not named");
+  const directory = (acct: string, path: string, method: string) => made.account.fetch(new Request(`${SERVICE}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${made.account.issueToken(acct, { twoStep: true })}` },
+    body: JSON.stringify(method === "PUT" ? { label: "PC", public_key: endpoint, relay: "wss://relay.ovis.sh" } : {}),
+  }));
+  const listIn = async (acct: string) => { if (!(await directory(acct, `/v1/pcs/${identity.server_id}`, "PUT")).ok) throw new Error("The PC was not listed"); };
+  await listIn(account);
+  return {
+    pc: made, services, serverId: identity.server_id, endpoint, hook, post, listIn, own,
+    admit: async (acct = account) => { if (!(await directory(acct, `/v1/pcs/${identity.server_id}/admit`, "POST")).ok) throw new Error("The PC was not admitted"); },
+    start: () => post("/api/account/list/add", { account }),
+    state: async () => (await made.local("/api/account/list/add", { headers: own })).body,
+    status: async () => (await made.local("/api/account/status", { headers: own })).body,
+    confirm: async (digits: unknown) => post("/api/account/list/add/confirm", { digits }),
+    cancel: async () => post("/api/account/list/add/cancel", {}),
+    binding: () => (JSON.parse(readFileSync(join(made.stateDir, "account-pc.json"), "utf8")) as { binding: Record<string, unknown> | null }).binding,
+  };
+}
+
+export type JoinPcFixture = Awaited<ReturnType<typeof joinPcFixture>>;
+
+/** Runs the commit/reveal digit comparison between a joining PC and an adder member. */
+export async function compared(made: JoinPcFixture, account: TestList, adder = account.first): Promise<{ phone: string; shown: Body }> {
+  const number = await account.compare(made.endpoint, adder);
+  await number.commit();
+  expect(await made.state()).toMatchObject({ state: "waiting" });
+  const phone = await number.reveal();
+  if (phone === null) throw new Error("The PC did not answer the commitment");
+  return { phone, shown: await made.state() };
+}
+
+/** A PC added to `account` in one press with no member in devices.json, ready for allow/pin tests. */
+export async function boundListPc(
+  onClose: (close: () => Promise<void>) => void,
+  options: { account?: string; token?: string; memberWaitMs?: number } = {},
+) {
+  const account = options.account ?? "acct_1";
+  const token = options.token ?? "list-allow-token";
+  const own = { authorization: `Bearer ${token}` };
+  const hook: { on: FetchHook | null } = { on: null };
+  const made = await pairingPc({
+    server: { accountOpensAll: true, platform: "linux", token, ...(options.memberWaitMs !== undefined ? { accountListMemberWaitMs: options.memberWaitMs } : {}) },
+    startRelay: false,
+    accountFetch: (request, service) => hook.on ? hook.on(request, () => service.fetch(request)) : service.fetch(request),
+  });
+  made.account.opensAll = true;
+  made.account.listAccounts = "*";
+  onClose(() => made.close());
+  const local = (path: string, body: unknown, header: string) => made.local(path, { method: "POST", headers: { ...own, [header]: "1" }, body });
+  if ((await local("/api/relay/start", undefined, "x-herdr-update")).status !== 200) throw new Error("The relay did not start");
+  const { services } = made.app.context;
+  const identity = services.relay.currentIdentity()!;
+  const endpoint = bytesToHex(importPublicKey(identity.public_key));
+  if ((await local("/api/account/relay-account", { account }, "x-herdr-machine")).status !== 204) throw new Error("The account was not named");
+  await listAndAdmit(made.account, identity, account);
+  const pressed = await local("/api/account/one-press", { account }, "x-herdr-machine");
+  if (pressed.status !== 200) throw new Error(`The PC was not added: ${pressed.status} ${JSON.stringify(pressed.body)}`);
+  const list = services.accountList!;
+  const pull = async () => { await services.accountMailbox.pull(); await list.settled(); };
+  return { pc: made, services, serverId: identity.server_id, endpoint, list, pull, hook, own };
+}
+
+export type BoundListPc = Awaited<ReturnType<typeof boundListPc>>;
+
+/** Pins a bound PC to a fresh list of its account. */
+export async function pinBoundListPc(made: BoundListPc, first?: (account: TestList) => Promise<void>, accountName = "acct_1") {
+  const account = await TestList.start(made.pc.account, accountName);
+  await first?.(account);
+  await made.pull();
+  expect(await made.list.wantList(account.id)).toMatchObject({ status: { pinned: false } });
+  await account.addPostedPc(made.endpoint);
+  await made.pull();
+  expect(made.list.status()).toMatchObject({ pinned: true, standing: "in" });
+  const ownKey = made.pc.account.accountList(accountName)!.state.pcs[made.endpoint]!.key!;
+  return { ...made, account, ownKey };
+}
+

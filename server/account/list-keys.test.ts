@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { isListKeyEncoding, isListPoint, verifySignature } from "../../shared/account-list-entry.ts";
 import { cardHolds, signCard } from "../../shared/account-list.ts";
+import { tempTracker } from "../../shared/fs-test-helpers.ts";
 import { ACCOUNT_LIST_KEYS_FILE, forgetListKeys, ListKeysError, listKeysFs, ListKeyStore, listKeysPath } from "./list-keys.ts";
 
 const PC_A = "5f1d0c2e9ab34c7781e6f0a2b3c4d5e6";
@@ -11,9 +10,9 @@ const PC_B = "00112233445566778899aabbccddeeff";
 const LIST = "0f484e9226ad290aaac6dea9244aced4e2b7b97297ecd8d52d437a57c33e5383";
 const ENDPOINT = "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f";
 
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-const stateDir = () => { const dir = mkdtempSync(join(tmpdir(), "list-keys-")); dirs.push(dir); return dir; };
+const temps = tempTracker();
+afterEach(() => temps.cleanup());
+const stateDir = () => temps.make("list-keys-");
 
 describe("the lock beside the keys file, and a store that was closed", () => {
   test("a stale lock that cannot be deleted ends the wait with an error, and spins nothing", async () => {

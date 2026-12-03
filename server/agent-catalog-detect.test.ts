@@ -6,6 +6,7 @@ import { basename, delimiter, join } from "node:path";
 import { AGENT_CATALOG, type AgentCatalogEntry } from "../shared/agent-catalog.ts";
 import { AgentDetector, catalogLocator, LOGIN_PATH_KEPT_MS, runVersion, TIMEOUT_KEPT_MS, versionSpawn } from "./agent-catalog-detect.ts";
 import type { LoginPathResult } from "./shell-agent.ts";
+import { withTempDir } from "../shared/fs-test-helpers.ts";
 
 const entry = (id: string): AgentCatalogEntry => AGENT_CATALOG.find((candidate) => candidate.id === id)!;
 
@@ -187,26 +188,21 @@ describe.skipIf(process.platform === "win32")("AgentDetector", () => {
     }
   });
 
-  it("finds an agent its installer put in its own folder, off PATH, and says so", async () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-catalog-home-"));
-    try {
-      const dir = join(home, ".pi", "agent", "bin");
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "pi"), "#!/bin/sh\necho '1.4.0'\n");
-      chmodSync(join(dir, "pi"), 0o755);
-      const nowhere = async () => null;
-      const detector = new AgentDetector({ locate: nowhere, home });
-      const pi = { ...entry("pi"), detect: { ...entry("pi").detect, install_dirs: { linux: ["~/.pi/agent/bin"] } } };
-      expect(await detector.state(pi, "linux")).toEqual({ installed: true, binary: "pi", on_path: false, version: "1.4.0", version_error: null, meets_min_version: null });
-      expect(await detector.state(pi, "macos")).toMatchObject({ installed: false });
-      const windows = new AgentDetector({ locate: nowhere, home, env: { LOCALAPPDATA: home } });
-      const viaVariable = { ...pi, detect: { ...pi.detect, install_dirs: { linux: ["%LOCALAPPDATA%/.pi/agent/bin"] } } };
-      expect(await windows.state(viaVariable, "linux")).toMatchObject({ installed: true, on_path: false });
-      expect(await new AgentDetector({ locate: nowhere, home, env: {} }).state(viaVariable, "linux")).toMatchObject({ installed: false });
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
+  it("finds an agent its installer put in its own folder, off PATH, and says so", async () => withTempDir("ovis-catalog-home-", async (home) => {
+    const dir = join(home, ".pi", "agent", "bin");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "pi"), "#!/bin/sh\necho '1.4.0'\n");
+    chmodSync(join(dir, "pi"), 0o755);
+    const nowhere = async () => null;
+    const detector = new AgentDetector({ locate: nowhere, home });
+    const pi = { ...entry("pi"), detect: { ...entry("pi").detect, install_dirs: { linux: ["~/.pi/agent/bin"] } } };
+    expect(await detector.state(pi, "linux")).toEqual({ installed: true, binary: "pi", on_path: false, version: "1.4.0", version_error: null, meets_min_version: null });
+    expect(await detector.state(pi, "macos")).toMatchObject({ installed: false });
+    const windows = new AgentDetector({ locate: nowhere, home, env: { LOCALAPPDATA: home } });
+    const viaVariable = { ...pi, detect: { ...pi.detect, install_dirs: { linux: ["%LOCALAPPDATA%/.pi/agent/bin"] } } };
+    expect(await windows.state(viaVariable, "linux")).toMatchObject({ installed: true, on_path: false });
+    expect(await new AgentDetector({ locate: nowhere, home, env: {} }).state(viaVariable, "linux")).toMatchObject({ installed: false });
+  }));
 
   it("never finds a binary through a relative, empty or '.' PATH entry, whatever the server's working folder", async () => {
     const cwd = process.cwd();
@@ -277,18 +273,13 @@ describe("versionSpawn", () => {
 });
 
 describe.skipIf(process.platform !== "win32")("runVersion on Windows", () => {
-  it("reads the version a .cmd shim prints, from a folder with a space in its name", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ovis catalog cmd "));
-    try {
-      const shim = join(dir, "agent.cmd");
-      // %~1: the first argument as the shim got it, cmd's quotes taken off (an npm shim hands %* to node, which does the same)
-      writeFileSync(shim, "@echo off\r\necho agent 4.5.6 %~1\r\n");
-      const run = await runVersion(shim, ["--version"], 10_000);
-      expect([run.timedOut, run.exitCode, run.stdout.trim()]).toEqual([false, 0, "agent 4.5.6 --version"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it("reads the version a .cmd shim prints, from a folder with a space in its name", async () => withTempDir("ovis catalog cmd ", async (dir) => {
+    const shim = join(dir, "agent.cmd");
+    // %~1: the first argument as the shim got it, cmd's quotes taken off (an npm shim hands %* to node, which does the same)
+    writeFileSync(shim, "@echo off\r\necho agent 4.5.6 %~1\r\n");
+    const run = await runVersion(shim, ["--version"], 10_000);
+    expect([run.timedOut, run.exitCode, run.stdout.trim()]).toEqual([false, 0, "agent 4.5.6 --version"]);
+  }));
 });
 
 describe("catalogLocator.refresh", () => {

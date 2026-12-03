@@ -1,55 +1,40 @@
 import { describe, expect, test } from "bun:test";
-import { exportAccountKey, newRecordId, signSafetyRecord, type DeviceLiftRecord } from "../../shared/account-records.ts";
+import { newRecordId, signSafetyRecord, type DeviceLiftRecord } from "../../shared/account-records.ts";
 import type { AccountSnapshotPage } from "../../shared/account-snapshot.ts";
+import { phone, SERVER_ID } from "./pairing.test-helpers.ts";
 import { readSnapshot, type PageAnswer, type ReadScope, type SnapshotPorts, type StagedRead } from "./snapshot-read.ts";
 
-async function key() {
-  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  return { pair, spki: await exportAccountKey(pair.publicKey) };
-}
-
 const ACCOUNT = "acct_1";
-const SERVER = "0123456789abcdef0123456789abcdef";
-const SNAP_A = "a".repeat(32);
-const SNAP_B = "b".repeat(32);
-const AT = "2026-11-05T01:02:03.456Z";
-const [older, newer, newest] = [await key(), await key(), await key()];
-const block = await signSafetyRecord({ v: 1, kind: "block", account: ACCOUNT, target: newer.spki, target_no: 2, signer: older.spki, signer_no: 1, signed_at: AT, nonce: newRecordId() }, older.pair.privateKey);
-const lift = await signSafetyRecord({ v: 1, kind: "lift", account: ACCOUNT, target: block.id, signer: older.spki, signer_no: 1, signed_at: AT }, older.pair.privateKey);
-const youngLift = await signSafetyRecord({ v: 1, kind: "lift", account: ACCOUNT, target: block.id, signer: newest.spki, signer_no: 3, signed_at: AT }, newest.pair.privateKey);
+const [SNAP_A, SNAP_B, AT] = ["a".repeat(32), "b".repeat(32), "2026-11-05T01:02:03.456Z"];
+const [older, newer, newest] = [await phone(), await phone(), await phone()];
+const block = await signSafetyRecord({ v: 1, kind: "block", account: ACCOUNT, target: newer.spki, target_no: 2, signer: older.spki, signer_no: 1, signed_at: AT, nonce: newRecordId() }, older.keys.privateKey);
+const lift = await signSafetyRecord({ v: 1, kind: "lift", account: ACCOUNT, target: block.id, signer: older.spki, signer_no: 1, signed_at: AT }, older.keys.privateKey);
+const youngLift = await signSafetyRecord({ v: 1, kind: "lift", account: ACCOUNT, target: block.id, signer: newest.spki, signer_no: 3, signed_at: AT }, newest.keys.privateKey);
 
-function page(over: Partial<AccountSnapshotPage> = {}): AccountSnapshotPage {
-  return {
-    v: 1, snapshot: SNAP_A, account: ACCOUNT, server_id: SERVER, version: 7, methods_version: 1, page: 0, last: true,
-    devices: [{ key: older.spki, no: 1, eligible: true, label: "Phone" }], removed: [], blocks: [], lifts: [], freezes: [],
-    ...over,
-  };
-}
+const page = (over: Partial<AccountSnapshotPage> = {}): AccountSnapshotPage => ({
+  v: 1, snapshot: SNAP_A, account: ACCOUNT, server_id: SERVER_ID, version: 7, methods_version: 1, page: 0, last: true,
+  devices: [{ key: older.spki, no: 1, eligible: true, label: "Phone" }], removed: [], blocks: [], lifts: [], freezes: [], ...over,
+});
 const answer = (over: Partial<AccountSnapshotPage> = {}): PageAnswer => ({ page: page(over) });
 
-/** A PC as the read sees it: the scope it reads under, its `gen`, and what each port did, in order. */
 function pc(options: { lastVersion?: number | null; methods?: number | null; liftOk?: (lift: DeviceLiftRecord) => boolean; scope?: () => ReadScope | null } = {}) {
-  const state = { gen: 10, lock: null as string | null, account: ACCOUNT, serverId: SERVER };
-  const events: string[] = [];
-  const committed: StagedRead[] = [];
-  const journaled: number[] = [];
+  const state = { gen: 10, lock: null as string | null, account: ACCOUNT, serverId: SERVER_ID };
+  const events: string[] = [], committed: StagedRead[] = [], journaled: number[] = [];
   let methods = options.methods === undefined ? 1 : options.methods;
-  const name = (record: unknown) => (record as { id: string }).id === block.id ? "block" : (record as { id: string }).id;
   const ports: SnapshotPorts = {
     scope: options.scope ?? (() => ({ account: state.account, serverId: state.serverId, gen: state.gen, lock: state.lock })),
     lastVersion: () => options.lastVersion === undefined ? 6 : options.lastVersion,
     knownBlocks: () => new Set(),
-    deny: async (record) => { events.push(`deny ${name(record)}`); state.gen++; return true; },
-    liftAuthority: async (candidate) => { events.push("lift checked"); return options.liftOk?.(candidate) ?? true; },
-    commit: (stage) => { events.push("commit"); committed.push(stage); return stage.lifts.length; },
+    deny: async record => { events.push(`deny ${(record as { id: string }).id === block.id ? "block" : (record as { id: string }).id}`); state.gen++; return true; },
+    liftAuthority: async candidate => { events.push("lift checked"); return options.liftOk?.(candidate) ?? true; },
+    commit: stage => { events.push("commit"); committed.push(stage); return stage.lifts.length; },
     methodsVersion: () => methods,
-    journalMethod: (version) => { journaled.push(version); methods = version; },
+    journalMethod: version => { journaled.push(version); methods = version; },
     requestRead: () => { events.push("read requested"); },
   };
   return { ports, state, events, committed, journaled };
 }
 
-/** Pages served in order; `asked` is the snapshot id each call named. */
 function serve(answers: readonly (PageAnswer | Error)[]) {
   const asked: (string | null)[] = [];
   let index = 0;
@@ -62,15 +47,20 @@ function serve(answers: readonly (PageAnswer | Error)[]) {
   };
   return { fetchPage, asked };
 }
+async function run(answers: readonly (PageAnswer | Error)[], opts?: Parameters<typeof pc>[0], maxPages?: number) {
+  const machine = pc(opts), served = serve(answers);
+  const outcome = await readSnapshot(served.fetchPage, machine.ports, maxPages);
+  return { ...machine, ...served, outcome };
+}
 
 describe("S2-24 whole account reads (G1, T15, T52, T58, T60)", () => {
   test("G1: a whole read commits known device fields despite service extensions", async () => {
-    const machine = pc();
     const device = { key: older.spki, no: 1, label: "Phone", eligible: true, provider: "google", two_step: "set" } as const;
-    const wire = { ...page(), future_page: 2, devices: [{ ...device, two_step_set: true, future: 1 }] };
-    expect(await readSnapshot(serve([{ page: wire }]).fetchPage, machine.ports)).toMatchObject({ committed: true });
-    expect(machine.committed.map(stage => stage.snapshot.devices)).toEqual([[device]]);
+    const { outcome, committed } = await run([{ page: { ...page(), future_page: 2, devices: [{ ...device, two_step_set: true, future: 1 }] } }]);
+    expect(outcome).toMatchObject({ committed: true });
+    expect(committed.map(stage => stage.snapshot.devices)).toEqual([[device]]);
   });
+
   test("G1: partial, mixed or stale snapshots commit no widening or list drop", async () => {
     const first = answer({ last: false, blocks: [block] });
     const cases: { name: string; answers: (PageAnswer | Error)[]; reason: string; lastVersion?: number }[] = [
@@ -87,86 +77,56 @@ describe("S2-24 whole account reads (G1, T15, T52, T58, T60)", () => {
       { name: "a key named twice across pages", answers: [first, answer({ page: 1 })], reason: "malformed" },
     ];
     for (const { name, answers, reason, lastVersion } of cases) {
-      const machine = pc(lastVersion === undefined ? {} : { lastVersion });
-      const outcome = await readSnapshot(serve(answers).fetchPage, machine.ports, 3);
-      const got: string = outcome.committed ? "committed" : outcome.reason;
-      expect({ name, got }).toEqual({ name, got: reason });
-      // nothing widened and the list was not replaced (no drop), yet the block read before the failure stands
-      expect({ name, committed: machine.committed }).toEqual({ name, committed: [] });
-      if (reason !== "stale") expect({ name, events: machine.events }).toEqual({ name, events: ["deny block"] });
+      const { outcome, committed, events } = await run(answers, lastVersion === undefined ? {} : { lastVersion }, 3);
+      expect({ name, got: outcome.committed ? "committed" : outcome.reason, committed }).toEqual({ name, got: reason, committed: [] });
+      if (reason !== "stale") expect({ name, events }).toEqual({ name, events: ["deny block"] });
     }
   });
 
   test("G1: every later page is asked by the first page's snapshot id, and a whole read commits once", async () => {
-    const machine = pc();
     const devices = [{ key: older.spki, no: 1, eligible: true, label: "Phone" }, { key: newer.spki, no: 2, eligible: true, label: "Laptop" }, { key: newest.spki, no: 3, eligible: true, label: "Tablet" }];
-    const { fetchPage, asked } = serve([answer({ last: false, devices: [devices[0]!] }), answer({ page: 1, last: false, devices: [devices[1]!] }), answer({ page: 2, devices: [devices[2]!] })]);
-    const outcome = await readSnapshot(fetchPage, machine.ports);
-    expect(asked).toEqual([null, SNAP_A, SNAP_A]);
-    expect(outcome).toEqual({ committed: true, snapshot: SNAP_A, denials: 0, liftsRefused: 0 });
-    expect(machine.committed.map((stage) => stage.snapshot.devices.map((device) => device.no))).toEqual([[1, 2, 3]]);
+    const { asked, outcome, committed } = await run([answer({ last: false, devices: [devices[0]!] }), answer({ page: 1, last: false, devices: [devices[1]!] }), answer({ page: 2, devices: [devices[2]!] })]);
+    expect([asked, outcome, committed.map(s => s.snapshot.devices.map(d => d.no))])
+      .toEqual([[null, SNAP_A, SNAP_A], { committed: true, snapshot: SNAP_A, denials: 0, liftsRefused: 0 }, [[1, 2, 3]]]);
   });
 
   test("G1: a binding, identity or lock that changed during the read throws the stage away", async () => {
     for (const change of ["account", "serverId", "lock"] as const) {
       const machine = pc();
-      const fetchPage = async (cursor: { snapshot: string | null }) => {
+      const outcome = await readSnapshot(async cursor => {
         if (cursor.snapshot === null) return answer({ last: false, devices: [], lifts: [lift] });
         if (change === "lock") machine.state.lock = "lock-1";
         else machine.state[change] = `${machine.state[change]}-changed`;
         return answer({ page: 1 });
-      };
-      const outcome = await readSnapshot(fetchPage, machine.ports);
-      expect({ change, outcome }).toEqual({ change, outcome: { committed: false, reason: "scope_changed", denials: 0 } });
-      expect(machine.committed).toEqual([]);
+      }, machine.ports);
+      expect({ change, outcome, committed: machine.committed }).toEqual({ change, outcome: { committed: false, reason: "scope_changed", denials: 0 }, committed: [] });
     }
   });
 
   test("G1: a PC in no account reads nothing", async () => {
-    const machine = pc({ scope: () => null });
-    const { fetchPage, asked } = serve([answer()]);
-    expect(await readSnapshot(fetchPage, machine.ports)).toEqual({ committed: false, reason: "unbound", denials: 0 });
-    expect(asked).toEqual([]);
+    const { outcome, asked } = await run([answer()], { scope: () => null });
+    expect([outcome, asked]).toEqual([{ committed: false, reason: "unbound", denials: 0 }, []]);
   });
 
   test("T15: denials apply as they are read and a widening commits only at a validated unchanged generation", async () => {
-    // the lift is read before the block, yet the block applies at once and the lift only at the commit
-    const machine = pc();
-    const { fetchPage } = serve([answer({ last: false, devices: [], lifts: [lift] }), answer({ page: 1, blocks: [block] })]);
-    const outcome = await readSnapshot(fetchPage, machine.ports);
-    expect(machine.events).toEqual(["deny block", "lift checked", "commit"]);
-    expect(outcome).toEqual({ committed: true, snapshot: SNAP_A, denials: 1, liftsRefused: 0 });
-    expect(machine.committed[0]?.lifts).toEqual([lift]);
-
-    // another denial landed during the read (a handed block, a Revoke): gen moved past what this read raised
+    const { events, outcome, committed } = await run([answer({ last: false, devices: [], lifts: [lift] }), answer({ page: 1, blocks: [block] })]);
+    expect([events, outcome, committed[0]?.lifts]).toEqual([["deny block", "lift checked", "commit"], { committed: true, snapshot: SNAP_A, denials: 1, liftsRefused: 0 }, [lift]]);
     const raced = pc();
     const racing = async (cursor: { snapshot: string | null }) => {
       if (cursor.snapshot === null) return answer({ last: false, devices: [], blocks: [block], lifts: [lift] });
       raced.state.gen += 1;
       return answer({ page: 1 });
     };
-    expect(await readSnapshot(racing, raced.ports)).toEqual({ committed: false, reason: "generation_changed", denials: 1 });
-    expect(raced.committed).toEqual([]);
+    expect([await readSnapshot(racing, raced.ports), raced.committed]).toEqual([{ committed: false, reason: "generation_changed", denials: 1 }, []]);
   });
 
   test("T52: a partial-read lift cannot thaw; a complete accepted lift still needs PC-local age authority", async () => {
-    const partial = pc();
-    await readSnapshot(serve([answer({ last: false, lifts: [lift] }), new Error("timeout")]).fetchPage, partial.ports);
-    expect(partial.committed).toEqual([]);
-
-    // whole read: the service took both, but this PC's own order says only one signer is older than the blocked key
-    const whole = pc({ liftOk: (candidate) => candidate.id === lift.id });
-    const outcome = await readSnapshot(serve([answer({ lifts: [lift, youngLift] })]).fetchPage, whole.ports);
-    expect(outcome).toEqual({ committed: true, snapshot: SNAP_A, denials: 0, liftsRefused: 1 });
-    expect(whole.committed[0]?.lifts).toEqual([lift]);
-    // each lift's authority is asked only once the read is whole, before the commit turn
-    expect(whole.events).toEqual(["lift checked", "lift checked", "commit"]);
-
-    // a denial that lands while the lifts are judged throws the read away: the commit turn sees gen moved
+    expect((await run([answer({ last: false, lifts: [lift] }), new Error("timeout")])).committed).toEqual([]);
+    const whole = await run([answer({ lifts: [lift, youngLift] })], { liftOk: c => c.id === lift.id });
+    expect([whole.outcome, whole.committed[0]?.lifts, whole.events]).toEqual([{ committed: true, snapshot: SNAP_A, denials: 0, liftsRefused: 1 }, [lift], ["lift checked", "lift checked", "commit"]]);
     const raced = pc();
     raced.ports.liftAuthority = async () => { raced.state.gen += 1; return true; };
-    expect(await readSnapshot(serve([answer({ lifts: [lift] })]).fetchPage, raced.ports)).toEqual({ committed: false, reason: "generation_changed", denials: 0 });
-    expect(raced.committed).toEqual([]);
+    expect([await readSnapshot(serve([answer({ lifts: [lift] })]).fetchPage, raced.ports), raced.committed]).toEqual([{ committed: false, reason: "generation_changed", denials: 0 }, []]);
   });
 
   test("T58: committed method version change journals once and never treats a bell as authority", async () => {
@@ -174,16 +134,8 @@ describe("S2-24 whole account reads (G1, T15, T52, T58, T60)", () => {
     await readSnapshot(serve([answer({ methods_version: 2 })]).fetchPage, machine.ports);
     await readSnapshot(serve([answer({ methods_version: 2, version: 8 })]).fetchPage, machine.ports);
     expect(machine.journaled).toEqual([2]);
-
-    // a read thrown away journals nothing, however its pages named the version
-    const thrown = pc({ methods: 1 });
-    await readSnapshot(serve([answer({ methods_version: 3, last: false, devices: [] }), answer({ page: 1, snapshot: SNAP_B, methods_version: 3 })]).fetchPage, thrown.ports);
-    expect(thrown.journaled).toEqual([]);
-
-    // the bell carries no list: all it may do is ask for a read, and a read that fails changes nothing
-    const rung = pc({ methods: 1 });
-    await readSnapshot(serve([new Error("service down")]).fetchPage, rung.ports);
-    expect(rung.journaled).toEqual([]);
-    expect(rung.committed).toEqual([]);
+    expect((await run([answer({ methods_version: 3, last: false, devices: [] }), answer({ page: 1, snapshot: SNAP_B, methods_version: 3 })], { methods: 1 })).journaled).toEqual([]);
+    const rung = await run([new Error("service down")], { methods: 1 });
+    expect([rung.journaled, rung.committed]).toEqual([[], []]);
   });
 });

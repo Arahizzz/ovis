@@ -1,56 +1,34 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { createServer } from "../index.ts";
-import { relayIdentityPath, rotateRelayIdentity } from "../relay/identity.ts";
 import { bounded } from "../relay/test-helpers.ts";
 import { ACCOUNT } from "./listed-pc.test-helpers.ts";
 import { phone } from "./pairing.test-helpers.ts";
 import { REMOVAL_FILE } from "./removal-evidence.ts";
-import { credentialStatus, hasReleaseFixtures, v057Fixture } from "./step2-upgrade-v057.test-helpers.ts";
+import {
+  credentialStatus, makeSiblingDirs, pairBrowser, pairMember, startUpgraded, useV057, withApp,
+} from "./step2-upgrade-v057.test-helpers.ts";
 
-const root = mkdtempSync(join(tmpdir(), "ovis-upgrade-crash-"));
-let release: Awaited<ReturnType<typeof v057Fixture>>;
-const available = hasReleaseFixtures();
-beforeAll(async () => { if (available) release = await v057Fixture(join(root, "release")); }, 30_000);
-afterAll(() => rmSync(root, { recursive: true, force: true }));
-
+const suite = useV057("ovis-upgrade-crash-");
 const crashCells = (["stamped-registry", "first-sibling-publication", "durable-revoke"] as const)
   .flatMap(boundary => (["writer", "sibling"] as const).map(restart => [boundary, restart] as const));
 
-test.skipIf(!available || process.platform === "win32").each(crashCells)("SIGKILL after %s, first restart=%s", async (boundary, restart) => {
-  const dir = mkdtempSync(join(root, "pc-"));
-  const a = join(dir, "a");
-  const b = join(dir, "b");
-  mkdirSync(a);
-  mkdirSync(join(b, "relay"), { recursive: true });
-  rotateRelayIdentity(a);
-  copyFileSync(relayIdentityPath(a), relayIdentityPath(b));
+test.skipIf(!suite.available || process.platform === "win32").each(crashCells)("SIGKILL after %s, first restart=%s", async (boundary, restart) => {
+  const { a, b } = makeSiblingDirs(suite.root);
   const key = await phone();
-  const old = release(a);
-  let id: string;
-  let cookie: string;
-  try {
-    const { devices } = old.context.services;
-    const paired = devices.pairRelay(devices.startPairing().code, "Victim", key.spki);
-    if (!paired || !devices.linkAccountKey(paired.device.id, key.spki, key.spki, ACCOUNT)) throw new Error("Could not link released phone");
-    id = paired.device.id;
-    const browser = devices.pair(devices.startPairing().code, "Surviving browser", "drive");
-    if (!browser) throw new Error("Could not pair released browser");
-    cookie = browser.token;
+  const { id, cookie } = await withApp(suite.release(a), async old => {
+    const id = pairMember(old, "Victim", key.spki, ACCOUNT);
+    const cookie = pairBrowser(old, "Surviving browser").token;
     expect(await credentialStatus(old.port, cookie)).toBe(200);
-    expect(devices.sessionRow(id)?.key).toBe(key.spki);
-  } finally { await old.stop(); }
-  await release(a, { siblingStateDir: b }).stop();
+    expect(old.context.services.devices.sessionRow(id)?.key).toBe(key.spki);
+    return { id, cookie };
+  });
+  await suite.release(a, { siblingStateDir: b }).stop();
   if (boundary === "first-sibling-publication") {
     // An unrelated new row causes a two-folder publication. The tested phone already worked in both folders.
-    const other = release(b);
-    try {
-      const { devices } = other.context.services;
+    await withApp(suite.release(b), async other => {
       expect(await credentialStatus(other.port, cookie)).toBe(200);
-      expect(devices.pair(devices.startPairing().code, "Sibling phone", "drive")).not.toBeNull();
-    } finally { await other.stop(); }
+      expect(other.context.services.devices.pair(other.context.services.devices.startPairing().code, "Sibling phone", "drive")).not.toBeNull();
+    });
   }
   const childCode = `
     const config = ${JSON.stringify({ a, b, id, boundary, removalPath: join(a, REMOVAL_FILE), registryPath: join(a, "devices.json") })};
@@ -89,11 +67,7 @@ test.skipIf(!available || process.platform === "win32").each(crashCells)("SIGKIL
   } finally { if (!child.killed && child.exitCode === null) child.kill("SIGKILL"); }
 
   for (const stateDir of restart === "writer" ? [a, b] : [b, a]) {
-    const next = createServer({
-      stateDir, siblingStateDir: stateDir === a ? b : a, port: 0, hostname: "127.0.0.1", token: "matrix-owner",
-      tailscaleOwner: null, sidecar: false, accountOpensAll: true, accountService: { url: "off" },
-    });
-    try {
+    await withApp(startUpgraded(stateDir, { siblingStateDir: stateDir === a ? b : a }), async next => {
       const { devices } = next.context.services;
       expect(await credentialStatus(next.port, cookie)).toBe(200);
       if (boundary === "durable-revoke") {
@@ -104,6 +78,6 @@ test.skipIf(!available || process.platform === "win32").each(crashCells)("SIGKIL
         expect(devices.isAccountApproverSession(id, key.spki)).toBe(false);
         expect(devices.originOf(id)?.admit_no ?? 0).toBe(0);
       }
-    } finally { await next.stop(); }
+    });
   }
 }, 18_000);

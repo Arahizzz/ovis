@@ -1,43 +1,38 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { tempTracker } from "../../shared/fs-test-helpers.ts";
 import { ACCOUNT_DEVICES_FILE, AccountDeviceStore, EXPIRY_DAYS, type AccountRowPorts } from "./account-devices.ts";
 import { keyOf, listOrigins, nameOf, SERVER, snapshotList } from "./account-devices.test-helpers.ts";
 import { JOIN_HOLD_MS } from "./join-hold.ts";
 
 const DAY = 24 * 60 * 60_000;
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const temps = tempTracker("s2-28-");
+afterEach(() => temps.cleanup());
 
 function machine() {
-  const dir = mkdtempSync(join(tmpdir(), "s2-28-"));
-  dirs.push(dir);
+  const dir = temps.make();
   const clock = { now: Date.UTC(2026, 0, 1, 12) };
   const events: string[] = [];
   const guard = { admits: true };
   const ports: AccountRowPorts = {
     admitListedRows: write => [...write()],
-    journal: (entry) => { events.push(`journal ${entry.kind} ${nameOf(entry.key)}${entry.reason ? ` ${entry.reason}` : ""}`); },
+    journal: e => { events.push(`journal ${e.kind} ${nameOf(e.key)}${e.reason ? ` ${e.reason}` : ""}`); },
     closeSessions: (rowId, reason) => { events.push(`close ${rowId} ${reason}`); },
-    heldByDevicesJson: () => false,
-    admits: () => guard.admits,
-    hasNoticeSlot: () => true,
-    publish: (entry) => { events.push(`publish ${nameOf(entry.key)}`); },
-    now: () => clock.now,
-    admitOrigin: listOrigins(),
+    heldByDevicesJson: () => false, admits: () => guard.admits, hasNoticeSlot: () => true,
+    publish: e => { events.push(`publish ${nameOf(e.key)}`); },
+    now: () => clock.now, admitOrigin: listOrigins(),
     firstDevice: { othersEver: () => true, setOthersEver: () => {}, listKey: () => null, otherRows: () => false },
   };
   const store = new AccountDeviceStore(dir, SERVER, ports);
-  const list = (names: readonly string[]) => snapshotList(names);
   const live = (keys: readonly string[]) => {
-    store.commitList(list(keys));
+    store.commitList(snapshotList(keys));
     clock.now += JOIN_HOLD_MS;
     for (const row of store.rows()) store.access(row.id);
     events.length = 0;
   };
-  const day = (id: string) => (JSON.parse(readFileSync(join(dir, ACCOUNT_DEVICES_FILE), "utf8")) as { devices: { id: string; last_signin_day: string | null; state: string }[] }).devices.find((row) => row.id === id);
-  return { clock, events, guard, store, list, live, day };
+  const day = (id: string) => (JSON.parse(readFileSync(join(dir, ACCOUNT_DEVICES_FILE), "utf8")) as { devices: { id: string; last_signin_day: string | null; state: string }[] }).devices.find(r => r.id === id);
+  return { clock, events, guard, store, live, day };
 }
 
 describe("S2-28 expiry by use this PC saw (T54, T55)", () => {
@@ -45,27 +40,21 @@ describe("S2-28 expiry by use this PC saw (T54, T55)", () => {
     const pc = machine();
     pc.live(["k-used", "k-idle"]);
     const [used, idle] = pc.store.rows();
-    // an admission is no use: the day stays empty until this PC sees the row sign in, and expiry counts from admission
     expect(pc.day(used!.id)?.last_signin_day).toBeNull();
 
-    // a list naming the key, a refused sign-in and a later read are no use: only a proved sign-in or request is
     pc.clock.now += 30 * DAY;
-    pc.store.commitList(pc.list(["k-used", "k-idle"]));
+    pc.store.commitList(snapshotList(["k-used", "k-idle"]));
     pc.store.seen(used!.id);
-    expect(pc.day(used!.id)?.last_signin_day).toBe("2026-01-31");
-    expect(pc.day(idle!.id)?.last_signin_day).toBeNull();
+    expect([pc.day(used!.id)?.last_signin_day, pc.day(idle!.id)?.last_signin_day]).toEqual(["2026-01-31", null]);
 
-    // day 59 of idleness: still live; day 60: closed, journalled, kept as expired
     pc.clock.now = Date.UTC(2026, 0, 1, 12) + (EXPIRY_DAYS - 1) * DAY;
     expect(pc.store.expire()).toEqual([]);
     pc.clock.now += DAY;
     expect(pc.store.expire()).toEqual([keyOf("k-idle")]);
     expect(pc.events).toEqual([`close ${idle!.id} expired`, "journal drop k-idle expired"]);
     expect(pc.day(idle!.id)?.state).toBe("expired");
-    expect(pc.store.access(idle!.id)).toEqual({ refused: "expired" });
-    expect(pc.store.access(used!.id)).toEqual({ ok: true });
+    expect([pc.store.access(idle!.id), pc.store.access(used!.id)]).toEqual([{ refused: "expired" }, { ok: true }]);
 
-    // a session's use is written at most once a day
     pc.events.length = 0;
     pc.store.seen(used!.id);
     pc.store.seen(used!.id);
@@ -80,17 +69,16 @@ describe("S2-28 expiry by use this PC saw (T54, T55)", () => {
     pc.store.expire();
     pc.events.length = 0;
 
-    expect(pc.store.commitList(pc.list(["k-1"])).admitted).toEqual([]);
+    expect(pc.store.commitList(snapshotList(["k-1"])).admitted).toEqual([]);
     expect(pc.store.access(row!.id)).toEqual({ refused: "expired" });
     expect(pc.events).toEqual([]);
 
-    // the device's own attempt: refused while the guard says no, then a new admission with a new notice and hold
     pc.guard.admits = false;
-    expect(pc.store.readmit(keyOf("k-1"), pc.list(["k-1"]))).toBe(false);
+    expect(pc.store.readmit(keyOf("k-1"), snapshotList(["k-1"]))).toBe(false);
     expect(pc.store.access(row!.id)).toEqual({ refused: "expired" });
     pc.guard.admits = true;
-    expect(pc.store.readmit(keyOf("k-1"), pc.list([]))).toBe(false);
-    expect(pc.store.readmit(keyOf("k-1"), pc.list(["k-1"]))).toBe(true);
+    expect(pc.store.readmit(keyOf("k-1"), snapshotList([]))).toBe(false);
+    expect(pc.store.readmit(keyOf("k-1"), snapshotList(["k-1"]))).toBe(true);
     expect(pc.events).toEqual(["journal admit k-1", "publish k-1"]);
     expect(pc.store.access(row!.id)).toEqual({ refused: "join_hold", seconds: 10 });
     expect(pc.day(row!.id)?.last_signin_day).toBeNull();

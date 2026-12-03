@@ -11,12 +11,25 @@ const steps = (path: string) => (readPlan("claude-transcript", path) ?? []).map(
 
 describe("SessionPlans", () => {
   const pane = (pane_id: string, agent: string, session = "s1"): HerdrPane => ({ pane_id, agent, cwd: "/w", agent_session: { kind: "id", value: session } } as unknown as HerdrPane);
+  const makePlans = (overrides: Partial<ConstructorParameters<typeof SessionPlans>[0]> = {}) =>
+    new SessionPlans({ claudePath: () => null, codexPath: async () => null, onChange: () => {}, ...overrides });
+  const claudeUser = (uuid: string, parentUuid: string | null, content: unknown = uuid, extra: Record<string, unknown> = {}) =>
+    ({ type: "user", uuid, parentUuid, ...extra, message: { role: "user", content } });
+  const claudeAnswer = (uuid: string, parentUuid: string, input_tokens: number, extra: Record<string, unknown> = {}) =>
+    ({ type: "assistant", uuid, parentUuid, ...extra, message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens } } });
+  const localCmd = (uuid: string, parentUuid: string, content = "<command-name>/context</command-name>", extra: Record<string, unknown> = {}) =>
+    ({ type: "system", subtype: "local_command", uuid, parentUuid, ...extra, content });
+  async function polledClaude(path: string, overrides: Partial<ConstructorParameters<typeof SessionPlans>[0]> = {}) {
+    const plans = makePlans({ claudePath: () => path, ...overrides });
+    await plans.refresh([pane("p1", "claude")]);
+    plans.poll();
+    return plans;
+  }
 
   it("initializes an OmO plan from the todo tool answer", async () => {
     const f = file("omo.jsonl");
     f.add({ type: "message", timestamp: at(1), message: { role: "toolResult", toolName: "todo", toolCallId: "t1", content: [{ type: "text", text: "Overall: 0/2 done\n  Build:\n    - [ ] Read (in progress)\n    - [ ] Fix" }] } });
-    const deps = { claudePath: () => null, codexPath: async () => null, omoPath: () => f.path, onChange: () => {} };
-    const plans = new SessionPlans(deps);
+    const plans = makePlans({ omoPath: () => f.path });
     await plans.refresh([pane("omo1", "omo")]);
     plans.poll();
     expect(plans.summaryOf("omo1")).toEqual({ done: 0, total: 2, current: "Read" });
@@ -28,7 +41,7 @@ describe("SessionPlans", () => {
     let sequence = 0;
     const answer = (text: string, toolName = "todo") => f.add({ type: "message", timestamp: at(++sequence), message: { role: "toolResult", toolName, toolCallId: `t${sequence}`, content: [{ type: "text", text }] } });
     answer("Overall: 0/2 done\n  Build:\n    - [ ] Read (in progress)\n    - [ ] Fix");
-    const plans = new SessionPlans({ claudePath: () => null, codexPath: async () => null, omoPath: () => f.path, onChange: () => {} });
+    const plans = makePlans({ omoPath: () => f.path });
     await plans.refresh([pane("omo1", "omo")]);
     plans.poll();
     return { plans, answer, f };
@@ -189,16 +202,14 @@ describe("SessionPlans", () => {
 
   it("tells the figure a Claude rewind went back to until the next answer, then that answer's", async () => {
     const f = file();
-    const user = (uuid: string, parentUuid: string | null, content: string) => f.add({ type: "user", uuid, parentUuid, isSidechain: false, message: { role: "user", content } });
-    const answer = (uuid: string, parentUuid: string, input: number) => f.add({ type: "assistant", uuid, parentUuid, isSidechain: false, message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "ok" }], usage: { input_tokens: input } } });
+    const user = (uuid: string, parentUuid: string | null, content: string) => f.add(claudeUser(uuid, parentUuid, content, { isSidechain: false }));
+    const answer = (uuid: string, parentUuid: string, input: number) => f.add({ ...claudeAnswer(uuid, parentUuid, input, { isSidechain: false }), message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "ok" }], usage: { input_tokens: input } } });
     user("u1", null, "one");
     answer("a1", "u1", 10_000);
     user("u2", "a1", "two");
     answer("a2", "u2", 50_000);
     f.add({ type: "system", subtype: "turn_duration", uuid: "s2", parentUuid: "a2", isSidechain: false });
-    const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {}, claudeWindow: () => 200_000 });
-    await plans.refresh([pane("p1", "claude")]);
-    plans.poll();
+    const plans = await polledClaude(f.path, { claudeWindow: () => 200_000 });
     expect(plans.contextOf("p1")).toEqual({ used: 50_000, window: 200_000 });
     user("u3", "s2", "three");
     plans.poll();
@@ -216,24 +227,22 @@ describe("SessionPlans", () => {
   it("takes a Claude command's echo from before the last answer as a fork only once the conversation goes on from it, as the chat does", async () => {
     // Given an answered prompt, then a /context echo hanging from the prompt (as 2.1.304 links it after a Restore) and its output.
     const f = file();
-    const echo = (uuid: string, parentUuid: string, content: string) => f.add({ type: "system", subtype: "local_command", uuid, parentUuid, isSidechain: false, content });
-    f.add({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "one" } });
-    f.add({ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 30_000 } } });
+    const echo = (uuid: string, parentUuid: string, content: string) => f.add(localCmd(uuid, parentUuid, content, { isSidechain: false }));
+    f.add(claudeUser("u1", null, "one"));
+    f.add(claudeAnswer("a1", "u1", 30_000));
     echo("c1", "u1", "<command-name>/context</command-name>\n<command-message>context</command-message>\n<command-args></command-args>");
     echo("o1", "c1", "<local-command-stdout>ok</local-command-stdout>");
-    const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {}, claudeWindow: () => 200_000 });
-    await plans.refresh([pane("p1", "claude")]);
-    plans.poll();
+    const plans = await polledClaude(f.path, { claudeWindow: () => 200_000 });
     expect(transcriptPage("claude-transcript", f.path).metadata.context).toBeUndefined();
     expect(plans.contextOf("p1")).toBeNull();
-    f.add({ type: "user", uuid: "u2", parentUuid: "a1", message: { role: "user", content: "two" } });
+    f.add(claudeUser("u2", "a1", "two"));
     plans.poll();
     expect(transcriptPage("claude-transcript", f.path).metadata.context).toEqual({ used: 30_000, window: null });
     expect(plans.contextOf("p1")).toEqual({ used: 30_000, window: 200_000 });
     echo("c2", "u1", "<command-name>/context</command-name>");
     echo("o2", "c2", "<local-command-stdout>ok</local-command-stdout>");
     f.add({ type: "system", subtype: "turn_duration", uuid: "s2", parentUuid: "a1", isSidechain: false });
-    f.add({ type: "user", uuid: "u3", parentUuid: "o2", message: { role: "user", content: "three" } });
+    f.add(claudeUser("u3", "o2", "three"));
     plans.poll();
     expect(transcriptPage("claude-transcript", f.path).metadata.context).toBeUndefined();
     expect(plans.contextOf("p1")).toBeNull();
@@ -241,103 +250,77 @@ describe("SessionPlans", () => {
 
   it("takes a held Claude command's echo as a fork past the most records it keeps, while the chat still does", async () => {
     const f = file();
-    f.add({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "one" } });
-    f.add({ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 30_000 } } });
-    f.add({ type: "system", subtype: "local_command", uuid: "s0", parentUuid: "u1", content: "<command-name>/context</command-name>" });
+    f.add(claudeUser("u1", null, "one"));
+    f.add(claudeAnswer("a1", "u1", 30_000));
+    f.add(localCmd("s0", "u1"));
     appendFileSync(f.path, Array.from({ length: 10_001 }, (_, i) => `${JSON.stringify({ type: "system", subtype: "turn_duration", uuid: `s${i + 1}`, parentUuid: `s${i}` })}\n`).join(""));
-    const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {}, claudeWindow: () => 200_000 });
-    await plans.refresh([pane("p1", "claude")]);
-    plans.poll();
+    const plans = await polledClaude(f.path, { claudeWindow: () => 200_000 });
     expect(transcriptPage("claude-transcript", f.path).metadata.context).toBeUndefined();
     expect(plans.contextOf("p1")).toBeNull();
   });
 
   it("keeps the 1M window of an answer when a Claude command's echo is dropped", async () => {
     const f = file();
-    f.add({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "one" } });
-    f.add({ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 250_000 } } });
-    f.add({ type: "system", subtype: "local_command", uuid: "c1", parentUuid: "u1", content: "<command-name>/context</command-name>" });
-    f.add({ type: "user", uuid: "u2", parentUuid: "a1", message: { role: "user", content: "two" } });
-    f.add({ type: "assistant", uuid: "a2", parentUuid: "u2", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 12_000 } } });
-    const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {} });
-    await plans.refresh([pane("p1", "claude")]);
-    plans.poll();
+    for (const row of [claudeUser("u1", null, "one"), claudeAnswer("a1", "u1", 250_000), localCmd("c1", "u1"), claudeUser("u2", "a1", "two"), claudeAnswer("a2", "u2", 12_000)]) f.add(row);
+    const plans = await polledClaude(f.path);
     expect(transcriptPage("claude-transcript", f.path).metadata.context).toEqual({ used: 12_000, window: 1_000_000 });
     expect(plans.contextOf("p1")).toEqual({ used: 12_000, window: 1_000_000 });
   });
 
   it("keeps the 1M window of an answer before the range a Claude fork left", async () => {
     const f = file();
-    const answer = (uuid: string, parentUuid: string, input: number) => f.add({ type: "assistant", uuid, parentUuid, message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: input } } });
-    f.add({ type: "user", uuid: "u0", parentUuid: null, message: { role: "user", content: "u0" } });
-    answer("a0", "u0", 250_000);
-    f.add({ type: "user", uuid: "u1", parentUuid: "a0", message: { role: "user", content: "u1" } });
-    answer("a1", "u1", 30_000);
-    f.add({ type: "system", subtype: "local_command", uuid: "c", parentUuid: "u1", content: "<command-name>/context</command-name>" });
-    const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {} });
-    await plans.refresh([pane("p1", "claude")]);
+    for (const row of [claudeUser("u0", null), claudeAnswer("a0", "u0", 250_000), claudeUser("u1", "a0"), claudeAnswer("a1", "u1", 30_000), localCmd("c", "u1")]) f.add(row);
+    const plans = await polledClaude(f.path);
+    const expectBoth = (used: number) => {
+      expect(transcriptPage("claude-transcript", f.path).metadata.context).toEqual({ used, window: 1_000_000 });
+      expect(plans.contextOf("p1")).toEqual({ used, window: 1_000_000 });
+    };
+    expectBoth(250_000);
+    f.add(claudeAnswer("a2", "c", 12_000));
+    f.add(claudeUser("u2", "a2"));
     plans.poll();
-    expect(transcriptPage("claude-transcript", f.path).metadata.context).toEqual({ used: 250_000, window: 1_000_000 });
-    expect(plans.contextOf("p1")).toEqual({ used: 250_000, window: 1_000_000 });
-    answer("a2", "c", 12_000);
-    f.add({ type: "user", uuid: "u2", parentUuid: "a2", message: { role: "user", content: "u2" } });
+    expectBoth(12_000);
+    f.add(claudeUser("u3", "a0"));
+    f.add(claudeAnswer("a3", "u3", 15_000));
     plans.poll();
-    expect(transcriptPage("claude-transcript", f.path).metadata.context).toEqual({ used: 12_000, window: 1_000_000 });
-    expect(plans.contextOf("p1")).toEqual({ used: 12_000, window: 1_000_000 });
-    f.add({ type: "user", uuid: "u3", parentUuid: "a0", message: { role: "user", content: "u3" } });
-    answer("a3", "u3", 15_000);
-    plans.poll();
-    expect(transcriptPage("claude-transcript", f.path).metadata.context).toEqual({ used: 15_000, window: 1_000_000 });
-    expect(plans.contextOf("p1")).toEqual({ used: 15_000, window: 1_000_000 });
+    expectBoth(15_000);
   });
 
   it("goes back to the chat's Claude figure on forks that leave each other's answers, or hang from a dropped echo", async () => {
     const row = async (lines: object[]) => {
       const f = file();
       for (const line of lines) f.add(line);
-      const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {} });
-      await plans.refresh([pane("p1", "claude")]);
-      plans.poll();
+      const plans = await polledClaude(f.path);
       return { row: plans.contextOf("p1"), chat: transcriptPage("claude-transcript", f.path).metadata.context ?? null };
     };
-    const user = (uuid: string, parentUuid: string | null) => ({ type: "user", uuid, parentUuid, message: { role: "user", content: uuid } });
-    const answer = (uuid: string, parentUuid: string, input: number) => ({ type: "assistant", uuid, parentUuid, message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: input } } });
-    const nested = [user("u0", null), answer("a0", "u0", 250_000), user("u1", "a0"), answer("a1", "u1", 30_000), user("u2", "u0"), answer("a2", "u2", 10_000), user("u3", "a1")];
+    const nested = [claudeUser("u0", null), claudeAnswer("a0", "u0", 250_000), claudeUser("u1", "a0"), claudeAnswer("a1", "u1", 30_000), claudeUser("u2", "u0"), claudeAnswer("a2", "u2", 10_000), claudeUser("u3", "a1")];
     expect(await row(nested)).toEqual({ row: null, chat: null });
-    expect(await row([...nested, answer("a3", "u3", 12_000)])).toEqual({ row: { used: 12_000, window: null }, chat: { used: 12_000, window: null } });
-    const dropped = [user("u0", null), answer("a0", "u0", 10_000), user("u1", "a0"), answer("a1", "u1", 250_000),
-      { type: "system", subtype: "local_command", uuid: "e", parentUuid: "u1", content: "<command-name>/context</command-name>" },
-      { type: "system", subtype: "turn_duration", uuid: "o", parentUuid: "e" }, user("u2", "a1"), answer("a2", "u2", 12_000), user("u3", "o")];
+    expect(await row([...nested, claudeAnswer("a3", "u3", 12_000)])).toEqual({ row: { used: 12_000, window: null }, chat: { used: 12_000, window: null } });
+    const dropped = [claudeUser("u0", null), claudeAnswer("a0", "u0", 10_000), claudeUser("u1", "a0"), claudeAnswer("a1", "u1", 250_000),
+      localCmd("e", "u1"), { type: "system", subtype: "turn_duration", uuid: "o", parentUuid: "e" }, claudeUser("u2", "a1"), claudeAnswer("a2", "u2", 12_000), claudeUser("u3", "o")];
     expect(await row(dropped)).toEqual({ row: { used: 250_000, window: 1_000_000 }, chat: { used: 250_000, window: 1_000_000 } });
-    expect(await row([...dropped, answer("a3", "u3", 15_000)])).toEqual({ row: { used: 15_000, window: 1_000_000 }, chat: { used: 15_000, window: 1_000_000 } });
+    expect(await row([...dropped, claudeAnswer("a3", "u3", 15_000)])).toEqual({ row: { used: 15_000, window: 1_000_000 }, chat: { used: 15_000, window: 1_000_000 } });
   });
 
   it("does not carry the 1M window of an answer a Claude rewind left", async () => {
     const f = file();
-    f.add({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "one" } });
-    f.add({ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 250_000 } } });
-    f.add({ type: "user", uuid: "u2", parentUuid: null, message: { role: "user", content: "again" } });
-    f.add({ type: "assistant", uuid: "a2", parentUuid: "u2", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 10_000 } } });
-    const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {} });
-    await plans.refresh([pane("p1", "claude")]);
-    plans.poll();
+    for (const row of [claudeUser("u1", null, "one"), claudeAnswer("a1", "u1", 250_000), claudeUser("u2", null, "again"), claudeAnswer("a2", "u2", 10_000)]) f.add(row);
+    const plans = await polledClaude(f.path);
     expect(transcriptPage("claude-transcript", f.path).metadata.context).toEqual({ used: 10_000, window: null });
     expect(plans.contextOf("p1")).toEqual({ used: 10_000, window: null });
   });
 
   it("tells no Claude figure after a line too long to read, until the next request", async () => {
     const f = file();
-    f.add({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "one" } });
-    f.add({ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 30_000 } } });
-    const plans = new SessionPlans({ claudePath: () => f.path, codexPath: async () => null, onChange: () => {}, claudeWindow: () => 200_000 });
-    await plans.refresh([pane("p1", "claude")]);
-    plans.poll();
+    f.add(claudeUser("u1", null, "one"));
+    f.add(claudeAnswer("a1", "u1", 30_000));
+    const plans = await polledClaude(f.path, { claudeWindow: () => 200_000 });
     expect(plans.contextOf("p1")).toEqual({ used: 30_000, window: 200_000 });
-    f.add({ type: "user", uuid: "u2", parentUuid: null, message: { role: "user", content: [{ type: "text", text: "again" }, { type: "image", source: { type: "base64", media_type: "image/png", data: `iVBORw0KGgo${"A".repeat(9 * 1024 * 1024)}` } }] } });
+    f.add(claudeUser("u2", null, [{ type: "text", text: "again" }, { type: "image", source: { type: "base64", media_type: "image/png", data: `iVBORw0KGgo${"A".repeat(9 * 1024 * 1024)}` } }]));
     plans.poll();
     expect(transcriptPage("claude-transcript", f.path).metadata.context).toBeUndefined();
     expect(plans.contextOf("p1")).toBeNull();
-    f.add({ type: "assistant", uuid: "a2", parentUuid: "u2", message: { role: "assistant", model: "claude-opus-5-5", content: [], usage: { input_tokens: 12_000 } } });
+    f.add(claudeAnswer("a2", "u2", 12_000));
     plans.poll();
     expect(plans.contextOf("p1")).toEqual({ used: 12_000, window: 200_000 });
   });
