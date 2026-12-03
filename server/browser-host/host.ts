@@ -26,6 +26,13 @@ import { LiveViewer, MAX_VIEWERS, type LiveEndReason, type LiveLimits, type Live
 export const MAX_AGENT_TABS = 8;
 export const MAX_TABS = 24;
 export const IDLE_MS = 10 * 60_000;
+/** how long letting go of the person's own browser waits for its agents' windows to close */
+const CLOSE_MS = 5000;
+/**
+ * How long Ovis waits for the person's browser to let it in (its Allow prompt): under the 30 s an agent's browser call
+ * waits for its command, so the call hears why it was not let in rather than a timeout
+ */
+const ATTACH_MS = 20_000;
 export const MEMORY_CAP = 4 * 1024 ** 3;
 /** a download larger than this is cancelled, and at most MAX_DOWNLOADS are kept, the oldest going first */
 export const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
@@ -380,6 +387,11 @@ class Running {
   onAdopt: (targetId: string) => void = () => {};
 
   async adopt(targetId: string, grant: string): Promise<void> {
+    // a tab made while Ovis lets go of the person's browser is closed, never left there with no owner
+    if (this.stopping && this.external !== null) {
+      await this.pipe.send("Target.closeTarget", { targetId }).catch(() => {});
+      throw refused("Ovis is letting go of this browser.");
+    }
     this.owners.set(targetId, grant);
     this.onAdopt(targetId);
     if (!this.targets.has(targetId)) {
@@ -733,7 +745,10 @@ class Client implements CdpSession {
         // only once its requests are screened (ServerBrowser.ownSession)
         const external = running.external !== null;
         const targetId = await running.makeTab(this.grant.grant, async () => (await running.pipe.send("Target.createTarget", { url: external ? "about:blank" : url, ...(external ? { newWindow: true } : {}), ...(params["background"] === true ? { background: true } : {}) }) as { targetId: string }).targetId);
-        if (external && url !== "about:blank") await running.pipe.send("Page.navigate", { url }, await screened(running, targetId));
+        if (external && url !== "about:blank") {
+          const { errorText } = await running.pipe.send("Page.navigate", { url }, await screened(running, targetId)) as { errorText?: string };
+          if (errorText) throw refused(`The page did not load: ${errorText}`);
+        }
         return { targetId };
       }
       case "Target.closeTarget":
@@ -797,6 +812,8 @@ export class ServerBrowser {
   private readonly chooserListeners = new Set<(tab: string, holder: object, chooser: Chooser) => void>();
   /** agents' windows in the person's browser when it let go of Ovis, to close once it lets Ovis in again */
   private leftOpen: { portFile: string; tabs: string[] } | null = null;
+  /** the person's browser (its DevToolsActivePort file) the running launch is of; null for one Ovis starts */
+  private runningFor: string | null = null;
 
   constructor(private options: ServerBrowserOptions) {
     this.now = options.now ?? Date.now;
@@ -843,7 +860,8 @@ export class ServerBrowser {
       for (const tab of [...each.owners.keys()]) each.holds.drop(tab);
       // the person's own browser stays: only the agents' windows close, a popup they open meanwhile too
       each.stopping = true;
-      if (each.external !== null) await Promise.allSettled([...each.owners.keys()].map((targetId) => each.pipe.send("Target.closeTarget", { targetId })));
+      // a browser that stops answering keeps none of this waiting: the next start waits on it
+      if (each.external !== null) await Promise.race([Promise.allSettled([...each.owners.keys()].map((targetId) => each.pipe.send("Target.closeTarget", { targetId }))), new Promise((late) => setTimeout(late, CLOSE_MS))]);
       each.pipe.close();
       each.proxy?.stop();
       return each.pipe.exited;
@@ -1237,9 +1255,14 @@ export class ServerBrowser {
   }
 
   private ensure(): Promise<Running> {
-    // another browser was chosen meanwhile: this one is let go of, and the chosen one is the next
-    if (this.current !== null && !this.chosen(this.current)) void this.close();
-    this.running ??= this.launch();
+    // another browser was chosen meanwhile, also while this one still asks the person to let Ovis in: it is let go of,
+    // and the chosen one is the next
+    const wanted = this.options.attach?.()?.portFile ?? null;
+    if (this.running !== null && this.runningFor !== wanted) void this.close();
+    if (this.running === null) {
+      this.runningFor = wanted;
+      this.running = this.launch();
+    }
     const running = this.running;
     // a start that failed is tried again by the next command
     running.catch(() => { if (this.running === running) this.running = null; });
@@ -1270,7 +1293,7 @@ export class ServerBrowser {
       ports = this.door.address === null ? [] : [this.door.address];
       if (!existsSync(attach.portFile)) throw refused(ownUnreachable(attach.name, "it is closed, or not opened to agents"));
       try {
-        pipe = await ChromeSocket.connect(attach.portFile);
+        pipe = await ChromeSocket.connect(attach.portFile, ATTACH_MS);
       } catch (error) {
         throw refused(ownUnreachable(attach.name, error instanceof Error ? error.message : String(error)));
       }
@@ -1318,9 +1341,12 @@ export class ServerBrowser {
       else {
         await pipe.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: "page" }] });
         running.onPage = (params) => void this.newPage(running, params);
+        // kept until that same browser lets Ovis in again, whichever was chosen in between
         const left = this.leftOpen;
-        this.leftOpen = null;
-        if (left?.portFile === attach.portFile) await Promise.allSettled(left.tabs.map((targetId) => pipe.send("Target.closeTarget", { targetId })));
+        if (left?.portFile === attach.portFile) {
+          this.leftOpen = null;
+          await Promise.allSettled(left.tabs.map((targetId) => pipe.send("Target.closeTarget", { targetId })));
+        }
       }
     } catch (error) {
       // a browser that would not be set up goes (its proxy with it), and the profile is free once its process ended

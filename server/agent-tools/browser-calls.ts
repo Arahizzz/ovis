@@ -207,6 +207,8 @@ interface Tab {
  * another tab names nothing
  */
 interface Kept {
+  /** the endpoint these tabs and refs are of: another browser chosen meanwhile starts them anew */
+  url: string;
   current: string | null;
   nextRef: number;
   refs: Map<string, Map<string, number>>;
@@ -232,6 +234,8 @@ const REFUSED: Record<BrowserRefusal, Failure> = {
 export class BrowserCalls {
   private drivers = new Map<string, Driver>();
   private connecting = new Map<string, Promise<Driver>>();
+  /** the endpoint each grant asked for last */
+  private asked = new Map<string, string>();
   private kept = new Map<string, Kept>();
   private shot = 0;
   private calls = new Map<string, number[]>();
@@ -285,10 +289,9 @@ export class BrowserCalls {
     const known = this.drivers.get(grant.key);
     if (known && !known.client.closed && known.token === grant.token && known.url === grant.url) return Promise.resolve(known);
     if (known) this.drop(grant.key, known);
-    // another browser chosen for agents meanwhile (the endpoint moved): the tabs and refs kept were the other browser's
-    if (known && known.url !== grant.url) this.kept.delete(grant.key);
     // a connection on its way to an endpoint the grant no longer names is not the one asked for
     const pending = `${grant.key} ${grant.url}`;
+    this.asked.set(grant.key, grant.url);
     const opening = this.connecting.get(pending);
     if (opening) return opening;
     const connected = this.connect(grant).finally(() => this.connecting.delete(pending));
@@ -302,9 +305,15 @@ export class BrowserCalls {
       client.close();
       throw new CdpClosed("Ovis is stopping.");
     }
+    // another browser chosen for agents meanwhile (the endpoint moved): the tabs and refs kept were the other browser's
+    // one opened for an endpoint the grant no longer names (another browser chosen while it opened) is not kept
+    if (this.asked.get(grant.key) !== grant.url) {
+      client.close();
+      throw new CdpClosed("Another browser was chosen for agents while this one connected.");
+    }
     let kept = this.kept.get(grant.key);
-    if (!kept) {
-      kept = { current: null, nextRef: 1, refs: new Map() };
+    if (!kept || kept.url !== grant.url) {
+      kept = { url: grant.url, current: null, nextRef: 1, refs: new Map() };
       this.kept.set(grant.key, kept);
     }
     const driver = new Driver(client, grant.token, kept, grant.url);

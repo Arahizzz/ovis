@@ -40,7 +40,14 @@ export function useOwnBrowsers(machineId: string | null, chosen: AgentBrowserCho
           if (!alive || answer === null) return;
           answered.set(machineId, answer.browsers);
           setFound({ machineId, browsers: answer.browsers });
-        }, () => {})
+        }, () => {
+          // the PC did not answer: its browsers stay listed, but none is said to be connected on its word from before
+          const known = answered.get(machineId);
+          if (!alive || known === undefined) return;
+          const stale = known.map((browser) => browser.state === "connected" ? { ...browser, state: "ready" as const } : browser);
+          answered.set(machineId, stale);
+          setFound({ machineId, browsers: stale });
+        })
         .finally(() => { if (alive && watched) timer = setTimeout(read, OWN_BROWSERS_POLL_MS); });
     };
     read();

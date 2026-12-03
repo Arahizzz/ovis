@@ -96,10 +96,13 @@ const snapshotOf = (answer: Json): string => JSON.stringify(answer["snapshot"] ?
 const agentTabs = async () => ((await ovis("tabs", "list")) as { tabs?: { tab: string; url?: string }[] }).tabs ?? [];
 
 // the person's own tab, open before any agent comes, over a connection of their own
-const person = await ChromeSocket.connect(portFile);
-const { targetId: personTab } = await person.send("Target.createTarget", { url: `${allowed}/person` }) as { targetId: string };
+let person: ChromeSocket | null = null;
+let personTab = "";
 try {
-  check("browser", true, (await person.send("Browser.getVersion") as { product: string }).product);
+  const link = await ChromeSocket.connect(portFile);
+  person = link;
+  personTab = (await link.send("Target.createTarget", { url: `${allowed}/person` }) as { targetId: string }).targetId;
+  check("browser", true, (await link.send("Browser.getVersion") as { product: string }).product);
 
   const opened = await ovis("open", `${allowed}/agent`);
   check("ovis browser open", opened["kind"] === "ok" && snapshotOf(opened).includes('button \\"Save\\"'), opened);
@@ -110,7 +113,7 @@ try {
 
   const tabs = await agentTabs();
   check("agent sees only its own tabs", tabs.length === 1 && tabs[0]?.tab === agentTab, tabs.map((tab) => tab.tab));
-  const windowOf = async (targetId: string) => (await person.send("Browser.getWindowForTarget", { targetId }) as { windowId: number }).windowId;
+  const windowOf = async (targetId: string) => (await link.send("Browser.getWindowForTarget", { targetId }) as { windowId: number }).windowId;
   check("agent tab is in a window of its own", await windowOf(agentTab) !== await windowOf(personTab), null);
 
   // the person's cookies and storage are the whole profile's: an agent's own tab is refused them
@@ -159,18 +162,20 @@ try {
 
   const socket = await ovis("open", `${allowed}/socket`, "--new-tab");
   const socketTab = String(socket["tab"]);
+  // the tab is there first, listed as the agent's: only then does its going away say the socket closed it
+  const listed = socket["kind"] === "ok" && (await agentTabs()).some((tab) => tab.tab === socketTab);
   await evaluate(`(() => { new WebSocket(${JSON.stringify(`ws://b.localhost:${site.port}/ws`)}); return "opened"; })()`);
   await until(async () => !(await agentTabs()).some((tab) => tab.tab === socketTab));
   const left = (await agentTabs()).map((tab) => tab.tab);
-  check("a tab that opens a socket to a blocked site is closed", !left.includes(socketTab), { socketTab, left });
+  check("a tab that opens a socket to a blocked site is closed", listed && left.length > 0 && !left.includes(socketTab), { listed, socketTab, left });
 
   await host.stop(false);
   const agents = new Set([agentTab, ...withPopups.map((tab) => tab.tab)]);
-  const pagesNow = async () => ((await person.send("Target.getTargets")) as { targetInfos: { targetId: string; type: string; url: string }[] }).targetInfos.filter((info) => info.type === "page");
+  const pagesNow = async () => ((await link.send("Target.getTargets")) as { targetInfos: { targetId: string; type: string; url: string }[] }).targetInfos.filter((info) => info.type === "page");
   await until(async () => !(await pagesNow()).some((page) => agents.has(page.targetId)));
   const pages = await pagesNow();
   check("turning it off closes only the agents' tabs", !pages.some((page) => agents.has(page.targetId)) && pages.some((page) => page.targetId === personTab), pages.map((page) => page.url));
-  check("the person's browser keeps running", await person.send("Browser.getVersion").then(() => true, () => false), null);
+  check("the person's browser keeps running", await link.send("Browser.getVersion").then(() => true, () => false), null);
 
   attachTo = join(root, "no-such-browser", "DevToolsActivePort");
   await host.start();
@@ -181,8 +186,8 @@ try {
   check("a browser not open to agents is said so, with the step", unreachable["kind"] === "error" && JSON.stringify(unreachable).includes("browser_unreachable") && JSON.stringify(unreachable).includes("chrome://inspect"), unreachable);
 } finally {
   await host.stop(false);
-  await person.send("Target.closeTarget", { targetId: personTab }).catch(() => {});
-  person.close();
+  if (person !== null && personTab !== "") await person.send("Target.closeTarget", { targetId: personTab }).catch(() => {});
+  person?.close();
   site.stop(true);
   // its profile is free once it ended
   if (chrome !== null && chrome.exitCode === null) {
