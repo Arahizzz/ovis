@@ -153,8 +153,12 @@ try {
   await person.send("Target.closeTarget", { targetId: personTab }).catch(() => {});
   person.close();
   site.stop(true);
-  chrome?.kill();
-  await Bun.sleep(500);
+  // its profile is free once it ended
+  if (chrome !== null && chrome.exitCode === null) {
+    const exited = new Promise((ended) => chrome!.once("exit", ended));
+    chrome.kill();
+    await Promise.race([exited, new Promise((late) => setTimeout(late, 10_000))]);
+  }
   rmSync(root, { recursive: true, force: true });
 }
 console.log(failed === 0 ? "ALL PASS" : `${failed} FAILED`);
