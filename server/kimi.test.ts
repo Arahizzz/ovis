@@ -1,9 +1,10 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, openSync, closeSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { appendFileSync, chmodSync, mkdirSync, openSync, closeSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { tempTracker } from "../shared/fs-test-helpers.ts";
 import { forgetTranscriptState, MAX_PAGE_PROMPTS, TRANSCRIPT_WINDOW_BYTES, transcriptPage, transcriptToolOutput } from "./conversation.ts";
 import { recentProcessTable } from "./gjc-runtime.ts";
 import * as herdr from "./herdr/client.ts";
@@ -15,17 +16,47 @@ import type { HerdrPane } from "../shared/protocol.ts";
 import { TOOL_OUTPUT_CHARS } from "./tool-output.ts";
 import { turnStarts } from "./transcript-turns.ts";
 
-const roots: string[] = [];
-afterEach(() => { roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })); forgetTranscriptState(); });
+const temps = tempTracker();
+afterEach(() => { temps.cleanup(); forgetTranscriptState(); });
 const jsonl = (rows: unknown[]) => rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
 
-function kimiHome(...sessions: string[]): { home: string; wire: (id: string) => string; lock: (id: string, body: unknown) => void } {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "kimi-home-"))); roots.push(home);
+function kimiHome(...sessions: string[]): { home: string; wire: (id: string) => string; lock: (id: string, body: unknown) => void; unlock: (id: string) => void } {
+  const home = realpathSync(temps.make("kimi-home-"));
   const wire = (id: string) => join(home, ".kimi-code", "sessions", "wd_work_0123456789ab", id, "agents", "main", "wire.jsonl");
   for (const id of sessions) { mkdirSync(join(wire(id), ".."), { recursive: true }); writeFileSync(wire(id), ""); }
   const locks = join(home, ".kimi-code", "locks", "sessions");
   mkdirSync(locks, { recursive: true });
-  return { home, wire, lock: (id, body) => writeFileSync(join(locks, `${id}.lock`), typeof body === "string" ? body : JSON.stringify(body)) };
+  return {
+    home, wire,
+    lock: (id, body) => writeFileSync(join(locks, `${id}.lock`), typeof body === "string" ? body : JSON.stringify(body)),
+    unlock: (id) => rmSync(join(locks, `${id}.lock`)),
+  };
+}
+const kimiPrompt = (content: unknown) => ({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content } });
+const kimiAnswer = (text: string) => ({ type: "context.append_loop_event", event: { type: "content.part", part: { type: "text", text } } });
+function allPagedTexts(path: string, mapText = (t: string) => t): string[] {
+  const shown = (page: ReturnType<typeof transcriptPage>) => page.turns.map((turn) => turn.parts.map((part) => part.kind === "text" ? mapText(part.text) : "").join(""));
+  const newest = transcriptPage("kimi-transcript", path);
+  const all = [...shown(newest)];
+  for (let page = newest, pages = 0; page.cursor && pages < 5; pages += 1) {
+    page = transcriptPage("kimi-transcript", path, { before: page.cursor, history_id: page.history_id });
+    all.unshift(...shown(page));
+  }
+  return all;
+}
+function setupHistory(home: string, wirePath: string, initial = jsonl([{ content: "hello" }]), cwd = "/work") {
+  writeFileSync(join(wirePath, "..", "..", "..", "state.json"), JSON.stringify({ id: "session_a", version: 2, cwd }));
+  const history = join(home, ".kimi-code", "user-history", `${createHash("md5").update(cwd).digest("hex")}.jsonl`);
+  mkdirSync(join(history, ".."), { recursive: true });
+  writeFileSync(history, initial);
+  return history;
+}
+async function withWin32Probe(probeImpl: () => Promise<ProcessRow[] | null>, fn: (probe: ReturnType<typeof spyOn>) => Promise<void>) {
+  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, shell_pid: SHELL_PID, foreground_processes: [{ pid: SHELL_PID, name: "powershell.exe", argv: ["powershell.exe"] }] }) as Awaited<ReturnType<typeof herdr.paneProcessInfo>>);
+  const probe = spyOn(windowsProcesses, "tryWindowsProcessTable").mockImplementation(probeImpl);
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { value: "win32" });
+  try { await fn(probe); } finally { Object.defineProperty(process, "platform", platform); info.mockRestore(); probe.mockRestore(); }
 }
 const TEST_PROCESS_START = 1_000;
 const testProcessIdentity = process.platform === "linux" || process.platform === "darwin" ? undefined : {
@@ -75,7 +106,7 @@ it("parses wire.jsonl into user and assistant turns", () => {
 });
 
 it("serves no tool output from another wire log that a folder swap puts at the path around the lookup's open", () => {
-  const root = mkdtempSync(join(tmpdir(), "kimi-swap-")); roots.push(root);
+  const root = temps.make("kimi-swap-");
   const folder = join(root, "main");
   const elsewhere = join(root, "elsewhere");
   const away = join(root, "away");
@@ -270,71 +301,48 @@ it("keeps an idle Windows Kimi binding through an unavailable process table", ()
 });
 
 it("reads a Windows pane's Kimi below the shell herdr names, and keeps it while the process table cannot be read", async () => {
-  const { home, wire, lock } = kimiHome("session_a");
+  const { home, wire, lock, unlock } = kimiHome("session_a");
   const rows = windowsKimiRows();
   lock("session_a", { ...liveLock(), startedAt: rows[1]!.started! + 1 });
   let table: ProcessRow[] | null = rows;
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async () => ({ pane_id: "win:route", shell_pid: SHELL_PID, foreground_processes: [{ pid: SHELL_PID, name: "powershell.exe", argv: ["powershell.exe"] }] }) as Awaited<ReturnType<typeof herdr.paneProcessInfo>>);
-  const probe = spyOn(windowsProcesses, "tryWindowsProcessTable").mockImplementation(async () => table);
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  Object.defineProperty(process, "platform", { value: "win32" });
-  try {
+  await withWin32Probe(async () => table, async (probe) => {
     const pane = { pane_id: "win:route" } as HerdrPane;
     expect(await kimiTranscriptPathForPane(pane, home)).toBe(wire("session_a"));
-    rmSync(join(home, ".kimi-code", "locks", "sessions", "session_a.lock"));
+    unlock("session_a");
     table = null;
     expect(await kimiTranscriptPathForPane(pane, home)).toBeNull();
     table = rows;
     expect(await kimiTranscriptPathForPane(pane, home)).toBe(wire("session_a"));
     expect(probe).toHaveBeenCalledTimes(3);
-  } finally {
-    Object.defineProperty(process, "platform", platform);
-    info.mockRestore();
-    probe.mockRestore();
-  }
+  });
 });
 
 it("coalesces concurrent Windows process table probes instead of spawning one per pane", async () => {
   const { home, wire, lock } = kimiHome("session_a");
   const rows = windowsKimiRows();
   lock("session_a", { ...liveLock(), startedAt: rows[1]!.started! + 1 });
-  let release!: (value: ProcessRow[] | null) => void;
-  const pending = new Promise<ProcessRow[] | null>((resolve) => { release = resolve; });
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, shell_pid: SHELL_PID, foreground_processes: [{ pid: SHELL_PID, name: "powershell.exe", argv: ["powershell.exe"] }] }) as Awaited<ReturnType<typeof herdr.paneProcessInfo>>);
-  const probe = spyOn(windowsProcesses, "tryWindowsProcessTable").mockImplementation(() => pending);
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  Object.defineProperty(process, "platform", { value: "win32" });
-  try {
+  const pending = Promise.withResolvers<ProcessRow[] | null>();
+  await withWin32Probe(() => pending.promise, async (probe) => {
     const calls = [1, 2, 3, 4].map((n) => kimiTranscriptPathForPane({ pane_id: `win:conc-${n}` } as HerdrPane, home));
     await Promise.resolve();
     await Promise.resolve();
-    release(rows);
-    const results = await Promise.all(calls);
-    expect(results).toEqual([wire("session_a"), wire("session_a"), wire("session_a"), wire("session_a")]);
+    pending.resolve(rows);
+    expect(await Promise.all(calls)).toEqual([wire("session_a"), wire("session_a"), wire("session_a"), wire("session_a")]);
     expect(probe).toHaveBeenCalledTimes(1);
-
     // Discovery (fresh: false) reuses the recent snapshot populated by the probe above without spawning another PowerShell.
     expect(await kimiTranscriptPathForPane({ pane_id: "win:conc-1" } as HerdrPane, home, { fresh: false })).toBe(wire("session_a"));
     expect(probe).toHaveBeenCalledTimes(1);
-  } finally {
-    Object.defineProperty(process, "platform", platform);
-    info.mockRestore();
-    probe.mockRestore();
-  }
+  });
 });
 
 it("shares the recent Windows table with OmO/GJC, retries a cached discovery miss, and honors the freshAfter watermark", async () => {
-  const { home, wire, lock } = kimiHome("session_a");
+  const { home, wire, lock, unlock } = kimiHome("session_a");
   const shellOnly: ProcessRow[] = [{ pid: SHELL_PID, parent: 0, path: "C:\\Windows\\PowerShell\\powershell.exe", commandLine: "powershell.exe", started: Date.now() - 20_000 }];
   const started1 = Date.now() - 10_000;
   const rows1 = windowsKimiRows(process.pid, started1);
   const rows2 = windowsKimiRows(process.pid, started1 + 500);
   let table: ProcessRow[] = shellOnly;
-  const info = spyOn(herdr, "paneProcessInfo").mockImplementation(async (paneId) => ({ pane_id: paneId, shell_pid: SHELL_PID, foreground_processes: [{ pid: SHELL_PID, name: "powershell.exe", argv: ["powershell.exe"] }] }) as Awaited<ReturnType<typeof herdr.paneProcessInfo>>);
-  const probe = spyOn(windowsProcesses, "tryWindowsProcessTable").mockImplementation(async () => table);
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  Object.defineProperty(process, "platform", { value: "win32" });
-  try {
+  await withWin32Probe(async () => table, async (probe) => {
     // 1. Prime the shared recent snapshot via recentProcessTable (as OmO/GJC detection does) before Kimi starts.
     expect(await recentProcessTable()).toEqual(shellOnly);
     expect(probe).toHaveBeenCalledTimes(1);
@@ -351,13 +359,9 @@ it("shares the recent Windows table with OmO/GJC, retries a cached discovery mis
     expect(probe).toHaveBeenCalledTimes(2);
 
     // 4. Watermark prevents a final verification check from joining an older in-flight probe, and owner detects changed start time.
-    let releaseOld!: (value: ProcessRow[] | null) => void;
-    const oldProbe = new Promise<ProcessRow[] | null>((resolve) => { releaseOld = resolve; });
+    const oldProbe = Promise.withResolvers<ProcessRow[] | null>();
     let call = 0;
-    probe.mockImplementation(() => {
-      call++;
-      return call === 1 ? oldProbe : Promise.resolve(rows2);
-    });
+    probe.mockImplementation(() => (++call === 1 ? oldProbe.promise : Promise.resolve(rows2)));
     lock("session_a", { ...liveLock(), startedAt: started1 + 501 });
     const older = kimiTranscriptForPane({ pane_id: "win:older" } as HerdrPane, home, { fresh: true });
     await Promise.resolve();
@@ -366,29 +370,24 @@ it("shares the recent Windows table with OmO/GJC, retries a cached discovery mis
     const newer = await kimiTranscriptForPane({ pane_id: "win:shared" } as HerdrPane, home, { fresh: true, freshAfter: watermark });
     expect(newer).toEqual({ path: wire("session_a"), owner: `${process.pid}:${started1 + 500}` });
     expect(newer?.owner).not.toBe(first?.owner);
-    releaseOld(rows1);
+    oldProbe.resolve(rows1);
     await older;
     expect(call).toBe(2);
 
     // 5. An out-of-order older shell-only probe finishing late must not overwrite a newer snapshot or drop an idle binding.
-    let releaseStale!: (value: ProcessRow[] | null) => void;
-    const staleProbe = new Promise<ProcessRow[] | null>((resolve) => { releaseStale = resolve; });
-    probe.mockImplementationOnce(() => staleProbe).mockResolvedValue(rows2);
+    const staleProbe = Promise.withResolvers<ProcessRow[] | null>();
+    probe.mockImplementationOnce(() => staleProbe.promise).mockResolvedValue(rows2);
     const staleReq = kimiTranscriptForPane({ pane_id: "win:unrelated" } as HerdrPane, home, { fresh: true });
     await Promise.resolve();
     await Promise.resolve();
     const wm2 = windowsTableWatermark();
     expect(await kimiTranscriptForPane({ pane_id: "win:oo-race" } as HerdrPane, home, { fresh: true, freshAfter: wm2 })).toEqual({ path: wire("session_a"), owner: `${process.pid}:${started1 + 500}` });
-    rmSync(join(home, ".kimi-code", "locks", "sessions", "session_a.lock"));
-    releaseStale(shellOnly);
+    unlock("session_a");
+    staleProbe.resolve(shellOnly);
     expect(await staleReq).toBeNull();
     // Next discovery poll still sees the newer snapshot and preserves the idle binding.
     expect(await kimiTranscriptForPane({ pane_id: "win:oo-race" } as HerdrPane, home, { fresh: false })).toEqual({ path: wire("session_a"), owner: `${process.pid}:${started1 + 500}` });
-  } finally {
-    Object.defineProperty(process, "platform", platform);
-    info.mockRestore();
-    probe.mockRestore();
-  }
+  });
 });
 
 it("keeps an idle Kimi's last session while the same process runs in the pane, and only then", () => {
@@ -429,15 +428,11 @@ it("lets go of an idle Kimi's session once the folder starts another", () => {
 });
 
 it("lets go of an idle Kimi's session once the user switches to another one with /sessions or /resume", () => {
-  const { home, wire, lock } = kimiHome("session_a", "session_b");
-  const cwd = "/work";
-  writeFileSync(join(wire("session_a"), "..", "..", "..", "state.json"), JSON.stringify({ id: "session_a", version: 2, cwd }));
-  const history = join(home, ".kimi-code", "user-history", `${createHash("md5").update(cwd).digest("hex")}.jsonl`);
-  mkdirSync(join(history, ".."), { recursive: true });
-  writeFileSync(history, jsonl([{ content: "hello" }]));
+  const { home, wire, lock, unlock } = kimiHome("session_a", "session_b");
+  const history = setupHistory(home, wire("session_a"));
   lock("session_a", liveLock());
   expect(kimiWireForTestPane("w7:p1", [process.pid], home)).toBe(wire("session_a"));
-  rmSync(join(home, ".kimi-code", "locks", "sessions", "session_a.lock"));
+  unlock("session_a");
   appendFileSync(history, jsonl([{ content: "/help" }, { content: "a prompt not sent yet" }]));
   expect(kimiWireForTestPane("w7:p1", [process.pid], home)).toBe(wire("session_a"));
   // picking an existing session writes nothing to the store and takes no lock until its next prompt
@@ -449,30 +444,23 @@ it("lets go of an idle Kimi's session once the user switches to another one with
 });
 
 it("sees a switch typed while the old lock lingers, or written in two pieces", () => {
-  const { home, wire, lock } = kimiHome("session_a", "session_b");
-  const cwd = "/work";
-  writeFileSync(join(wire("session_a"), "..", "..", "..", "state.json"), JSON.stringify({ id: "session_a", version: 2, cwd }));
-  const history = join(home, ".kimi-code", "user-history", `${createHash("md5").update(cwd).digest("hex")}.jsonl`);
-  mkdirSync(join(history, ".."), { recursive: true });
-  writeFileSync(history, jsonl([{ content: "hello" }]));
-  const lockA = join(home, ".kimi-code", "locks", "sessions", "session_a.lock");
+  const { home, wire, lock, unlock } = kimiHome("session_a", "session_b");
+  const history = setupHistory(home, wire("session_a"));
+  const touch = (path: string, offsetMs: number) => { const t = new Date(Date.now() + offsetMs); utimesSync(path, t, t); };
   lock("session_a", liveLock());
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, jsonl([{ content: "/sessions" }]));
-  const typed = new Date(Date.now() + 500);
-  utimesSync(history, typed, typed);
-  const writing = new Date(Date.now() + 1_000);
-  utimesSync(wire("session_a"), writing, writing);
+  touch(history, 500);
+  touch(wire("session_a"), 1_000);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, jsonl([{ content: "/sessions" }]));
-  const typedAgain = new Date(Date.now() + 1_500);
-  utimesSync(history, typedAgain, typedAgain);
+  touch(history, 1_500);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
-  rmSync(lockA);
+  unlock("session_a");
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
   lock("session_a", { ...liveLock(), startedAt: Date.now() + 1_000 });
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
-  rmSync(lockA);
+  unlock("session_a");
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, '{"content":"/resu');
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
@@ -481,23 +469,18 @@ it("sees a switch typed while the old lock lingers, or written in two pieces", (
   lock("session_a", { ...liveLock(), startedAt: Date.now() + 2_000 });
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, jsonl([{ content: "/sessions" }, { content: "x".repeat(1024 * 1024) }]));
-  const later = new Date(Date.now() + 3_000);
-  utimesSync(history, later, later);
+  touch(history, 3_000);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
-  rmSync(lockA);
+  unlock("session_a");
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
 });
 
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("holds an idle Kimi's session only while its folder's history can be read", () => {
-  const { home, wire, lock } = kimiHome("session_a");
-  const cwd = "/work";
-  writeFileSync(join(wire("session_a"), "..", "..", "..", "state.json"), JSON.stringify({ id: "session_a", version: 2, cwd }));
-  const history = join(home, ".kimi-code", "user-history", `${createHash("md5").update(cwd).digest("hex")}.jsonl`);
-  mkdirSync(join(history, ".."), { recursive: true });
-  writeFileSync(history, "");
+  const { home, wire, lock, unlock } = kimiHome("session_a");
+  const history = setupHistory(home, wire("session_a"), "");
   lock("session_a", liveLock());
   expect(kimiWireForTestPane("w5:p1", [process.pid], home)).toBe(wire("session_a"));
-  rmSync(join(home, ".kimi-code", "locks", "sessions", "session_a.lock"));
+  unlock("session_a");
   chmodSync(history, 0o000);
   try { expect(kimiWireForTestPane("w5:p1", [process.pid], home)).toBeNull(); } finally { chmodSync(history, 0o600); }
 });
@@ -539,90 +522,66 @@ it.skipIf(process.platform !== "linux")("without a lock, binds the main wire log
 });
 
 it("drops the prompts /undo took back, with their answers", () => {
-  const prompt = (text: string) => ({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content: text } });
-  const answer = (text: string) => ({ type: "context.append_loop_event", event: { type: "content.part", part: { type: "text", text } } });
-  const text = jsonl([prompt("one"), answer("A1"), prompt("two"), answer("A2"), { type: "context.undo", count: 1 }, prompt("two-fixed"), answer("A3")]);
+  const text = jsonl([kimiPrompt("one"), kimiAnswer("A1"), kimiPrompt("two"), kimiAnswer("A2"), { type: "context.undo", count: 1 }, kimiPrompt("two-fixed"), kimiAnswer("A3")]);
   expect(parseKimiTranscript(text).map((turn) => `${turn.role}:${turn.parts.map((part) => part.kind === "text" ? part.text : "").join("")}`))
     .toEqual(["user:one", "assistant:A1", "user:two-fixed", "assistant:A3"]);
 });
 
 it("drops what /undo took back from every page, also after a cached read", () => {
-  const { wire } = kimiHome("session_u");
-  const path = wire("session_u");
-  const prompt = (text: string) => ({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content: [{ type: "text", text }] } });
-  const answer = (text: string) => ({ type: "context.append_loop_event", event: { type: "content.part", part: { type: "text", text } } });
+  const path = kimiHome("session_u").wire("session_u");
+  const prompt = (text: string) => kimiPrompt([{ type: "text", text }]);
   // what Kimi Code 2.5.0 writes for an /undo of two prompts
   const undo = (count: number) => [{ type: "agent.switched", turns: count, branch: "b1", base: { branch: "main", line: 1 } }, { type: "context.undo", agentId: "main", count }, { type: "context.undone", turns: count }];
   const texts = () => transcriptPage("kimi-transcript", path).turns.map((turn) => turn.parts.map((part) => part.kind === "text" ? part.text : "").join(""));
-  writeFileSync(path, jsonl([prompt("one"), answer("A1"), prompt("two"), answer("A2"), ...undo(2)]));
+  writeFileSync(path, jsonl([prompt("one"), kimiAnswer("A1"), prompt("two"), kimiAnswer("A2"), ...undo(2)]));
   expect(texts()).toEqual([]);
   forgetTranscriptState();
-  writeFileSync(path, jsonl([prompt("one"), answer("A1"), prompt("two"), answer("A2")]));
+  writeFileSync(path, jsonl([prompt("one"), kimiAnswer("A1"), prompt("two"), kimiAnswer("A2")]));
   expect(texts()).toEqual(["one", "A1", "two", "A2"]);
-  appendFileSync(path, jsonl([...undo(2), prompt("new"), answer("A3")]));
+  appendFileSync(path, jsonl([...undo(2), prompt("new"), kimiAnswer("A3")]));
   expect(texts()).toEqual(["new", "A3"]);
   forgetTranscriptState();
   expect(texts()).toEqual(["new", "A3"]);
 });
 
 it("drops a prompt /undo took back from an older page", () => {
-  const { wire } = kimiHome("session_p");
-  const path = wire("session_p");
-  const prompt = (text: string) => ({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content: text } });
-  const turns = Array.from({ length: MAX_PAGE_PROMPTS + 10 }, (_, i) => prompt(`turn ${i}`));
-  writeFileSync(path, jsonl([...turns, { type: "context.undo", count: turns.length - 5 }, prompt("after")]));
-  const newest = transcriptPage("kimi-transcript", path);
-  const shown = (page: typeof newest) => page.turns.map((turn) => turn.parts.map((part) => part.kind === "text" ? part.text : "").join(""));
-  const all = [...shown(newest)];
-  for (let page = newest, pages = 0; page.cursor && pages < 5; pages += 1) { page = transcriptPage("kimi-transcript", path, { before: page.cursor, history_id: page.history_id }); all.unshift(...shown(page)); }
-  expect(all).toEqual(["turn 0", "turn 1", "turn 2", "turn 3", "turn 4", "after"]);
+  const path = kimiHome("session_p").wire("session_p");
+  const turns = Array.from({ length: MAX_PAGE_PROMPTS + 10 }, (_, i) => kimiPrompt(`turn ${i}`));
+  writeFileSync(path, jsonl([...turns, { type: "context.undo", count: turns.length - 5 }, kimiPrompt("after")]));
+  expect(allPagedTexts(path)).toEqual(["turn 0", "turn 1", "turn 2", "turn 3", "turn 4", "after"]);
 });
 
 it("drops what an undo still without its newline took back from every page", () => {
-  const { wire } = kimiHome("session_n");
-  const path = wire("session_n");
-  const prompt = (text: string) => ({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content: text } });
-  const turns = Array.from({ length: MAX_PAGE_PROMPTS + 10 }, (_, i) => prompt(`turn ${i}`));
+  const path = kimiHome("session_n").wire("session_n");
+  const turns = Array.from({ length: MAX_PAGE_PROMPTS + 10 }, (_, i) => kimiPrompt(`turn ${i}`));
   writeFileSync(path, jsonl(turns) + JSON.stringify({ type: "context.undo", count: turns.length - 5 }));
-  const shown = (page: ReturnType<typeof transcriptPage>) => page.turns.map((turn) => turn.parts.map((part) => part.kind === "text" ? part.text : "").join(""));
-  const newest = transcriptPage("kimi-transcript", path);
-  const all = [...shown(newest)];
-  for (let page = newest, pages = 0; page.cursor && pages < 5; pages += 1) { page = transcriptPage("kimi-transcript", path, { before: page.cursor, history_id: page.history_id }); all.unshift(...shown(page)); }
-  expect(all).toEqual(["turn 0", "turn 1", "turn 2", "turn 3", "turn 4"]);
+  expect(allPagedTexts(path)).toEqual(["turn 0", "turn 1", "turn 2", "turn 3", "turn 4"]);
 });
 
 it("never takes back another prompt for one too long to read across a window", () => {
-  const { wire } = kimiHome("session_w");
-  const path = wire("session_w");
-  const prompt = (text: string) => JSON.stringify({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content: text } }) + "\n";
+  const path = kimiHome("session_w").wire("session_w");
+  const prompt = (text: string) => JSON.stringify(kimiPrompt(text)) + "\n";
   const keep = prompt("keep");
   const pad = JSON.stringify({ type: "padding", text: "x".repeat(TRANSCRIPT_WINDOW_BYTES - keep.length - 70_000 - 40) }) + "\n";
   writeFileSync(path, keep + pad + prompt("y".repeat(100 * 1024)) + jsonl([{ type: "context.undo", count: 1 }]) + prompt("after"));
-  const shown = (page: ReturnType<typeof transcriptPage>) => page.turns.map((turn) => turn.parts.map((part) => part.kind === "text" ? part.text.slice(0, 5) : "").join(""));
-  const newest = transcriptPage("kimi-transcript", path);
-  const all = [...shown(newest)];
-  for (let page = newest, pages = 0; page.cursor && pages < 5; pages += 1) { page = transcriptPage("kimi-transcript", path, { before: page.cursor, history_id: page.history_id }); all.unshift(...shown(page)); }
+  const all = allPagedTexts(path, (t) => t.slice(0, 5));
   expect(all[0]).toBe("keep");
   expect(all.at(-1)).toBe("after");
 });
 
 it("pages at every prompt the parser shows, an image-only one too", () => {
-  const prompt = (content: unknown) => ({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content } });
-  const answer = (text: string) => ({ type: "context.append_loop_event", event: { type: "content.part", part: { type: "text", text } } });
-  const text = jsonl([prompt("first"), answer("one"), prompt([{ type: "image_url", imageUrl: { url: "file:///x.png" } }]), answer("two")]);
+  const text = jsonl([kimiPrompt("first"), kimiAnswer("one"), kimiPrompt([{ type: "image_url", imageUrl: { url: "file:///x.png" } }]), kimiAnswer("two")]);
   expect(parseKimiTranscript(text).filter((turn) => turn.role === "user")).toHaveLength(2);
   expect(turnStarts(Buffer.from(text), "kimi-transcript")).toHaveLength(2);
 });
 
 it("shows the model of the newest request when it lies between the metadata head and the newest page", () => {
-  const { wire } = kimiHome("session_m");
-  const path = wire("session_m");
+  const path = kimiHome("session_m").wire("session_m");
   const request = (model: string, kind = "loop") => ({ type: "llm.request", agentId: "main", kind, provider: "kimi", model, thinkingEffort: "high", toolSelect: true, systemPromptHash: "h", toolsHash: "t", messageCount: 1 });
-  const prompt = (text: string) => ({ type: "context.append_message", message: { role: "user", origin: { kind: "user" }, content: text } });
   writeFileSync(path, jsonl([
-    request("first"), prompt("start"), { type: "padding", text: "x".repeat(70 * 1024) },
+    request("first"), kimiPrompt("start"), { type: "padding", text: "x".repeat(70 * 1024) },
     request("second"), request("summarizer", "compaction"),
-    ...Array.from({ length: 130 }, (_, i) => prompt(`turn ${i}`)),
+    ...Array.from({ length: 130 }, (_, i) => kimiPrompt(`turn ${i}`)),
   ]));
   const page = transcriptPage("kimi-transcript", path);
   expect(page.cursor).toBeString();

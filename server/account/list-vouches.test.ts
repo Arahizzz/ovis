@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tempTracker } from "../../shared/fs-test-helpers.ts";
 import { ACCOUNT_LIST_VOUCHES_FILE, ListVouches, VOUCH_LISTS_MAX, VOUCHES_PER_LIST_MAX } from "./list-vouches.ts";
 
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-const folder = () => { const dir = mkdtempSync(join(tmpdir(), "ovis-vouches-")); dirs.push(dir); return dir; };
+const temps = tempTracker();
+afterEach(() => temps.cleanup());
+const folder = () => temps.make("ovis-vouches-");
 
 const SCOPE = { serverId: "0123456789abcdef0123456789abcdef", bindId: "ab".repeat(16) };
 const list = (n: number) => n.toString(16).padStart(2, "0").repeat(32);

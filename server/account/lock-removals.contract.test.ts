@@ -1,23 +1,22 @@
 /**
- * An unlock waits for its lock's removals (device-row-states rows T46, T47; S2-18 gate round 2, B2): a lock written
- * before a stop that came before its removals ends those rows at the next open; when that open cannot write, the
- * rows stay out for the run and no unlock is taken until a start can write them.
+ * An unlock waits for its lock's removals (device-row-states rows T46, T47; S2-18 gate round 2, B2).
  */
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tempTracker } from "../../shared/fs-test-helpers.ts";
+import { bindTestPc } from "../pc-add-policy.test-helpers.ts";
 import { relayConnection, relayDevice, relayFixture } from "../relay/test-helpers.ts";
 import { SafetyLog } from "./safety-log.ts";
 
 const ACCOUNT = "acct_1";
-const dirs: string[] = [];
+const temps = tempTracker("ovis-lock-removals-");
 const fixtures: ReturnType<typeof relayFixture>[] = [];
 afterEach(() => {
   for (const fixture of fixtures.splice(0)) fixture.app.stop();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  temps.cleanup();
 });
-const folder = () => { const dir = mkdtempSync(join(tmpdir(), "ovis-lock-removals-")); dirs.push(dir); return dir; };
+
 const start = (dir: string, sibling?: string) => {
   bindTestPc(dir);
   const made = relayFixture(false, { stateDir: dir, accountOpensAll: true, ...(sibling ? { siblingStateDir: sibling } : {}) });
@@ -29,13 +28,10 @@ const askUnlock = (made: ReturnType<typeof relayFixture>, lock: string) => fetch
 });
 
 test("T46/T47: a blocked start refuses the unlock; a start that can write ends the rows, and only then is the unlock taken, and the old row stays out", async () => {
-  const dir = folder();
-  const first = start(dir);
-  const device = await relayDevice(first);
+  const dir = temps.make(), first = start(dir), device = await relayDevice(first);
   first.app.stop();
-  // the stop: the lock is on disk, its removals are not
   const lock = SafetyLog.open(dir).appendLock({ account: ACCOUNT });
-  const sibling = folder();
+  const sibling = temps.make();
   writeFileSync(join(sibling, "devices.json"), "not json", { mode: 0o600 });
   const blocked = start(dir, sibling);
   expect(blocked.app.context.services.devices.pendingLockRemovals()).toEqual([device.id]);
@@ -45,17 +41,14 @@ test("T46/T47: a blocked start refuses the unlock; a start that can write ends t
   blocked.app.stop();
   rmSync(join(sibling, "devices.json"));
   const repaired = start(dir, sibling);
-  expect(repaired.app.context.services.devices.pendingLockRemovals()).toEqual([]);
-  expect(repaired.app.context.services.devices.has(device.id)).toBe(false);
+  expect([repaired.app.context.services.devices.pendingLockRemovals(), repaired.app.context.services.devices.has(device.id)]).toEqual([[], false]);
   expect((await askUnlock(repaired, lock.id)).status).toBe(202);
   expect(repaired.app.context.services.safetyLog!.appendUnlock(lock.id, { account: ACCOUNT }).outcome).toBe("applied");
-  const link = await relayConnection(repaired);
-  expect(await link.auth(device).then(() => "in", () => "refused")).toBe("refused");
+  expect(await (await relayConnection(repaired)).auth(device).then(() => "in", () => "refused")).toBe("refused");
 });
 
 test("S19/T41: on a PC whose only damage is an unreadable device journal, a loopback window gets 403 strict and the lock says strict", async () => {
-  const dir = folder();
-  const first = start(dir);
+  const dir = temps.make(), first = start(dir);
   await relayDevice(first);
   first.app.stop();
   writeFileSync(join(dir, "device-journal.json"), "not json", { mode: 0o600 });
@@ -66,4 +59,3 @@ test("S19/T41: on a PC whose only damage is an unreadable device journal, a loop
   expect([tried.status, ((await tried.json()) as { error?: { code?: string } }).error?.code]).toEqual([403, "strict"]);
   expect(((await (await fetch(`${base}/api/account/lock`)).json()) as { strict: boolean }).strict).toBe(true);
 });
-import { bindTestPc } from "../pc-add-policy.test-helpers.ts";

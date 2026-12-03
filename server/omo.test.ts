@@ -13,6 +13,7 @@ import * as processStart from "./process-start.ts";
 import { processStartedAt } from "./process-start.ts";
 import { parseOmpTranscript } from "./transcript-records.ts";
 import type { ProcessRow } from "./windows-processes.ts";
+import { withTempDir } from "../shared/fs-test-helpers.ts";
 
 const runtime = (paneId: string, startedAt: number | null = 10_000, paths: string[] = [], ids: string[] = []): OmoRuntime => ({ paneId, startedAt, paths, ids });
 const files = [
@@ -105,55 +106,49 @@ it("reads session identity from bounded headers and rejects foreign cwd and esca
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-it("reads only the live process's own holder records, never a reused pid's leftovers", () => {
-  const dir = mkdtempSync(join(tmpdir(), "herdr-omo-holders-"));
-  try {
-    const hold = (id: string, pid: number, processStartedAtMs: number) => {
-      const holders = join(dir, "session-holders", encodeURIComponent(id));
-      mkdirSync(holders, { recursive: true });
-      writeFileSync(join(holders, `${pid}.json`), JSON.stringify({ pid, bootAtMs: 0, processStartedAtMs, cwd: "/project" }));
-    };
-    hold("current", 42, 10_000);
-    hold("crashed-earlier", 42, 2_000);
-    hold("another-process", 7, 10_000);
-    hold("odd/id", 43, 10_000);
-    expect(heldSessionIds(dir, 42, 10_900)).toEqual(["current"]);
-    expect(heldSessionIds(dir, 42, null).sort()).toEqual(["crashed-earlier", "current"]);
-    expect(heldSessionIds(dir, 43, 10_000)).toEqual(["odd/id"]);
-    expect(heldSessionIds(dir, 99, 10_000)).toEqual([]);
-    expect(heldSessionIds(join(dir, "missing"), 42, 10_000)).toEqual([]);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+it("reads only the live process's own holder records, never a reused pid's leftovers", () => withTempDir("herdr-omo-holders-", (dir) => {
+  const hold = (id: string, pid: number, processStartedAtMs: number) => {
+    const holders = join(dir, "session-holders", encodeURIComponent(id));
+    mkdirSync(holders, { recursive: true });
+    writeFileSync(join(holders, `${pid}.json`), JSON.stringify({ pid, bootAtMs: 0, processStartedAtMs, cwd: "/project" }));
+  };
+  hold("current", 42, 10_000);
+  hold("crashed-earlier", 42, 2_000);
+  hold("another-process", 7, 10_000);
+  hold("odd/id", 43, 10_000);
+  expect(heldSessionIds(dir, 42, 10_900)).toEqual(["current"]);
+  expect(heldSessionIds(dir, 42, null).sort()).toEqual(["crashed-earlier", "current"]);
+  expect(heldSessionIds(dir, 43, 10_000)).toEqual(["odd/id"]);
+  expect(heldSessionIds(dir, 99, 10_000)).toEqual([]);
+  expect(heldSessionIds(join(dir, "missing"), 42, 10_000)).toEqual([]);
+}));
 
-it("keeps a holder whose runtime came up seconds after the kernel started its process (#2281)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "herdr-omo-holders-"));
-  try {
-    const boot = 50_000;
-    const hold = (id: string, pid: number, processStartedAtMs: number, bootAtMs?: number) => {
-      const holders = join(dir, "session-holders", encodeURIComponent(id));
-      mkdirSync(holders, { recursive: true });
-      writeFileSync(join(holders, `${pid}.json`), JSON.stringify({ pid, bootAtMs, processStartedAtMs, cwd: "/project" }));
-    };
-    // the kernel started each pid at 100s; omo's own clock read its start later on a busy machine
-    hold("late-3500", 51, 103_500, boot);
-    hold("late-6958", 52, 106_958, boot + 1000);
-    hold("far-too-late", 53, 220_000, boot);
-    hold("reused-pid", 54, 96_500, boot);
-    hold("other-host", 55, 106_958, boot + 600_000);
-    hold("no-boot", 56, 106_958);
-    hold("no-boot-in-time", 57, 102_000);
-    expect(heldSessionIds(dir, 51, 100_000, undefined, boot)).toEqual(["late-3500"]);
-    expect(heldSessionIds(dir, 52, 100_000, "/project", boot)).toEqual(["late-6958"]);
-    expect(heldSessionIds(dir, 52, 100_000, "/elsewhere", boot)).toEqual([]);
-    expect(heldSessionIds(dir, 53, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 54, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 55, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 56, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 57, 100_000, undefined, boot)).toEqual(["no-boot-in-time"]);
-    expect(heldSessionIds(dir, 52, 100_000, undefined, null)).toEqual([]);
-    expect(heldSessionIds(dir, 57, 100_000, undefined, null)).toEqual(["no-boot-in-time"]);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+it("keeps a holder whose runtime came up seconds after the kernel started its process (#2281)", () => withTempDir("herdr-omo-holders-", (dir) => {
+  const boot = 50_000;
+  const hold = (id: string, pid: number, processStartedAtMs: number, bootAtMs?: number) => {
+    const holders = join(dir, "session-holders", encodeURIComponent(id));
+    mkdirSync(holders, { recursive: true });
+    writeFileSync(join(holders, `${pid}.json`), JSON.stringify({ pid, bootAtMs, processStartedAtMs, cwd: "/project" }));
+  };
+  // the kernel started each pid at 100s; omo's own clock read its start later on a busy machine
+  hold("late-3500", 51, 103_500, boot);
+  hold("late-6958", 52, 106_958, boot + 1000);
+  hold("far-too-late", 53, 220_000, boot);
+  hold("reused-pid", 54, 96_500, boot);
+  hold("other-host", 55, 106_958, boot + 600_000);
+  hold("no-boot", 56, 106_958);
+  hold("no-boot-in-time", 57, 102_000);
+  expect(heldSessionIds(dir, 51, 100_000, undefined, boot)).toEqual(["late-3500"]);
+  expect(heldSessionIds(dir, 52, 100_000, "/project", boot)).toEqual(["late-6958"]);
+  expect(heldSessionIds(dir, 52, 100_000, "/elsewhere", boot)).toEqual([]);
+  expect(heldSessionIds(dir, 53, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 54, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 55, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 56, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 57, 100_000, undefined, boot)).toEqual(["no-boot-in-time"]);
+  expect(heldSessionIds(dir, 52, 100_000, undefined, null)).toEqual([]);
+  expect(heldSessionIds(dir, 57, 100_000, undefined, null)).toEqual(["no-boot-in-time"]);
+}));
 
 it("shows no earlier conversation after /new, while the session held now has no file yet", () => {
   const afterNew = heldRuntime(runtime("a"), ["new-session"], files);

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,7 @@ import { paneContext } from "./pane-context.ts";
 import { closeOpenCodeNative, openCodeNativeState } from "./opencode-native.ts";
 import { forgetOpenCodeService, openCodeServiceOptions, OPENCODE_HTTP_TIMEOUT_MS } from "./opencode-service.ts";
 import { skillRowSelected } from "./opencode-skill-attach.ts";
+import { withEnv, withTempDir, withTestServer, writeFiles } from "./server-test-helpers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ovis-opencode-contract-"));
 const database = join(root, "opencode.db");
@@ -45,28 +46,76 @@ const turn = (prompt: string, answer: string, session = SESSION) => {
   add("idle", { time: { created: Date.now() }, outcome: "succeeded" }, session);
 };
 
+async function pollUntil<T>(check: () => Promise<T | false | undefined> | T | false | undefined, onTimeout: () => string, timeoutMs = 5_000, stepMs = 50): Promise<T> {
+  for (const deadline = Date.now() + timeoutMs;;) {
+    const value = await check();
+    if (value !== false && value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error(onTimeout());
+    await Bun.sleep(stepMs);
+  }
+}
+
 const reportSession = (session: string, targetPaneId = paneId) =>
   herdrRpc("pane.report_agent_session", { pane_id: targetPaneId, source: "herdr:opencode", agent: "opencode", agent_session_id: session, session_start_source: "select" });
 
-const startOpencode = async (session: string | null, program = fakeOpencode): Promise<string> => {
-  const created = await workspaceCreate({ cwd: root, label: `ovis-test-opencode-${session ?? "home"}` });
-  workspaces.push(created.workspace.workspace_id);
+const reportAgent = (targetPaneId: string, session: string, state: string) =>
+  herdrRpc("pane.report_agent", { pane_id: targetPaneId, source: "herdr:opencode", agent: "opencode", agent_session_id: session, state });
+
+const startOpencode = async (
+  session: string | null,
+  options: { program?: string; cwd?: string; label?: string; exec?: boolean; track?: string[] } = {},
+): Promise<{ paneId: string; workspaceId: string }> => {
+  const { program = fakeOpencode, cwd = root, label = `ovis-test-opencode-${session ?? "home"}`, exec = false, track = workspaces } = options;
+  const created = await workspaceCreate({ cwd, label });
+  track.push(created.workspace.workspace_id);
   const targetPaneId = created.root_pane.pane_id;
-  await herdrRpc("pane.send_text", { pane_id: targetPaneId, text: `${program}\n` });
-  for (const deadline = Date.now() + 10_000;;) {
-    const pane = (await sessionSnapshot()).panes.find((candidate) => candidate.pane_id === targetPaneId);
-    if (pane?.agent === "opencode") break;
-    if (Date.now() > deadline) throw new Error("test opencode did not start");
-    await Bun.sleep(50);
-  }
+  await herdrRpc("pane.send_text", { pane_id: targetPaneId, text: `${exec ? "exec " : ""}${program}\n` });
+  await pollUntil(
+    async () => (await sessionSnapshot()).panes.find((candidate) => candidate.pane_id === targetPaneId)?.agent === "opencode",
+    () => `test opencode did not start (${label})`,
+    10_000,
+  );
   if (session !== null) await reportSession(session, targetPaneId);
-  return targetPaneId;
+  return { paneId: targetPaneId, workspaceId: created.workspace.workspace_id };
 };
+
+async function openWs(port = server.port) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  const frames: Record<string, unknown>[] = [];
+  const waiters = new Set<() => void>();
+  ws.addEventListener("message", (event) => {
+    frames.push(JSON.parse(String(event.data)) as Record<string, unknown>);
+    for (const wake of waiters) wake();
+  });
+  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+  const frame = (match: (seen: Record<string, unknown>) => boolean, from = 0, what = "frame not received", timeoutMs = 10_000) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timeout = setTimeout(() => { waiters.delete(check); reject(new Error(what)); }, timeoutMs);
+      const check = () => {
+        const found = frames.slice(from).find(match);
+        if (found) { clearTimeout(timeout); waiters.delete(check); resolve(found); }
+      };
+      waiters.add(check);
+      check();
+    });
+  const send = (payload: Record<string, unknown>) => ws.send(JSON.stringify(payload));
+  const attach = async (target: string, waitType: "pty-data" | "input-ready" = "pty-data") => {
+    const ready = frame((message) => message.type === waitType && message.pane_id === target);
+    send({ type: "attach", pane_id: target, cols: 80, rows: 24 });
+    await ready;
+  };
+  const submit = (id: number, target: string, text: string, extra: Record<string, unknown> = {}) => {
+    const answer = frame((message) => message.type === "submit-result" && message.id === id);
+    send({ type: "submit", id, pane_id: target, text, payload: text, ...extra });
+    return answer;
+  };
+  return { ws, frames, frame, send, attach, submit, close: () => ws.close() };
+}
 
 beforeAll(async () => {
   db = new Database(database, { create: true });
-  db.exec("PRAGMA journal_mode = WAL");
   db.exec(`
+    PRAGMA journal_mode = WAL;
     CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, slug text NOT NULL, directory text NOT NULL, title text, version text NOT NULL, revert text, time_created integer NOT NULL, time_updated integer NOT NULL);
     CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
     CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message (session_id, seq);
@@ -76,12 +125,9 @@ beforeAll(async () => {
     db.query("INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES (?, 'global', 'contract', ?, 'Contract', '2.0.24', 0, 0)").run(session, root);
   }
   turn("Check chat", "Answer one");
-
-  // herdr takes a session report only from an agent holding the pane: a stand-in OpenCode
-  mkdirSync(join(root, "bin"), { recursive: true });
-  writeFileSync(fakeOpencode, "#!/bin/sh\nsleep 600\n");
+  writeFiles(root, { "bin/opencode": "#!/bin/sh\nsleep 600\n" });
   chmodSync(fakeOpencode, 0o755);
-  [paneId, pagingPaneId] = await Promise.all([startOpencode(SESSION), startOpencode(PAGING_SESSION)]);
+  [{ paneId }, { paneId: pagingPaneId }] = await Promise.all([startOpencode(SESSION), startOpencode(PAGING_SESSION)]);
   server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), opencodeDb: database });
 });
 
@@ -102,6 +148,9 @@ const read = async (params: Record<string, string> = {}, targetPaneId = paneId):
   return await response.json() as ConversationResponse;
 };
 
+const outcomesAt = async (port: number, pane: string): Promise<CommandOutcome[]> =>
+  ((await (await fetch(`http://127.0.0.1:${port}/api/pane/prompt?pane_id=${encodeURIComponent(pane)}`)).json()) as { outcomes?: CommandOutcome[] }).outcomes ?? [];
+
 it("serves an OpenCode pane's session over HTTP, and an unchanged one as 304", async () => {
   const first = await fetch(url("/api/pane/conversation", {}));
   expect(first.status).toBe(200);
@@ -115,8 +164,7 @@ it("serves an OpenCode pane's session over HTTP, and an unchanged one as 304", a
   ]);
   expect(conversation.metadata).toEqual({ model: "contract-model", reasoning_effort: "high", context: { used: 35, window: null } });
   const etag = first.headers.get("etag")!;
-  const again = await fetch(url("/api/pane/conversation", {}), { headers: { "if-none-match": etag } });
-  expect(again.status).toBe(304);
+  expect((await fetch(url("/api/pane/conversation", {}), { headers: { "if-none-match": etag } })).status).toBe(304);
   turn("Check again", "Answer two");
   const changed = await fetch(url("/api/pane/conversation", {}), { headers: { "if-none-match": etag } });
   expect(changed.status).toBe(200);
@@ -154,7 +202,6 @@ it("serves a cut tool output and a tool's picture by the refs the page gave them
   expect(tool.output_size).toBe(5000);
   const output = await fetch(url("/api/pane/conversation/tool-output", { ref: tool.output_ref! }));
   expect(output.status).toBe(200);
-  // the ref names a place in a row OpenCode rewrites in place: its output is never pinned
   expect(output.headers.get("cache-control")).toBe("private, no-store");
   expect(await output.text()).toBe("z".repeat(5000));
   expect((await fetch(url("/api/pane/conversation/tool-output", { ref: `${tool.output_ref!.split(":")[0]}:7` }))).status).toBe(404);
@@ -168,8 +215,7 @@ it("serves a cut tool output and a tool's picture by the refs the page gave them
 });
 
 it("does not cache OpenCode image refs while parallel tool results stream in", async () => {
-  const earlierImage = Buffer.from([...PNG, 0x01]);
-  const laterImage = Buffer.from([...PNG, 0x02]);
+  const [earlierImage, laterImage] = [Buffer.from([...PNG, 0x01]), Buffer.from([...PNG, 0x02])];
   const file = (bytes: Buffer) => ({ type: "file", uri: `data:image/png;base64,${bytes.toString("base64")}`, mime: "image/png" });
   add("user", { time: { created: Date.now() }, text: "read both images", files: [] });
   const messageId = add("assistant", {
@@ -179,11 +225,10 @@ it("does not cache OpenCode image refs while parallel tool results stream in", a
       { type: "tool", id: "call_later", name: "read", state: { status: "completed", input: { path: "later.png" }, content: [file(laterImage)] } },
     ],
   });
-  const firstConversation = await read();
-  const initialTools = firstConversation.turns.at(-1)!.parts.filter((part): part is Extract<ConversationPart, { kind: "tool" }> => part.kind === "tool");
-  expect(initialTools[1]!.images?.[0]!.ref).toBe(`opencode:${messageId}:0`);
-
+  const toolsOf = (conv: ConversationResponse) => conv.turns.at(-1)!.parts.filter((part): part is Extract<ConversationPart, { kind: "tool" }> => part.kind === "tool");
+  const initialTools = toolsOf(await read());
   const ref = initialTools[1]!.images![0]!.ref;
+  expect(ref).toBe(`opencode:${messageId}:0`);
   const firstImage = await fetch(url("/api/pane/conversation/image", { ref }));
   expect(firstImage.headers.get("cache-control")).toBe("private, no-store");
   expect(Buffer.from(await firstImage.arrayBuffer()).equals(laterImage)).toBe(true);
@@ -196,10 +241,7 @@ it("does not cache OpenCode image refs while parallel tool results stream in", a
     ],
   }), Date.now() + 1, messageId);
 
-  const updatedConversation = await read();
-  const updatedTools = updatedConversation.turns.at(-1)!.parts.filter((part): part is Extract<ConversationPart, { kind: "tool" }> => part.kind === "tool");
-  expect(updatedTools.map((tool) => tool.images?.[0]?.ref)).toEqual([`opencode:${messageId}:0`, `opencode:${messageId}:1`]);
-
+  expect(toolsOf(await read()).map((tool) => tool.images?.[0]?.ref)).toEqual([`opencode:${messageId}:0`, `opencode:${messageId}:1`]);
   const updatedImage = await fetch(url("/api/pane/conversation/image", { ref }));
   expect(updatedImage.headers.get("cache-control")).toBe("private, no-store");
   expect(Buffer.from(await updatedImage.arrayBuffer()).equals(earlierImage)).toBe(true);
@@ -207,28 +249,23 @@ it("does not cache OpenCode image refs while parallel tool results stream in", a
 
 it("keeps the terminal for a session the store does not hold", async () => {
   await reportSession("ses_notInTheStore");
-  try {
-    expect(await read()).toEqual({ source: "scrollback", turns: [] });
-  } finally {
-    await reportSession(SESSION);
-  }
+  try { expect(await read()).toEqual({ source: "scrollback", turns: [] }); } finally { await reportSession(SESSION); }
   expect((await read()).source).toBe("opencode-transcript");
 });
 
 it("greets an OpenCode at its home screen, which reports no session until its first prompt, and then shows that session (#3600)", async () => {
-  // a stand-in that draws OpenCode 2.2.2's recorded home screen (narrow: it fits any pane) on a screen of its own, and
-  // after a line typed, the recorded screen of a session, as when a stored one is opened with nothing reported
   const recorded = (name: string) => `${readFileSync(join(import.meta.dir, "fixtures", `${name}.txt`), "utf8").trim()}\n`.replaceAll("\n", "\r\n");
-  writeFileSync(join(root, "home-screen.txt"), recorded("opencode-home-2.2.2-narrow"));
-  writeFileSync(join(root, "session-screen.txt"), recorded("opencode-session-2.2.2"));
   const homeOpencode = join(root, "home-bin", "opencode");
-  mkdirSync(join(root, "home-bin"), { recursive: true });
-  writeFileSync(homeOpencode, `#!/bin/sh\nprintf '\\033[?1049h\\033[H'\ncat '${join(root, "home-screen.txt")}'\nread line\nprintf '\\033[2J\\033[H'\ncat '${join(root, "session-screen.txt")}'\nsleep 600\n`);
+  writeFiles(root, {
+    "home-screen.txt": recorded("opencode-home-2.2.2-narrow"),
+    "session-screen.txt": recorded("opencode-session-2.2.2"),
+    "home-bin/opencode": `#!/bin/sh\nprintf '\\033[?1049h\\033[H'\ncat '${join(root, "home-screen.txt")}'\nread line\nprintf '\\033[2J\\033[H'\ncat '${join(root, "session-screen.txt")}'\nsleep 600\n`,
+  });
   chmodSync(homeOpencode, 0o755);
   const drawn = (pane: string, value: string) => herdrRpc("pane.wait_for_output", {
     pane_id: pane, source: "visible", match: { type: "substring", value }, timeout_ms: 10000,
   }, undefined, 12000);
-  const target = await startOpencode(null, homeOpencode);
+  const { paneId: target } = await startOpencode(null, { program: homeOpencode });
   await drawn(target, "Ask anything");
   const greeting = await read({}, target);
   expect(greeting).toMatchObject({ source: "opencode-transcript", turns: [], cursor: null, screen: true, metadata: { model: null, reasoning_effort: null } });
@@ -243,68 +280,49 @@ it("greets an OpenCode at its home screen, which reports no session until its fi
 it("counts an OpenCode pane's running subagent, holds the turn that ends meanwhile as BG, and leaves its card when it ends", async () => {
   const PARENT = "ses_contractSubagents";
   const CHILD = "ses_contractChild01";
-  // the columns child sessions came with (2.0.26 on): this store began as a 2.0.24 one
   for (const column of ["parent_id text", "agent text", "model text"]) db.exec(`ALTER TABLE session_v2 ADD COLUMN ${column}`);
   db.query("INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES (?, 'global', 'contract', ?, 'Contract', '2.0.32', 0, 0)").run(PARENT, root);
   add("user", { time: { created: Date.now() }, text: "scan it in the background", files: [], agents: [] }, PARENT);
   db.query("INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, agent, time_created, time_updated) VALUES (?, 'global', ?, 'child', ?, 'Scan the repo', '2.0.32', 'explore', ?, ?)").run(CHILD, PARENT, root, Date.now(), Date.now());
   add("user", { time: { created: Date.now() }, text: "You are a subagent spawned by another session.\nscan" }, CHILD);
-  const target = await startOpencode(PARENT);
-  const own = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state-subagents"), opencodeDb: database, openCodeStateDir: join(root, "no-service") });
-  await own.statusReady;
-  const base = `http://127.0.0.1:${own.port}`;
-  const ws = new WebSocket(`ws://127.0.0.1:${own.port}/ws`);
-  const frames: Record<string, unknown>[] = [];
-  const waiters = new Set<() => void>();
-  ws.addEventListener("message", (event) => { frames.push(JSON.parse(String(event.data)) as Record<string, unknown>); for (const wake of waiters) wake(); });
-  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
-  const frame = (match: (frame: Record<string, unknown>) => boolean, what: string, from = 0) => new Promise<Record<string, unknown>>((resolve, reject) => {
-    const timeout = setTimeout(() => { waiters.delete(check); reject(new Error(`no frame: ${what}`)); }, 15_000);
-    const check = () => { const found = frames.slice(from).find((seen) => seen.type === "pane-status" && seen.pane_id === target && match(seen)); if (found) { clearTimeout(timeout); waiters.delete(check); resolve(found); } };
-    waiters.add(check);
-    check();
-  });
-  const reportState = (state: string) => herdrRpc("pane.report_agent", { pane_id: target, source: "herdr:opencode", agent: "opencode", agent_session_id: PARENT, state });
-  try {
-    const started = frames.length;
-    await reportState("working");
-    await frame((seen) => seen.agent_status === "working", "the turn at work", started);
-    await fetch(`${base}/api/session`);
-    await frame((seen) => seen.background_tasks === 1, "the running subagent counted", started);
-    let from = frames.length;
-    await reportState("idle");
-    expect(await frame((seen) => seen.background_wait === true, "the turn held on its subagent", from)).toMatchObject({ background_tasks: 1 });
-    const { snapshot } = await (await fetch(`${base}/api/session`)).json() as { snapshot: { panes: { pane_id: string; background_tasks?: number; background_wait?: true }[] } };
-    expect(snapshot.panes.find((pane) => pane.pane_id === target)).toMatchObject({ background_tasks: 1, background_wait: true });
-    const listed = await (await fetch(`${base}/api/pane/omo-tasks?pane_id=${encodeURIComponent(target)}`)).json() as { tasks: { id: string; title: string; category: string | null; status: string }[] };
-    expect(listed.tasks.map((task) => [task.id, task.title, task.category, task.status])).toEqual([[CHILD, "Scan the repo", "explore", "running"]]);
+  const { paneId: target } = await startOpencode(PARENT);
+  await withTestServer({ stateDir: join(root, "state-subagents"), opencodeDb: database, openCodeStateDir: join(root, "no-service") }, async (own) => {
+    await own.server.statusReady;
+    const client = await openWs(own.server.port);
+    const statusFrame = (match: (seen: Record<string, unknown>) => boolean, what: string, from = 0) =>
+      client.frame((seen) => seen.type === "pane-status" && seen.pane_id === target && match(seen), from, `no frame: ${what}`, 15_000);
+    try {
+      const started = client.frames.length;
+      await reportAgent(target, PARENT, "working");
+      await statusFrame((seen) => seen.agent_status === "working", "the turn at work", started);
+      await own.fetch("/api/session");
+      await statusFrame((seen) => seen.background_tasks === 1, "the running subagent counted", started);
+      let from = client.frames.length;
+      await reportAgent(target, PARENT, "idle");
+      expect(await statusFrame((seen) => seen.background_wait === true, "the turn held on its subagent", from)).toMatchObject({ background_tasks: 1 });
+      const { snapshot } = await (await own.fetch("/api/session")).json() as { snapshot: { panes: { pane_id: string; background_tasks?: number; background_wait?: true }[] } };
+      expect(snapshot.panes.find((pane) => pane.pane_id === target)).toMatchObject({ background_tasks: 1, background_wait: true });
+      const listed = await (await own.fetch(`/api/pane/omo-tasks?pane_id=${encodeURIComponent(target)}`)).json() as { tasks: { id: string; title: string; category: string | null; status: string }[] };
+      expect(listed.tasks.map((task) => [task.id, task.title, task.category, task.status])).toEqual([[CHILD, "Scan the repo", "explore", "running"]]);
 
-    // it ends, and OpenCode wakes the parent with its answer
-    from = frames.length;
-    add("assistant", { time: { created: Date.now(), completed: Date.now() }, finish: "stop", content: [{ type: "text", text: "Three TODOs." }] }, CHILD);
-    add("idle", { time: { created: Date.now() }, outcome: "succeeded" }, CHILD);
-    add("synthetic", {
-      time: { created: Date.now() }, description: "Scan the repo", metadata: { source: "subagent", childID: CHILD, agent: "explore", state: "completed" },
-      text: `<subagent sessionID="${CHILD}" state="completed" description="Scan the repo">\nThree TODOs.\n</subagent>`,
-    }, PARENT);
-    await frame((seen) => seen.background_tasks === 0, "the ended subagent no longer counted", from);
-    const ended = await (await fetch(`${base}/api/pane/omo-tasks?pane_id=${encodeURIComponent(target)}`)).json() as { tasks: { id: string; status: string }[] };
-    expect(ended.tasks.map((task) => [task.id, task.status])).toEqual([[CHILD, "completed"]]);
-    const response = await fetch(`${base}/api/pane/conversation?${new URLSearchParams({ pane_id: target })}`);
-    expect(response.status).toBe(200);
-    const conversation = await response.json() as ConversationResponse;
-    expect(conversation.turns.at(-1)?.parts).toEqual([{ kind: "task_result", tasks: [expect.objectContaining({ id: CHILD, title: "Scan the repo", agent: "explore", status: "completed", result: "Three TODOs." })] }]);
-  } finally {
-    ws.close();
-    own.stop();
-  }
+      from = client.frames.length;
+      add("assistant", { time: { created: Date.now(), completed: Date.now() }, finish: "stop", content: [{ type: "text", text: "Three TODOs." }] }, CHILD);
+      add("idle", { time: { created: Date.now() }, outcome: "succeeded" }, CHILD);
+      add("synthetic", {
+        time: { created: Date.now() }, description: "Scan the repo", metadata: { source: "subagent", childID: CHILD, agent: "explore", state: "completed" },
+        text: `<subagent sessionID="${CHILD}" state="completed" description="Scan the repo">\nThree TODOs.\n</subagent>`,
+      }, PARENT);
+      await statusFrame((seen) => seen.background_tasks === 0, "the ended subagent no longer counted", from);
+      const ended = await (await own.fetch(`/api/pane/omo-tasks?pane_id=${encodeURIComponent(target)}`)).json() as { tasks: { id: string; status: string }[] };
+      expect(ended.tasks.map((task) => [task.id, task.status])).toEqual([[CHILD, "completed"]]);
+      const response = await own.fetch(`/api/pane/conversation?${new URLSearchParams({ pane_id: target })}`);
+      expect(response.status).toBe(200);
+      const conversation = await response.json() as ConversationResponse;
+      expect(conversation.turns.at(-1)?.parts).toEqual([{ kind: "task_result", tasks: [expect.objectContaining({ id: CHILD, title: "Scan the repo", agent: "explore", status: "completed", result: "Three TODOs." })] }]);
+    } finally { client.close(); }
+  });
 }, 60_000);
 
-
-/**
- * OpenCode v2's own service, faked in the pinned OpenAPI shapes (843a6c51): /api/info, a session,
- * /api/command and /api/skill for a directory, and /api/event.
- */
 describe("OpenCode v2 native service", () => {
   const NATIVE_SESSION = "ses_contractNative01";
   const nativeRoot = join(root, "native");
@@ -327,20 +345,57 @@ describe("OpenCode v2 native service", () => {
   const requestsAt: number[] = [];
   const typed = (): string => existsSync(typedLog) ? readFileSync(typedLog, "latin1") : "";
   let clock = 0;
+
+  const resetNative = () => { closeOpenCodeNative(); forgetOpenCodeService(); };
+  const releaseWithheld = () => { for (const release of withheld) release(); withheld.clear(); };
   const push = (type: string, data: Record<string, unknown>): number => {
     clock = Math.max(clock + 10, Date.now());
     const bytes = new TextEncoder().encode(`data: ${JSON.stringify({ id: `evt_${type}_${clock}`, created: clock, type, data })}\n\n`);
     for (const stream of streams) stream.enqueue(bytes);
     return clock;
   };
-  const catalog = async (base: SlashCommand[]): Promise<SlashCommand[]> => {
-    const context = await paneContext(nativePane);
-    return mergeCatalogSources("opencode", context.pane, nativeRoot, base);
-  };
+  const catalog = async (base: SlashCommand[]): Promise<SlashCommand[]> =>
+    mergeCatalogSources("opencode", (await paneContext(nativePane)).pane, nativeRoot, base);
   const browserCatalog = async (): Promise<void> => {
-    const response = await fetch(`http://127.0.0.1:${server.port}/api/pane/commands?pane_id=${encodeURIComponent(nativePane)}`);
-    const { commands } = await response.json() as { commands: SlashCommand[] };
+    const { commands } = await (await fetch(`http://127.0.0.1:${server.port}/api/pane/commands?pane_id=${encodeURIComponent(nativePane)}`)).json() as { commands: SlashCommand[] };
     expect(commands.find((row) => row.name === "effect")?.provenance).toEqual({ transport: "native", verified: true });
+  };
+  const reportState = (state: string) => reportAgent(nativePane, NATIVE_SESSION, state);
+  const untilStatus = (status: string, ...or: string[]) => pollUntil(
+    async () => [status, ...or].includes((await sessionSnapshot()).panes.find((pane) => pane.pane_id === nativePane)?.agent_status ?? ""),
+    () => `the pane did not report ${[status, ...or].join(" or ")}`,
+  );
+  const switchSessionDuringLookup = () => {
+    const switched = Promise.withResolvers<void>();
+    duringLookup = async () => { await reportSession("ses_contractReplacement", nativePane); switched.resolve(); };
+    return switched.promise;
+  };
+  const typedSince = (before: number): Promise<string> => new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { typedWaiters.delete(check); reject(new Error(`typed: ${JSON.stringify(typed().slice(before))}`)); }, 5_000);
+    const check = () => {
+      const text = typed().slice(before);
+      if (!text.endsWith("\r")) return;
+      clearTimeout(timeout);
+      typedWaiters.delete(check);
+      resolve(text);
+    };
+    typedWaiters.add(check);
+    check();
+  });
+  const closedPrompt = async (): Promise<void> => {
+    await herdrRpc("pane.send_text", { pane_id: nativePane, text: "\u000c" });
+    await pollUntil(
+      async () => typed().endsWith("\u000c") && !skillRowSelected((await paneRead({ paneId: nativePane, source: "visible", format: "ansi" })).text, "effect"),
+      () => "the stand-in's closed prompt was not drawn",
+      5_000,
+      25,
+    );
+  };
+  const prepareQueued = async (client: Awaited<ReturnType<typeof openWs>>, waitType: "pty-data" | "input-ready" = "pty-data") => {
+    await client.attach(nativePane, waitType);
+    await reportState("working");
+    await untilStatus("working");
+    await browserCatalog();
   };
   const scanned: SlashCommand[] = [
     { name: "review", description: "review", source: "builtin", provenance: { transport: "static", verified: false } },
@@ -348,15 +403,13 @@ describe("OpenCode v2 native service", () => {
   ];
 
   beforeAll(async () => {
-    mkdirSync(join(nativeRoot, "bin"), { recursive: true });
-    mkdirSync(join(nativeRoot, ".opencode", "skills", "effect"), { recursive: true });
-    writeFileSync(join(nativeRoot, ".opencode", "skills", "effect", "SKILL.md"), "---\nname: effect\ndescription: Apply Effect\n---\nUse Effect.\n");
-    // the recorded 2.0.32 screens with their colours (40x24, inside the 80x24 attach): @effect selected, then accepted
     const recorded = (name: string) => readFileSync(join(import.meta.dir, "fixtures", `opencode-autocomplete-2.0.32-ansi-narrow-${name}.ansi`), "utf8").replace(/\n/g, "\r\n");
-    writeFileSync(join(nativeRoot, "screen.txt"), recorded("first-selected"));
-    writeFileSync(join(nativeRoot, "accepted.txt"), recorded("accepted"));
-    writeFileSync(join(nativeRoot, "closed.txt"), recorded("closed"));
-    writeFileSync(standIn, `#!${process.execPath}
+    writeFiles(nativeRoot, {
+      ".opencode/skills/effect/SKILL.md": "---\nname: effect\ndescription: Apply Effect\n---\nUse Effect.\n",
+      "screen.txt": recorded("first-selected"),
+      "accepted.txt": recorded("accepted"),
+      "closed.txt": recorded("closed"),
+      "bin/opencode": `#!${process.execPath}
 const { appendFileSync, readFileSync, statSync } = require("node:fs");
 let typed = "";
 process.stdin.setRawMode(true);
@@ -369,42 +422,42 @@ process.stdin.on("data", (chunk) => {
   typed += chunk.toString("latin1");
   if (!before.endsWith("@effect") && typed.endsWith("@effect")) process.stdout.write("\\u001b[2J\\u001b[H" + readFileSync(${JSON.stringify(join(nativeRoot, "screen.txt"))}, "utf8"));
   if (before.endsWith("@effect") && typed.endsWith("@effect\\t")) process.stdout.write("\\u001b[2J\\u001b[H" + readFileSync(${JSON.stringify(join(nativeRoot, "accepted.txt"))}, "utf8"));
-  // Ctrl-L: the prompt with its autocomplete closed (closedPrompt)
   if (chunk.toString("latin1") === "\\u000c") process.stdout.write("\\u001b[2J\\u001b[H" + readFileSync(${JSON.stringify(join(nativeRoot, "closed.txt"))}, "utf8"));
 });
-`);
+`,
+    });
     chmodSync(standIn, 0o755);
     fake = Bun.serve({
       port: 0, hostname: "127.0.0.1",
       fetch(request) {
-        const url = new URL(request.url);
-        if (url.pathname === "/api/info") return Response.json(info);
-        if (url.pathname === "/test/typed") return request.text().then((chunk) => {
+        const u = new URL(request.url);
+        if (u.pathname === "/api/info") return Response.json(info);
+        if (u.pathname === "/test/typed") return request.text().then((chunk) => {
           onTyped?.(chunk, Number(request.headers.get("x-typed-start")), Number(request.headers.get("x-typed-at")));
           for (const wake of typedWaiters) wake();
           return new Response(null, { status: 204 });
         });
         requestsAt.push(performance.timeOrigin + performance.now());
-        if (url.pathname === "/api/event" && eventMode === "slow") return new Promise<Response>((resolve) => withheld.add(() => resolve(new Response(null, { status: 503 }))));
-        if (url.pathname === "/api/event" && eventMode !== "ok") return new Response(null, { status: eventMode === "absent" ? 404 : 503 });
-        if (hangAll && url.pathname !== "/api/info") {
+        if (u.pathname === "/api/event" && eventMode === "slow") return new Promise<Response>((resolve) => withheld.add(() => resolve(new Response(null, { status: 503 }))));
+        if (u.pathname === "/api/event" && eventMode !== "ok") return new Response(null, { status: eventMode === "absent" ? 404 : 503 });
+        if (hangAll && u.pathname !== "/api/info") {
           onHungRequest?.();
           return new Promise<Response>((resolve) => withheld.add(() => resolve(new Response(null, { status: 503 }))));
         }
-        const held = decodeURIComponent(url.pathname.split("/").at(-1) ?? "");
-        if (url.pathname.startsWith("/api/session/") && extraSessions.has(held)) return Response.json({ data: { id: held } });
-        if (url.pathname === `/api/session/${NATIVE_SESSION}` && withholdLookups) {
+        const held = decodeURIComponent(u.pathname.split("/").at(-1) ?? "");
+        if (u.pathname.startsWith("/api/session/") && extraSessions.has(held)) return Response.json({ data: { id: held } });
+        if (u.pathname === `/api/session/${NATIVE_SESSION}` && withholdLookups) {
           return new Promise<Response>((resolve) => withheld.add(() => resolve(Response.json({ data: { id: NATIVE_SESSION } }))));
         }
-        if (url.pathname === `/api/session/${NATIVE_SESSION}`) {
+        if (u.pathname === `/api/session/${NATIVE_SESSION}`) {
           const gate = duringLookup;
           duringLookup = undefined;
           return (gate ? gate() : Promise.resolve()).then(() => Response.json({ data: { id: NATIVE_SESSION } }));
         }
-        const directory = url.searchParams.get("location[directory]");
-        if (url.pathname === "/api/command") return Response.json({ location: { directory }, data: [{ name: "review", description: "review changes" }, { name: "shipit", description: "Ship the change" }] });
-        if (url.pathname === "/api/skill") return Response.json({ location: { directory }, data: [{ id: "effect", name: "effect", description: "Apply Effect", path: join(nativeRoot, ".opencode", "skills", "effect", "SKILL.md"), content: "Use Effect." }] });
-        if (url.pathname === "/api/event") {
+        const directory = u.searchParams.get("location[directory]");
+        if (u.pathname === "/api/command") return Response.json({ location: { directory }, data: [{ name: "review", description: "review changes" }, { name: "shipit", description: "Ship the change" }] });
+        if (u.pathname === "/api/skill") return Response.json({ location: { directory }, data: [{ id: "effect", name: "effect", description: "Apply Effect", path: join(nativeRoot, ".opencode", "skills", "effect", "SKILL.md"), content: "Use Effect." }] });
+        if (u.pathname === "/api/event") {
           let mine: ReadableStreamDefaultController<Uint8Array>;
           return new Response(new ReadableStream<Uint8Array>({
             start(controller) { mine = controller; streams.add(controller); connected.resolve(); controller.enqueue(new TextEncoder().encode("data: {\"type\":\"server.connected\",\"data\":{}}\n\n")); },
@@ -415,20 +468,12 @@ process.stdin.on("data", (chunk) => {
       },
     });
     info = { version: "2.0.32", pid: process.pid, urls: [fake.url.origin], paths: { tmp: nativeRoot } };
-    writeFileSync(join(nativeRoot, "fake.url"), fake.url.origin);
-    writeFileSync(join(nativeRoot, "service.json"), JSON.stringify({ url: fake.url.origin, pid: process.pid, password: "native-secret", version: "2.0.32" }));
+    writeFiles(nativeRoot, {
+      "fake.url": fake.url.origin,
+      "service.json": JSON.stringify({ url: fake.url.origin, pid: process.pid, password: "native-secret", version: "2.0.32" }),
+    });
     openCodeServiceOptions.stateDir = nativeRoot;
-    const created = await workspaceCreate({ cwd: nativeRoot, label: "ovis-test-opencode-native" });
-    workspaces.push(created.workspace.workspace_id);
-    nativePane = created.root_pane.pane_id;
-    await herdrRpc("pane.send_text", { pane_id: nativePane, text: `exec ${standIn}\n` });
-    for (const deadline = Date.now() + 10_000;;) {
-      const pane = (await sessionSnapshot()).panes.find((candidate) => candidate.pane_id === nativePane);
-      if (pane?.agent === "opencode") break;
-      if (Date.now() > deadline) throw new Error("native stand-in opencode did not start");
-      await Bun.sleep(50);
-    }
-    await reportSession(NATIVE_SESSION, nativePane);
+    nativePane = (await startOpencode(NATIVE_SESSION, { program: standIn, cwd: nativeRoot, label: "ovis-test-opencode-native", exec: true })).paneId;
   });
 
   afterAll(() => {
@@ -448,214 +493,126 @@ process.stdin.on("data", (chunk) => {
 
   it("ignores a service.json whose pid is not the process answering, and keeps the scanned rows", async () => {
     info = { ...info, pid: process.pid + 1 };
-    forgetOpenCodeService();
-    closeOpenCodeNative();
-    try {
-      expect(await catalog(scanned)).toEqual(scanned);
-    } finally {
-      info = { ...info, pid: process.pid };
-      forgetOpenCodeService();
-    }
+    resetNative();
+    try { expect(await catalog(scanned)).toEqual(scanned); } finally { info = { ...info, pid: process.pid }; forgetOpenCodeService(); }
   });
 
   it("types @effect through the autocomplete once, and settles the send from the session's native events", async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
-    const frames: Record<string, unknown>[] = [];
-    const result = Promise.withResolvers<Record<string, unknown>>();
-    ws.addEventListener("message", (event) => {
-      const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
-      frames.push(frame);
-      if (frame.type === "submit-result" && frame.id === 1) result.resolve(frame);
-    });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+    const client = await openWs();
     try {
       connected = Promise.withResolvers<void>();
-      ws.send(JSON.stringify({ type: "submit", id: 1, pane_id: nativePane, text: "@effect apply it", payload: "@effect apply it" }));
-      expect(await result.promise).toMatchObject({ ok: true });
-      for (const deadline = Date.now() + 5_000; !(existsSync(typedLog) && typed().endsWith("\r"));) {
-        if (Date.now() > deadline) throw new Error(`typed: ${existsSync(typedLog) ? JSON.stringify(typed()) : "nothing"}`);
-        await Bun.sleep(50);
-      }
+      expect(await client.submit(1, nativePane, "@effect apply it")).toMatchObject({ ok: true });
+      await pollUntil(() => existsSync(typedLog) && typed().endsWith("\r"), () => `typed: ${existsSync(typedLog) ? JSON.stringify(typed()) : "nothing"}`);
       expect(typed()).toBe("@effect\t\u001b[200~apply it\u001b[201~\r");
-      const outcomes = async () => ((await (await fetch(`http://127.0.0.1:${server.port}/api/pane/prompt?pane_id=${nativePane}`)).json()) as { outcomes?: CommandOutcome[] }).outcomes ?? [];
-      expect((await outcomes()).map((outcome) => outcome.state)).toEqual(["accepted"]);
+      expect((await outcomesAt(server.port, nativePane)).map((outcome) => outcome.state)).toEqual(["accepted"]);
       await connected.promise;
-      // the real 2.0.32 sequence (no session.skill.activated for an attached skill): the message is enqueued with its
-      // skills, delivered, and an execution succeeds.
       const item = (text: string, skills: string[]) => ({ type: "user", payload: { text, skills: skills.map((id) => ({ id, name: id, mention: { start: 0, end: id.length + 1, text: `@${id}` }, text: "Use Effect." })) }, delivery: "steer" });
-      push("session.inbox.enqueued", { sessionID: "ses_other", inboxID: "msg_a", item: item("@effect apply it", ["effect"]) });
-      push("session.inbox.delivered", { sessionID: "ses_other", inboxID: "msg_a" });
-      push("session.execution.succeeded", { sessionID: "ses_other" });
-      push("session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_b", item: item("@effect apply it", []) });
-      push("session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_c", item: item("something else", ["effect"]) });
-      push("session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_b" });
-      push("session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_c" });
-      push("session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_e", item: item("@effect apply it", ["effect", "other"]) });
-      push("session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_e" });
-      push("session.execution.succeeded", { sessionID: NATIVE_SESSION });
-      push("session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_f", item: item("@effect  apply it", ["effect"]) });
-      push("session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_f" });
-      push("session.execution.succeeded", { sessionID: NATIVE_SESSION });
-      push("session.execution.started", { sessionID: NATIVE_SESSION });
-      push("session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_d", item: item("@effect apply it", ["effect"]) });
-      push("session.execution.succeeded", { sessionID: NATIVE_SESSION });
-      push("session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_d" });
-      push("session.execution.started", { sessionID: NATIVE_SESSION });
+      for (const [type, data] of [
+        ["session.inbox.enqueued", { sessionID: "ses_other", inboxID: "msg_a", item: item("@effect apply it", ["effect"]) }],
+        ["session.inbox.delivered", { sessionID: "ses_other", inboxID: "msg_a" }],
+        ["session.execution.succeeded", { sessionID: "ses_other" }],
+        ["session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_b", item: item("@effect apply it", []) }],
+        ["session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_c", item: item("something else", ["effect"]) }],
+        ["session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_b" }],
+        ["session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_c" }],
+        ["session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_e", item: item("@effect apply it", ["effect", "other"]) }],
+        ["session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_e" }],
+        ["session.execution.succeeded", { sessionID: NATIVE_SESSION }],
+        ["session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_f", item: item("@effect  apply it", ["effect"]) }],
+        ["session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_f" }],
+        ["session.execution.succeeded", { sessionID: NATIVE_SESSION }],
+        ["session.execution.started", { sessionID: NATIVE_SESSION }],
+        ["session.inbox.enqueued", { sessionID: NATIVE_SESSION, inboxID: "msg_d", item: item("@effect apply it", ["effect"]) }],
+        ["session.execution.succeeded", { sessionID: NATIVE_SESSION }],
+        ["session.inbox.delivered", { sessionID: NATIVE_SESSION, inboxID: "msg_d" }],
+        ["session.execution.started", { sessionID: NATIVE_SESSION }],
+      ] as const) push(type, data as Record<string, unknown>);
       const settled = push("session.execution.succeeded", { sessionID: NATIVE_SESSION });
-      for (const deadline = Date.now() + 5_000; ;) {
-        const [outcome] = await outcomes();
-        if (outcome?.state === "result-observed") {
-          expect(outcome.evidence).toEqual([{ kind: "native", at: new Date(settled).toISOString() }]);
-          break;
-        }
-        if (Date.now() > deadline) throw new Error(`outcome: ${JSON.stringify(outcome)}`);
-        await Bun.sleep(50);
-      }
-    } finally { ws.close(); }
+      const observed = await pollUntil(async () => {
+        const [outcome] = await outcomesAt(server.port, nativePane);
+        return outcome?.state === "result-observed" ? outcome : false;
+      }, () => "outcome did not reach result-observed");
+      expect(observed.evidence).toEqual([{ kind: "native", at: new Date(settled).toISOString() }]);
+    } finally { client.close(); }
   });
+
   it("queues @effect while the pane works, and types it through the autocomplete once when the pane is ready", async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
-    const frames: Record<string, unknown>[] = [];
-    const waiters = new Set<() => void>();
-    ws.addEventListener("message", (event) => { frames.push(JSON.parse(String(event.data)) as Record<string, unknown>); for (const wake of waiters) wake(); });
-    const frame = (match: (frame: Record<string, unknown>) => boolean) => new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timeout = setTimeout(() => { waiters.delete(check); reject(new Error("frame not received")); }, 10_000);
-      const check = () => { const found = frames.find(match); if (found) { clearTimeout(timeout); waiters.delete(check); resolve(found); } };
-      waiters.add(check);
-      check();
-    });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+    const client = await openWs();
     const before = typed().length;
     try {
-      ws.send(JSON.stringify({ type: "attach", pane_id: nativePane, cols: 80, rows: 24 }));
-      await frame((message) => message.type === "pty-data" && message.pane_id === nativePane);
-      await herdrRpc("pane.report_agent", { pane_id: nativePane, source: "herdr:opencode", agent: "opencode", agent_session_id: NATIVE_SESSION, state: "working" });
-      for (const deadline = Date.now() + 5_000; (await sessionSnapshot()).panes.find((pane) => pane.pane_id === nativePane)?.agent_status !== "working";) {
-        if (Date.now() > deadline) throw new Error("the pane did not report working");
-        await Bun.sleep(50);
-      }
-      await browserCatalog();
+      await prepareQueued(client);
       const completed = typedSince(before);
-      ws.send(JSON.stringify({ type: "submit", id: 2, pane_id: nativePane, text: "@effect apply it", payload: "@effect apply it", delivery: "queue" }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 2)).toMatchObject({ ok: true, pending: { state: "queued" } });
+      expect(await client.submit(2, nativePane, "@effect apply it", { delivery: "queue" })).toMatchObject({ ok: true, pending: { state: "queued" } });
       expect(typed().length).toBe(before);
-      await herdrRpc("pane.report_agent", { pane_id: nativePane, source: "herdr:opencode", agent: "opencode", agent_session_id: NATIVE_SESSION, state: "idle" });
-      const delivered = await frame((message) => message.type === "pending-messages" && Array.isArray(message.removed) && message.removed.length > 0);
+      await reportState("idle");
+      const delivered = await client.frame((message) => message.type === "pending-messages" && Array.isArray(message.removed) && message.removed.length > 0);
       expect(JSON.stringify(delivered.removed)).not.toContain("error");
       expect(await completed).toBe("@effect\t\u001b[200~apply it\u001b[201~\r");
-    } finally { ws.close(); }
+    } finally { client.close(); }
   });
+
   it("pastes a queued agent-only message whole when the pane is ready, its @effect left as text", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
-      ws.send(JSON.stringify({ type: "attach", pane_id: nativePane, cols: 80, rows: 24 }));
-      await frame((message) => message.type === "pty-data" && message.pane_id === nativePane);
-      await reportState("working");
-      await untilStatus("working");
-      await browserCatalog();
+      await prepareQueued(client);
       const completed = typedSince(before);
-      ws.send(JSON.stringify({ type: "submit", id: 5, pane_id: nativePane, text: "@effect apply it", payload: "@effect apply it", delivery: "queue", agent_only: true }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 5)).toMatchObject({ ok: true, pending: { state: "queued" } });
+      expect(await client.submit(5, nativePane, "@effect apply it", { delivery: "queue", agent_only: true })).toMatchObject({ ok: true, pending: { state: "queued" } });
       await reportState("idle");
-      await frame((message) => message.type === "pending-messages" && Array.isArray(message.removed) && message.removed.length > 0);
+      await client.frame((message) => message.type === "pending-messages" && Array.isArray(message.removed) && message.removed.length > 0);
       expect(await completed).toBe("\u001b[200~@effect apply it\u001b[201~\r");
-    } finally { ws.close(); }
+    } finally { client.close(); }
   });
+
   it("pastes an agent-only message queued while the pane is ready at once, its @effect left as text", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
-      ws.send(JSON.stringify({ type: "attach", pane_id: nativePane, cols: 80, rows: 24 }));
-      await frame((message) => message.type === "pty-data" && message.pane_id === nativePane);
-      // the turn the queue's last Enter started (the test before) is seen to start and end: a message sent to the queue
-      // while that wait is open waits behind it (#4118)
+      await client.attach(nativePane);
       await reportState("working");
       await untilStatus("working");
       await reportState("idle");
-      // after an earlier turn herdr reads an idle report as done: either is a pane at rest
       await untilStatus("idle", "done");
       await browserCatalog();
       const completed = typedSince(before);
-      ws.send(JSON.stringify({ type: "submit", id: 6, pane_id: nativePane, text: "@effect apply it", payload: "@effect apply it", delivery: "queue", agent_only: true }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 6)).toMatchObject({ ok: true });
+      expect(await client.submit(6, nativePane, "@effect apply it", { delivery: "queue", agent_only: true })).toMatchObject({ ok: true });
       expect(await completed).toBe("\u001b[200~@effect apply it\u001b[201~\r");
-    } finally { ws.close(); }
+    } finally { client.close(); }
   });
-  async function socket() {
-    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
-    const frames: Record<string, unknown>[] = [];
-    const waiters = new Set<() => void>();
-    ws.addEventListener("message", (event) => { frames.push(JSON.parse(String(event.data)) as Record<string, unknown>); for (const wake of waiters) wake(); });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
-    const frame = (match: (frame: Record<string, unknown>) => boolean, from = 0) => new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timeout = setTimeout(() => { waiters.delete(check); reject(new Error("frame not received")); }, 10_000);
-      const check = () => { const found = frames.slice(from).find(match); if (found) { clearTimeout(timeout); waiters.delete(check); resolve(found); } };
-      waiters.add(check);
-      check();
-    });
-    return { ws, frames, frame };
-  }
-  const reportState = (state: string) => herdrRpc("pane.report_agent", { pane_id: nativePane, source: "herdr:opencode", agent: "opencode", agent_session_id: NATIVE_SESSION, state });
-  const untilStatus = async (status: string, ...or: string[]) => {
-    for (const deadline = Date.now() + 5_000; ![status, ...or].includes((await sessionSnapshot()).panes.find((pane) => pane.pane_id === nativePane)?.agent_status ?? "");) {
-      if (Date.now() > deadline) throw new Error(`the pane did not report ${[status, ...or].join(" or ")}`);
-      await Bun.sleep(50);
-    }
-  };
-  const switchSessionDuringLookup = () => {
-    const switched = Promise.withResolvers<void>();
-    duringLookup = async () => { await reportSession("ses_contractReplacement", nativePane); switched.resolve(); };
-    return switched.promise;
-  };
 
   it("types nothing when the pane's session changes while an immediate send waits on the service", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
       await browserCatalog();
       const switched = switchSessionDuringLookup();
-      ws.send(JSON.stringify({ type: "submit", id: 3, pane_id: nativePane, text: "@effect apply it", payload: "@effect apply it" }));
-      const answer = await frame((message) => message.type === "submit-result" && message.id === 3);
+      const answer = await client.submit(3, nativePane, "@effect apply it");
       await switched;
       expect(answer).toMatchObject({ ok: false, code: "pending_target_changed" });
       expect(typed().slice(before)).toBe("");
-    } finally {
-      duringLookup = undefined;
-      ws.close();
-      await reportSession(NATIVE_SESSION, nativePane);
-    }
+    } finally { duringLookup = undefined; client.close(); await reportSession(NATIVE_SESSION, nativePane); }
   });
 
   it("types nothing when the pane's session changes while a queued send waits on the service", async () => {
-    const { ws, frames, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
-      ws.send(JSON.stringify({ type: "attach", pane_id: nativePane, cols: 80, rows: 24 }));
-      await frame((message) => message.type === "pty-data" && message.pane_id === nativePane);
-      await reportState("working");
-      await untilStatus("working");
-      await browserCatalog();
-      ws.send(JSON.stringify({ type: "submit", id: 4, pane_id: nativePane, text: "@effect apply it", payload: "@effect apply it", delivery: "queue" }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 4)).toMatchObject({ ok: true, pending: { state: "queued" } });
+      await prepareQueued(client);
+      expect(await client.submit(4, nativePane, "@effect apply it", { delivery: "queue" })).toMatchObject({ ok: true, pending: { state: "queued" } });
       const switched = switchSessionDuringLookup();
-      const from = frames.length;
+      const from = client.frames.length;
       await reportState("idle");
       await switched;
-      const ended = await frame((message) => message.type === "pending-messages"
+      const ended = await client.frame((message) => message.type === "pending-messages"
         && ((Array.isArray(message.removed) && message.removed.length > 0)
           || (Array.isArray(message.messages) && (message.messages as { state: string }[]).some((item) => item.state === "held" || item.state === "uncertain"))), from);
       expect(JSON.stringify(ended)).toContain("pending_target_changed");
       expect(typed().slice(before)).toBe("");
-    } finally {
-      duringLookup = undefined;
-      ws.close();
-      await reportSession(NATIVE_SESSION, nativePane);
-    }
+    } finally { duringLookup = undefined; client.close(); await reportSession(NATIVE_SESSION, nativePane); }
   });
 
   it("settles a send whose own message arrives before anything after its Enter can run", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     let settled = 0;
     let started = false;
     onTyped = (chunk) => {
@@ -669,98 +626,40 @@ process.stdin.on("data", (chunk) => {
     };
     try {
       await browserCatalog();
-      ws.send(JSON.stringify({ type: "submit", id: 6, pane_id: nativePane, text: "@effect barrier check", payload: "@effect barrier check" }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 6)).toMatchObject({ ok: true });
-      const outcome = async () => (((await (await fetch(`http://127.0.0.1:${server.port}/api/pane/prompt?pane_id=${nativePane}`)).json()) as { outcomes?: CommandOutcome[] }).outcomes ?? [])
-        .find((entry) => entry.text === "@effect barrier check");
-      for (const deadline = Date.now() + 5_000; ;) {
-        const current = await outcome();
-        if (current?.state === "result-observed") {
-          expect(current.evidence).toEqual([{ kind: "native", at: new Date(settled).toISOString() }]);
-          break;
-        }
-        if (Date.now() > deadline) throw new Error(`outcome: ${JSON.stringify(current)} (events pushed: ${settled !== 0})`);
-        await Bun.sleep(50);
-      }
-    } finally {
-      onTyped = undefined;
-      withholdLookups = false;
-      for (const release of withheld) release();
-      withheld.clear();
-      ws.close();
-    }
+      expect(await client.submit(6, nativePane, "@effect barrier check")).toMatchObject({ ok: true });
+      const observed = await pollUntil(async () => {
+        const current = (await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect barrier check");
+        return current?.state === "result-observed" ? current : false;
+      }, () => `outcome did not settle (events pushed: ${settled !== 0})`);
+      expect(observed.evidence).toEqual([{ kind: "native", at: new Date(settled).toISOString() }]);
+    } finally { onTyped = undefined; withholdLookups = false; releaseWithheld(); client.close(); }
   });
-
-  const outcomesAt = async (port: number, pane: string): Promise<CommandOutcome[]> =>
-    ((await (await fetch(`http://127.0.0.1:${port}/api/pane/prompt?pane_id=${encodeURIComponent(pane)}`)).json()) as { outcomes?: CommandOutcome[] }).outcomes ?? [];
-  const typedSince = (before: number): Promise<string> => new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      typedWaiters.delete(check);
-      reject(new Error(`typed: ${JSON.stringify(typed().slice(before))}`));
-    }, 5_000);
-    const check = () => {
-      const text = typed().slice(before);
-      if (!text.endsWith("\r")) return;
-      clearTimeout(timeout);
-      typedWaiters.delete(check);
-      resolve(text);
-    };
-    typedWaiters.add(check);
-    check();
-  });
-
-  /**
-   * The stand-in redraws only as it is typed to, so a test that left @effect's row selected (as Tab leaving the skill
-   * unconfirmed does) leaves it on screen for the next. A send reads its autocomplete and the agent named beside it
-   * from the first screen showing that row, which could then be the old one, not the one its own @effect draws.
-   */
-  const closedPrompt = async (): Promise<void> => {
-    await herdrRpc("pane.send_text", { pane_id: nativePane, text: "\u000c" });
-    for (const deadline = Date.now() + 5_000;;) {
-      if (typed().endsWith("\u000c") && !skillRowSelected((await paneRead({ paneId: nativePane, source: "visible", format: "ansi" })).text, "effect")) break;
-      if (Date.now() > deadline) throw new Error("the stand-in's closed prompt was not drawn");
-      await Bun.sleep(25);
-    }
-  };
 
   it("delivers a queued message completely when Tab leaves the skill unconfirmed", async () => {
     const acceptedPath = join(nativeRoot, "accepted.txt");
     const accepted = readFileSync(acceptedPath, "utf8");
-    const unconfirmed = readFileSync(join(nativeRoot, "screen.txt"), "utf8");
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
-      writeFileSync(acceptedPath, unconfirmed);
-      const ready = frame((message) => message.type === "input-ready" && message.pane_id === nativePane);
-      ws.send(JSON.stringify({ type: "attach", pane_id: nativePane, cols: 80, rows: 24 }));
-      await ready;
+      writeFileSync(acceptedPath, readFileSync(join(nativeRoot, "screen.txt"), "utf8"));
+      await client.attach(nativePane, "input-ready");
       await reportState("working");
       await browserCatalog();
-      const queued = frame((message) => message.type === "submit-result" && message.id === 1494);
-      ws.send(JSON.stringify({ type: "submit", id: 1494, pane_id: nativePane, text: "@effect fallback", payload: "@effect fallback", delivery: "queue" }));
-      expect(await queued).toMatchObject({ ok: true, pending: { state: "queued" } });
-      const settled = frame((message) => message.type === "pending-messages" && (
+      expect(await client.submit(1494, nativePane, "@effect fallback", { delivery: "queue" })).toMatchObject({ ok: true, pending: { state: "queued" } });
+      const settled = client.frame((message) => message.type === "pending-messages" && (
         Array.isArray(message.removed) && message.removed.length > 0
         || Array.isArray(message.messages) && message.messages.some((entry) => entry.state === "uncertain" || entry.state === "held")));
       await reportState("idle");
-      const receipt = await settled;
-      expect(receipt).toMatchObject({ removed: [{ outcome: "sent" }] });
+      expect(await settled).toMatchObject({ removed: [{ outcome: "sent" }] });
       expect(await typedSince(before)).toBe("@effect\t\u001b[200~ fallback\u001b[201~\r");
-      const outcome = (await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect fallback");
-      expect(outcome).toMatchObject({ state: "terminal-required", unattached_skills: ["effect"] });
-    } finally {
-      writeFileSync(acceptedPath, accepted);
-      ws.close();
-      await reportState("idle");
-    }
+      expect((await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect fallback")).toMatchObject({ state: "terminal-required", unattached_skills: ["effect"] });
+    } finally { writeFileSync(acceptedPath, accepted); client.close(); await reportState("idle"); }
   });
 
   it.each(["immediate", "queue"] as const)("refuses a confirmed Tab agent switch during %s delivery without Enter", async (delivery) => {
-    const selectedPath = join(nativeRoot, "screen.txt");
-    const acceptedPath = join(nativeRoot, "accepted.txt");
-    const selected = readFileSync(selectedPath, "utf8");
-    const accepted = readFileSync(acceptedPath, "utf8");
-    const { ws, frame } = await socket();
+    const [selectedPath, acceptedPath] = [join(nativeRoot, "screen.txt"), join(nativeRoot, "accepted.txt")];
+    const [selected, accepted] = [readFileSync(selectedPath, "utf8"), readFileSync(acceptedPath, "utf8")];
+    const client = await openWs();
     await closedPrompt();
     const before = typed().length;
     let uncertainId: string | undefined;
@@ -769,22 +668,18 @@ process.stdin.on("data", (chunk) => {
       writeFileSync(selectedPath, selected.replace("MiniMax", "Build · MiniMax"));
       writeFileSync(acceptedPath, accepted.replace("MiniMax", "Plan · MiniMax"));
       if (delivery === "queue") {
-        const ready = frame((message) => message.type === "input-ready" && message.pane_id === nativePane);
-        ws.send(JSON.stringify({ type: "attach", pane_id: nativePane, cols: 80, rows: 24 }));
-        await ready;
-        const working = frame((message) => message.type === "pane-status" && message.pane_id === nativePane && message.agent_status === "working");
+        await client.attach(nativePane, "input-ready");
+        const working = client.frame((message) => message.type === "pane-status" && message.pane_id === nativePane && message.agent_status === "working");
         await reportState("working");
         await working;
       }
-      const submitted = frame((message) => message.type === "submit-result" && message.id === 1493);
-      ws.send(JSON.stringify({ type: "submit", id: 1493, pane_id: nativePane, text: "@effect switched agent", payload: "@effect switched agent", ...(delivery === "queue" ? { delivery } : {}) }));
+      const submitted = client.submit(1493, nativePane, "@effect switched agent", delivery === "queue" ? { delivery } : {});
       if (delivery === "queue") {
         expect(await submitted).toMatchObject({ ok: true, pending: { state: "queued" } });
-        const refused = frame((message) => message.type === "pending-messages" && Array.isArray(message.messages)
+        const refused = client.frame((message) => message.type === "pending-messages" && Array.isArray(message.messages)
           && message.messages.some((entry) => entry.state === "uncertain" && entry.error?.code === "submit_changed"));
         await reportState("idle");
-        const result = await refused;
-        const item = (result.messages as Array<{ id: string; state: string; error?: { code: string; message: string } }>).find((entry) => entry.state === "uncertain");
+        const item = ((await refused).messages as Array<{ id: string; state: string; error?: { code: string; message: string } }>).find((entry) => entry.state === "uncertain");
         uncertainId = item?.id;
         expect(item?.error).toMatchObject({ code: "submit_changed" });
         expect(item?.error?.message).toContain(JSON.stringify("Build"));
@@ -796,75 +691,51 @@ process.stdin.on("data", (chunk) => {
         expect(result.message).toEqual(expect.stringContaining(JSON.stringify("Plan")));
       }
       expect(typed().slice(before)).toBe("@effect\t");
-      const outcome = (await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect switched agent");
-      expect(outcome).toBeUndefined();
+      expect((await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect switched agent")).toBeUndefined();
     } finally {
       writeFileSync(selectedPath, selected);
       writeFileSync(acceptedPath, accepted);
-      // an uncertain message holds every later queued send to this shared pane until it is discarded
       if (uncertainId) {
-        const discarded = frame((message) => message.type === "pending-result" && message.id === 1495);
-        ws.send(JSON.stringify({ type: "pending-action", id: 1495, pane_id: nativePane, pending_id: uncertainId, action: "discard" }));
+        const discarded = client.frame((message) => message.type === "pending-result" && message.id === 1495);
+        client.send({ type: "pending-action", id: 1495, pane_id: nativePane, pending_id: uncertainId, action: "discard" });
         expect(await discarded).toMatchObject({ ok: true });
       }
-      ws.close();
+      client.close();
       await reportState("idle");
     }
   });
 
   it("attaches @effect and records the send after the pane's OpenCode session changed, with no catalog request since", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
       await browserCatalog();
       extraSessions.add("ses_contractNative02");
       await reportSession("ses_contractNative02", nativePane);
-      ws.send(JSON.stringify({ type: "submit", id: 7, pane_id: nativePane, text: "@effect after switch", payload: "@effect after switch" }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 7)).toMatchObject({ ok: true });
+      expect(await client.submit(7, nativePane, "@effect after switch")).toMatchObject({ ok: true });
       expect(await typedSince(before)).toBe("@effect\t\u001b[200~after switch\u001b[201~\r");
       const outcome = (await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect after switch");
       expect(outcome?.state).toBe("accepted");
       expect(outcome?.note).toBeUndefined();
-    } finally {
-      ws.close();
-      await reportSession(NATIVE_SESSION, nativePane);
-    }
+    } finally { client.close(); await reportSession(NATIVE_SESSION, nativePane); }
   });
 
   it("attaches @effect and records the send on a fresh server that never served a catalog", async () => {
-    const created = await workspaceCreate({ cwd: nativeRoot, label: "ovis-test-opencode-native-fresh" });
-    workspaces.push(created.workspace.workspace_id);
-    const freshPane = created.root_pane.pane_id;
-    await herdrRpc("pane.send_text", { pane_id: freshPane, text: `exec ${standIn}\n` });
-    for (const deadline = Date.now() + 10_000; (await sessionSnapshot()).panes.find((pane) => pane.pane_id === freshPane)?.agent !== "opencode";) {
-      if (Date.now() > deadline) throw new Error("fresh stand-in opencode did not start");
-      await Bun.sleep(50);
-    }
     extraSessions.add("ses_contractFresh01");
-    await reportSession("ses_contractFresh01", freshPane);
-    const fresh = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state-fresh") });
-    const ws = new WebSocket(`ws://127.0.0.1:${fresh.port}/ws`);
-    const result = Promise.withResolvers<Record<string, unknown>>();
-    ws.addEventListener("message", (event) => {
-      const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
-      if (frame.type === "submit-result" && frame.id === 8) result.resolve(frame);
+    const { paneId: freshPane } = await startOpencode("ses_contractFresh01", { program: standIn, cwd: nativeRoot, label: "ovis-test-opencode-native-fresh", exec: true });
+    await withTestServer({ stateDir: join(root, "state-fresh") }, async (fresh) => {
+      const client = await openWs(fresh.server.port);
+      const before = typed().length;
+      try {
+        expect(await client.submit(8, freshPane, "@effect fresh start")).toMatchObject({ ok: true });
+        expect(await typedSince(before)).toBe("@effect\t\u001b[200~fresh start\u001b[201~\r");
+        expect((await outcomesAt(fresh.server.port, freshPane)).find((entry) => entry.text === "@effect fresh start")?.state).toBe("accepted");
+      } finally { client.close(); }
     });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
-    const before = typed().length;
-    try {
-      ws.send(JSON.stringify({ type: "submit", id: 8, pane_id: freshPane, text: "@effect fresh start", payload: "@effect fresh start" }));
-      expect(await result.promise).toMatchObject({ ok: true });
-      expect(await typedSince(before)).toBe("@effect\t\u001b[200~fresh start\u001b[201~\r");
-      const outcome = (await outcomesAt(fresh.port, freshPane)).find((entry) => entry.text === "@effect fresh start");
-      expect(outcome?.state).toBe("accepted");
-    } finally {
-      ws.close();
-      fresh.stop();
-    }
   });
 
   it("types within the attach budget without inventing a skill record when a cold service hangs", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     const first = Promise.withResolvers<boolean>();
     const hung = Promise.withResolvers<void>();
@@ -873,9 +744,7 @@ process.stdin.on("data", (chunk) => {
     const realSetTimeout = globalThis.setTimeout;
     const realTimeout = AbortSignal.timeout;
     const deadline = Promise.withResolvers<never>();
-    const deadlineTimer = realSetTimeout(() => {
-      deadline.reject(new Error("OpenCode attach budget or hung request was not observed"));
-    }, 10_000);
+    const deadlineTimer = realSetTimeout(() => deadline.reject(new Error("OpenCode attach budget or hung request was not observed")), 10_000);
     const ready = Promise.race([Promise.all([budget.promise, hung.promise]), deadline.promise]);
     const timers = spyOn(globalThis, "setTimeout").mockImplementation(Object.assign((...[callback, delay, ...args]: Parameters<typeof setTimeout>) => {
       if (delay !== CATALOG_SOURCE_BUDGET_MS) return realSetTimeout(callback, delay, ...args);
@@ -887,26 +756,24 @@ process.stdin.on("data", (chunk) => {
     const httpTimeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
       ms === OPENCODE_HTTP_TIMEOUT_MS ? new AbortController().signal : realTimeout(ms));
     try {
-      closeOpenCodeNative();
-      forgetOpenCodeService();
+      resetNative();
       extraSessions.add("ses_contractHang01");
       await reportSession("ses_contractHang01", nativePane);
       hangAll = true;
       onHungRequest = () => hung.resolve();
       onTyped = (_chunk, start) => { if (start === before) first.resolve(expired); };
-      ws.send(JSON.stringify({ type: "submit", id: 9, pane_id: nativePane, text: "@effect while hung", payload: "@effect while hung" }));
+      const submitted = client.submit(9, nativePane, "@effect while hung");
       const [expire] = await ready;
       expect(typed().length).toBe(before);
       expire();
       timers.mockRestore();
       httpTimeout.mockRestore();
-      expect(await frame((message) => message.type === "submit-result" && message.id === 9)).toMatchObject({ ok: true });
+      expect(await submitted).toMatchObject({ ok: true });
       expect(await Promise.race([first.promise, deadline.promise])).toBe(true);
       const sent = await typedSince(before);
       expect(sent.startsWith("@effect\t")).toBe(false);
       expect(sent).toContain("@effect while hung");
-      const outcome = (await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect while hung");
-      expect(outcome).toBeUndefined();
+      expect((await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect while hung")).toBeUndefined();
     } finally {
       clearTimeout(deadlineTimer);
       timers.mockRestore();
@@ -914,88 +781,60 @@ process.stdin.on("data", (chunk) => {
       hangAll = false;
       onHungRequest = undefined;
       onTyped = undefined;
-      for (const release of withheld) release();
-      withheld.clear();
-      ws.close();
+      releaseWithheld();
+      client.close();
       await reportSession(NATIVE_SESSION, nativePane);
-      closeOpenCodeNative();
-      forgetOpenCodeService();
+      resetNative();
     }
   });
 
   it("reads only its own server's OpenCode state, never the default one, for the list, a cold send and its watch", async () => {
     let defaultAsked = 0;
     const decoy = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => { defaultAsked++; return Response.json({ version: "2.0.32", pid: process.pid }); } });
-    const xdg = mkdtempSync(join(tmpdir(), "ovis-opencode-default-state-"));
-    mkdirSync(join(xdg, "opencode"));
-    writeFileSync(join(xdg, "opencode", "service.json"), JSON.stringify({ url: decoy.url.origin, pid: process.pid, password: "decoy", version: "2.0.32" }));
-    const previousXdg = process.env["XDG_STATE_HOME"];
-    process.env["XDG_STATE_HOME"] = xdg;
-    delete openCodeServiceOptions.stateDir;
-    closeOpenCodeNative();
-    forgetOpenCodeService();
-    const own = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state-own"), openCodeStateDir: nativeRoot });
-    const ws = new WebSocket(`ws://127.0.0.1:${own.port}/ws`);
-    const result = Promise.withResolvers<Record<string, unknown>>();
-    ws.addEventListener("message", (event) => {
-      const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
-      if (frame.type === "submit-result" && frame.id === 11) result.resolve(frame);
-    });
-    await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
-    const before = typed().length;
     try {
-      extraSessions.add("ses_contractOwnState01");
-      await reportSession("ses_contractOwnState01", nativePane);
-      const listed = await (await fetch(`http://127.0.0.1:${own.port}/api/pane/commands?pane_id=${encodeURIComponent(nativePane)}`)).json() as { commands: SlashCommand[] };
-      expect(listed.commands.find((row) => row.name === "shipit")?.provenance?.transport).toBe("native");
-      extraSessions.add("ses_contractOwnState02");
-      await reportSession("ses_contractOwnState02", nativePane);
-      ws.send(JSON.stringify({ type: "submit", id: 11, pane_id: nativePane, text: "@effect from own state", payload: "@effect from own state" }));
-      expect(await result.promise).toMatchObject({ ok: true });
-      expect(await typedSince(before)).toBe("@effect\t\u001b[200~from own state\u001b[201~\r");
-      expect((await outcomesAt(own.port, nativePane)).find((entry) => entry.text === "@effect from own state")?.state).toBe("accepted");
-      expect(defaultAsked).toBe(0);
-    } finally {
-      ws.close();
-      own.stop();
-      decoy.stop(true);
-      if (previousXdg === undefined) delete process.env["XDG_STATE_HOME"]; else process.env["XDG_STATE_HOME"] = previousXdg;
-      rmSync(xdg, { recursive: true, force: true });
-      openCodeServiceOptions.stateDir = nativeRoot;
-      closeOpenCodeNative();
-      forgetOpenCodeService();
-      await reportSession(NATIVE_SESSION, nativePane);
-    }
+      await withTempDir("ovis-opencode-default-state-", async (xdg) => {
+        writeFiles(xdg, { "opencode/service.json": JSON.stringify({ url: decoy.url.origin, pid: process.pid, password: "decoy", version: "2.0.32" }) });
+        await withEnv({ XDG_STATE_HOME: xdg }, async () => {
+          delete openCodeServiceOptions.stateDir;
+          resetNative();
+          try {
+            await withTestServer({ stateDir: join(root, "state-own"), openCodeStateDir: nativeRoot }, async (own) => {
+              const client = await openWs(own.server.port);
+              const before = typed().length;
+              try {
+                extraSessions.add("ses_contractOwnState01");
+                await reportSession("ses_contractOwnState01", nativePane);
+                const listed = await (await own.fetch(`/api/pane/commands?pane_id=${encodeURIComponent(nativePane)}`)).json() as { commands: SlashCommand[] };
+                expect(listed.commands.find((row) => row.name === "shipit")?.provenance?.transport).toBe("native");
+                extraSessions.add("ses_contractOwnState02");
+                await reportSession("ses_contractOwnState02", nativePane);
+                expect(await client.submit(11, nativePane, "@effect from own state")).toMatchObject({ ok: true });
+                expect(await typedSince(before)).toBe("@effect\t\u001b[200~from own state\u001b[201~\r");
+                expect((await outcomesAt(own.server.port, nativePane)).find((entry) => entry.text === "@effect from own state")?.state).toBe("accepted");
+                expect(defaultAsked).toBe(0);
+              } finally { client.close(); }
+            });
+          } finally { openCodeServiceOptions.stateDir = nativeRoot; resetNative(); await reportSession(NATIVE_SESSION, nativePane); }
+        });
+      });
+    } finally { decoy.stop(true); }
   });
 
   it("reads a cold @ send by the v1 rule when the running v2 service says the pane's session is not its own", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
-      closeOpenCodeNative();
-      forgetOpenCodeService();
-      // a pane whose OpenCode is not this service's (an OpenCode 1.x TUI, say): the service answers 404 for its session
+      resetNative();
       await reportSession("ses_contractNotHeld01", nativePane);
-      ws.send(JSON.stringify({ type: "submit", id: 12, pane_id: nativePane, text: "@effect not this service", payload: "@effect not this service" }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 12)).toMatchObject({ ok: true });
-      const sent = await typedSince(before);
-      expect(sent.startsWith("@effect\t")).toBe(false);
-      // its '@' names a file there: no skill, so no record and no not-attached note
+      expect(await client.submit(12, nativePane, "@effect not this service")).toMatchObject({ ok: true });
+      expect((await typedSince(before)).startsWith("@effect\t")).toBe(false);
       expect((await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect not this service")).toBeUndefined();
-    } finally {
-      ws.close();
-      await reportSession(NATIVE_SESSION, nativePane);
-      closeOpenCodeNative();
-      forgetOpenCodeService();
-    }
+    } finally { client.close(); await reportSession(NATIVE_SESSION, nativePane); resetNative(); }
   });
 
   it("answers the catalog and a cold @ send without opening an opencode.json that is a FIFO", async () => {
     const fifo = join(nativeRoot, "opencode.json");
     expect(await Bun.spawn(["mkfifo", fifo]).exited).toBe(0);
-    // A writer waits at the FIFO from the start: its open returns only once something opens the FIFO to read,
-    // and that first reader is handed its text. A server that read opencode.json would be handed it at once,
-    // so nothing here waits on the FIFO and no time is counted: who got the text is the proof.
     const text = crypto.randomUUID();
     const writer = Bun.spawn(["sh", "-c", 'echo ready; printf %s "$2" > "$1"', "sh", fifo, text], { stdout: "pipe" });
     expect(new TextDecoder().decode((await writer.stdout.getReader().read()).value)).toBe("ready\n");
@@ -1005,23 +844,17 @@ process.stdin.on("data", (chunk) => {
       if (Date.now() > until) throw new Error("the FIFO's writer never waited in its open");
       await new Promise((resolve) => setImmediate(resolve));
     }
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const before = typed().length;
     try {
-      const response = await fetch(`http://127.0.0.1:${server.port}/api/pane/commands?pane_id=${encodeURIComponent(nativePane)}`);
-      expect(response.status).toBe(200);
-      closeOpenCodeNative();
-      forgetOpenCodeService();
+      expect((await fetch(`http://127.0.0.1:${server.port}/api/pane/commands?pane_id=${encodeURIComponent(nativePane)}`)).status).toBe(200);
+      resetNative();
       extraSessions.add("ses_contractFifo01");
       await reportSession("ses_contractFifo01", nativePane);
       hangAll = true;
-      ws.send(JSON.stringify({ type: "submit", id: 10, pane_id: nativePane, text: "@effect past the fifo", payload: "@effect past the fifo" }));
-      expect(await frame((message) => message.type === "submit-result" && message.id === 10)).toMatchObject({ ok: true });
+      expect(await client.submit(10, nativePane, "@effect past the fifo")).toMatchObject({ ok: true });
       expect(await typedSince(before)).toContain("@effect past the fifo");
-      const outcome = (await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect past the fifo");
-      expect(outcome).toBeUndefined();
-      // The first to open the FIFO is this read (O_NONBLOCK: it waits for no writer): the writer was still
-      // waiting, and its text comes here. After any earlier open the writer has left and there is none.
+      expect((await outcomesAt(server.port, nativePane)).find((entry) => entry.text === "@effect past the fifo")).toBeUndefined();
       const fd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
       try {
         await writer.exited;
@@ -1032,34 +865,27 @@ process.stdin.on("data", (chunk) => {
       writer.kill();
       rmSync(fifo, { force: true });
       hangAll = false;
-      for (const release of withheld) release();
-      withheld.clear();
-      ws.close();
+      releaseWithheld();
+      client.close();
       await reportSession(NATIVE_SESSION, nativePane);
-      closeOpenCodeNative();
-      forgetOpenCodeService();
+      resetNative();
     }
   });
 
   it("never waits on the event stream before the first key, in all three delivery paths", async () => {
-    const { ws, frame } = await socket();
+    const client = await openWs();
     const gaps: Record<string, number> = {};
     let id = 100;
     try {
-      ws.send(JSON.stringify({ type: "attach", pane_id: nativePane, cols: 80, rows: 24 }));
-      await frame((message) => message.type === "pty-data" && message.pane_id === nativePane);
+      await client.attach(nativePane);
       for (const mode of ["slow", "absent", "error"] as const) {
         for (const path of ["immediate", "queued", "prompt"] as const) {
-          closeOpenCodeNative();
-          forgetOpenCodeService();
+          resetNative();
           eventMode = mode;
           const typedFirst = Promise.withResolvers<number>();
           const text = path === "prompt" ? `/review ${mode}` : `@effect ${path} ${mode}`;
           const request = ++id;
-          if (path === "queued") {
-            await reportState("working");
-            await untilStatus("working");
-          }
+          if (path === "queued") { await reportState("working"); await untilStatus("working"); }
           const before = typed().length;
           let since = performance.timeOrigin + performance.now();
           requestsAt.length = 0;
@@ -1067,60 +893,43 @@ process.stdin.on("data", (chunk) => {
             if (start === before) typedFirst.resolve(at - Math.max(since, ...requestsAt.filter((requestAt) => requestAt <= at)));
           };
           const completed = typedSince(before);
-          ws.send(JSON.stringify({ type: "submit", id: request, pane_id: nativePane, text, payload: text, ...(path === "queued" ? { delivery: "queue" } : {}) }));
-          const answer = await frame((message) => message.type === "submit-result" && message.id === request);
+          const answer = await client.submit(request, nativePane, text, path === "queued" ? { delivery: "queue" } : {});
           expect(answer).toMatchObject({ ok: true });
-          if (path === "queued") {
-            since = performance.timeOrigin + performance.now();
-            await reportState("idle");
-          }
+          if (path === "queued") { since = performance.timeOrigin + performance.now(); await reportState("idle"); }
           gaps[`${path}/${mode}`] = Math.round(await typedFirst.promise);
           await completed;
-          if (path === "queued") await frame((message) => message.type === "pending-messages"
+          if (path === "queued") await client.frame((message) => message.type === "pending-messages"
             && Array.isArray(message.removed) && message.removed.some((item) => item.id === (answer.pending as { id: string }).id));
           onTyped = undefined;
-          for (const release of withheld) release();
-          withheld.clear();
+          releaseWithheld();
         }
       }
       console.log(`first-key gaps (ms): ${JSON.stringify(gaps)}`);
-      // the old watcher waited up to 1.5 s for the stream here; the bound leaves room for a loaded host
       expect(Object.entries(gaps).filter(([, gap]) => gap >= 1_000)).toEqual([]);
-    } finally {
-      eventMode = "ok";
-      onTyped = undefined;
-      for (const release of withheld) release();
-      withheld.clear();
-      ws.close();
-    }
+    } finally { eventMode = "ok"; onTyped = undefined; releaseWithheld(); client.close(); }
   }, 90_000);
 
   it("closes the shared stream when its last verified pane ends or stops being OpenCode", async () => {
     const lifecycleRoot = join(nativeRoot, "lifecycle");
-    mkdirSync(join(lifecycleRoot, "bin"), { recursive: true });
     const sleeper = join(lifecycleRoot, "bin", "opencode");
-    writeFileSync(sleeper, "#!/bin/sh\nsleep 600\n");
-    chmodSync(sleeper, 0o755);
-    // A ctrl+c typed into its pane is not sure to end it:
-    // in a loaded CI run herdr never saw the stand-in go, and the pane stayed OpenCode until it closed.
-    mkdirSync(join(lifecycleRoot, "leaving"), { recursive: true });
     const leaver = join(lifecycleRoot, "leaving", "opencode");
     const leave = join(lifecycleRoot, "leave.fifo");
-    expect(await Bun.spawn(["mkfifo", leave]).exited).toBe(0);
-    writeFileSync(leaver, `#!/bin/sh\nread _ < '${leave}'\n`);
+    writeFiles(lifecycleRoot, { "bin/opencode": "#!/bin/sh\nsleep 600\n", "leaving/opencode": `#!/bin/sh\nread _ < '${leave}'\n` });
+    chmodSync(sleeper, 0o755);
     chmodSync(leaver, 0o755);
+    expect(await Bun.spawn(["mkfifo", leave]).exited).toBe(0);
     let opened = Promise.withResolvers<void>();
     let closed = Promise.withResolvers<void>();
     const sessions = new Set(["ses_lifecycleEnd", "ses_lifecycleAgent", "ses_lifecycleHandover"]);
     const second = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch(request) {
-      const url = new URL(request.url);
-      if (url.pathname === "/api/info") return Response.json({ version: "2.0.32", pid: process.pid, urls: [], paths: { tmp: lifecycleRoot } });
-      const session = decodeURIComponent(url.pathname.split("/").at(-1) ?? "");
-      if (url.pathname.startsWith("/api/session/") && sessions.has(session)) return Response.json({ data: { id: session } });
-      const directory = url.searchParams.get("location[directory]");
-      if (url.pathname === "/api/command") return Response.json({ location: { directory }, data: [] });
-      if (url.pathname === "/api/skill") return Response.json({ location: { directory }, data: [{ id: "effect", name: "effect", path: "/builtin/effect.md", content: "x" }] });
-      if (url.pathname === "/api/event") {
+      const u = new URL(request.url);
+      if (u.pathname === "/api/info") return Response.json({ version: "2.0.32", pid: process.pid, urls: [], paths: { tmp: lifecycleRoot } });
+      const session = decodeURIComponent(u.pathname.split("/").at(-1) ?? "");
+      if (u.pathname.startsWith("/api/session/") && sessions.has(session)) return Response.json({ data: { id: session } });
+      const directory = u.searchParams.get("location[directory]");
+      if (u.pathname === "/api/command") return Response.json({ location: { directory }, data: [] });
+      if (u.pathname === "/api/skill") return Response.json({ location: { directory }, data: [{ id: "effect", name: "effect", path: "/builtin/effect.md", content: "x" }] });
+      if (u.pathname === "/api/event") {
         return new Response(new ReadableStream<Uint8Array>({
           start(controller) { controller.enqueue(new TextEncoder().encode("data: {\"type\":\"server.connected\",\"data\":{}}\n\n")); opened.resolve(); },
           cancel() { closed.resolve(); },
@@ -1133,28 +942,14 @@ process.stdin.on("data", (chunk) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       return Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not happen (native ${JSON.stringify(openCodeNativeState())})`)), 15_000); })]).finally(() => clearTimeout(timer));
     };
-    const startPane = async (session: string, program = sleeper): Promise<{ paneId: string; workspaceId: string }> => {
-      const created = await workspaceCreate({ cwd: lifecycleRoot, label: `ovis-test-opencode-${session}` });
-      // closed at the end even when its start fails: a stand-in waiting on the FIFO never ends by itself
-      started.push(created.workspace.workspace_id);
-      const paneId = created.root_pane.pane_id;
-      await herdrRpc("pane.send_text", { pane_id: paneId, text: `${program}\n` });
-      for (const deadline = Date.now() + 10_000; (await sessionSnapshot()).panes.find((pane) => pane.pane_id === paneId)?.agent !== "opencode";) {
-        if (Date.now() > deadline) throw new Error("stand-in opencode not detected");
-        await Bun.sleep(50);
-      }
-      await reportSession(session, paneId);
-      return { paneId, workspaceId: created.workspace.workspace_id };
-    };
-    const verify = async (paneId: string): Promise<void> => {
-      const context = await paneContext(paneId);
-      const rows = await mergeCatalogSources("opencode", context.pane, lifecycleRoot, []);
+    const started: string[] = [];
+    const startPane = (session: string, program = sleeper) => startOpencode(session, { program, cwd: lifecycleRoot, label: `ovis-test-opencode-${session}`, track: started });
+    const verify = async (pane: string) => {
+      const rows = await mergeCatalogSources("opencode", (await paneContext(pane)).pane, lifecycleRoot, []);
       expect(rows.some((row) => row.name === "effect" && row.provenance?.transport === "native")).toBe(true);
     };
-    closeOpenCodeNative();
-    forgetOpenCodeService();
+    resetNative();
     openCodeServiceOptions.stateDir = lifecycleRoot;
-    const started: string[] = [];
     let leaving: ReturnType<typeof Bun.spawn> | undefined;
     try {
       const ending = await startPane("ses_lifecycleEnd");
@@ -1165,8 +960,7 @@ process.stdin.on("data", (chunk) => {
       await within(closed.promise, "the stream closing after the last verified pane ended");
       expect(openCodeNativeState()).toEqual({ stream: false, panes: [] });
 
-      opened = Promise.withResolvers<void>();
-      closed = Promise.withResolvers<void>();
+      [opened, closed] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
       const changing = await startPane("ses_lifecycleAgent", leaver);
       await verify(changing.paneId);
       await within(opened.promise, "the stream opening for the second pane");
@@ -1175,8 +969,7 @@ process.stdin.on("data", (chunk) => {
       await within(closed.promise, "the stream closing after the last verified pane stopped being OpenCode");
       expect(openCodeNativeState()).toEqual({ stream: false, panes: [] });
 
-      opened = Promise.withResolvers<void>();
-      closed = Promise.withResolvers<void>();
+      [opened, closed] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
       const handed = await startPane("ses_lifecycleHandover");
       await verify(handed.paneId);
       await within(opened.promise, "the stream opening for the handed-over pane");

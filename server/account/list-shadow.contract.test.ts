@@ -1,7 +1,6 @@
 /**
  * The PC shadows its account's signed list (docs/account.md, "The account's signed list on a PC"): it reads the list
- * with its own proof, checks it, saves it and says where it would decide otherwise than the snapshot. It lets nobody
- * in and puts nobody out by it, whatever the account service shows.
+ * with its own proof, checks it, saves it and says where it would decide otherwise than the snapshot.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -20,26 +19,46 @@ import { ACCOUNT, createListedPc } from "./listed-pc.test-helpers.ts";
 const closes: (() => void)[] = [];
 afterEach(() => { for (const close of closes.splice(0)) close(); });
 
-/** A PC in an account whose snapshot lets one device in ("Laptop"), and the account on the service's list switch. */
 async function shadowPc() {
   const pc = await createListedPc((close) => closes.push(close));
   pc.service.listAccounts = "*";
   const { services } = pc.fixture.app.context;
-  const identity = services.relay.currentIdentity()!;
-  const endpoint = bytesToHex(importPublicKey(identity.public_key));
+  const endpoint = bytesToHex(importPublicKey(services.relay.currentIdentity()!.public_key));
   const list = services.accountList!;
-  /** One mailbox pull, with the snapshot read after it, and the list followed to the end of what it heard. */
   const pull = async () => { await services.accountMailbox.pull(); await list.settled(); };
   const laptop = await listMember(pc.device.keys);
   const rows = () => services.accountRows!.rows().map((row) => ({ key: row.key, state: row.state }));
-  const signsIn = async (device: { keys: CryptoKeyPair; publicKey: string; id: string }) => {
-    const link = await relayConnection(pc.fixture, { serverId: pc.serverId });
-    return await link.auth(device).then(() => true, () => false);
-  };
+  const signsIn = async (device: { keys: CryptoKeyPair; publicKey: string; id: string }) =>
+    (await relayConnection(pc.fixture, { serverId: pc.serverId })).auth(device).then(() => true, () => false);
   return { ...pc, services, endpoint, list, pull, laptop, rows, signsIn };
 }
+type ShadowPc = Awaited<ReturnType<typeof shadowPc>>;
 
 const idOf = (serverId: string, member: ListMember) => ({ keys: member.keys, publicKey: member.key, id: accountDeviceId(serverId, member.key) });
+
+function restartShadow(pc: ShadowPc) {
+  pc.fixture.app.stop();
+  const again = relayFixture(false, { stateDir: pc.fixture.stateDir, accountOpensAll: true, accountService: { url: "https://account.test", fetch: pc.service.fetch } });
+  closes.push(() => again.app.stop());
+  const { accountMailbox, accountList } = again.app.context.services;
+  return { accountMailbox, accountList: accountList!, pull: async () => { await accountMailbox.pull(); await accountList!.settled(); } };
+}
+
+async function addedShadow(options: { addLaptop?: boolean; other?: ListMember } = {}) {
+  const pc = await shadowPc();
+  const account = await TestList.start(pc.service, ACCOUNT);
+  if (options.addLaptop) await account.addDevice(pc.laptop);
+  if (options.other) await account.addDevice(options.other);
+  await pc.pull();
+  await account.addPostedPc(pc.endpoint);
+  await pc.pull();
+  return { pc, account };
+}
+
+const said = (log: { mock: { calls: unknown[][] } }): Record<string, unknown>[] => log.mock.calls
+  .map((call) => String(call[0]))
+  .filter((line) => line.includes("account.list.differs"))
+  .map((line) => { const { time: _time, ...event } = JSON.parse(line) as Record<string, unknown>; return event; });
 
 describe("a PC in an account that has a signed list", () => {
   test("reads the list with its own proof, checks it and says what it holds", async () => {
@@ -97,22 +116,16 @@ describe("a PC in an account that has a signed list", () => {
     const path = join(pc.fixture.stateDir, ACCOUNT_LIST_FILE);
     if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
     const held = pc.list.status();
-    pc.fixture.app.stop();
-    const again = relayFixture(false, { stateDir: pc.fixture.stateDir, accountOpensAll: true, accountService: { url: "https://account.test", fetch: pc.service.fetch } });
-    closes.push(() => again.app.stop());
-    const { accountMailbox, accountList } = again.app.context.services;
     const reads = pc.service.requests.filter((request) => request.includes("/v2/pc/list/log")).length;
-    await accountMailbox.pull();
-    await accountList!.settled();
-    expect(accountList!.status()).toMatchObject({ list: held.list, head: held.head, devices: held.devices, standing: held.standing, last_verdict: "same" });
+    const again = restartShadow(pc);
+    await again.pull();
+    expect(again.accountList.status()).toMatchObject({ list: held.list, head: held.head, devices: held.devices, standing: held.standing, last_verdict: "same" });
     expect(pc.service.requests.filter((request) => request.includes("/v2/pc/list/log")).length).toBe(reads);
-    // and from there on it takes what comes after its saved head
-    const phone = await listMember();
-    await account.addDevice(phone);
-    await accountMailbox.pull();
-    await accountList!.settled();
-    expect(accountList!.status()).toMatchObject({ head: account.place, devices: 3 });
+    await account.addDevice(await listMember());
+    await again.pull();
+    expect(again.accountList.status()).toMatchObject({ head: account.place, devices: 3 });
   });
+
   test("a file that is no copy is read again from the service, and decides nothing meanwhile", async () => {
     const pc = await shadowPc();
     const account = await TestList.start(pc.service, ACCOUNT);
@@ -121,36 +134,23 @@ describe("a PC in an account that has a signed list", () => {
     const held = pc.list.status();
     pc.fixture.app.stop();
     writeFileSync(join(pc.fixture.stateDir, ACCOUNT_LIST_FILE), "{ not a copy");
-    const again = relayFixture(false, { stateDir: pc.fixture.stateDir, accountOpensAll: true, accountService: { url: "https://account.test", fetch: pc.service.fetch } });
-    closes.push(() => again.app.stop());
-    const { accountMailbox, accountList } = again.app.context.services;
-    await accountMailbox.pull();
-    await accountList!.settled();
-    expect(accountList!.status()).toMatchObject({ list: held.list, head: held.head, devices: held.devices, error: null });
+    const again = restartShadow(pc);
+    await again.pull();
+    expect(again.accountList.status()).toMatchObject({ list: held.list, head: held.head, devices: held.devices, error: null });
   });
 });
 
 describe("the list decides nothing yet", () => {
   test("a device the list lets in and the snapshot does not is not let in", async () => {
-    const pc = await shadowPc();
-    const account = await TestList.start(pc.service, ACCOUNT);
-    await pc.pull();
-    await account.addPostedPc(pc.endpoint);
-    await pc.pull();
+    const { pc, account } = await addedShadow();
     expect(pc.list.status()).toMatchObject({ standing: "in", devices: 1 });
     expect(pc.rows().map((row) => row.key)).toEqual([pc.device.publicKey]);
     expect(await pc.signsIn(idOf(pc.serverId, account.first))).toBe(false);
   });
 
   test("a device the list put out and the snapshot still names keeps its sign-in", async () => {
-    const pc = await shadowPc();
-    const account = await TestList.start(pc.service, ACCOUNT);
-    await account.addDevice(pc.laptop);
-    await pc.pull();
-    await account.addPostedPc(pc.endpoint);
+    const { pc, account } = await addedShadow({ addLaptop: true });
     await account.remove(pc.laptop.key);
-    // the account service retires the laptop's registered key with its removal (its member key is that key, D11.4): only a
-    // snapshot that is wrong, or behind, still names it, which a PC from before the list trusts
     pc.service.tamperAccount(ACCOUNT, { eligibleAgain: [pc.device.publicKey] });
     await pc.pull();
     expect(pc.list.status()).toMatchObject({ standing: "in", devices: 1 });
@@ -160,13 +160,8 @@ describe("the list decides nothing yet", () => {
   });
 
   test("a PC the list put out stays in its account and keeps its rows", async () => {
-    const pc = await shadowPc();
-    const account = await TestList.start(pc.service, ACCOUNT);
-    await pc.pull();
-    await account.addPostedPc(pc.endpoint);
-    await pc.pull();
-    const posted = account.service.accountList(ACCOUNT)!.state.pcs[pc.endpoint]!.key!;
-    await account.remove(posted);
+    const { pc, account } = await addedShadow();
+    await account.remove(account.service.accountList(ACCOUNT)!.state.pcs[pc.endpoint]!.key!);
     await pc.pull();
     expect(pc.list.status()).toMatchObject({ standing: "out", pcs: 0 });
     expect(pc.services.devices.account()).toBe(ACCOUNT);
@@ -175,22 +170,10 @@ describe("the list decides nothing yet", () => {
 });
 
 describe("where the list would decide otherwise, the PC says so once", () => {
-  async function differing() {
-    const pc = await shadowPc();
-    const account = await TestList.start(pc.service, ACCOUNT);
-    await pc.pull();
-    await account.addPostedPc(pc.endpoint);
-    await pc.pull();
-    return { pc, account };
-  }
-  const said = (log: { mock: { calls: unknown[][] } }): Record<string, unknown>[] => log.mock.calls.map((call) => String(call[0])).filter((line) => line.includes("account.list.differs"))
-    .map((line) => { const { time: _time, ...event } = JSON.parse(line) as Record<string, unknown>; return event; });
-
   test("a device only the snapshot names, and one only the list names", async () => {
     const log = spyOn(console, "info").mockImplementation(() => {});
     try {
-      const { pc } = await differing();
-      // the first pull's snapshot read met a list that does not hold this PC yet, the second one that does
+      const { pc } = await addedShadow();
       expect(said(log)).toEqual([
         { event: "account.list.differs", snapshot: "admitted", list: "waiting", of: "device" },
         { event: "account.list.differs", snapshot: "admitted", list: "never_added", of: "credential" },
@@ -204,14 +187,13 @@ describe("where the list would decide otherwise, the PC says so once", () => {
   });
 
   test("a sign-in is compared too, and a difference already said is not said again", async () => {
-    const { pc, account } = await differing();
+    const { pc, account } = await addedShadow();
     const log = spyOn(console, "info").mockImplementation(() => {});
     const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
     try {
       const before = pc.list.status().differences;
       expect(await pc.signsIn(pc.device)).toBe(true);
       expect(await pc.signsIn(idOf(pc.serverId, account.first))).toBe(false);
-      // a stranger's key, and the first device's id with a signature of another key, are no difference
       expect(await pc.signsIn(idOf(pc.serverId, await listMember()))).toBe(false);
       expect(await pc.signsIn({ ...idOf(pc.serverId, account.first), keys: (await listMember()).keys })).toBe(false);
       await pc.list.settled();
@@ -221,15 +203,9 @@ describe("where the list would decide otherwise, the PC says so once", () => {
   });
 
   test("a sign-in of a device the list alone lets in is a difference only for the proof of its key", async () => {
-    const pc = await shadowPc();
-    const account = await TestList.start(pc.service, ACCOUNT);
-    await pc.pull();
-    await account.addPostedPc(pc.endpoint);
-    await pc.pull();
-    // a device the list lets in after the last snapshot read: only its sign-in can say so
+    const { pc, account } = await addedShadow();
     const phone = await listMember();
     await account.addDevice(phone);
-    // the snapshot is not served meanwhile, so no whole read says it first
     pc.service.opensAll = false;
     await pc.pull();
     const log = spyOn(console, "info").mockImplementation(() => {});
@@ -264,13 +240,7 @@ describe("where the list would decide otherwise, the PC says so once", () => {
 
 describe("what the account service shows wrongly changes the copy's verdict and nothing else", () => {
   async function following(other?: ListMember) {
-    const pc = await shadowPc();
-    const account = await TestList.start(pc.service, ACCOUNT);
-    await account.addDevice(pc.laptop);
-    if (other !== undefined) await account.addDevice(other);
-    await pc.pull();
-    await account.addPostedPc(pc.endpoint);
-    await pc.pull();
+    const { pc, account } = await addedShadow({ addLaptop: true, other });
     const before = { rows: pc.rows(), account: pc.services.devices.account(), status: pc.list.status() };
     const unchanged = () => {
       expect(pc.rows()).toEqual(before.rows);
@@ -291,8 +261,6 @@ describe("what the account service shows wrongly changes the copy's verdict and 
   });
 
   test("a withheld tail leaves the copy where it was", async () => {
-    // a device whose member key no sign-in registered: putting it out signs nobody out of the account service (D11.4), so
-    // the PC's rows are the snapshot's as before
     const other = await listMember();
     const { pc, account, before, unchanged, reader } = await following(other);
     pc.service.tamperList(account.id, { reader, withholdAfter: before.status.head!.seq });
@@ -317,16 +285,12 @@ describe("what the account service shows wrongly changes the copy's verdict and 
   test("another history under what a member signed raises the alarm, and adds nobody", async () => {
     const { pc, account, before, unchanged, reader } = await following();
     const other = await listMember();
-    // the first device signs a second continuation from entry 0: a history of its own that differs from the PC's
     const forked = await account.sign({ kind: "device", key: other.key, power: "full", role: "drive", until: null, enc: other.enc,
       card: await memberCard(other, account.id), sealed: null, rotates: false }, account.first, { seq: 0, hash: account.id });
-    // That one entry alone is what a member signed and left behind when another got its place: the first device went on in the list the PC
-    // holds, and nobody else signed on this one. It is refused, and no alarm rises.
     pc.service.tamperList(account.id, { reader, fork: [forked] });
     await pc.pull();
     expect(pc.list.status()).toMatchObject({ alarm: null, last_verdict: "refused chain_broken", head: before.status.head, devices: before.status.devices });
     unchanged();
-    // Another member signed on it: somebody lives on that history
     const lived = await account.sign({ kind: "remove", ends: other.key }, other, { seq: 1, hash: entryHash(entryFromText(forked).body) });
     pc.service.tamperList(account.id, { reader, fork: [forked, lived] });
     await pc.pull();
@@ -370,7 +334,6 @@ describe("nothing secret leaves the PC", () => {
     const sinks: { mockRestore(): void }[] = (["info", "log", "warn", "error"] as const).map((name) => spyOn(console, name).mockImplementation((...parts: unknown[]) => { lines.push(parts.map(String).join(" ")); }));
     try {
       const pc = await shadowPc();
-      // every call of a list route, as the PC's own code hands it over to be proved and sent
       const route = spyOn(pc.services.accountMailbox, "listRoute");
       sinks.push(route);
       const account = await TestList.start(pc.service, ACCOUNT);
@@ -391,9 +354,7 @@ describe("nothing secret leaves the PC", () => {
         for (const secret of [file.signing, file.encryption, own.key!, own.enc!, pc.laptop.key, account.first.key, pc.endpoint]) expect(text).not.toContain(secret);
         expect(text).not.toMatch(/[A-Za-z0-9_-]{100,}/);
       }
-      // the copy holds the list, which names public keys, and neither secret
       for (const secret of [file.signing, file.encryption]) expect(copy).not.toContain(secret);
-      // what the account service was sent holds neither secret, whole or in part; and it was sent the keys post
       expect(sent.some((body) => body.includes(own.key!) && body.includes(own.enc!))).toBe(true);
       for (const body of sent) {
         for (const secret of [file.signing, file.encryption]) for (const part of [secret, secret.slice(40, 100), secret.slice(-60)]) expect(body).not.toContain(part);

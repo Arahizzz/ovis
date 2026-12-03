@@ -24,6 +24,23 @@ function fixture(serveOnly = false, accountOpensAll = false) {
 afterEach(() => { for (const item of fixtures.splice(0)) item.close(); });
 const guard = [["content-type", "application/json"], ["x-herdr-machine", "1"]] as const;
 const fileTarget = (path: string) => `/api/fs/file?path=${encodeURIComponent(path)}`;
+const ignoreChannelClosed = (error: unknown) => {
+  if (!(error instanceof Error) || error.message !== "Secure channel closed") throw error;
+};
+
+async function authedLink(f: ReturnType<typeof relayFixture>, options?: Parameters<typeof relayConnection>[1], role: "drive" | "watch" = "drive") {
+  const device = await relayDevice(f, role);
+  const link = await relayConnection(f, options);
+  await link.auth(device);
+  return { device, link };
+}
+
+async function expectAuthRejected(link: Awaited<ReturnType<typeof relayConnection>>, device: Awaited<ReturnType<typeof relayDevice>>, code: Awaited<typeof link.serverError>) {
+  const admission = link.auth(device).catch((error: unknown) => error);
+  expect(await bounded(link.serverError)).toBe(code);
+  expect(await admission).toBeInstanceOf(Error);
+  expect(link.frames.some((frame) => frame.type === FrameType.AUTH_OK)).toBe(false);
+}
 
 it.each([false, true])("serves health through real protected channels and records the route template (Step 2: %s)", async accountOpensAll => {
   const f = fixture(false, accountOpensAll);
@@ -309,9 +326,7 @@ it("rejects OPEN before AUTH_OK without invoking the dispatcher", async () => {
   await link.channel.send(encodeFrame({
     type: FrameType.HTTP_OPEN, flags: 0, stream_id: 1,
     payload: { device_id: "0123456789abcdef", method: "GET", target: "/api/health", headers: [], body: "none" },
-  }).slice().buffer).catch((error: unknown) => {
-    if (!(error instanceof Error) || error.message !== "Secure channel closed") throw error;
-  });
+  }).slice().buffer).catch(ignoreChannelClosed);
   expect(await bounded(link.serverError)).toBe("protocol_error");
   expect(calls).toBe(0);
   console.log(`PREAUTH SESSION_ERROR=protocol_error handler_calls=${calls}`);
@@ -450,8 +465,7 @@ it("keeps the native pairing rate-limit status and retry header over relay HTTP"
 
 it("refuses WS_OPEN without an adapter hook and keeps HTTP available", async () => {
   const f = fixture();
-  const link = await relayConnection(f);
-  await link.auth(await relayDevice(f));
+  const { link } = await authedLink(f);
   const reset = deferred<string>();
   link.onFrame = (frame) => { if (frame.type === FrameType.RESET) reset.resolve(frame.payload.code); };
   link.mux.openWs({ target: "/ws", headers: [], protocols: [] });
@@ -462,7 +476,7 @@ it("refuses WS_OPEN without an adapter hook and keeps HTTP available", async () 
 it("captures the real dispatcher upgrade for an injected WebSocket adapter", async () => {
   const f = fixture();
   const captured = deferred<void>();
-  const link = await relayConnection(f, {
+  const { link } = await authedLink(f, {
     onWs: (stream, exchange) => {
       void handleRequest(exchange.request, exchange.context).then((response) => {
         expect(response).toBeUndefined();
@@ -473,7 +487,6 @@ it("captures the real dispatcher upgrade for an injected WebSocket adapter", asy
       }, captured.reject);
     },
   });
-  await link.auth(await relayDevice(f));
   link.mux.openWs({ target: "/ws", headers: [], protocols: [] });
   await bounded(captured.promise);
 });
@@ -715,11 +728,8 @@ it("keeps the engine's 413 when an unknown-length upload crosses the request cei
 it("rejects malformed binary frames without dispatch", async () => {
   const f = fixture();
   let calls = 0;
-  const link = await relayConnection(f, { dispatch: async () => { calls++; return new Response(); } });
-  await link.auth(await relayDevice(f));
-  await link.channel.send(new Uint8Array([1, FrameType.HTTP_OPEN]).buffer).catch((error: unknown) => {
-    if (!(error instanceof Error) || error.message !== "Secure channel closed") throw error;
-  });
+  const { link } = await authedLink(f, { dispatch: async () => { calls++; return new Response(); } });
+  await link.channel.send(new Uint8Array([1, FrameType.HTTP_OPEN]).buffer).catch(ignoreChannelClosed);
   expect(await bounded(link.serverError)).toBe("protocol_error");
   expect(calls).toBe(0);
 });
@@ -727,13 +737,12 @@ it("rejects malformed binary frames without dispatch", async () => {
 it("cancels the response producer when the client aborts mid-body", async () => {
   const f = fixture();
   const cancelled = deferred<void>();
-  const link = await relayConnection(f, {
+  const { link } = await authedLink(f, {
     dispatch: async () => new Response(new ReadableStream<Uint8Array>({
       pull(controller) { controller.enqueue(new Uint8Array(16376)); },
       cancel() { cancelled.resolve(); },
     }, { highWaterMark: 0 })),
   });
-  await link.auth(await relayDevice(f));
   const response = await link.open("/api/download").response;
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Missing response");
@@ -753,20 +762,14 @@ it("rejects a principal whose role changed between key verification and listener
     return principal;
   });
   try {
-    const link = await relayConnection(f);
-    const admission = link.auth(device).catch((error: unknown) => error);
-    expect(await bounded(link.serverError)).toBe("auth_changed");
-    expect(await admission).toBeInstanceOf(Error);
-    expect(link.frames.some((frame) => frame.type === FrameType.AUTH_OK)).toBe(false);
+    await expectAuthRejected(await relayConnection(f), device, "auth_changed");
   } finally { raced.mockRestore(); }
 });
 
 it("cannot dispatch the first request after its authenticated device is revoked", async () => {
   const f = fixture();
-  const device = await relayDevice(f);
   let calls = 0;
-  const link = await relayConnection(f, { dispatch: async () => { calls++; return new Response(); } });
-  await link.auth(device);
+  const { device, link } = await authedLink(f, { dispatch: async () => { calls++; return new Response(); } });
   const request = link.open("/api/health");
   const outcome = request.response.catch((error: unknown) => error);
   f.app.context.services.devices.revoke(device.id);
@@ -777,12 +780,7 @@ it("cannot dispatch the first request after its authenticated device is revoked"
 
 it("refuses relay admission on a serve-only installation", async () => {
   const f = fixture(true);
-  const device = await relayDevice(f);
-  const link = await relayConnection(f);
-  const admission = link.auth(device).catch((error: unknown) => error);
-  expect(await bounded(link.serverError)).toBe("auth_failed");
-  expect(await admission).toBeInstanceOf(Error);
-  expect(link.frames.some((frame) => frame.type === FrameType.AUTH_OK)).toBe(false);
+  await expectAuthRejected(await relayConnection(f), await relayDevice(f), "auth_failed");
 });
 
 it("preserves every whitelisted security header and drops cookies and unrelated response headers", async () => {
@@ -846,9 +844,7 @@ for (const invalid of [
     const bytes = new Uint8Array(8 + payload.length);
     bytes.set([1, FrameType.HTTP_OPEN, 0, 0, 0, 0, 0, 1]);
     bytes.set(payload, 8);
-    await link.channel.send(bytes.buffer).catch((error: unknown) => {
-      if (!(error instanceof Error) || error.message !== "Secure channel closed") throw error;
-    });
+    await link.channel.send(bytes.buffer).catch(ignoreChannelClosed);
     expect(await bounded(link.serverError)).toBe("protocol_error");
     expect(calls).toBe(0);
   });

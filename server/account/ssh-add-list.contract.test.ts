@@ -11,7 +11,7 @@ import { startBunRelay, type BunRelay } from "../../relay/bun.ts";
 import { cardHolds, signCard } from "../../shared/account-list.ts";
 import { importPublicKey } from "../../shared/relay-e2ee.ts";
 import { ListKeyStore } from "./list-keys.ts";
-import { listMember, TestList } from "./list.test-helpers.ts";
+import { listAndAdmit as admitListedPc, listMember, TestList } from "./list.test-helpers.ts";
 import { pairingPc, setUpFor, type Pc } from "./pairing.test-helpers.ts";
 import { askRecovery } from "./recovery.ts";
 import { link } from "../../scripts/plugin-link.ts";
@@ -46,16 +46,8 @@ async function addedPc(options: Parameters<typeof pairingPc>[0] = {}): Promise<P
 }
 
 /** What the owner's signed-in window does before the take: lists that PC with its own sign-in, then admits it. */
-async function listAndAdmit(pc: Pc, account = ACCOUNT): Promise<void> {
-  const identity = pc.app.context.services.relay.currentIdentity()!;
-  const token = pc.account.issueToken(account, { twoStep: true });
-  const call = (path: string, method: string, body: unknown) =>
-    pc.account.fetch(new Request(`https://account.test${path}`, { method, headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
-  const listed = await call(`/v1/pcs/${identity.server_id}`, "PUT", { label: "PC", public_key: bytesToHex(importPublicKey(identity.public_key)), relay: "wss://relay.ovis.sh" });
-  if (!listed.ok) throw new Error(`Not listed: ${listed.status} ${await listed.text()}`);
-  const admitted = await call(`/v1/pcs/${identity.server_id}/admit`, "POST", {});
-  if (!admitted.ok) throw new Error(`Not admitted: ${admitted.status} ${await admitted.text()}`);
-}
+const listAndAdmit = (pc: Pc, account = ACCOUNT) =>
+  admitListedPc(pc.account, pc.app.context.services.relay.currentIdentity()!, account);
 
 const endpointOf = (pc: Pc): string => bytesToHex(importPublicKey(pc.app.context.services.relay.currentIdentity()!.public_key));
 const serverIdOf = (pc: Pc): string => pc.app.context.services.relay.currentIdentity()!.server_id;

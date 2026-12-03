@@ -24,9 +24,24 @@ type Fixture = ReturnType<typeof relayFixture>;
 const fixtures: Fixture[] = [];
 afterEach(() => { for (const fixture of fixtures.splice(0)) fixture.close(); });
 
+const svc = (f: Fixture) => f.app.context.services;
+const approvalsOf = (f: Fixture) => svc(f).relay.approvals;
+const devicesOf = (f: Fixture) => svc(f).devices;
+const hasNewPhone = (f: Fixture) => devicesOf(f).list(null).some((d) => d.label === "New phone");
+const readRow = (f: Fixture, pred: (d: { label: string; relay_public_key?: string }) => boolean) => {
+  const registry = readDeviceRegistry(join(f.stateDir, "devices.json"));
+  return registry.kind === "ok" ? registry.devices.find(pred) : undefined;
+};
+
+async function generateDeviceKey(extractable = false) {
+  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, extractable, ["sign", "verify"]);
+  const publicKey = Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url");
+  return { keys, publicKey };
+}
+
 function fixture(): Fixture {
   const made = relayFixture(false, { accountOpensAll: false });
-  made.app.context.services.relay.approvals.openWindow();
+  approvalsOf(made).openWindow();
   fixtures.push(made);
   return made;
 }
@@ -95,8 +110,7 @@ async function phone(transport: Transport, serverKey: string) {
     events: { onopen: () => opened.resolve(), onmessage: (data) => inbox.push(data), onclose: () => closed.resolve() },
   });
   await bounded(opened.promise);
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  const publicKey = Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url");
+  const { keys, publicKey } = await generateDeviceKey();
   const send = (frame: MuxFrame) => channel.send(encodeFrame(frame).slice().buffer).catch(() => {});
   return {
     channel, inbox, publicKey, keys, closed: closed.promise, send,
@@ -113,14 +127,18 @@ async function phone(transport: Transport, serverKey: string) {
 
 type Phone = Awaited<ReturnType<typeof phone>>;
 
+const sendPairRequest = (p: Phone, commitment: string, label = "New phone", public_key = p.publicKey, extra: Record<string, unknown> = {}) =>
+  p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0, payload: { label, public_key, commitment, ...extra } as never });
+const sendPairReveal = (p: Phone, nonce: Uint8Array, extra: Record<string, unknown> = {}) =>
+  p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(nonce), ...extra } as never });
+
 async function compare(p: Phone): Promise<string> {
   const nonce = randomPairNonce();
   const binding = p.binding();
-  await p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0,
-    payload: { label: "New phone", public_key: p.publicKey, commitment: toBase64Url(pairCommitment(binding, p.publicKey, nonce)) } });
+  await sendPairRequest(p, toBase64Url(pairCommitment(binding, p.publicKey, nonce)));
   const challenge = await p.inbox.next();
   if (challenge.type !== FrameType.PAIR_CHALLENGE) throw new Error(`Expected PAIR_CHALLENGE, got ${challenge.type}`);
-  await p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(nonce) } });
+  await sendPairReveal(p, nonce);
   return pairDigits(binding, p.publicKey, nonce, fromBase64Url(challenge.payload.nonce));
 }
 
@@ -128,7 +146,7 @@ const confirm = (p: Phone) => p.send({ type: FrameType.PAIR_CONFIRM, flags: 0, s
 
 function prompts(f: Fixture, check: (list: RelayPairingRequest[]) => boolean): Promise<RelayPairingRequest[]> {
   const found = deferred<RelayPairingRequest[]>();
-  const stop = f.app.context.services.relay.approvals.subscribe((list) => { if (check(list)) found.resolve(list); });
+  const stop = approvalsOf(f).subscribe((list) => { if (check(list)) found.resolve(list); });
   return bounded(found.promise).finally(stop);
 }
 
@@ -141,6 +159,19 @@ async function direct(f: Fixture, clock?: MuxClock, extra: Pick<RelaySessionOpti
   return { p, session };
 }
 
+async function startPrompt(f: Fixture, opts: { features?: string[]; clock?: MuxClock; extra?: Pick<RelaySessionOptions, "refuseNewDevice">; count?: number } = {}) {
+  const { p, session } = await direct(f, opts.clock, opts.extra);
+  const welcome = await p.hello(opts.features);
+  const waiting = prompts(f, (list) => list.length === (opts.count ?? 1));
+  const digits = await compare(p);
+  const list = await waiting;
+  return { p, session, welcome, digits, request: list.at(-1)! };
+}
+
+async function withSpies<T>(spies: { mockRestore(): void }[], fn: () => Promise<T>): Promise<T> {
+  try { return await fn(); } finally { for (const s of spies) s.mockRestore(); }
+}
+
 async function sessionError(p: Phone): Promise<string> {
   for (;;) {
     const frame = await p.inbox.next();
@@ -150,60 +181,44 @@ async function sessionError(p: Phone): Promise<string> {
 
 test("a phone that offers the feature gets it, and pairs once its digits match and the owner approves", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  expect((await p.hello()).features).toEqual([PAIR_SAS_FEATURE]);
-  const waiting = prompts(f, (list) => list.length === 1);
-  const digits = await compare(p);
-  const [request] = await waiting;
-  expect(request?.digits).toBe(digits);
+  const { p, welcome, digits, request } = await startPrompt(f);
+  expect(welcome.features).toEqual([PAIR_SAS_FEATURE]);
+  expect(request.digits).toBe(digits);
   expect(digits).toMatch(/^[0-9]{6}$/);
   // the owner's approval alone does not finish it: the phone has to say they match too
-  expect(f.app.context.services.relay.approvals.decide(request!.id, true)).toBe(true);
-  const before = f.app.context.services.devices.list(null).length;
+  expect(approvalsOf(f).decide(request.id, true)).toBe(true);
+  const before = devicesOf(f).list(null).length;
   await confirm(p);
-  const admitted = await p.inbox.next();
-  expect(admitted.type).toBe(FrameType.AUTH_OK);
-  const devices = f.app.context.services.devices.list(null);
+  expect((await p.inbox.next()).type).toBe(FrameType.AUTH_OK);
+  const devices = devicesOf(f).list(null);
   expect(devices.length).toBe(before + 1);
   expect(devices.at(-1)).toMatchObject({ label: "New phone", role: "drive", via_relay: true });
-  expect(f.app.context.services.relay.approvals.list()).toEqual([]);
+  expect(approvalsOf(f).list()).toEqual([]);
 });
 
 test("on a pinned PC, a comparison approved for a key the list does not hold records the pairing and opens no session by it", async () => {
   const f = fixture();
-  const { devices, relay } = f.app.context.services;
+  const devices = devicesOf(f);
   // the PC follows its account's list, and the list holds no device under this key
-  const followed = spyOn(devices, "listFollowed").mockReturnValue(true);
-  const role = spyOn(devices, "listRoleOf").mockReturnValue(null);
-  try {
-    const { p } = await direct(f);
-    await p.hello();
-    const waiting = prompts(f, (list) => list.length === 1);
-    const digits = await compare(p);
-    const [request] = await waiting;
-    expect(request?.digits).toBe(digits);
-    expect(relay.approvals.decide(request!.id, true)).toBe(true);
+  await withSpies([spyOn(devices, "listFollowed").mockReturnValue(true), spyOn(devices, "listRoleOf").mockReturnValue(null)], async () => {
+    const { p, digits, request } = await startPrompt(f);
+    expect(request.digits).toBe(digits);
+    expect(approvalsOf(f).decide(request.id, true)).toBe(true);
     const before = devices.list(null).length;
     await confirm(p);
     // no AUTH_OK: the row is the account's id for the key, which the list alone answers for
     expect(await sessionError(p)).toBe("auth_failed");
     expect(devices.list(null).length).toBe(before + 1);
-  } finally { followed.mockRestore(); role.mockRestore(); }
+  });
 });
 
 test("on a pinned PC, a code used for a key that holds a row under the account's id makes a pairing under an id of its own, which is the PC's own business", async () => {
   const f = fixture();
-  const { devices, relay } = f.app.context.services;
-  const followed = spyOn(devices, "listFollowed").mockReturnValue(true);
-  const role = spyOn(devices, "listRoleOf").mockReturnValue(null);
-  try {
+  const devices = devicesOf(f);
+  await withSpies([spyOn(devices, "listFollowed").mockReturnValue(true), spyOn(devices, "listRoleOf").mockReturnValue(null)], async () => {
     // the row: a comparison approved at the PC for a key the list does not hold
-    const { p } = await direct(f);
-    await p.hello();
-    const waiting = prompts(f, (list) => list.length === 1);
-    await compare(p);
-    const [request] = await waiting;
-    expect(relay.approvals.decide(request!.id, true)).toBe(true);
+    const { p, request } = await startPrompt(f);
+    expect(approvalsOf(f).decide(request.id, true)).toBe(true);
     await confirm(p);
     expect(await sessionError(p)).toBe("auth_failed");
     const row = devices.list(null).at(-1)!;
@@ -212,51 +227,38 @@ test("on a pinned PC, a code used for a key that holds a row under the account's
     const again = await direct(f);
     await again.p.hello([]);
     await again.p.send({ type: FrameType.PAIR, flags: 0, stream_id: 0, payload: { code: devices.startPairing().code, label: "New phone", public_key: p.publicKey } });
-    const answer = await again.p.inbox.next();
     // a new row, under an id that is not the account's for the key: the person at the PC made that pairing
-    expect(answer.type).toBe(FrameType.AUTH_OK);
+    expect((await again.p.inbox.next()).type).toBe(FrameType.AUTH_OK);
     expect(devices.list(null).length).toBe(rows + 1);
     expect(devices.list(null).at(-1)!.id).not.toBe(row.id);
-  } finally { followed.mockRestore(); role.mockRestore(); }
+  });
 });
 
 test("an approved comparison leaves a pairing code that is still showing usable", async () => {
   const f = fixture();
-  const code = f.app.context.services.devices.startPairing();
-  const { p } = await direct(f);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  const [request] = await waiting;
+  const code = devicesOf(f).startPairing();
+  const { p, request } = await startPrompt(f);
   await confirm(p);
-  f.app.context.services.relay.approvals.decide(request!.id, true);
+  approvalsOf(f).decide(request.id, true);
   expect((await p.inbox.next()).type).toBe(FrameType.AUTH_OK);
-  expect(f.app.context.services.devices.activePairing()?.code).toBe(code.code);
+  expect(devicesOf(f).activePairing()?.code).toBe(code.code);
 });
 
 test("revoking every device ends a comparison under way, even one the owner already approved", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  const [request] = await waiting;
-  expect(f.app.context.services.relay.approvals.decide(request!.id, true)).toBe(true);
-  f.app.context.services.devices.revokeAll();
+  const { p, request } = await startPrompt(f);
+  expect(approvalsOf(f).decide(request.id, true)).toBe(true);
+  devicesOf(f).revokeAll();
   await confirm(p);
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.devices.list(null)).toEqual([]);
+  expect(devicesOf(f).list(null)).toEqual([]);
 });
 
 test("revoking every device withdraws a prompt still waiting", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  await waiting;
+  const { p } = await startPrompt(f);
   const cleared = prompts(f, (list) => list.length === 0);
-  f.app.context.services.devices.revokeAll();
+  devicesOf(f).revokeAll();
   await cleared;
   expect(await sessionError(p)).toBe("auth_failed");
 });
@@ -272,18 +274,14 @@ test("a phone that requires the feature is given it where this PC can bind the d
 
 test("an answer that lands after the comparison's deadline makes no device", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  const [request] = await waiting;
-  f.app.context.services.relay.approvals.decide(request!.id, true);
+  const { p, request } = await startPrompt(f);
+  approvalsOf(f).decide(request.id, true);
   setSystemTime(new Date(Date.now() + PAIR_APPROVAL_MS + 1_000));
   try {
     await confirm(p);
     expect(await sessionError(p)).toBe("timeout");
   } finally { setSystemTime(); }
-  expect(f.app.context.services.devices.list(null).some((device) => device.label === "New phone")).toBe(false);
+  expect(hasNewPhone(f)).toBe(false);
 });
 
 test("a PC whose owner copied no link without a code refuses a comparison before any prompt, and counts no failure", async () => {
@@ -291,27 +289,23 @@ test("a PC whose owner copied no link without a code refuses a comparison before
   fixtures.push(made);
   const { p } = await direct(made);
   await p.hello();
-  const nonce = randomPairNonce();
-  await p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0,
-    payload: { label: "Ovis update - click Approve", public_key: p.publicKey, commitment: toBase64Url(pairCommitment(p.binding(), p.publicKey, nonce)) } });
+  await sendPairRequest(p, toBase64Url(pairCommitment(p.binding(), p.publicKey, randomPairNonce())), "Ovis update - click Approve");
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(made.app.context.services.relay.approvals.list()).toEqual([]);
+  expect(approvalsOf(made).list()).toEqual([]);
   // twenty refusals later a QR code still pairs: the closed window spent none of the budget
   for (let index = 0; index < 20; index++) {
     const again = await direct(made);
     await again.p.hello();
-    await again.p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0,
-      payload: { label: "x", public_key: again.p.publicKey, commitment: toBase64Url(new Uint8Array(32)) } });
+    await sendPairRequest(again.p, toBase64Url(new Uint8Array(32)), "x");
     await sessionError(again.p);
   }
-  const devices = made.app.context.services.devices;
-  expect(() => devices.assertRelayPairing()).not.toThrow();
+  expect(() => devicesOf(made).assertRelayPairing()).not.toThrow();
 });
 
 test("the window closes ten minutes after the link was copied", () => {
   const made = relayFixture();
   fixtures.push(made);
-  const approvals = made.app.context.services.relay.approvals;
+  const approvals = approvalsOf(made);
   approvals.openWindow(1_000);
   expect(approvals.windowOpen(1_000 + 10 * 60_000 - 1)).toBe(true);
   expect(approvals.windowOpen(1_000 + 10 * 60_000)).toBe(false);
@@ -319,14 +313,10 @@ test("the window closes ten minutes after the link was copied", () => {
 
 test("the phone's word alone does not pair it: it waits for the owner", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  const [request] = await waiting;
+  const { p, request } = await startPrompt(f);
   await confirm(p);
-  expect(f.app.context.services.devices.list(null).some((device) => device.label === "New phone")).toBe(false);
-  expect(f.app.context.services.relay.approvals.decide(request!.id, true)).toBe(true);
+  expect(hasNewPhone(f)).toBe(false);
+  expect(approvalsOf(f).decide(request.id, true)).toBe(true);
   expect((await p.inbox.next()).type).toBe(FrameType.AUTH_OK);
 });
 
@@ -334,28 +324,23 @@ test("a phone that did not offer the feature is not given it, and a comparison w
   const f = fixture();
   const { p } = await direct(f);
   expect((await p.hello([])).features).toEqual([]);
-  await p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0,
-    payload: { label: "New phone", public_key: p.publicKey, commitment: toBase64Url(new Uint8Array(32)) } });
+  await sendPairRequest(p, toBase64Url(new Uint8Array(32)));
   expect(await sessionError(p)).toBe("protocol_error");
 });
 
 test("while its relay refuses new sessions, a comparison both people confirmed makes no device, and the relay is asked only then", async () => {
   const f = fixture();
   let asked = 0;
-  const { p, session } = await direct(f, undefined, { refuseNewDevice: () => { asked++; return true; } });
-  const failures = spyOn(f.app.context.services.devices, "noteRelayFailure");
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  const [request] = await waiting;
+  const failures = spyOn(devicesOf(f), "noteRelayFailure");
+  const { p, session, request } = await startPrompt(f, { extra: { refuseNewDevice: () => { asked++; return true; } } });
   const cleared = prompts(f, (list) => list.length === 0);
-  expect(f.app.context.services.relay.approvals.decide(request!.id, true)).toBe(true);
+  expect(approvalsOf(f).decide(request.id, true)).toBe(true);
   // a phone nobody vouched for is no device yet: nothing of the limit is decided, or said, before both confirmed
   expect(asked).toBe(0);
   await confirm(p);
   await cleared;
   expect(asked).toBe(1);
-  expect(f.app.context.services.devices.list(null).some((device) => device.label === "New phone")).toBe(false);
+  expect(hasNewPhone(f)).toBe(false);
   // no failed pairing, and no session error: the relay closes this client, and the phone hears why from it
   expect(failures).not.toHaveBeenCalled();
   expect(session.mux.active).toBe(true);
@@ -368,48 +353,40 @@ test("while its relay refuses new sessions, a comparison both people confirmed m
 
 test("declining on the PC ends the pairing, makes no device and counts as a failed pairing", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  const [request] = await waiting;
+  const { p, request } = await startPrompt(f);
   const cleared = prompts(f, (list) => list.length === 0);
-  expect(f.app.context.services.relay.approvals.decide(request!.id, false)).toBe(true);
+  expect(approvalsOf(f).decide(request.id, false)).toBe(true);
   expect(await sessionError(p)).toBe("auth_failed");
   await cleared;
-  expect(f.app.context.services.devices.list(null).some((device) => device.label === "New phone")).toBe(false);
+  expect(hasNewPhone(f)).toBe(false);
   // a decided pairing cannot be decided again, or approved after the fact
-  expect(f.app.context.services.relay.approvals.decide(request!.id, true)).toBe(false);
+  expect(approvalsOf(f).decide(request.id, true)).toBe(false);
 });
 
 test("an approval nobody asked for, or for a pairing already gone, approves nothing", async () => {
   const f = fixture();
-  expect(f.app.context.services.relay.approvals.decide("0011223344556677", true)).toBe(false);
+  expect(approvalsOf(f).decide("0011223344556677", true)).toBe(false);
   const base = `http://127.0.0.1:${f.app.port}`;
-  const response = await fetch(`${base}/api/relay/pairing`, {
+  const send = (decision: string) => fetch(`${base}/api/relay/pairing`, {
     method: "POST", headers: { origin: base, "content-type": "application/json", "x-herdr-update": "1" },
-    body: JSON.stringify({ id: "0011223344556677", decision: "approve" }),
+    body: JSON.stringify({ id: "0011223344556677", decision }),
   });
+  const response = await send("approve");
   expect(response.status).toBe(404);
   expect(((await response.json()) as { error: { code: string } }).error.code).toBe("relay_pairing_gone");
-  const malformed = await fetch(`${base}/api/relay/pairing`, {
-    method: "POST", headers: { origin: base, "content-type": "application/json", "x-herdr-update": "1" },
-    body: JSON.stringify({ id: "0011223344556677", decision: "yes" }),
-  });
-  expect(malformed.status).toBe(400);
+  expect((await send("yes")).status).toBe(400);
 });
 
 test("a revealed nonce that is not the committed one is refused before any prompt", async () => {
   const f = fixture();
   const { p } = await direct(f);
   await p.hello();
-  await p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0,
-    payload: { label: "New phone", public_key: p.publicKey, commitment: toBase64Url(pairCommitment(p.binding(), p.publicKey, randomPairNonce())) } });
+  await sendPairRequest(p, toBase64Url(pairCommitment(p.binding(), p.publicKey, randomPairNonce())));
   expect((await p.inbox.next()).type).toBe(FrameType.PAIR_CHALLENGE);
   // a phone that waits for the PC's nonce and then picks its own cannot keep its commitment
-  await p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(randomPairNonce()) } });
+  await sendPairReveal(p, randomPairNonce());
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.relay.approvals.list()).toEqual([]);
+  expect(approvalsOf(f).list()).toEqual([]);
 });
 
 test("a comparison taken before the window was closed raises no prompt when its digits come after the close", async () => {
@@ -417,28 +394,23 @@ test("a comparison taken before the window was closed raises no prompt when its 
   const { p } = await direct(f);
   await p.hello();
   const nonce = randomPairNonce();
-  await p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0,
-    payload: { label: "New phone", public_key: p.publicKey, commitment: toBase64Url(pairCommitment(p.binding(), p.publicKey, nonce)) } });
+  await sendPairRequest(p, toBase64Url(pairCommitment(p.binding(), p.publicKey, nonce)));
   expect((await p.inbox.next()).type).toBe(FrameType.PAIR_CHALLENGE);
-  f.app.context.services.relay.approvals.closeWindow();
-  f.app.context.services.relay.approvals.openWindow();
-  await p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(nonce) } });
+  approvalsOf(f).closeWindow();
+  approvalsOf(f).openWindow();
+  await sendPairReveal(p, nonce);
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.relay.approvals.list()).toEqual([]);
+  expect(approvalsOf(f).list()).toEqual([]);
 });
 
 test("a comparison approved on the PC makes no device when the phone confirms after the window was closed", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  await p.hello();
-  const shown = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  const [prompt] = await shown;
-  expect(f.app.context.services.relay.approvals.decide(prompt!.id, true)).toBe(true);
-  f.app.context.services.relay.approvals.closeWindow();
+  const { p, request } = await startPrompt(f);
+  expect(approvalsOf(f).decide(request.id, true)).toBe(true);
+  approvalsOf(f).closeWindow();
   await confirm(p);
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.devices.list(null).filter((device) => device.label === "New phone")).toEqual([]);
+  expect(devicesOf(f).list(null).filter((device) => device.label === "New phone")).toEqual([]);
 });
 
 test("replayed or out-of-order pairing frames end the session", async () => {
@@ -447,18 +419,13 @@ test("replayed or out-of-order pairing frames end the session", async () => {
     const { p } = await direct(f);
     await p.hello();
     const nonce = randomPairNonce();
-    const request: MuxFrame = { type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0,
-      payload: { label: "New phone", public_key: p.publicKey, commitment: toBase64Url(pairCommitment(p.binding(), p.publicKey, nonce)) } };
+    const commitment = toBase64Url(pairCommitment(p.binding(), p.publicKey, nonce));
     if (replay === "reveal-early") {
-      await p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(nonce) } });
-    } else if (replay === "confirm-early") {
-      await p.send(request);
+      await sendPairReveal(p, nonce);
+    } else if (replay === "confirm-early" || replay === "request-twice") {
+      await sendPairRequest(p, commitment);
       await p.inbox.next();
-      await confirm(p);
-    } else if (replay === "request-twice") {
-      await p.send(request);
-      await p.inbox.next();
-      await p.send(request);
+      await (replay === "confirm-early" ? confirm(p) : sendPairRequest(p, commitment));
     } else {
       const waiting = prompts(f, (list) => list.length === 1);
       await compare(p);
@@ -469,7 +436,7 @@ test("replayed or out-of-order pairing frames end the session", async () => {
     expect(await sessionError(p)).toBe("protocol_error");
     await bounded(p.closed);
   }
-  expect(f.app.context.services.relay.approvals.list()).toEqual([]);
+  expect(approvalsOf(f).list()).toEqual([]);
 });
 
 test("a commitment and reveal replayed into another connection give other digits", async () => {
@@ -479,31 +446,28 @@ test("a commitment and reveal replayed into another connection give other digits
   const firstWaiting = prompts(f, (list) => list.length === 1);
   const nonce = randomPairNonce();
   const commitment = toBase64Url(pairCommitment(first.p.binding(), first.p.publicKey, nonce));
-  await first.p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0, payload: { label: "New phone", public_key: first.p.publicKey, commitment } });
-  await first.p.inbox.next();
-  await first.p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(nonce) } });
+  const replay = async (p: Phone) => {
+    await sendPairRequest(p, commitment, "New phone", first.p.publicKey);
+    await p.inbox.next();
+    await sendPairReveal(p, nonce);
+  };
+  await replay(first.p);
   await firstWaiting;
   // the same request and reveal in a second channel: its binding differs, so the commitment no longer holds
   const second = await direct(f);
   await second.p.hello();
-  await second.p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0, payload: { label: "New phone", public_key: first.p.publicKey, commitment } });
-  await second.p.inbox.next();
-  await second.p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(nonce) } });
+  await replay(second.p);
   expect(await sessionError(second.p)).toBe("auth_failed");
-  expect(f.app.context.services.relay.approvals.list().length).toBe(1);
+  expect(approvalsOf(f).list().length).toBe(1);
 });
 
 test("a comparison nobody finishes ends at its deadline and withdraws its prompt", async () => {
   const f = fixture();
   const clock = new TestClock();
-  const { p } = await direct(f, clock);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  await waiting;
+  const { p } = await startPrompt(f, { clock });
   // well past the 10 s a code or a signature gets, the owner still has time
   clock.advance(15_000);
-  expect(f.app.context.services.relay.approvals.list().length).toBe(1);
+  expect(approvalsOf(f).list().length).toBe(1);
   const cleared = prompts(f, (list) => list.length === 0);
   // to the deadline exactly: further on, the mux's own 5 s teardown would beat its SESSION_ERROR
   clock.advance(PAIR_APPROVAL_MS - 15_000);
@@ -513,11 +477,7 @@ test("a comparison nobody finishes ends at its deadline and withdraws its prompt
 
 test("a phone that leaves withdraws its prompt", async () => {
   const f = fixture();
-  const { p } = await direct(f);
-  await p.hello();
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(p);
-  await waiting;
+  const { p } = await startPrompt(f);
   const cleared = prompts(f, (list) => list.length === 0);
   p.channel.close();
   await cleared;
@@ -525,18 +485,12 @@ test("a phone that leaves withdraws its prompt", async () => {
 
 test("at most three phones wait for approval at once", async () => {
   const f = fixture();
-  for (let index = 0; index < 3; index++) {
-    const { p } = await direct(f);
-    await p.hello();
-    const waiting = prompts(f, (list) => list.length === index + 1);
-    await compare(p);
-    await waiting;
-  }
+  for (let index = 0; index < 3; index++) await startPrompt(f, { count: index + 1 });
   const { p } = await direct(f);
   await p.hello();
   await compare(p);
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.relay.approvals.list().length).toBe(3);
+  expect(approvalsOf(f).list().length).toBe(3);
 });
 
 /**
@@ -555,10 +509,7 @@ async function intercepted(f: Fixture, rewrite: boolean) {
   let relayChallenge: Uint8Array | undefined;
   const fromPhone: MuxFrame[] = [];
   const relayPhoneNonce = randomPairNonce();
-  const relayDeviceKey = await (async () => {
-    const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-    return Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url");
-  })();
+  const { publicKey: relayDeviceKey } = await generateDeviceKey();
   const pcOpened = deferred<void>();
   const back = await openClientSecureChannel(relayBack, {
     daemonPublicKeyB64: exportPublicKey(pcKeys.publicKey),
@@ -662,14 +613,9 @@ async function remoteList(link: Link) {
   return { status: response.status, body: await response.json() as { pairings?: RemotePairingRequest[]; error?: { code: string } } };
 }
 
-async function accountComparison(f: Fixture) {
-  const { p } = await direct(f);
-  await p.hello([PAIR_SAS_FEATURE, PAIR_INTENT_ACCOUNT]);
-  const waiting = prompts(f, (list) => list.length === 1);
-  const digits = await compare(p);
-  const [request] = await waiting;
-  return { p, digits, request: request! };
-}
+const accountComparison = (f: Fixture) => startPrompt(f, { features: [PAIR_SAS_FEATURE, PAIR_INTENT_ACCOUNT] });
+const approveRemote = (link: Link, id: string, extra: Record<string, unknown>) =>
+  post(link, "/api/relay/pairing", { id, decision: "approve", ...extra });
 
 test("a phone may ask to join the account with its comparison, with one intent and only alongside pair-sas", async () => {
   const f = fixture();
@@ -695,25 +641,24 @@ test("a drive account member through the relay admits a device by picking its di
   expect(new Set(remote?.choices).size).toBe(3);
 
   expect(remote?.key).toBe(p.publicKey);
-  const approved = await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", digits });
+  const approved = await approveRemote(link, request.id, { digits });
   const deviceId = accountDeviceId("0123456789abcdef0123456789abcdef", p.publicKey);
   expect(approved.body).toEqual({ ok: true, device_id: deviceId });
   await confirm(p);
   const admitted = await p.inbox.next();
   expect(admitted.type === FrameType.AUTH_OK && admitted.payload.device_id).toBe(deviceId);
-  const registry = readDeviceRegistry(join(f.stateDir, "devices.json"));
-  expect(registry.kind === "ok" && registry.devices.find((device) => device.label === "New phone")?.added_by).toBe(member.id);
+  expect(readRow(f, (device) => device.label === "New phone")?.added_by).toBe(member.id);
 });
 
 test("a member's remote approval never lets in a key this PC holds back", async () => {
   const { f, member } = await accountFixture();
   const link = await signedIn(f, member);
   const { p, digits, request } = await accountComparison(f);
-  f.app.context.services.accountHolds.hold([p.publicKey]);
-  await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", digits });
+  svc(f).accountHolds.hold([p.publicKey]);
+  await approveRemote(link, request.id, { digits });
   await confirm(p);
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.devices.hasKey(p.publicKey)).toBe(false);
+  expect(devicesOf(f).hasKey(p.publicKey)).toBe(false);
 });
 
 test("every connected device hears of the admission and of the member that approved it", async () => {
@@ -761,31 +706,26 @@ test("a relay device that is not a drive account member can neither see nor deci
 test("a wrong pick refuses the device and counts against account pairings only", async () => {
   const { f, member } = await accountFixture();
   const link = await signedIn(f, member);
-  for (let failure = 0; failure < 19; failure++) f.app.context.services.devices.noteRelayFailure("account");
+  for (let failure = 0; failure < 19; failure++) devicesOf(f).noteRelayFailure("account");
   const { p, digits, request } = await accountComparison(f);
   const decoy = (await remoteList(link)).body.pairings![0]!.choices.find((choice) => choice !== digits)!;
-  expect((await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", digits: decoy })).body.error?.code).toBe("wrong_digits");
+  expect((await approveRemote(link, request.id, { digits: decoy })).body.error?.code).toBe("wrong_digits");
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.devices.list(null).some((device) => device.label === "New phone")).toBe(false);
+  expect(hasNewPhone(f)).toBe(false);
   // the twentieth failure paused account pairings, and nothing else
   const next = await direct(f);
   await next.p.hello([PAIR_SAS_FEATURE, PAIR_INTENT_ACCOUNT]);
-  await next.p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0, payload: { label: "Again", public_key: next.p.publicKey, commitment: toBase64Url(randomPairNonce()) } });
+  await sendPairRequest(next.p, toBase64Url(randomPairNonce()), "Again");
   expect(await sessionError(next.p)).toBe("auth_failed");
-  const local = await direct(f);
-  await local.p.hello([PAIR_SAS_FEATURE, PAIR_INTENT_PC]);
-  const waiting = prompts(f, (list) => list.length === 1);
-  await compare(local.p);
-  expect((await waiting)[0]?.intent).toBe("pc");
+  expect((await startPrompt(f, { features: [PAIR_SAS_FEATURE, PAIR_INTENT_PC] })).request.intent).toBe("pc");
 });
 
 test("account pairing failures do not pause pairing with a code", async () => {
   const f = fixture();
-  for (let failure = 0; failure < 20; failure++) f.app.context.services.devices.noteRelayFailure("account");
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  const publicKey = Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url");
+  for (let failure = 0; failure < 20; failure++) devicesOf(f).noteRelayFailure("account");
+  const { publicKey } = await generateDeviceKey();
   const link = await relayConnection(f);
-  const admitted = await link.pair(f.app.context.services.devices.startPairing().code, publicKey);
+  const admitted = await link.pair(devicesOf(f).startPairing().code, publicKey);
   expect(admitted.role).toBe("drive");
 });
 
@@ -793,8 +733,7 @@ test("through the relay to a PC in an account only a drive account member may st
   const { f, member } = await accountFixture();
   const outsider = await signedIn(f, await relayDevice(f));
   expect((await post(outsider, "/api/devices/pair/start", {})).body.error?.code).toBe("account_required");
-  const started = await post(await signedIn(f, member), "/api/devices/pair/start", {});
-  expect(started.status).toBe(200);
+  expect((await post(await signedIn(f, member), "/api/devices/pair/start", {})).status).toBe(200);
 });
 
 test("a PC in no account still lets a driving relay device start a pairing code", async () => {
@@ -806,22 +745,16 @@ test("an approver revoked before the phone confirms admits nothing", async () =>
   const { f, member } = await accountFixture();
   const link = await signedIn(f, member);
   const { p, digits, request } = await accountComparison(f);
-  expect((await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", digits })).status).toBe(200);
-  f.app.context.services.devices.revoke(member.id);
+  expect((await approveRemote(link, request.id, { digits })).status).toBe(200);
+  devicesOf(f).revoke(member.id);
   await confirm(p);
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.devices.list(null)).toEqual([]);
+  expect(devicesOf(f).list(null)).toEqual([]);
 });
 
 test("a comparison asking to join the account waits in the same three places as any other", async () => {
   const f = fixture();
-  for (let index = 0; index < 3; index++) {
-    const { p } = await direct(f);
-    await p.hello([PAIR_SAS_FEATURE, PAIR_INTENT_PC]);
-    const waiting = prompts(f, (list) => list.length === index + 1);
-    await compare(p);
-    await waiting;
-  }
+  for (let index = 0; index < 3; index++) await startPrompt(f, { features: [PAIR_SAS_FEATURE, PAIR_INTENT_PC], count: index + 1 });
   const { p } = await direct(f);
   await p.hello([PAIR_SAS_FEATURE, PAIR_INTENT_ACCOUNT]);
   await compare(p);
@@ -832,12 +765,12 @@ test("an approval ends for good when its approver is given another role before t
   const { f, member } = await accountFixture();
   const link = await signedIn(f, member);
   const { p, digits, request } = await accountComparison(f);
-  expect((await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", digits })).status).toBe(200);
-  f.app.context.services.devices.update(member.id, { role: "watch" });
-  f.app.context.services.devices.update(member.id, { role: "drive" });
+  expect((await approveRemote(link, request.id, { digits })).status).toBe(200);
+  devicesOf(f).update(member.id, { role: "watch" });
+  devicesOf(f).update(member.id, { role: "drive" });
   await confirm(p);
   expect(await sessionError(p)).toBe("auth_failed");
-  expect(f.app.context.services.devices.list(null).some((device) => device.label === "New phone")).toBe(false);
+  expect(hasNewPhone(f)).toBe(false);
 });
 
 test("a watch device on the PC's own address cannot read the digits of a waiting comparison", async () => {
@@ -877,12 +810,12 @@ async function askToJoin(f: Fixture, admitKey?: (key: string) => Promise<unknown
   await p.hello([PAIR_SAS_FEATURE, intent, ...(identity ? ["pair-pc-proof"] : [])]);
   await admitKey?.(p.publicKey);
   const nonce = randomPairNonce();
-  await p.send({ type: FrameType.PAIR_REQUEST, flags: 0, stream_id: 0, payload: { label: "Mac app", public_key: p.publicKey, commitment: toBase64Url(pairCommitment(p.binding(), p.publicKey, nonce)), ...(identity ? { server_key: bytesToHex(identity.keys.publicKey) } : {}) } });
+  await sendPairRequest(p, toBase64Url(pairCommitment(p.binding(), p.publicKey, nonce)), "Mac app", p.publicKey, identity ? { server_key: bytesToHex(identity.keys.publicKey) } : {});
   const answer = await p.inbox.next();
   if (answer.type !== FrameType.PAIR_CHALLENGE) return { p, refused: answer.type === FrameType.SESSION_ERROR ? answer.payload.code : String(answer.type) };
   const digits = pairDigits(p.binding(), p.publicKey, nonce, fromBase64Url(answer.payload.nonce));
   const proof = identity && (identity.replay ?? answerServerChallenge(answer.payload.server_challenge, identity.keys.secretKey, { role: "vouched-pc", server_id: deriveServerId(identity.keys.publicKey), connection_id: toBase64Url(p.binding()) }));
-  await p.send({ type: FrameType.PAIR_REVEAL, flags: 0, stream_id: 0, payload: { nonce: toBase64Url(nonce), ...(proof ? { server_proof: proof } : {}) } });
+  await sendPairReveal(p, nonce, proof ? { server_proof: proof } : {});
   return { p, proof, digits };
 }
 
@@ -903,7 +836,7 @@ test("an account join outside the pairing window is refused without an admission
 
 test("an admission for another key or another account does not open the way", async () => {
   const { f, admit } = await joinFixture();
-  const otherKey = toBase64Url(new Uint8Array(await crypto.subtle.exportKey("spki", (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])).publicKey)));
+  const { publicKey: otherKey } = await generateDeviceKey(true);
   expect((await askToJoin(f, () => admit(otherKey))).refused).toBe("auth_failed");
   expect((await askToJoin(f, (key) => admit(key, "acct_2"))).refused).toBe("auth_failed");
 });
@@ -1026,16 +959,16 @@ test("a PC vouched for is selected only alongside pair-sas, and alone among the 
 
 test("a PC vouched for is refused without a fresh admission for its own key, before any prompt and uncounted, even inside the pairing window", async () => {
   const { f, admit } = await joinFixture(Date.now, true);
-  const otherKey = toBase64Url(new Uint8Array(await crypto.subtle.exportKey("spki", (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])).publicKey)));
+  const { publicKey: otherKey } = await generateDeviceKey(true);
   // the owner's own pairing window invites phones, not another PC: it still needs its admission
-  f.app.context.services.relay.approvals.openWindow();
+  approvalsOf(f).openWindow();
   expect((await vouched(f)).refused).toBe("auth_failed");
   expect((await vouched(f, () => admit(otherKey))).refused).toBe("auth_failed");
   expect((await vouched(f, (key) => admit(key, "acct_2"))).refused).toBe("auth_failed");
-  expect(f.app.context.services.relay.approvals.list()).toEqual([]);
-  expect(f.app.context.services.relay.approvals.remoteList()).toEqual([]);
-  for (let index = 0; index < 19; index++) f.app.context.services.devices.noteRelayFailure("vouched");
-  expect(() => f.app.context.services.devices.assertRelayPairing("vouched")).not.toThrow();
+  expect(approvalsOf(f).list()).toEqual([]);
+  expect(approvalsOf(f).remoteList()).toEqual([]);
+  for (let index = 0; index < 19; index++) devicesOf(f).noteRelayFailure("vouched");
+  expect(() => devicesOf(f).assertRelayPairing("vouched")).not.toThrow();
 });
 
 test("a PC vouched for with an admission older than ten minutes is refused", async () => {
@@ -1045,58 +978,55 @@ test("a PC vouched for with an admission older than ten minutes is refused", asy
 
 test("a PC vouched for is refused by a PC with no drive account member to approve it", async () => {
   const { f, member, admit } = await joinFixture(Date.now, true);
-  f.app.context.services.devices.update(member.id, { role: "watch" });
+  devicesOf(f).update(member.id, { role: "watch" });
   expect((await vouched(f, (key) => admit(key))).refused).toBe("auth_failed");
 });
 
-test("on a PC pinned to its account's signed list, a PC vouched for is taken only when the list holds its relay key", async () => {
+async function withPinnedVouched(
+  holdsInitial: boolean,
+  extraSpies: (f: Fixture) => { mockRestore(): void }[],
+  fn: (ctx: { f: Fixture; link: Link; admit: (k: string) => Promise<unknown>; inList: { holds: boolean }; asked: string[] }) => Promise<void>,
+) {
   const { f, member, admit } = await joinFixture(Date.now, true);
-  const { devices, accountList, relay } = f.app.context.services;
-  await signedIn(f, member);
-  const followed = spyOn(devices, "listFollowed").mockReturnValue(true);
-  // the member that approves is one the list holds to drive with full power: nobody else approves on a pinned PC
-  const allows = spyOn(accountList!, "allowsJoins").mockReturnValue(true);
+  const { devices, accountList } = svc(f);
+  const link = await signedIn(f, member);
+  const inList = { holds: holdsInitial };
   const asked: string[] = [];
-  const inList = { holds: false };
-  const holds = spyOn(accountList!, "holdsPc").mockImplementation((endpoint) => { asked.push(endpoint); return inList.holds; });
-  try {
+  await withSpies([
+    spyOn(devices, "listFollowed").mockReturnValue(true),
+    spyOn(accountList!, "allowsJoins").mockReturnValue(true),
+    spyOn(accountList!, "holdsPc").mockImplementation((endpoint) => { asked.push(endpoint); return inList.holds; }),
+    ...extraSpies(f),
+  ], () => fn({ f, link, admit, inList, asked }));
+}
+
+test("on a PC pinned to its account's signed list, a PC vouched for is taken only when the list holds its relay key", async () => {
+  await withPinnedVouched(false, () => [], async ({ f, admit, inList, asked }) => {
     const identity = { keys: generateKeyPair() };
     // a fresh admission of the account service is not enough any more: refused before any prompt
     expect((await askToJoin(f, (key) => admit(key), PAIR_INTENT_VOUCHED, identity)).refused).toBe("auth_failed");
     expect(asked).toEqual([bytesToHex(identity.keys.publicKey)]);
-    expect(relay.approvals.remoteList()).toEqual([]);
+    expect(approvalsOf(f).remoteList()).toEqual([]);
     inList.holds = true;
     const prompt = remotePrompt(f);
     expect((await askToJoin(f, (key) => admit(key), PAIR_INTENT_VOUCHED, identity)).refused).toBeUndefined();
     expect(await prompt).toMatchObject({ vouched: true, proven_server_id: deriveServerId(identity.keys.publicKey) });
-  } finally { followed.mockRestore(); allows.mockRestore(); holds.mockRestore(); }
+  });
 });
 
 test("on a pinned PC, another PC of the account is let in to watch for as long as the list holds the relay key its join proved: at its comparison, at every later sign-in, and no longer", async () => {
-  const { f, member, admit } = await joinFixture(Date.now, true);
-  const { devices, accountList } = f.app.context.services;
-  const link = await signedIn(f, member);
-  const followed = spyOn(devices, "listFollowed").mockReturnValue(true);
-  const allows = spyOn(accountList!, "allowsJoins").mockReturnValue(true);
-  // the list holds no DEVICE under that PC's key: what it holds is the PC, by its relay key
-  const role = spyOn(devices, "listRoleOf").mockReturnValue(null);
-  const inList = { holds: true };
-  const asked: string[] = [];
-  const holds = spyOn(accountList!, "holdsPc").mockImplementation((endpoint) => { asked.push(endpoint); return inList.holds; });
-  try {
+  await withPinnedVouched(true, (f) => [spyOn(devicesOf(f), "listRoleOf").mockReturnValue(null)], async ({ f, link, admit, inList, asked }) => {
     const identity = { keys: generateKeyPair() };
     const prompt = remotePrompt(f);
     const { p } = await askToJoin(f, (key) => admit(key), PAIR_INTENT_VOUCHED, identity);
     const request = await prompt;
-    expect((await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", proven_server_id: request.proven_server_id, pc_label: "Verified PC" })).status).toBe(200);
+    expect((await approveRemote(link, request.id, { proven_server_id: request.proven_server_id, pc_label: "Verified PC" })).status).toBe(200);
     await confirm(p);
     const admitted = await p.inbox.next();
     expect(admitted).toMatchObject({ type: FrameType.AUTH_OK, payload: { role: "watch" } });
     if (admitted.type !== FrameType.AUTH_OK) throw new Error("not let in");
     // the row keeps which PC it is: the relay key the join proved
-    const registry = readDeviceRegistry(join(f.stateDir, "devices.json"));
-    const row = registry.kind === "ok" ? registry.devices.find((device) => device.relay_public_key === p.publicKey) : undefined;
-    expect(row).toMatchObject({ id: admitted.payload.device_id, role: "watch", vouched_pc: bytesToHex(identity.keys.publicKey) });
+    expect(readRow(f, (d) => d.relay_public_key === p.publicKey)).toMatchObject({ id: admitted.payload.device_id, role: "watch", vouched_pc: bytesToHex(identity.keys.publicKey) });
     // it signs in again later, and the list is asked about that relay key each time
     const pcDevice = { id: admitted.payload.device_id, keys: p.keys, publicKey: p.publicKey };
     asked.length = 0;
@@ -1105,38 +1035,29 @@ test("on a pinned PC, another PC of the account is let in to watch for as long a
     expect(asked).toContain(bytesToHex(identity.keys.publicKey));
     // the list removes that PC: its session ends, and it signs in no more
     inList.holds = false;
-    devices.recheckListedSessions();
+    devicesOf(f).recheckListedSessions();
     expect(await bounded(again.serverError)).toBe("auth_revoked");
     // refused by name, not left unanswered
     const refused = await relayConnection(f);
     void refused.auth(pcDevice).catch(() => undefined);
     expect(await bounded(refused.serverError)).toBe("auth_failed");
-  } finally { followed.mockRestore(); allows.mockRestore(); role.mockRestore(); holds.mockRestore(); }
+  });
 });
 
 test("on a pinned PC, a PC vouched for whose relay key the list removed while its comparison waited is not taken: no row, no session", async () => {
-  const { f, member, admit } = await joinFixture(Date.now, true);
-  const { devices, accountList } = f.app.context.services;
-  const link = await signedIn(f, member);
-  const followed = spyOn(devices, "listFollowed").mockReturnValue(true);
-  // the member that approves is one the list holds to drive with full power: nobody else approves on a pinned PC
-  const allows = spyOn(accountList!, "allowsJoins").mockReturnValue(true);
-  const inList = { holds: true };
-  const holds = spyOn(accountList!, "holdsPc").mockImplementation(() => inList.holds);
-  try {
+  await withPinnedVouched(true, () => [], async ({ f, link, admit, inList }) => {
     const identity = { keys: generateKeyPair() };
     const prompt = remotePrompt(f);
     const { p } = await askToJoin(f, (key) => admit(key), PAIR_INTENT_VOUCHED, identity);
     const request = await prompt;
     // its removal reaches this PC while the member has not answered yet
     inList.holds = false;
-    expect((await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", proven_server_id: request.proven_server_id, pc_label: "Verified PC" })).status).toBe(200);
+    expect((await approveRemote(link, request.id, { proven_server_id: request.proven_server_id, pc_label: "Verified PC" })).status).toBe(200);
     await confirm(p);
     const answer = await p.inbox.next();
     expect([answer.type, answer.type === FrameType.SESSION_ERROR ? answer.payload.code : null]).toEqual([FrameType.SESSION_ERROR, "auth_failed"]);
-    const registry = readDeviceRegistry(join(f.stateDir, "devices.json"));
-    expect(registry.kind === "ok" && registry.devices.some((row) => row.relay_public_key === p.publicKey)).toBe(false);
-  } finally { followed.mockRestore(); allows.mockRestore(); holds.mockRestore(); }
+    expect(readRow(f, (row) => row.relay_public_key === p.publicKey)).toBeUndefined();
+  });
 });
 
 test("a PC vouched for waits for a member as 'pair this PC', and an approval makes a watch row the approver added, no member", async () => {
@@ -1147,13 +1068,12 @@ test("a PC vouched for waits for a member as 'pair this PC', and an approval mak
   const request = await prompt;
   // the approver's app is asked to pair this PC only, so it signs no add and introduces nothing
   expect(request).toMatchObject({ label: request.proven_server_id, intent: "pc", vouched: true, key: p.publicKey });
-  expect(f.app.context.services.relay.approvals.list()).toEqual([]);
-  expect(f.app.context.services.relay.approvals.decide(request.id, true)).toBe(false);
-  expect((await post(link, "/api/relay/pairing", { id: request.id, decision: "approve", proven_server_id: request.proven_server_id, pc_label: "Verified PC" })).status).toBe(200);
+  expect(approvalsOf(f).list()).toEqual([]);
+  expect(approvalsOf(f).decide(request.id, true)).toBe(false);
+  expect((await approveRemote(link, request.id, { proven_server_id: request.proven_server_id, pc_label: "Verified PC" })).status).toBe(200);
   await confirm(p);
   expect((await p.inbox.next()).type).toBe(FrameType.AUTH_OK);
-  const registry = readDeviceRegistry(join(f.stateDir, "devices.json"));
-  const row = registry.kind === "ok" ? registry.devices.find((device) => device.relay_public_key === p.publicKey) : undefined;
+  const row = readRow(f, (device) => device.relay_public_key === p.publicKey);
   expect(row).toMatchObject({ label: "Verified PC", role: "watch", added_by: member.id });
   expect(row).not.toHaveProperty("account");
   expect(row).not.toHaveProperty("account_add");

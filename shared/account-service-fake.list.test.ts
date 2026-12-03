@@ -15,1452 +15,897 @@ const BASE = "https://account.test";
 const ACCOUNT = "acct_1";
 const T0 = Date.UTC(2026, 10, 24, 12);
 const MINUTE = 60_000;
-
 const P256 = { name: "ECDSA", namedCurve: "P-256" } as const;
 const ECDH = { name: "ECDH", namedCurve: "P-256" } as const;
 const SIGN = { name: "ECDSA", hash: "SHA-256" } as const;
-const spki = async (key: CryptoKey) => toBase64Url(new Uint8Array(await crypto.subtle.exportKey("spki", key)));
+const AT0 = { seq: 0, list: "", prev: "" } as const;
 
+const spki = async (key: CryptoKey) => toBase64Url(new Uint8Array(await crypto.subtle.exportKey("spki", key)));
 interface Key { readonly key: string; readonly enc: string; readonly pair: CryptoKeyPair }
 async function newKey(): Promise<Key> {
   const pair = await crypto.subtle.generateKey(P256, true, ["sign", "verify"]);
-  const enc = await spki((await crypto.subtle.generateKey(ECDH, true, ["deriveBits"])).publicKey);
-  return { key: await spki(pair.publicKey), enc, pair };
+  return { key: await spki(pair.publicKey), enc: await spki((await crypto.subtle.generateKey(ECDH, true, ["deriveBits"])).publicKey), pair };
 }
+const newKeys = (n: number) => Promise.all(Array.from({ length: n }, newKey));
+const machine = () => { const keys = x25519.keygen(); return { keys, serverId: deriveServerId(keys.publicKey), endpoint: bytesToHex(keys.publicKey) }; };
+type Machine = ReturnType<typeof machine>;
 
-/** Names as an entry carries them, under epoch 0 unless said: bytes the service never opens. */
-const sealed = (epoch = 0): Sealed => ({ epoch, bytes: Uint8Array.from({ length: 60 }, (_, index) => index) });
+const sealed = (epoch = 0): Sealed => ({ epoch, bytes: Uint8Array.from({ length: 60 }, (_, i) => i) });
 const OPENS = (epoch: number) => (epoch + 10).toString(16).padStart(2, "0").repeat(32);
-/** A wrap as the service sees one: 151 characters, checked for their length and spelling only. */
 const WRAP = (n: number) => toBase64Url(new Uint8Array(113).fill(n));
+const NONCE = (n: number) => toBase64Url(new Uint8Array(32).fill(n));
+const rowOf = <Row>(rows: { readonly [name: string]: Row }, name: string): Row | undefined => (Object.hasOwn(rows, name) ? rows[name] : undefined);
 
-interface Place { readonly seq: number; readonly list: string; readonly prev: string }
-interface Signed { readonly text: string; readonly head: ListPlace }
-async function sign(by: Key, place: Place, kind: ListKind, issuedAt: number): Promise<Signed> {
+async function sign(by: Key, place: { seq: number; list: string; prev: string }, kind: ListKind, issuedAt: number) {
   const entry = await signEntry(kindBody({ ...place, issued_at: issuedAt, signer: by.key }, kind), by.pair.privateKey);
   return { text: entryToText(entry), head: { seq: place.seq, hash: entryHash(entry.body) } };
 }
-/** Entries signed one after the other from `head` on: their texts, and the head after the last. */
-async function chain(list: string, head: ListPlace, steps: readonly (readonly [Key, ListKind])[], issuedAt: number): Promise<{ texts: string[]; head: ListPlace }> {
+async function chain(list: string, head: ListPlace, steps: readonly (readonly [Key, ListKind])[], issuedAt: number) {
   const texts: string[] = [];
   let at = head;
-  for (const [by, kind] of steps) {
-    const signed = await sign(by, { seq: at.seq + 1, list, prev: at.hash }, kind, issuedAt);
-    texts.push(signed.text);
-    at = signed.head;
-  }
+  for (const [by, kind] of steps) { const s = await sign(by, { seq: at.seq + 1, list, prev: at.hash }, kind, issuedAt); texts.push(s.text); at = s.head; }
   return { texts, head: at };
 }
 
 const cardOf = (key: Key, list: string, endpoint: string | null = null, invite: string | null = null) => signCard({ key: key.key, enc: key.enc, list, endpoint, invite }, key.pair.privateKey);
 const genesisOf = (owner: Key, account = ACCOUNT): ListKind => ({ kind: "genesis", account, enc: owner.enc, opens: OPENS(0), sealed: sealed() });
-const deviceOf = async (key: Key, list: string, rotates = false, card?: string): Promise<ListKind> =>
-  ({ kind: "device", key: key.key, power: "full", role: "drive", until: null, enc: key.enc, card: card ?? await cardOf(key, list), sealed: sealed(), rotates });
+const deviceOf = async (key: Key, list: string, rotates = false, card?: string, names: Sealed | null = sealed()): Promise<ListKind> =>
+  ({ kind: "device", key: key.key, power: "full", role: "drive", until: null, enc: key.enc, card: card ?? await cardOf(key, list), sealed: names, rotates });
 const pcOf = async (key: Key, list: string, endpoint: string): Promise<ListKind> => ({ kind: "pc", key: key.key, endpoint, enc: key.enc, card: await cardOf(key, list, endpoint), sealed: sealed() });
 const inviteOf = (key: Key, exp: number, auto = true, uses = 1, names: Sealed | null = sealed()): ListKind => ({ kind: "invite", key: key.key, exp, uses, auto, sealed: names });
 const joinOf = async (key: Key, list: string, endpoint: string, invite: Key, names: Sealed | null = sealed()): Promise<ListKind> =>
   ({ kind: "join", endpoint, pc: key.key, enc: key.enc, card: await cardOf(key, list, endpoint, invite.key), sealed: names });
 const removeOf = (key: Key): ListKind => ({ kind: "remove", ends: key.key });
 const epochOf = (epoch: number): ListKind => ({ kind: "epoch", epoch, opens: OPENS(epoch + 1), link: new Uint8Array(61) });
+const carriedKey = (key: Key): ListKind => ({ kind: "carried", key: key.key, role: "drive", sealed: sealed() });
+const carriedPc = (pc: Machine): ListKind => ({ kind: "carried", endpoint: pc.endpoint, sealed: sealed() });
+
+async function linkOf(list: string, member: Key, device: Key, account = ACCOUNT) {
+  const bytes = new Uint8Array(linkBytes({ account, list, key: member.key, device: device.key }));
+  const by = async (k: Key) => toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, k.pair.privateKey, bytes)));
+  return { member: await by(member), device: await by(device) };
+}
+const lineProof = async (list: string, pc: Machine, card: Key, line: Key, account = ACCOUNT) =>
+  toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, line.pair.privateKey, lineProofBytes({ account, server_id: pc.serverId, list, card: { key: card.key, enc: card.enc, endpoint: pc.endpoint } }))));
+const redeemOverLineChallenge = async (list: string, pc: Machine, card: Key, line: Key) =>
+  toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, line.pair.privateKey, inviteRedeemBytes({ account: ACCOUNT, server_id: pc.serverId, public_key: pc.endpoint, challenge_id: lineChallenge(list, { key: card.key, enc: card.enc, endpoint: pc.endpoint }) }))));
 
 interface Answer {
   readonly now: number;
   readonly error?: { readonly code: string; readonly message?: string; readonly index?: number; readonly outcome?: string; readonly reason?: string | null; readonly head?: ListPlace; readonly list?: string };
   readonly list?: string | null | { readonly id: string; readonly head: ListPlace };
-  readonly head?: ListPlace;
-  readonly after?: number | null;
-  readonly entries?: readonly string[];
-  readonly more?: boolean;
-  readonly placed?: number;
+  readonly head?: ListPlace; readonly after?: number | null; readonly entries?: readonly string[]; readonly more?: boolean; readonly placed?: number;
   readonly wraps?: readonly { readonly epoch: number; readonly wrap: string }[];
   readonly claims?: readonly { readonly key: string; readonly enc: string; readonly card: string; readonly until: number }[];
   readonly posts?: readonly { readonly endpoint: string; readonly server_id: string; readonly key: string; readonly enc: string; readonly card: string; readonly until: number; readonly attempt: ListAttempt | null }[];
-  readonly attempt?: ListAttempt | null;
-  readonly key?: string;
-  readonly endpoint?: string;
-  readonly until?: number;
+  readonly attempt?: ListAttempt | null; readonly key?: string; readonly endpoint?: string; readonly until?: number;
 }
 interface Called { readonly status: number; readonly body: Answer; readonly headers: Headers }
+const refusal = (c: Called) => `${c.status} ${c.body.error?.code}`;
+const errAt = (c: Called) => [refusal(c), c.body.error?.index];
+const errInfo = (c: Called) => [refusal(c), c.body.error?.index, c.body.error?.outcome, c.body.error?.reason];
+const errReason = (c: Called) => [refusal(c), c.body.error?.index, c.body.error?.reason ?? null];
 
-/** One world: a fake service on a clock the test moves, with every account on the list switch, and the account's first device. */
-async function world() {
+async function world(opts: { opensAll?: boolean; migrate?: string } = {}) {
   let clock = T0;
   const service = new FakeAccountService(() => clock);
   service.listAccounts = "*";
+  if (opts.opensAll) service.opensAll = true;
+  if (opts.migrate !== undefined) service.listMigrateAccounts = opts.migrate;
   const owner = await newKey();
   const token = service.issueToken(ACCOUNT);
+  const tok = (acct = ACCOUNT, device = false) => service.issueToken(acct, device ? { device: true } : undefined);
+  const devTok = (acct = ACCOUNT) => tok(acct, true);
   const call = async (method: string, path: string, body?: unknown, bearer?: string): Promise<Called> => {
-    const response = await service.fetch(new Request(BASE + path, {
+    const res = await service.fetch(new Request(BASE + path, {
       method, ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
       headers: { "content-type": "application/json", ...(bearer === undefined ? {} : { authorization: `Bearer ${bearer}` }) },
     }));
-    const text = await response.text();
-    return { status: response.status, body: (text === "" ? {} : JSON.parse(text)) as Answer, headers: response.headers };
+    const text = await res.text();
+    return { status: res.status, body: (text === "" ? {} : JSON.parse(text)) as Answer, headers: res.headers };
   };
   const tick = (ms: number) => { clock += ms; };
   const seconds = () => Math.floor(clock / 1000);
-  const place = (list: string, entries: readonly string[], wraps?: readonly ListWrap[], bearer = token) =>
-    call("POST", `/v2/lists/${list}/entries`, { entries, ...(wraps === undefined ? {} : { wraps }) }, bearer);
-  const claim = async (list: string, key: Key, bearer = token, more: Record<string, unknown> = {}) =>
-    call("POST", `/v2/lists/${list}/claims`, { key: key.key, enc: key.enc, card: await cardOf(key, list), ...more }, bearer);
-  const log = (list: string, query = "", bearer = token) => call("GET", `/v2/lists/${list}/log${query}`, undefined, bearer);
-  /** The account's list, started by the owner with its own wrap. */
-  const start = async (wraps: readonly ListWrap[] = [{ epoch: 0, member: owner.enc, wrap: WRAP(1) }]) => {
-    const first = await sign(owner, { seq: 0, list: "", prev: "" }, genesisOf(owner), seconds());
-    const made = await call("POST", "/v2/lists", { entry: first.text, wraps }, token);
+  const acct = (a = ACCOUNT) => service.accountList(a);
+  const create = (body: Record<string, unknown>, bearer = token) => call("POST", "/v2/lists", body, bearer);
+  const place = (list: string, entries: readonly string[], wWraps?: readonly ListWrap[], bearer = token) => call("POST", `/v2/lists/${list}/entries`, { entries, ...(wWraps === undefined ? {} : { wraps: wWraps }) }, bearer);
+  const claim = async (list: string, key: Key, bearer = token, more: Record<string, unknown> = {}) => call("POST", `/v2/lists/${list}/claims`, { key: key.key, enc: key.enc, card: await cardOf(key, list), ...more }, bearer);
+  const log = (list: string, q = "", bearer = token) => call("GET", `/v2/lists/${list}/log${q}`, undefined, bearer);
+  const mine = (bearer = token) => call("GET", "/v2/lists/mine", undefined, bearer);
+  const wraps = (list: string, member: string, bearer = token) => call("GET", `/v2/lists/${list}/wraps?member=${member}`, undefined, bearer);
+  const claims = (list: string, bearer = token) => call("GET", `/v2/lists/${list}/claims`, undefined, bearer);
+  const posts = (list: string, bearer = token) => call("GET", `/v2/lists/${list}/posts`, undefined, bearer);
+  const delPc = (pc: Machine, bearer = token) => call("DELETE", `/v1/pcs/${pc.serverId}`, undefined, bearer);
+  const inv = async (ttl = 600, auto = true, uses = 1, names: Sealed | null = sealed(), key?: Key) => inviteOf(key ?? await newKey(), seconds() + ttl, auto, uses, names);
+  const proof = async (pc: Machine): Promise<Record<string, string>> => {
+    const ch = (await call("POST", "/v1/pc/challenge", { server_id: pc.serverId, public_key: pc.endpoint })).body as unknown as { challenge_id: string; frame: string };
+    return { server_id: pc.serverId, public_key: pc.endpoint, challenge_id: ch.challenge_id, proof: answerServerChallenge(ch.frame, pc.keys.secretKey, { server_id: pc.serverId, role: "account", connection_id: ch.challenge_id })! };
+  };
+  const pcCall = async (pc: Machine, path: string, body: Record<string, unknown>) => call("POST", path, { ...(await proof(pc)), ...body });
+  const postKeys = async (pc: Machine, list: string, key: Key, more: Record<string, unknown> = {}) =>
+    pcCall(pc, "/v2/pc/list/keys", { list, key: key.key, enc: key.enc, card: await cardOf(key, list, pc.endpoint), ...more });
+  const listPc = async (pc = machine(), bearer = token) => { expect((await call("PUT", `/v1/pcs/${pc.serverId}`, { label: "tower", public_key: pc.endpoint, relay: "wss://relay.test" }, bearer)).status).toBe(200); return pc; };
+  const pull = async (pc: Machine, withList = true) => (await pcCall(pc, "/v1/pc/mailbox", { ack: null, account: ACCOUNT, ...(withList ? { with_list: true } : {}) })).body as unknown as Record<string, unknown>;
+  const keyProof = async (bearer: string, signer: Key, purpose: PcAddPurpose, list: string, slot = "") => {
+    const ch = (await call("POST", "/v1/pcs/challenge", {}, bearer)).body as unknown as { challenge_id: string; challenge: string };
+    return { challenge_id: ch.challenge_id, signature: toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, signer.pair.privateKey, pcAddSigningBytes(purpose, ACCOUNT, list, slot, ch.challenge_id, ch.challenge)))) };
+  };
+  const start = async (wWraps: readonly ListWrap[] = [{ epoch: 0, member: owner.enc, wrap: WRAP(1) }]) => {
+    const first = await sign(owner, AT0, genesisOf(owner), seconds());
+    const made = await create({ entry: first.text, wraps: wWraps });
     expect(made.status).toBe(201);
     return { list: made.body.list as string, head: made.body.head!, first: first.text };
   };
-  return { service, owner, token, call, tick, seconds, place, claim, log, start };
-}
-type World = Awaited<ReturnType<typeof world>>;
-
-const code = (called: Called) => called.body.error?.code;
-const refusal = (called: Called) => `${called.status} ${code(called)}`;
-
-function machine() {
-  const keys = x25519.keygen();
-  return { keys, serverId: deriveServerId(keys.publicKey), endpoint: bytesToHex(keys.publicKey) };
-}
-type Machine = ReturnType<typeof machine>;
-
-/** A PC's relay-key proof for one call: a challenge of POST /v1/pc/challenge, answered with role `account`. */
-async function proof(w: World, pc: Machine): Promise<Record<string, string>> {
-  const challenge = await (await w.service.fetch(new Request(`${BASE}/v1/pc/challenge`, { method: "POST", body: JSON.stringify({ server_id: pc.serverId, public_key: pc.endpoint }) }))).json() as { challenge_id: string; frame: string };
-  const answer = answerServerChallenge(challenge.frame, pc.keys.secretKey, { server_id: pc.serverId, role: "account", connection_id: challenge.challenge_id });
-  return { server_id: pc.serverId, public_key: pc.endpoint, challenge_id: challenge.challenge_id, proof: answer! };
-}
-const pcCall = async (w: World, pc: Machine, path: string, body: Record<string, unknown>) => w.call("POST", path, { ...(await proof(w, pc)), ...body });
-
-/** The account lists the PC, as an app's own sign-in does (confirmed), or as a device code's sign-in does while Step 2 is on (unconfirmed). */
-async function listPc(w: World, pc: Machine, bearer = w.token): Promise<void> {
-  const listed = await w.call("PUT", `/v1/pcs/${pc.serverId}`, { label: "tower", public_key: pc.endpoint, relay: "wss://relay.test" }, bearer);
-  expect(listed.status).toBe(200);
-}
-
-/** The mailbox pull of a PC, with `with_list` unless said. */
-async function pull(w: World, pc: Machine, withList = true): Promise<Record<string, unknown>> {
-  const response = await w.service.fetch(new Request(`${BASE}/v1/pc/mailbox`, { method: "POST", body: JSON.stringify({ ...(await proof(w, pc)), ack: null, account: ACCOUNT, ...(withList ? { with_list: true } : {}) }) }));
-  return await response.json() as Record<string, unknown>;
-}
-
-/** A key proof by `signer` (the key `bearer`'s sign-in registered) for this purpose, list id and slot, on a challenge of POST /v1/pcs/challenge. */
-async function keyProof(w: World, bearer: string, signer: Key, purpose: PcAddPurpose, list: string, slot = "") {
-  const challenge = await (await w.service.fetch(new Request(`${BASE}/v1/pcs/challenge`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${bearer}` } }))).json() as { challenge_id: string; challenge: string };
-  const signature = toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, signer.pair.privateKey, pcAddSigningBytes(purpose, ACCOUNT, list, slot, challenge.challenge_id, challenge.challenge))));
-  return { challenge_id: challenge.challenge_id, signature };
-}
-
-/** A device let in after `at`: its own sign-in's claim, then the owner's `device` entry. */
-async function addDevice(w: World, list: string, at: ListPlace, names: Sealed | null = sealed()): Promise<{ key: Key; head: ListPlace }> {
-  const key = await newKey();
-  expect((await w.claim(list, key, w.service.issueToken(ACCOUNT))).status).toBe(200);
-  const added = await chain(list, at, [[w.owner, { ...(await deviceOf(key, list)), sealed: names } as ListKind]], w.seconds());
-  expect((await w.place(list, added.texts)).status).toBe(200);
-  return { key, head: added.head };
-}
-
-/** A PC a person added after `at`: listed by an own sign-in, its keys posted with its own proof, then the owner's `pc` entry. */
-async function addPc(w: World, list: string, at: ListPlace): Promise<{ pc: Machine; key: Key; head: ListPlace }> {
-  const pc = machine();
-  await listPc(w, pc);
-  const key = await newKey();
-  expect((await pcCall(w, pc, "/v2/pc/list/keys", { list, key: key.key, enc: key.enc, card: await cardOf(key, list, pc.endpoint) })).status).toBe(200);
-  const added = await chain(list, at, [[w.owner, await pcOf(key, list, pc.endpoint)]], w.seconds());
-  expect((await w.place(list, added.texts)).status).toBe(200);
-  return { pc, key, head: added.head };
+  const append = async (list: string, head: ListPlace, steps: readonly (readonly [Key, ListKind])[], wWraps?: readonly ListWrap[], bearer = token, at = seconds()) => {
+    const ch = await chain(list, head, steps, at);
+    const res = await place(list, ch.texts, wWraps, bearer);
+    expect(res.status).toBe(200);
+    return { ...ch, res };
+  };
+  const tryAppend = async (list: string, head: ListPlace, steps: readonly (readonly [Key, ListKind])[], wWraps?: readonly ListWrap[], bearer = token, at = seconds()) =>
+    place(list, (await chain(list, head, steps, at)).texts, wWraps, bearer);
+  const addDevice = async (list: string, at: ListPlace, names: Sealed | null = sealed()) => {
+    const key = await newKey();
+    expect((await claim(list, key, tok())).status).toBe(200);
+    return { key, head: (await append(list, at, [[owner, await deviceOf(key, list, false, undefined, names)]])).head };
+  };
+  const addPc = async (list: string, at: ListPlace) => {
+    const pc = await listPc();
+    const key = await newKey();
+    expect((await postKeys(pc, list, key)).status).toBe(200);
+    return { pc, key, head: (await append(list, at, [[owner, await pcOf(key, list, pc.endpoint)]])).head };
+  };
+  const redeemCall = async (pc: Machine, pool: Key, account = ACCOUNT): Promise<Called> => {
+    const p = await proof(pc);
+    const invite_signature = toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, pool.pair.privateKey, inviteRedeemBytes({ account, server_id: pc.serverId, public_key: pc.endpoint, challenge_id: p.challenge_id! }))));
+    return call("POST", "/v1/pc-invites/redeem", { invite_key: pool.key, invite_signature, relay: "wss://relay.test", label: "joined", ...p });
+  };
+  const redeem = async (pc: Machine, pool: Key) => { expect((await redeemCall(pc, pool)).status).toBe(200); };
+  const counted = (key: string) => (service as unknown as { counters: Map<string, { count: number }> }).counters.get(key)?.count ?? 0;
+  const staleSignIn = (key: Key) => { const b = tok(); service.registerSessionKey(b, key.key, "phone"); tick(11 * MINUTE); return b; };
+  const signedIn = (key: Key, eligible = true) => { const b = tok(); if (!eligible) service.registerDevice(ACCOUNT, key.key, "device", false); service.registerSessionKey(b, key.key, "device"); return b; };
+  const startLinked = async () => {
+    const ownerReg = await newKey();
+    const ownerTok = signedIn(ownerReg);
+    const first = await sign(owner, AT0, genesisOf(owner), seconds());
+    const made = await create({ entry: first.text, wraps: [{ epoch: 0, member: owner.enc, wrap: WRAP(1) }], link: await linkOf(first.head.hash, owner, ownerReg) }, ownerTok);
+    expect(made.status).toBe(201);
+    return { list: first.head.hash, head: made.body.head!, ownerReg, ownerTok };
+  };
+  const addLinked = async (list: string, at: ListPlace, { eligible = false, link = true } = {}) => {
+    const [key, reg] = await newKeys(2) as [Key, Key];
+    const bearer = signedIn(reg, eligible);
+    expect((await claim(list, key, bearer, link ? { link: await linkOf(list, key, reg) } : {})).status).toBe(200);
+    return { key, reg, bearer, head: (await append(list, at, [[owner, await deviceOf(key, list)]])).head };
+  };
+  const snapshotOf = async (pc: Machine) => {
+    const read = await pcCall(pc, "/v1/pc/snapshot", { account: ACCOUNT });
+    expect(read.status).toBe(200);
+    const page = read.body as unknown as { devices: { key: string; eligible: boolean }[]; removed: { key: string }[] };
+    return { eligible: Object.fromEntries(page.devices.map(({ key, eligible }) => [key, eligible])), removed: page.removed.map(({ key }) => key) };
+  };
+  const birthOf = async (first: Key, next: Key, carried: readonly ListKind[], account = ACCOUNT) => {
+    const zero = await sign(first, AT0, genesisOf(first, account), seconds());
+    const list = zero.head.hash;
+    const run = await chain(list, zero.head, [...carried.map((k) => [first, k] as const), [first, await deviceOf(next, list, true)], [next, epochOf(0)]], seconds());
+    return { list, entry: zero.text, entries: run.texts, head: run.head };
+  };
+  return { service, owner, token, tok, devTok, call, tick, seconds, acct, create, place, claim, log, mine, wraps, claims, posts, delPc, inv, proof, pcCall, postKeys, listPc, pull, keyProof, start, append, tryAppend, addDevice, addPc, redeemCall, redeem, counted, staleSignIn, signedIn, startLinked, addLinked, snapshotOf, birthOf };
 }
 
-/** `pc` redeems the service's invite of `pool`'s key (made when its `invite` entry was placed, D11.5) with the line's key. */
-async function redeemCall(w: World, pc: Machine, pool: Key, account = ACCOUNT): Promise<Called> {
-  const proved = await proof(w, pc);
-  const bytes = inviteRedeemBytes({ account, server_id: pc.serverId, public_key: pc.endpoint, challenge_id: proved.challenge_id! });
-  const invite_signature = toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, pool.pair.privateKey, bytes)));
-  return await w.call("POST", "/v1/pc-invites/redeem", { invite_key: pool.key, invite_signature, relay: "wss://relay.test", label: "joined", ...proved });
+async function started(opts?: { opensAll?: boolean; migrate?: string }) {
+  const w = await world(opts);
+  return { w, ...(await w.start()) };
 }
-/** The redeem a join's second lock asks for. */
-async function redeem(w: World, pc: Machine, pool: Key): Promise<void> {
-  expect((await redeemCall(w, pc, pool)).status).toBe(200);
+async function birthWorld(opts: { opensAll?: boolean; extraPhones?: number; withPc?: boolean } = {}) {
+  const w = await world({ opensAll: opts.opensAll, migrate: ACCOUNT });
+  const [first, next, ...phones] = await newKeys(2 + (opts.extraPhones ?? 1)) as [Key, Key, ...Key[]];
+  const [firstTok, phoneToks] = [w.signedIn(first), phones.map((p) => w.signedIn(p))];
+  const pc = opts.withPc ? await w.listPc() : undefined;
+  const born = await w.birthOf(first, next, [...phones.map(carriedKey), ...(pc ? [carriedPc(pc)] : [])]);
+  expect((await w.create({ entry: born.entry, entries: born.entries }, firstTok)).status).toBe(201);
+  return { w, first, firstTok, next, phones, phoneToks, pc, born, list: born.list, head: born.head };
 }
-
-/** A counter of the fake's, as it stands: what the service keeps in its counters table. */
-const counted = (w: World, key: string): number => (w.service as unknown as { counters: Map<string, { count: number }> }).counters.get(key)?.count ?? 0;
-
-/** An own sign-in older than ten minutes, with its own registered account key. */
-function staleSignIn(w: World, key: Key): string {
-  const bearer = w.service.issueToken(ACCOUNT);
-  w.service.registerSessionKey(bearer, key.key, "phone");
-  w.tick(11 * MINUTE);
-  return bearer;
-}
-
-/** A sign-in of the account that registered its own device key (POST /v1/devices): Step 2 lets that key in unless said. */
-function signedIn(w: World, key: Key, eligible = true): string {
-  const bearer = w.service.issueToken(ACCOUNT);
-  if (!eligible) w.service.registerDevice(ACCOUNT, key.key, "device", false);
-  w.service.registerSessionKey(bearer, key.key, "device");
-  return bearer;
-}
-
-/** A link of the member key to the registered key `device` (D11.2): both keys' signatures over the library's bytes. */
-async function linkOf(list: string, member: Key, device: Key, account = ACCOUNT): Promise<{ member: string; device: string }> {
-  const bytes = new Uint8Array(linkBytes({ account, list, key: member.key, device: device.key }));
-  const by = async (key: Key) => toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, key.pair.privateKey, bytes)));
-  return { member: await by(member), device: await by(device) };
-}
-
-/** The account's list started by a sign-in that registered its own key and links the owner's member key to it. */
-async function startLinked(w: World): Promise<{ list: string; head: ListPlace; ownerReg: Key; ownerTok: string }> {
-  const ownerReg = await newKey();
-  const ownerTok = signedIn(w, ownerReg);
-  const first = await sign(w.owner, { seq: 0, list: "", prev: "" }, genesisOf(w.owner), w.seconds());
-  const made = await w.call("POST", "/v2/lists", { entry: first.text, wraps: [{ epoch: 0, member: w.owner.enc, wrap: WRAP(1) }], link: await linkOf(first.head.hash, w.owner, ownerReg) }, ownerTok);
-  expect(made.status).toBe(201);
-  return { list: first.head.hash, head: made.body.head!, ownerReg, ownerTok };
-}
-
-/** A device the owner lets in after `at`: its own sign-in (which Step 2 does not let in unless said) claims it, with its link unless said. */
-async function addLinked(w: World, list: string, at: ListPlace, { eligible = false, link = true } = {}): Promise<{ key: Key; reg: Key; bearer: string; head: ListPlace }> {
-  const key = await newKey();
-  const reg = await newKey();
-  const bearer = signedIn(w, reg, eligible);
-  expect((await w.claim(list, key, bearer, link ? { link: await linkOf(list, key, reg) } : {})).status).toBe(200);
-  const added = await chain(list, at, [[w.owner, await deviceOf(key, list)]], w.seconds());
-  expect((await w.place(list, added.texts)).status).toBe(200);
-  return { key, reg, bearer, head: added.head };
-}
-
-/** What a PC the account lists reads in the snapshot's first page: each listed key's eligibility, and the removed keys. */
-async function snapshotOf(w: World, pc: Machine): Promise<{ eligible: Record<string, boolean>; removed: string[] }> {
-  const read = await pcCall(w, pc, "/v1/pc/snapshot", { account: ACCOUNT });
-  expect(read.status).toBe(200);
-  const page = read.body as unknown as { devices: { key: string; eligible: boolean }[]; removed: { key: string }[] };
-  return { eligible: Object.fromEntries(page.devices.map(({ key, eligible }) => [key, eligible])), removed: page.removed.map(({ key }) => key) };
-}
-
-const carriedKey = (key: Key): ListKind => ({ kind: "carried", key: key.key, role: "drive", sealed: sealed() });
-const carriedPc = (pc: Machine): ListKind => ({ kind: "carried", endpoint: pc.endpoint, sealed: sealed() });
-
-/** A birth's texts (F10b): entry 0 by `first`, a `carried` for each of `carried`, the hand-over to `next` and the epoch it opens. */
-async function birthOf(w: World, first: Key, next: Key, carried: readonly ListKind[], account = ACCOUNT): Promise<{ list: string; entry: string; entries: string[]; head: ListPlace }> {
-  const zero = await sign(first, { seq: 0, list: "", prev: "" }, genesisOf(first, account), w.seconds());
-  const list = zero.head.hash;
-  const run = await chain(list, zero.head, [...carried.map((kind) => [first, kind] as const), [first, await deviceOf(next, list, true)], [next, epochOf(0)]], w.seconds());
-  return { list, entry: zero.text, entries: run.texts, head: run.head };
-}
-
-/** The line's proof a PC that joined by a plain invite posts with its keys: the line key's signature over lineProofBytes for its card. */
-async function lineProof(list: string, pc: Machine, card: Key, line: Key, account = ACCOUNT): Promise<string> {
-  const bytes = lineProofBytes({ account, server_id: pc.serverId, list, card: { key: card.key, enc: card.enc, endpoint: pc.endpoint } });
-  return toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, line.pair.privateKey, bytes)));
-}
-
-/** A redeem signature by the line over the line challenge of a card, which a lying service can ask a line for: never a line's proof. */
-async function redeemOverLineChallenge(list: string, pc: Machine, card: Key, line: Key): Promise<string> {
-  const bytes = inviteRedeemBytes({ account: ACCOUNT, server_id: pc.serverId, public_key: pc.endpoint, challenge_id: lineChallenge(list, { key: card.key, enc: card.enc, endpoint: pc.endpoint }) });
-  return toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, line.pair.privateKey, bytes)));
-}
-
-const rowOf = <Row>(rows: { readonly [name: string]: Row }, name: string): Row | undefined => (Object.hasOwn(rows, name) ? rows[name] : undefined);
 
 describe("the fake account service's list routes (Part D)", () => {
   describe("the switch and what every answer carries", () => {
-    test("off the switch every route answers as an unknown one, the mailbox's with_list says null, and the list is kept", async () => {
-      const w = await world();
-      const { list } = await w.start();
-      const pc = machine();
-      await listPc(w, pc);
+    test("off the switch every route answers 404, with_list says null, and the list is kept", async () => {
+      const { w, list } = await started();
+      const pc = await w.listPc();
       w.service.listAccounts = "acct_2,acct_3";
-      for (const [method, path] of [["GET", "/v2/lists/mine"], ["POST", "/v2/lists"], ["GET", `/v2/lists/${list}/log`], ["GET", `/v2/lists/${list}/wraps?member=x`],
+      for (const [m, p] of [["GET", "/v2/lists/mine"], ["POST", "/v2/lists"], ["GET", `/v2/lists/${list}/log`], ["GET", `/v2/lists/${list}/wraps?member=x`],
         ["POST", `/v2/lists/${list}/entries`], ["POST", `/v2/lists/${list}/claims`], ["GET", `/v2/lists/${list}/claims`], ["GET", `/v2/lists/${list}/posts`]] as const) {
-        const answered = await w.call(method, path, method === "POST" ? {} : undefined, w.token);
-        expect([refusal(answered), typeof answered.body.now]).toEqual(["404 not_found", "number"]);
+        const ans = await w.call(m, p, m === "POST" ? {} : undefined, w.token);
+        expect([refusal(ans), typeof ans.body.now]).toEqual(["404 not_found", "number"]);
       }
-      for (const [path, body] of [["/v2/pc/list", { account: ACCOUNT }], ["/v2/pc/list/log", { list }], ["/v2/pc/list/wraps", { list, member: w.owner.enc }],
+      for (const [p, body] of [["/v2/pc/list", { account: ACCOUNT }], ["/v2/pc/list/log", { list }], ["/v2/pc/list/wraps", { list, member: w.owner.enc }],
         ["/v2/pc/list/entries", { list, entries: ["x.y"] }], ["/v2/pc/list/keys", { list, key: "k", enc: "e", card: "c".repeat(86) }]] as const) {
-        expect(refusal(await pcCall(w, pc, path, body))).toBe("404 not_found");
+        expect(refusal(await w.pcCall(pc, p, body))).toBe("404 not_found");
       }
-      // with only some accounts named, a missing sign-in is not told apart from an account that is not named
-      expect(refusal(await w.call("GET", "/v2/lists/mine"))).toBe("404 not_found");
-      expect((await pull(w, pc)).list).toBeNull();
+      expect([refusal(await w.call("GET", "/v2/lists/mine")), (await w.pull(pc)).list]).toEqual(["404 not_found", null]);
       w.service.listAccounts = ` acct_2, ${ACCOUNT} `;
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body.list).toBe(list);
-      expect(((await pull(w, pc)).list as { id: string }).id).toBe(list);
+      expect([(await w.mine()).body.list, ((await w.pull(pc)).list as { id: string }).id]).toEqual([list, list]);
       w.service.listAccounts = "";
-      expect(refusal(await w.call("GET", "/v2/lists/mine", undefined, w.token))).toBe("404 not_found");
+      expect(refusal(await w.mine())).toBe("404 not_found");
     });
 
-    test("every answer carries now in seconds and no-store; a body out of form, a dead token, an unknown route and another account's list are refused", async () => {
-      const w = await world();
-      const { list } = await w.start();
-      const mine = await w.call("GET", "/v2/lists/mine", undefined, w.token);
-      expect([mine.body.now, mine.headers.get("cache-control")]).toEqual([w.seconds(), "no-store"]);
-      expect(refusal(await w.call("GET", "/v2/lists/mine"))).toBe("401 unauthorized");
-      expect(refusal(await w.call("GET", "/v2/lists/mine", undefined, "nope"))).toBe("401 unauthorized");
-      expect(refusal(await w.call("GET", "/v2/lists/other", undefined, w.token))).toBe("404 not_found");
-      expect(refusal(await w.call("PUT", `/v2/lists/${list}/entries`, {}, w.token))).toBe("404 not_found");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, "{", w.token))).toBe("400 invalid_json");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: ["x"], extra: 1 }, w.token))).toBe("400 invalid_request");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: [] }, w.token))).toBe("400 invalid_request");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: Array(17).fill("x") }, w.token))).toBe("400 invalid_request");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: ["x".repeat(600 * 1024)] }, w.token))).toBe("413 too_large");
-      // any sign-in of the account reads, a device code's included; another account's sign-in sees no such list
-      expect((await w.log(list, "", w.service.issueToken(ACCOUNT, { device: true }))).status).toBe(200);
-      expect(refusal(await w.log("0".repeat(64)))).toBe("404 not_found");
-      expect(refusal(await w.log("short"))).toBe("404 not_found");
-      const stranger = w.service.issueToken("acct_2");
-      expect(refusal(await w.log(list, "", stranger))).toBe("404 not_found");
-      expect((await w.call("GET", "/v2/lists/mine", undefined, stranger)).body.list).toBeNull();
+    test("every answer carries now and no-store; bad bodies, auth, routes, and foreign lists are refused", async () => {
+      const { w, list } = await started();
+      const [m, stranger] = [await w.mine(), w.tok("acct_2")];
+      expect([m.body.now, m.headers.get("cache-control")]).toEqual([w.seconds(), "no-store"]);
+      for (const [ans, expected] of [
+        [await w.call("GET", "/v2/lists/mine"), "401 unauthorized"], [await w.mine("nope"), "401 unauthorized"],
+        [await w.call("GET", "/v2/lists/other", undefined, w.token), "404 not_found"], [await w.call("PUT", `/v2/lists/${list}/entries`, {}, w.token), "404 not_found"],
+        [await w.call("POST", `/v2/lists/${list}/entries`, "{", w.token), "400 invalid_json"],
+        [await w.call("POST", `/v2/lists/${list}/entries`, { entries: ["x"], extra: 1 }, w.token), "400 invalid_request"],
+        [await w.call("POST", `/v2/lists/${list}/entries`, { entries: [] }, w.token), "400 invalid_request"],
+        [await w.call("POST", `/v2/lists/${list}/entries`, { entries: Array(17).fill("x") }, w.token), "400 invalid_request"],
+        [await w.call("POST", `/v2/lists/${list}/entries`, { entries: ["x".repeat(600 * 1024)] }, w.token), "413 too_large"],
+        [await w.log("0".repeat(64)), "404 not_found"], [await w.log("short"), "404 not_found"], [await w.log(list, "", stranger), "404 not_found"],
+      ] as const) expect(refusal(ans)).toBe(expected);
+      expect([(await w.log(list, "", w.devTok())).status, (await w.mine(stranger)).body.list]).toEqual([200, null]);
     });
   });
 
   describe("POST /v2/lists: the genesis", () => {
-    test("starts the account's one list with its own wrap; a second genesis, the same one included, is list_exists", async () => {
+    test("starts the account's one list with its wrap, handles races & list_exists, and deletes with the account", async () => {
       const w = await world();
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body).toEqual({ now: w.seconds(), list: null });
+      expect((await w.mine()).body).toEqual({ now: w.seconds(), list: null });
       const { list, head, first } = await w.start();
-      expect(list).toBe(entryHash(entryFromText(first).body));
-      expect(head).toEqual({ seq: 0, hash: list });
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body).toEqual({ now: w.seconds(), list, head });
-      expect((await w.call("GET", `/v2/lists/${list}/wraps?member=${w.owner.enc}`, undefined, w.token)).body.wraps).toEqual([{ epoch: 0, wrap: WRAP(1) }]);
-      expect(w.service.accountList(ACCOUNT)?.wraps).toEqual([{ epoch: 0, member: w.owner.enc, wrap: WRAP(1) }]);
-      const again = await w.call("POST", "/v2/lists", { entry: first }, w.token);
-      expect([refusal(again), again.body.error?.list, again.body.error?.head]).toEqual(["409 list_exists", list, head]);
-      const other = await sign(await newKey(), { seq: 0, list: "", prev: "" }, genesisOf(w.owner), w.seconds());
-      expect(refusal(await w.call("POST", "/v2/lists", { entry: other.text }, w.token))).toBe("409 list_exists");
-      // two that race for an account with none: one list, the other is told which
-      const racer = w.service.issueToken("acct_2");
-      const [a, b] = await Promise.all([newKey(), newKey()]);
-      const zeros = await Promise.all([a, b].map((by) => sign(by, { seq: 0, list: "", prev: "" }, genesisOf(by, "acct_2"), w.seconds())));
-      const raced = await Promise.all(zeros.map(({ text }) => w.call("POST", "/v2/lists", { entry: text }, racer)));
-      expect(raced.map(({ status }) => status).sort()).toEqual([201, 409]);
-      expect(raced.find(({ status }) => status === 409)?.body.error?.list).toBe(w.service.accountList("acct_2")?.id);
-      expect(raced.find(({ status }) => status === 201)?.body.list).toBe(w.service.accountList("acct_2")?.id);
-      // the account's deletion is the only thing that deletes it
-      expect((await w.call("DELETE", "/v1/account", undefined, w.token)).status).toBe(204);
-      expect(w.service.accountList(ACCOUNT)).toBeNull();
+      expect<unknown>([list, head, (await w.mine()).body, (await w.wraps(list, w.owner.enc)).body.wraps, w.acct()?.wraps])
+        .toEqual([entryHash(entryFromText(first).body), { seq: 0, hash: list }, { now: w.seconds(), list, head }, [{ epoch: 0, wrap: WRAP(1) }], [{ epoch: 0, member: w.owner.enc, wrap: WRAP(1) }]]);
+      const again = await w.create({ entry: first });
+      const other = await sign(await newKey(), AT0, genesisOf(w.owner), w.seconds());
+      expect([refusal(again), again.body.error?.list, again.body.error?.head, refusal(await w.create({ entry: other.text }))]).toEqual(["409 list_exists", list, head, "409 list_exists"]);
+      const racer = w.tok("acct_2");
+      const zeros = await Promise.all((await newKeys(2)).map((by) => sign(by, AT0, genesisOf(by, "acct_2"), w.seconds())));
+      const raced = await Promise.all(zeros.map(({ text }) => w.create({ entry: text }, racer)));
+      const list2 = w.acct("acct_2")?.id;
+      expect([raced.map(({ status }) => status).sort(), raced.find((r) => r.status === 409)?.body.error?.list, raced.find((r) => r.status === 201)?.body.list,
+        (await w.call("DELETE", "/v1/account", undefined, w.token)).status, w.acct()]).toEqual([[201, 409], list2, list2, 204, null]);
     });
 
-    test("refuses what is no genesis of this account at level 1, and wraps but the one for epoch 0 and its own enc", async () => {
+    test("refuses non-genesis, malformed/forged entries, wrong account, and invalid wraps; deduplicates duplicate wraps", async () => {
       const w = await world();
-      const owner = w.owner;
-      const at0 = { seq: 0, list: "", prev: "" };
-      const post = (entry: string, wraps?: unknown) => w.call("POST", "/v2/lists", { entry, ...(wraps === undefined ? {} : { wraps }) }, w.token);
-      const good = await sign(owner, at0, genesisOf(owner), w.seconds());
-      expect(refusal(await post("not an entry"))).toBe("400 entry_malformed");
-      expect((await post("not an entry")).body.error?.index).toBe(0);
-      expect(refusal(await post(`${good.text}=`))).toBe("400 entry_malformed");
+      const { owner } = w;
+      const post = (entry: string, wrapsArg?: unknown) => w.create({ entry, ...(wrapsArg === undefined ? {} : { wraps: wrapsArg }) });
+      const good = await sign(owner, AT0, genesisOf(owner), w.seconds());
       const flipped = entryFromText(good.text);
       const changed = new Uint8Array(flipped.body);
       changed[20] = changed[20]! ^ 1;
-      expect(refusal(await post(entryToText({ body: changed, signature: flipped.signature })))).toBe("400 signature_invalid");
-      const second = await sign(owner, { seq: 1, list: good.head.hash, prev: good.head.hash }, inviteOf(await newKey(), w.seconds() + 600), w.seconds());
-      expect(refusal(await post(second.text))).toBe("400 chain_broken");
-      const card = await sign(owner, at0, { kind: "card", enc: owner.enc }, w.seconds());
-      const notGenesis = await post(card.text);
-      expect([refusal(notGenesis), notGenesis.body.error?.outcome, notGenesis.body.error?.reason]).toEqual(["400 entry_refused", "no_effect", "entry_invalid"]);
-      expect(refusal(await post((await sign(owner, at0, genesisOf(owner, "acct_2"), w.seconds())).text))).toBe("403 account_mismatch");
-      for (const [wraps, index] of [
+      const second = await sign(owner, { seq: 1, list: good.head.hash, prev: good.head.hash }, await w.inv(), w.seconds());
+      const card = await sign(owner, AT0, { kind: "card", enc: owner.enc }, w.seconds());
+      expect([errAt(await post("not an entry")), refusal(await post(`${good.text}=`)), refusal(await post(entryToText({ body: changed, signature: flipped.signature }))),
+        refusal(await post(second.text)), refusal(await post((await sign(owner, AT0, genesisOf(owner, "acct_2"), w.seconds())).text)), errInfo(await post(card.text))])
+        .toEqual([["400 entry_malformed", 0], "400 entry_malformed", "400 signature_invalid", "400 chain_broken", "403 account_mismatch", ["400 entry_refused", 0, "no_effect", "entry_invalid"]]);
+      for (const [wList, index] of [
         [[{ epoch: 0, member: owner.enc, wrap: WRAP(1) }, { epoch: 1, member: owner.enc, wrap: WRAP(2) }], 1],
-        [[{ epoch: 1, member: owner.enc, wrap: WRAP(1) }], 0],
-        [[{ epoch: 0, member: owner.key, wrap: WRAP(1) }], 0],
-        [[{ epoch: 0, member: owner.enc, wrap: WRAP(1).slice(1) }], 0],
-        [[{ epoch: 0, member: owner.enc, wrap: `${WRAP(1).slice(0, -1)}=` }], 0],
-      ] as const) {
-        const refused = await post(good.text, wraps);
-        expect([refusal(refused), refused.body.error?.index]).toEqual(["400 wrap_invalid", index]);
-      }
-      expect(refusal(await post(good.text, [{ epoch: 0, member: owner.enc }]))).toBe("400 invalid_request");
-      expect(refusal(await w.call("POST", "/v2/lists", { entry: good.text, account: ACCOUNT }, w.token))).toBe("400 invalid_request");
-      expect(w.service.accountList(ACCOUNT)).toBeNull();
-      // two wraps for one place: the first is stored, the second dropped without an error
-      expect((await post(good.text, [{ epoch: 0, member: owner.enc, wrap: WRAP(1) }, { epoch: 0, member: owner.enc, wrap: WRAP(2) }])).status).toBe(201);
-      expect((await w.call("GET", `/v2/lists/${good.head.hash}/wraps?member=${owner.enc}`, undefined, w.token)).body.wraps).toEqual([{ epoch: 0, wrap: WRAP(1) }]);
+        [[{ epoch: 1, member: owner.enc, wrap: WRAP(1) }], 0], [[{ epoch: 0, member: owner.key, wrap: WRAP(1) }], 0],
+        [[{ epoch: 0, member: owner.enc, wrap: WRAP(1).slice(1) }], 0], [[{ epoch: 0, member: owner.enc, wrap: `${WRAP(1).slice(0, -1)}=` }], 0],
+      ] as const) expect(errAt(await post(good.text, wList))).toEqual(["400 wrap_invalid", index]);
+      expect([refusal(await post(good.text, [{ epoch: 0, member: owner.enc }])), refusal(await w.create({ entry: good.text, account: ACCOUNT })), w.acct(),
+        (await post(good.text, [{ epoch: 0, member: owner.enc, wrap: WRAP(1) }, { epoch: 0, member: owner.enc, wrap: WRAP(2) }])).status,
+        (await w.wraps(good.head.hash, owner.enc)).body.wraps]).toEqual(["400 invalid_request", "400 invalid_request", null, 201, [{ epoch: 0, wrap: WRAP(1) }]]);
     });
 
-    test("the second lock: an app's own sign-in, not frozen, made in the last ten minutes or proving its registered key", async () => {
-      const w = await world();
-      const owner = w.owner;
-      w.service.opensAll = true;
-      const genesis = await sign(owner, { seq: 0, list: "", prev: "" }, genesisOf(owner), w.seconds());
+    test("the second lock: own sign-in, not frozen, fresh or proving its registered key", async () => {
+      const w = await world({ opensAll: true });
+      const genesis = await sign(w.owner, AT0, genesisOf(w.owner), w.seconds());
       const list = genesis.head.hash;
-      const post = (bearer: string, more: Record<string, unknown> = {}) => w.call("POST", "/v2/lists", { entry: genesis.text, ...more }, bearer);
-      expect(refusal(await post(w.service.issueToken(ACCOUNT, { device: true })))).toBe("403 own_sign_in_required");
-      const frozen = w.service.issueToken(ACCOUNT);
+      const post = (bearer: string, more: Record<string, unknown> = {}) => w.create({ entry: genesis.text, ...more }, bearer);
+      expect(refusal(await post(w.devTok()))).toBe("403 own_sign_in_required");
+      const frozen = w.tok();
       w.service.registerSessionKey(frozen, (await newKey()).key, "frozen");
-      (w.service as unknown as { registry(account: string): { freezes: { block: string; target: string; after: number }[] } }).registry(ACCOUNT).freezes.push({ block: "b", target: "t", after: 0 });
+      const reg = (w.service as unknown as { registry(a: string): { freezes: { block: string; target: string; after: number }[] } }).registry(ACCOUNT);
+      reg.freezes.push({ block: "b", target: "t", after: 0 });
       expect(refusal(await post(frozen))).toBe("403 frozen");
-      (w.service as unknown as { registry(account: string): { freezes: unknown[] } }).registry(ACCOUNT).freezes.length = 0;
-      // a block kept before a sign-in was made freezes it even with no key of its own; one made before the block is not frozen by it
-      const before = w.service.issueToken(ACCOUNT);
-      const [elder, target] = [await newKey(), await newKey()];
-      const elderNo = w.service.registerDevice(ACCOUNT, elder.key, "elder");
-      const targetNo = w.service.registerDevice(ACCOUNT, target.key, "target");
+      reg.freezes.length = 0;
+      const before = w.tok();
+      const [elder, target, phone] = await newKeys(3) as [Key, Key, Key];
+      const [elderNo, targetNo] = [w.service.registerDevice(ACCOUNT, elder.key, "elder"), w.service.registerDevice(ACCOUNT, target.key, "target")];
       w.tick(1000);
       const block = await signSafetyRecord({ v: 1, account: ACCOUNT, signed_at: new Date(T0).toISOString(), kind: "block", target: target.key, target_no: targetNo, signer: elder.key, signer_no: elderNo, nonce: newRecordId() }, elder.pair.privateKey);
       expect((await w.call("POST", "/v1/safety-records", { record: block }, w.token)).status).toBe(200);
       w.tick(1000);
-      const after = w.service.issueToken(ACCOUNT);
-      // a genesis for another account passes the frozen check and stops at account_mismatch: a probe that writes nothing
-      const elsewhere = (await sign(owner, { seq: 0, list: "", prev: "" }, genesisOf(owner, "acct_2"), w.seconds())).text;
-      const probe = (bearer: string) => w.call("POST", "/v2/lists", { entry: elsewhere }, bearer);
-      expect(refusal(await probe(after))).toBe("403 frozen");
-      expect(refusal(await probe(before))).toBe("403 account_mismatch");
+      const after = w.tok();
+      const elsewhere = (await sign(w.owner, AT0, genesisOf(w.owner, "acct_2"), w.seconds())).text;
+      const probe = (b: string) => w.create({ entry: elsewhere }, b);
       const lift = await signSafetyRecord({ v: 1, account: ACCOUNT, signed_at: new Date(T0).toISOString(), kind: "lift", target: block.id, signer: elder.key, signer_no: elderNo }, elder.pair.privateKey);
-      expect((await w.call("POST", "/v1/safety-records", { record: lift }, w.token)).status).toBe(200);
-      expect(refusal(await probe(after))).toBe("403 account_mismatch");
-      const phone = await newKey();
-      const stale = staleSignIn(w, phone);
-      expect(refusal(await post(stale))).toBe("403 session_not_fresh");
-      // a proof for another purpose, another list or another slot, or by a key this sign-in did not register, proves nothing
-      expect(refusal(await post(stale, { key_proof: await keyProof(w, stale, phone, "list-claim", list) }))).toBe("403 session_not_fresh");
-      expect(refusal(await post(stale, { key_proof: await keyProof(w, stale, phone, "list-genesis", OPENS(4)) }))).toBe("403 session_not_fresh");
-      expect(refusal(await post(stale, { key_proof: await keyProof(w, stale, phone, "list-genesis", list, "x") }))).toBe("403 session_not_fresh");
-      expect(refusal(await post(stale, { key_proof: await keyProof(w, stale, await newKey(), "list-genesis", list) }))).toBe("403 session_not_fresh");
-      // a proof is spent by its first use, whatever came of it
-      const spent = await keyProof(w, stale, phone, "list-genesis", list);
-      const other = await sign(owner, { seq: 0, list: "", prev: "" }, genesisOf(owner), w.seconds() + 1);
-      expect(refusal(await w.call("POST", "/v2/lists", { entry: other.text, key_proof: spent }, stale))).toBe("403 session_not_fresh");
-      expect(refusal(await post(stale, { key_proof: spent }))).toBe("400 challenge_invalid");
-      expect(refusal(await post(stale, { key_proof: { challenge_id: "0".repeat(32) } }))).toBe("400 invalid_request");
-      expect((await post(stale, { key_proof: await keyProof(w, stale, phone, "list-genesis", list) })).status).toBe(201);
+      expect([refusal(await probe(after)), refusal(await probe(before)), (await w.call("POST", "/v1/safety-records", { record: lift }, w.token)).status, refusal(await probe(after))])
+        .toEqual(["403 frozen", "403 account_mismatch", 200, "403 account_mismatch"]);
+      const stale = w.staleSignIn(phone);
+      for (const more of [{}, { key_proof: await w.keyProof(stale, phone, "list-claim", list) }, { key_proof: await w.keyProof(stale, phone, "list-genesis", OPENS(4)) },
+        { key_proof: await w.keyProof(stale, phone, "list-genesis", list, "x") }, { key_proof: await w.keyProof(stale, await newKey(), "list-genesis", list) }]) {
+        expect(refusal(await post(stale, more))).toBe("403 session_not_fresh");
+      }
+      const spent = await w.keyProof(stale, phone, "list-genesis", list);
+      const other = await sign(w.owner, AT0, genesisOf(w.owner), w.seconds() + 1);
+      expect([refusal(await w.create({ entry: other.text, key_proof: spent }, stale)), refusal(await post(stale, { key_proof: spent })),
+        refusal(await post(stale, { key_proof: { challenge_id: "0".repeat(32) } })), (await post(stale, { key_proof: await w.keyProof(stale, phone, "list-genesis", list) })).status])
+        .toEqual(["403 session_not_fresh", "400 challenge_invalid", "400 invalid_request", 201]);
     });
   });
 
-  describe("which list, and the log", () => {
-    test("a PC learns the list while its account lists it in any state, or while its relay key has a row in the list", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const pc = machine();
-      const asking = machine();
-      await listPc(w, pc);
-      await listPc(w, asking, w.service.issueToken(ACCOUNT, { device: true }));
-      expect((await pcCall(w, pc, "/v2/pc/list", { account: ACCOUNT })).body.list).toBeNull();
+  describe("which list, the log, and mailbox with_list", () => {
+    test("PC discovery, log access, removed-from-directory access, proof checks, rate limit, and mailbox with_list", async () => {
+      const w = await world({ opensAll: true });
+      const [pc, asking] = [await w.listPc(), await w.listPc(machine(), w.devTok())];
+      expect([(await w.pcCall(pc, "/v2/pc/list", { account: ACCOUNT })).body.list, (await w.pull(pc)).list]).toEqual([null, null]);
       const { list, head } = await w.start();
-      expect((await pcCall(w, pc, "/v2/pc/list", { account: ACCOUNT })).body).toEqual({ now: w.seconds(), list, head });
-      expect((await pcCall(w, asking, "/v2/pc/list", { account: ACCOUNT })).body.list).toBe(list);
-      // a listing that only asks to join reads no log
-      expect(refusal(await pcCall(w, asking, "/v2/pc/list/log", { list }))).toBe("404 not_found");
-      expect(refusal(await pcCall(w, machine(), "/v2/pc/list", { account: ACCOUNT }))).toBe("404 not_found");
-      expect((await pcCall(w, pc, "/v2/pc/list/log", { list })).body.entries).toHaveLength(1);
-      // a PC let in by the list and then dropped from the directory still learns the head and reads its removal
+      expect([(await w.pcCall(pc, "/v2/pc/list", { account: ACCOUNT })).body, (await w.pcCall(asking, "/v2/pc/list", { account: ACCOUNT })).body.list,
+        refusal(await w.pcCall(asking, "/v2/pc/list/log", { list })), refusal(await w.pcCall(machine(), "/v2/pc/list", { account: ACCOUNT })),
+        (await w.pcCall(pc, "/v2/pc/list/log", { list })).body.entries?.length, (await w.pull(pc)).list, (await w.pull(asking)).list, "list" in await w.pull(pc, false)])
+        .toEqual([{ now: w.seconds(), list, head }, list, "404 not_found", "404 not_found", 1, { id: list, head }, null, false]);
       const key = await newKey();
-      const posted = await pcCall(w, pc, "/v2/pc/list/keys", { list, key: key.key, enc: key.enc, card: await cardOf(key, list, pc.endpoint) });
-      expect(posted.status).toBe(200);
-      const added = await chain(list, head, [[w.owner, await pcOf(key, list, pc.endpoint)], [w.owner, removeOf(key)]], w.seconds());
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      expect((await w.call("DELETE", `/v1/pcs/${pc.serverId}`, undefined, w.token)).status).toBe(204);
-      expect((await pcCall(w, pc, "/v2/pc/list", { account: ACCOUNT })).body.head).toEqual(added.head);
-      expect((await pcCall(w, pc, "/v2/pc/list/log", { list, after: 0 })).body.entries).toEqual(added.texts);
-      expect(refusal(await pcCall(w, pc, "/v2/pc/list/log", { list, limit: 0 }))).toBe("400 invalid_request");
-      expect(refusal(await w.call("POST", "/v2/pc/list/log", { ...(await proof(w, pc)), server_id: asking.serverId, list }))).toBe("400 server_key_mismatch");
-      expect(refusal(await w.call("POST", "/v2/pc/list/log", { ...(await proof(w, pc)), proof: "{}", list }))).toBe("401 proof_invalid");
+      expect((await w.postKeys(pc, list, key)).status).toBe(200);
+      const added = await w.append(list, head, [[w.owner, await pcOf(key, list, pc.endpoint)], [w.owner, removeOf(key)]]);
+      expect((await w.delPc(pc)).status).toBe(204);
+      expect([(await w.pcCall(pc, "/v2/pc/list", { account: ACCOUNT })).body.head, (await w.pcCall(pc, "/v2/pc/list/log", { list, after: 0 })).body.entries,
+        refusal(await w.pcCall(pc, "/v2/pc/list/log", { list, limit: 0 })), refusal(await w.call("POST", "/v2/pc/list/log", { ...(await w.proof(pc)), server_id: asking.serverId, list })),
+        refusal(await w.call("POST", "/v2/pc/list/log", { ...(await w.proof(pc)), proof: "{}", list }))])
+        .toEqual([added.head, added.texts, "400 invalid_request", "400 server_key_mismatch", "401 proof_invalid"]);
+
+      // per-server_id PC rate limit; off-switch spends nothing
+      const rl = await started();
+      const rPc = await rl.w.listPc();
+      rl.w.service.listLimits.pcCallsPerMinute = 0;
+      expect(refusal(await rl.w.pcCall(rPc, "/v2/pc/list", { account: ACCOUNT }))).toBe("429 rate_limited");
+      rl.w.tick(MINUTE);
+      rl.w.service.listLimits.pcCallsPerMinute = 2;
+      rl.w.service.listAccounts = "";
+      const kept = await rl.w.proof(rPc);
+      expect(refusal(await rl.w.call("POST", "/v2/pc/list/log", { ...kept, list: rl.list }))).toBe("404 not_found");
+      rl.w.service.listAccounts = "*";
+      expect([(await rl.w.call("POST", "/v2/pc/list/log", { ...kept, list: rl.list })).status, (await rl.w.pcCall(rPc, "/v2/pc/list", { account: ACCOUNT })).status]).toEqual([200, 200]);
+      const limited = await rl.w.pcCall(rPc, "/v2/pc/list/log", { list: rl.list });
+      expect([refusal(limited), limited.headers.get("retry-after"), (await rl.w.pcCall(machine(), "/v2/pc/list", { account: ACCOUNT })).status]).toEqual(["429 rate_limited", "60", 404]);
+      rl.w.tick(MINUTE);
+      expect((await rl.w.pcCall(rPc, "/v2/pc/list/log", { list: rl.list })).status).toBe(200);
     });
 
-    test("a proven PC's calls are counted per server_id, past the limit 429 rate_limited with retry-after; off the switch nothing is spent", async () => {
-      const w = await world();
-      const { list } = await w.start();
-      const pc = machine();
-      await listPc(w, pc);
-      w.service.listLimits.pcCallsPerMinute = 0;
-      expect(refusal(await pcCall(w, pc, "/v2/pc/list", { account: ACCOUNT }))).toBe("429 rate_limited");
-      w.tick(MINUTE);
-      w.service.listLimits.pcCallsPerMinute = 2;
-      // off the switch the call is refused before the proof: its challenge is still good, and nothing is counted
-      w.service.listAccounts = "";
-      const kept = await proof(w, pc);
-      expect(refusal(await w.call("POST", "/v2/pc/list/log", { ...kept, list }))).toBe("404 not_found");
-      w.service.listAccounts = "*";
-      expect((await w.call("POST", "/v2/pc/list/log", { ...kept, list })).status).toBe(200);
-      expect((await pcCall(w, pc, "/v2/pc/list", { account: ACCOUNT })).status).toBe(200);
-      const limited = await pcCall(w, pc, "/v2/pc/list/log", { list });
-      expect([refusal(limited), limited.headers.get("retry-after")]).toEqual(["429 rate_limited", "60"]);
-      expect((await pcCall(w, machine(), "/v2/pc/list", { account: ACCOUNT })).status).toBe(404);
-      w.tick(MINUTE);
-      expect((await pcCall(w, pc, "/v2/pc/list/log", { list })).status).toBe(200);
-    });
-
-    test("the log is paged by after and limit, says more while entries follow, and serves every entry as the text it was sent", async () => {
-      const w = await world();
-      const { list, head, first } = await w.start();
-      // one invite a batch: the service asks for each what making one asks
+    test("log paging, query validation, and exact text preservation (malleated signature is not the same text)", async () => {
+      const { w, list, head: h0, first } = await started();
       const texts: string[] = [];
-      let at = head;
-      for (let made = 0; made < 5; made++) {
-        const one = await chain(list, at, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-        expect((await w.place(list, one.texts)).body).toEqual({ now: w.seconds(), list, head: one.head, placed: 1 });
+      let at = h0;
+      for (let i = 0; i < 5; i++) {
+        const one = await w.append(list, at, [[w.owner, await w.inv()]]);
+        expect(one.res.body).toEqual({ now: w.seconds(), list, head: one.head, placed: 1 });
         texts.push(...one.texts);
         at = one.head;
       }
-      const placed = { texts, head: at };
-      const all = [first, ...placed.texts];
-      expect((await w.log(list)).body).toEqual({ now: w.seconds(), list, after: null, entries: all, head: placed.head, more: false });
+      const all = [first, ...texts];
       const page = await w.log(list, "?after=1&limit=2");
-      expect([page.body.after, page.body.entries, page.body.more]).toEqual([1, all.slice(2, 4), true]);
-      expect((await w.log(list, "?after=5")).body).toMatchObject({ entries: [], more: false });
-      expect((await w.log(list, "?after=99")).body).toMatchObject({ entries: [], more: false, head: placed.head });
-      for (const query of ["?after=-1", "?after=01", "?after=x", "?limit=0", "?limit=257", "?limit=1&x=1", "?after="]) expect(refusal(await w.log(list, query))).toBe("400 invalid_request");
-      // the same body with the other spelling of its signature (r || n-s) is another text: not the one in the log
+      expect([(await w.log(list)).body, page.body.after, page.body.entries, page.body.more, (await w.log(list, "?after=5")).body, (await w.log(list, "?after=99")).body])
+        .toEqual([{ now: w.seconds(), list, after: null, entries: all, head: at, more: false }, 1, all.slice(2, 4), true,
+          expect.objectContaining({ entries: [], more: false }), expect.objectContaining({ entries: [], more: false, head: at })]);
+      for (const q of ["?after=-1", "?after=01", "?after=x", "?limit=0", "?limit=257", "?limit=1&x=1", "?after="]) expect(refusal(await w.log(list, q))).toBe("400 invalid_request");
       const n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
-      const entry = entryFromText(placed.texts[0]!);
-      const s = BigInt(`0x${bytesToHex(entry.signature.subarray(32))}`);
+      const entry = entryFromText(texts[0]!);
       const twin = new Uint8Array(entry.signature);
-      twin.set(hexToBytes((n - s).toString(16).padStart(64, "0")), 32);
-      expect(refusal(await w.place(list, [entryToText({ body: entry.body, signature: twin })]))).toBe("409 head_moved");
-      expect((await w.log(list, "?after=0&limit=1")).body.entries).toEqual([placed.texts[0]!]);
+      twin.set(hexToBytes((n - BigInt(`0x${bytesToHex(entry.signature.subarray(32))}`)).toString(16).padStart(64, "0")), 32);
+      expect([refusal(await w.place(list, [entryToText({ body: entry.body, signature: twin })])), (await w.log(list, "?after=0&limit=1")).body.entries]).toEqual(["409 head_moved", [texts[0]!]]);
     });
   });
 
   describe("POST /v2/lists/{list}/entries: placing", () => {
-    test("places a batch at the head, whole; head_moved names the head; a batch already in the log is placed 0 again", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const a = await newKey();
-      const b = await newKey();
+    test("batch atomicity, idempotent replays (placed 0), head_moved, and concurrent writers race", async () => {
+      const { w, list, head } = await started();
+      const [a, b] = await newKeys(2) as [Key, Key];
       await w.claim(list, b);
-      const batch = await chain(list, head, [[w.owner, inviteOf(a, w.seconds() + 600)], [w.owner, await deviceOf(b, list)]], w.seconds());
-      const placed = await w.place(list, batch.texts);
-      expect([placed.status, placed.body.placed, placed.body.head]).toEqual([200, 2, batch.head]);
-      expect((await w.place(list, batch.texts)).body).toEqual({ now: w.seconds(), list, head: batch.head, placed: 0 });
-      expect((await w.place(list, batch.texts.slice(1))).body.placed).toBe(0);
-      const stale = await w.place(list, (await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds())).texts);
-      expect([refusal(stale), stale.body.error?.head]).toEqual(["409 head_moved", batch.head]);
-      // in the log in part, new in part: the head moved
-      const more = await chain(list, batch.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      expect(refusal(await w.place(list, [batch.texts[1]!, ...more.texts]))).toBe("409 head_moved");
-      const ahead = await chain(list, more.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      expect(refusal(await w.place(list, ahead.texts))).toBe("409 head_moved");
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(batch.head);
-    });
+      const batch = await w.append(list, head, [[w.owner, inviteOf(a, w.seconds() + 600)], [w.owner, await deviceOf(b, list)]]);
+      const stale = await w.tryAppend(list, head, [[w.owner, await w.inv()]]);
+      const more = await chain(list, batch.head, [[w.owner, await w.inv()]], w.seconds());
+      const ahead = await chain(list, more.head, [[w.owner, await w.inv()]], w.seconds());
+      expect([batch.res.body.placed, batch.res.body.head, (await w.place(list, batch.texts)).body, (await w.place(list, batch.texts.slice(1))).body.placed,
+        refusal(stale), stale.body.error?.head, refusal(await w.place(list, [batch.texts[1]!, ...more.texts])), refusal(await w.place(list, ahead.texts)), w.acct()?.head])
+        .toEqual([2, batch.head, { now: w.seconds(), list, head: batch.head, placed: 0 }, 0, "409 head_moved", batch.head, "409 head_moved", "409 head_moved", batch.head]);
 
-    test("each text must hold where it stands: entry_malformed, chain_broken and signature_invalid name its index, and nothing is placed", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const good = await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)], [w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      const at = (called: Called) => [refusal(called), called.body.error?.index];
-      expect(at(await w.place(list, [good.texts[0]!, "x.y"]))).toEqual(["400 entry_malformed", 1]);
-      const broken = await sign(w.owner, { seq: 2, list, prev: head.hash }, inviteOf(await newKey(), w.seconds() + 600), w.seconds());
-      expect(at(await w.place(list, [good.texts[0]!, broken.text]))).toEqual(["400 chain_broken", 1]);
-      const other = await sign(w.owner, { seq: 1, list: OPENS(3), prev: head.hash }, inviteOf(await newKey(), w.seconds() + 600), w.seconds());
-      expect(at(await w.place(list, [other.text]))).toEqual(["400 chain_broken", 0]);
-      const forged = entryFromText(good.texts[1]!);
-      const signature = new Uint8Array(forged.signature);
-      signature[40] = signature[40]! ^ 1;
-      expect(at(await w.place(list, [good.texts[0]!, entryToText({ body: forged.body, signature })]))).toEqual(["400 signature_invalid", 1]);
-      expect(w.service.accountList(ACCOUNT)?.entries).toHaveLength(1);
-    });
-
-    test("only an entry the library takes as counts is placed: entry_refused names its index, outcome and reason, and the batch goes whole or not at all", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const stranger = await newKey();
-      const refusedAt = async (steps: readonly (readonly [Key, ListKind])[]) => {
-        const refused = await w.place(list, (await chain(list, head, steps, w.seconds())).texts);
-        return [refusal(refused), refused.body.error?.index, refused.body.error?.outcome, refused.body.error?.reason];
-      };
-      expect(await refusedAt([[w.owner, inviteOf(await newKey(), w.seconds() + 600)], [stranger, inviteOf(await newKey(), w.seconds() + 600)]])).toEqual(["400 entry_refused", 1, "passed_over", "signer_unknown"]);
-      expect(await refusedAt([[w.owner, inviteOf(await newKey(), w.seconds() + 600)], [w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, sealed(1))]])).toEqual(["400 entry_refused", 1, "no_effect", "epoch_other"]);
-      const phone = await newKey();
-      expect(await refusedAt([[w.owner, await deviceOf(phone, list, false, await cardOf(stranger, list))]])).toEqual(["400 entry_refused", 0, "no_effect", "card_invalid"]);
-      // carrying members in has no second lock yet: the service places no carried entry
-      expect(await refusedAt([[w.owner, { kind: "carried", key: phone.key, role: "drive", sealed: sealed() }]])).toEqual(["400 entry_refused", 0, "service", "carried_not_open"]);
-      // once the list is in use, every member refuses a carried entry itself
-      expect(await refusedAt([[w.owner, inviteOf(await newKey(), w.seconds() + 600)], [w.owner, { kind: "carried", key: phone.key, role: "drive", sealed: sealed() }]]))
-        .toEqual(["400 entry_refused", 1, "no_effect", "carried_late"]);
-      // a kind of a level above the service's: cannot_read
-      const raised: EntryBody = { issued_at: w.seconds(), kind: "later_kind", list, prev: head.hash, seq: 1, signer: w.owner.key, v: 2, own: [] };
-      const later = await w.place(list, [entryToText(await signEntry(raised, w.owner.pair.privateKey))]);
-      expect([refusal(later), later.body.error?.outcome, later.body.error?.reason]).toEqual(["400 entry_refused", "cannot_read", null]);
-      expect(w.service.accountList(ACCOUNT)?.entries).toHaveLength(1);
-    });
-
-    test("after a removal, names are placed only once the next epoch is open: epoch_stale until then, and an entry without names counts", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await newKey();
-      await w.claim(list, phone);
-      const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)], [w.owner, removeOf(phone)]], w.seconds());
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      const named = await chain(list, added.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      const stale = await w.place(list, named.texts);
-      expect([refusal(stale), stale.body.error?.outcome, stale.body.error?.reason]).toEqual(["400 entry_refused", "service", "epoch_stale"]);
-      expect((await w.place(list, (await chain(list, added.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, null)]], w.seconds())).texts)).status).toBe(200);
-      const at = w.service.accountList(ACCOUNT)!.head;
-      const opened = await chain(list, at, [[w.owner, epochOf(0)], [w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, sealed(1))]], w.seconds());
-      expect((await w.place(list, opened.texts)).status).toBe(200);
-    });
-
-    test("of two writers at one head exactly one is placed; the other gets head_moved and none of its wraps is stored", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const [p1, p2, x] = [await newKey(), await newKey(), await newKey()];
-      await w.claim(list, p1);
-      await w.claim(list, p2, w.service.issueToken(ACCOUNT));
-      const long = await chain(list, head, [[w.owner, await deviceOf(p1, list)], [w.owner, await deviceOf(p2, list)], [w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      const short = await chain(list, head, [[w.owner, inviteOf(x, w.seconds() + 600)]], w.seconds());
-      const [slow, quick] = await Promise.all([w.place(list, long.texts, [{ epoch: 0, member: p1.enc, wrap: WRAP(7) }]), w.place(list, short.texts, [{ epoch: 0, member: x.key, wrap: WRAP(9) }])]);
-      expect([slow.status, quick.status].sort()).toEqual([200, 409]);
+      const { w: r, list: rList, head: rHead } = await started();
+      const [p1, p2, x] = await newKeys(3) as [Key, Key, Key];
+      await r.claim(rList, p1);
+      await r.claim(rList, p2, r.tok());
+      const long = await chain(rList, rHead, [[r.owner, await deviceOf(p1, rList)], [r.owner, await deviceOf(p2, rList)], [r.owner, await r.inv()]], r.seconds());
+      const short = await chain(rList, rHead, [[r.owner, inviteOf(x, r.seconds() + 600)]], r.seconds());
+      const [slow, quick] = await Promise.all([r.place(rList, long.texts, [{ epoch: 0, member: p1.enc, wrap: WRAP(7) }]), r.place(rList, short.texts, [{ epoch: 0, member: x.key, wrap: WRAP(9) }])]);
       const winner = slow.status === 200 ? long : short;
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(winner.head);
-      expect((slow.status === 409 ? slow : quick).body.error?.head).toEqual(winner.head);
-      expect(w.service.accountList(ACCOUNT)!.wraps.map(({ wrap }) => wrap)).toEqual(slow.status === 200 ? [WRAP(1), WRAP(7)] : [WRAP(1), WRAP(9)]);
+      expect([[slow.status, quick.status].sort(), r.acct()?.head, (slow.status === 409 ? slow : quick).body.error?.head, r.acct()!.wraps.map((row) => row.wrap)])
+        .toEqual([[200, 409], winner.head, winner.head, slow.status === 200 ? [WRAP(1), WRAP(7)] : [WRAP(1), WRAP(9)]]);
     });
 
-    test("the service's clock: no entry dated more than ten minutes ahead, and a join after its invite's exp", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const ahead = await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 1200)]], w.seconds() + 601);
-      const refused = await w.place(list, ahead.texts);
-      expect([refusal(refused), refused.body.error?.outcome, refused.body.error?.reason]).toEqual(["400 entry_refused", "service", "issued_at_ahead"]);
-      expect((await w.place(list, (await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 900)]], w.seconds() + 600)).texts)).status).toBe(200);
-      const after = w.service.accountList(ACCOUNT)!.head;
-      // the list's own time is now the invite above's issued_at, 600 s ahead: this invite's exp lies after it
-      const pool = await newKey();
-      const invited = await chain(list, after, [[w.owner, inviteOf(pool, w.seconds() + 700)]], w.seconds());
-      expect((await w.place(list, invited.texts)).status).toBe(200);
-      const pc = machine();
-      await listPc(w, pc, w.service.issueToken(ACCOUNT, { device: true }));
-      const pcKey = await newKey();
-      const named = await chain(list, invited.head, [[pool, await joinOf(pcKey, list, pc.endpoint, pool)]], w.seconds());
-      const joined = await chain(list, invited.head, [[pool, await joinOf(pcKey, list, pc.endpoint, pool, null)]], w.seconds());
-      // past exp by the service's clock alone: the service's own refusal, before the names' epoch (an open invite over its
-      // time stops all sealing), so a join with names answers invite_expired too
-      w.tick(701_000);
-      const stale = await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: named.texts });
-      expect([refusal(stale), stale.body.error?.index]).toEqual(["409 invite_expired", 0]);
-      const late = await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: joined.texts });
-      expect([refusal(late), late.body.error?.index]).toEqual(["409 invite_expired", 0]);
-      // once an entry of a full signer dated after exp is in, every member refuses the join itself
-      const dated = await chain(list, invited.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, null)]], w.seconds());
-      // an invite asks a fresh sign-in (or the make proof) of whoever places it
-      expect((await w.place(list, dated.texts, undefined, w.service.issueToken(ACCOUNT))).status).toBe(200);
-      const joinedLate = await chain(list, dated.head, [[pool, await joinOf(pcKey, list, pc.endpoint, pool, null)]], w.seconds());
-      const byMembers = await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: joinedLate.texts });
-      expect([refusal(byMembers), byMembers.body.error?.outcome, byMembers.body.error?.reason]).toEqual(["400 entry_refused", "no_effect", "invite_expired"]);
+    test("per-entry validation, epoch_stale, service clock (issued_at_ahead & expired join)", async () => {
+      const { w, list, head } = await started();
+      const good = await chain(list, head, [[w.owner, await w.inv()], [w.owner, await w.inv()]], w.seconds());
+      const broken = await sign(w.owner, { seq: 2, list, prev: head.hash }, await w.inv(), w.seconds());
+      const other = await sign(w.owner, { seq: 1, list: OPENS(3), prev: head.hash }, await w.inv(), w.seconds());
+      const forged = entryFromText(good.texts[1]!);
+      const sig = new Uint8Array(forged.signature);
+      sig[40] = sig[40]! ^ 1;
+      expect([errAt(await w.place(list, [good.texts[0]!, "x.y"])), errAt(await w.place(list, [good.texts[0]!, broken.text])), errAt(await w.place(list, [other.text])),
+        errAt(await w.place(list, [good.texts[0]!, entryToText({ body: forged.body, signature: sig })]))])
+        .toEqual([["400 entry_malformed", 1], ["400 chain_broken", 1], ["400 chain_broken", 0], ["400 signature_invalid", 1]]);
+
+      const [stranger, phone] = await newKeys(2) as [Key, Key];
+      for (const [steps, expected] of [
+        [[[w.owner, await w.inv()], [stranger, await w.inv()]], ["400 entry_refused", 1, "passed_over", "signer_unknown"]],
+        [[[w.owner, await w.inv()], [w.owner, await w.inv(600, true, 1, sealed(1))]], ["400 entry_refused", 1, "no_effect", "epoch_other"]],
+        [[[w.owner, await deviceOf(phone, list, false, await cardOf(stranger, list))]], ["400 entry_refused", 0, "no_effect", "card_invalid"]],
+        [[[w.owner, carriedKey(phone)]], ["400 entry_refused", 0, "service", "carried_not_open"]],
+        [[[w.owner, await w.inv()], [w.owner, carriedKey(phone)]], ["400 entry_refused", 1, "no_effect", "carried_late"]],
+      ] as const) expect(errInfo(await w.tryAppend(list, head, steps))).toEqual([...expected]);
+      const raised: EntryBody = { issued_at: w.seconds(), kind: "later_kind", list, prev: head.hash, seq: 1, signer: w.owner.key, v: 2, own: [] };
+      expect([errInfo(await w.place(list, [entryToText(await signEntry(raised, w.owner.pair.privateKey))])), w.acct()?.entries.length]).toEqual([["400 entry_refused", 0, "cannot_read", null], 1]);
+
+      // epoch_stale after removal
+      await w.claim(list, phone);
+      const added = await w.append(list, head, [[w.owner, await deviceOf(phone, list)], [w.owner, removeOf(phone)]]);
+      expect(errInfo(await w.tryAppend(list, added.head, [[w.owner, await w.inv()]]))).toEqual(["400 entry_refused", 0, "service", "epoch_stale"]);
+      const nameless = await w.append(list, added.head, [[w.owner, await w.inv(600, true, 1, null)]]);
+      await w.append(list, nameless.head, [[w.owner, epochOf(0)], [w.owner, await w.inv(600, true, 1, sealed(1))]]);
+
+      // service clock: issued_at_ahead and join after invite exp
+      const { w: c, list: cList, head: cHead } = await started();
+      expect(errInfo(await c.tryAppend(cList, cHead, [[c.owner, await c.inv(1200)]], undefined, c.token, c.seconds() + 601))).toEqual(["400 entry_refused", 0, "service", "issued_at_ahead"]);
+      const ok = await c.append(cList, cHead, [[c.owner, await c.inv(900)]], undefined, c.token, c.seconds() + 600);
+      const [pool, pcKey] = await newKeys(2) as [Key, Key];
+      const invited = await c.append(cList, ok.head, [[c.owner, inviteOf(pool, c.seconds() + 700)]]);
+      const pc = await c.listPc(machine(), c.devTok());
+      const [named, joined] = [await chain(cList, invited.head, [[pool, await joinOf(pcKey, cList, pc.endpoint, pool)]], c.seconds()), await chain(cList, invited.head, [[pool, await joinOf(pcKey, cList, pc.endpoint, pool, null)]], c.seconds())];
+      c.tick(701_000);
+      expect([errAt(await c.pcCall(pc, "/v2/pc/list/entries", { list: cList, entries: named.texts })), errAt(await c.pcCall(pc, "/v2/pc/list/entries", { list: cList, entries: joined.texts }))])
+        .toEqual([["409 invite_expired", 0], ["409 invite_expired", 0]]);
+      const dated = await c.append(cList, invited.head, [[c.owner, await c.inv(600, true, 1, null)]], undefined, c.tok());
+      const late = await chain(cList, dated.head, [[pool, await joinOf(pcKey, cList, pc.endpoint, pool, null)]], c.seconds());
+      expect(errInfo(await c.pcCall(pc, "/v2/pc/list/entries", { list: cList, entries: late.texts }))).toEqual(["400 entry_refused", 0, "no_effect", "invite_expired"]);
     });
 
-    test("size and budget: from removalsOnlyFrom only remove and epoch, from closedFrom nothing, past the hard size only remove, and additions per ten minutes and per day", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      // entries 1 to 3: three devices
-      const phone = await addDevice(w, list, head);
-      const tablet = await addDevice(w, list, phone.head);
-      const laptop = await addDevice(w, list, tablet.head);
+    test("size limits, addition budgets (10m & daily), signer removal counter isolation, and push ring", async () => {
+      const { w, list, head } = await started();
+      const d1 = await w.addDevice(list, head);
+      const d2 = await w.addDevice(list, d1.head);
+      const d3 = await w.addDevice(list, d2.head);
       w.service.listLimits.removalsOnlyFrom = 4;
-      expect(refusal(await w.place(list, (await chain(list, laptop.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds())).texts))).toBe("409 list_full");
-      const removal = await chain(list, laptop.head, [[w.owner, removeOf(phone.key)], [w.owner, epochOf(0)]], w.seconds());
-      expect((await w.place(list, removal.texts)).status).toBe(200);
+      expect(refusal(await w.tryAppend(list, d3.head, [[w.owner, await w.inv()]]))).toBe("409 list_full");
+      const rem1 = await w.append(list, d3.head, [[w.owner, removeOf(d1.key)], [w.owner, epochOf(0)]]);
       w.service.listLimits.closedFrom = 6;
-      expect(refusal(await w.place(list, (await chain(list, removal.head, [[w.owner, removeOf(tablet.key)]], w.seconds())).texts))).toBe("409 list_full");
-      w.service.listLimits.closedFrom = 1e9;
-      w.service.listLimits.removalsOnlyFrom = 1e9;
-      w.service.listLimits.stateChars = 10;
-      // epoch 1 is open: these invites carry no names (under epoch 0 they would be epoch_other)
-      expect(refusal(await w.place(list, (await chain(list, removal.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, null)]], w.seconds())).texts))).toBe("409 list_full");
-      // past the hard size only the remove, which adds no row; past the soft one its epoch too
-      const both = await chain(list, removal.head, [[w.owner, removeOf(tablet.key)], [w.owner, epochOf(1)]], w.seconds());
+      expect(refusal(await w.tryAppend(list, rem1.head, [[w.owner, removeOf(d2.key)]]))).toBe("409 list_full");
+      Object.assign(w.service.listLimits, { closedFrom: 1e9, removalsOnlyFrom: 1e9, stateChars: 10 });
+      expect(refusal(await w.tryAppend(list, rem1.head, [[w.owner, await w.inv(600, true, 1, null)]]))).toBe("409 list_full");
+      const both = await chain(list, rem1.head, [[w.owner, removeOf(d2.key)], [w.owner, epochOf(1)]], w.seconds());
       w.service.listLimits.stateHardChars = 10;
       expect(refusal(await w.place(list, both.texts))).toBe("409 list_full");
-      w.service.listLimits.stateHardChars = 1e9;
+      Object.assign(w.service.listLimits, { stateHardChars: 1e9, stateChars: 1e9, additionsPerWindow: 4 });
       expect((await w.place(list, both.texts)).status).toBe(200);
-      w.service.listLimits.stateChars = 1e9;
-      w.service.listLimits.additionsPerWindow = 4;
-      const fourth = await chain(list, both.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, null)]], w.seconds());
-      expect((await w.place(list, fourth.texts)).status).toBe(200);
+      const fourth = await w.append(list, both.head, [[w.owner, await w.inv(600, true, 1, null)]]);
       w.tick(MINUTE);
-      const over = await chain(list, fourth.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, null)]], w.seconds());
+      const over = await chain(list, fourth.head, [[w.owner, await w.inv(600, true, 1, null)]], w.seconds());
       const budget = await w.place(list, over.texts);
-      // the three devices and the invite are the window's four additions: the first leaves it nine minutes on
       expect([refusal(budget), budget.headers.get("retry-after")]).toEqual(["429 entry_budget", String(9 * 60)]);
       w.tick(9 * MINUTE);
       expect((await w.place(list, over.texts)).status).toBe(200);
-      // and the day's: five additions so far, the first ones ten minutes ago
       w.service.listLimits.additionsPerDay = 5;
-      const sixth = await chain(list, over.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600, true, 1, null)]], w.seconds());
-      const daily = await w.place(list, sixth.texts);
+      const daily = await w.tryAppend(list, over.head, [[w.owner, await w.inv(600, true, 1, null)]]);
       expect([refusal(daily), daily.headers.get("retry-after")]).toEqual(["429 entry_budget", String(24 * 3600 - 10 * 60)]);
-    });
 
-    test("removals alone by a signer of the list spend that signer's own counter, so a spent account still removes", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await newKey();
-      const tablet = await newKey();
-      await w.claim(list, phone);
-      await w.claim(list, tablet, w.service.issueToken(ACCOUNT));
-      const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)], [w.owner, await deviceOf(tablet, list)]], w.seconds());
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      // the account's sign-ins spend all its requests
-      while ((await w.call("GET", "/v2/lists/mine", undefined, w.token)).status === 200);
-      // an epoch beside an addition spends the account's
-      const mixed = await w.place(list, (await chain(list, added.head, [[w.owner, epochOf(0)], [w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds())).texts);
-      expect(refusal(mixed)).toBe("429 rate_limited");
-      // a removal with the epoch it moves, whose first entry verifies under a signer of the list, is counted apart, under that signer
-      const removed = await chain(list, added.head, [[w.owner, removeOf(phone)], [w.owner, epochOf(0)]], w.seconds());
-      expect((await w.place(list, removed.texts)).status).toBe(200);
-      // a removal nobody of the list signed spends the account's, so it buys no way past the limit
-      const forged = await chain(list, removed.head, [[await newKey(), removeOf(tablet)]], w.seconds());
-      expect(refusal(await w.place(list, forged.texts))).toBe("429 rate_limited");
-      w.service.listLimits.removalsPerWindow = 1;
-      const second = await chain(list, removed.head, [[w.owner, removeOf(tablet)]], w.seconds());
-      expect(refusal(await w.place(list, second.texts))).toBe("429 rate_limited");
-      w.tick(10 * MINUTE);
-      expect((await w.place(list, second.texts)).status).toBe(200);
-    });
-
-    test("a placement rings the account's other subscribed devices", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const other = w.service.issueToken(ACCOUNT);
-      const subscription = { endpoint: "https://push.test/other", keys: { p256dh: "B".repeat(87), auth: "A".repeat(22) } };
-      expect((await w.call("PUT", "/v1/push", subscription, other)).status).toBe(204);
-      expect((await w.call("PUT", "/v1/push", { ...subscription, endpoint: "https://push.test/mine" }, w.token)).status).toBe(204);
-      expect((await w.place(list, (await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds())).texts)).status).toBe(200);
-      expect(w.service.rings().map((ring) => ring.endpoint)).toEqual(["https://push.test/other"]);
+      const { w: r, list: rList, head: rHead } = await started();
+      const sub = { endpoint: "https://push.test/other", keys: { p256dh: "B".repeat(87), auth: "A".repeat(22) } };
+      expect([(await r.call("PUT", "/v1/push", sub, r.tok())).status, (await r.call("PUT", "/v1/push", { ...sub, endpoint: "https://push.test/mine" }, r.token)).status]).toEqual([204, 204]);
+      const [phone, tablet] = await newKeys(2) as [Key, Key];
+      await r.claim(rList, phone);
+      await r.claim(rList, tablet, r.tok());
+      const added = await r.append(rList, rHead, [[r.owner, await deviceOf(phone, rList)], [r.owner, await deviceOf(tablet, rList)]]);
+      expect(r.service.rings().map((ring) => ring.endpoint)).toEqual(["https://push.test/other"]);
+      while ((await r.mine()).status === 200);
+      expect(refusal(await r.tryAppend(rList, added.head, [[r.owner, epochOf(0)], [r.owner, await r.inv()]]))).toBe("429 rate_limited");
+      const removed = await r.append(rList, added.head, [[r.owner, removeOf(phone)], [r.owner, epochOf(0)]]);
+      expect(refusal(await r.tryAppend(rList, removed.head, [[await newKey(), removeOf(tablet)]]))).toBe("429 rate_limited");
+      r.service.listLimits.removalsPerWindow = 1;
+      const second = await chain(rList, removed.head, [[r.owner, removeOf(tablet)]], r.seconds());
+      expect(refusal(await r.place(rList, second.texts))).toBe("429 rate_limited");
+      r.tick(10 * MINUTE);
+      expect((await r.place(rList, second.texts)).status).toBe(200);
     });
   });
 
-  describe("wraps", () => {
-    test("a wrap is stored only with its placed batch, for the epoch current after it and one of its wrapKeys, and once", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await newKey();
+  describe("wraps & second lock", () => {
+    test("wraps store only with placed batch, for current epoch & active wrapKeys (including open auto invite until exp), and once", async () => {
+      const { w, list, head } = await started();
+      const [phone, pool] = await newKeys(2) as [Key, Key];
       await w.claim(list, phone);
       const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
-      const wrapsOf = async (member: string) => (await w.call("GET", `/v2/lists/${list}/wraps?member=${member}`, undefined, w.token)).body.wraps;
-      const noMember = await w.place(list, added.texts, [{ epoch: 0, member: phone.enc, wrap: WRAP(2) }, { epoch: 0, member: (await newKey()).enc, wrap: WRAP(3) }]);
-      expect([refusal(noMember), noMember.body.error?.index]).toEqual(["400 wrap_invalid", 1]);
-      expect(w.service.accountList(ACCOUNT)?.entries).toHaveLength(1);
-      expect(await wrapsOf(phone.enc)).toEqual([]);
-      expect((await w.place(list, added.texts, [{ epoch: 0, member: phone.enc, wrap: WRAP(2) }, { epoch: 0, member: phone.enc, wrap: WRAP(4) }])).status).toBe(200);
-      expect(await wrapsOf(phone.enc)).toEqual([{ epoch: 0, wrap: WRAP(2) }]);
-      // the removal moves the epoch: remove, epoch and the new epoch's wraps in one request, for those who stay
+      expect([errAt(await w.place(list, added.texts, [{ epoch: 0, member: phone.enc, wrap: WRAP(2) }, { epoch: 0, member: (await newKey()).enc, wrap: WRAP(3) }])), w.acct()?.entries.length, (await w.wraps(list, phone.enc)).body.wraps])
+        .toEqual([["400 wrap_invalid", 1], 1, []]);
+      expect([(await w.place(list, added.texts, [{ epoch: 0, member: phone.enc, wrap: WRAP(2) }, { epoch: 0, member: phone.enc, wrap: WRAP(4) }])).status, (await w.wraps(list, phone.enc)).body.wraps])
+        .toEqual([200, [{ epoch: 0, wrap: WRAP(2) }]]);
       const removal = await chain(list, added.head, [[w.owner, removeOf(phone)], [w.owner, epochOf(0)]], w.seconds());
-      expect(refusal(await w.place(list, removal.texts, [{ epoch: 1, member: phone.enc, wrap: WRAP(5) }]))).toBe("400 wrap_invalid");
-      expect(refusal(await w.place(list, removal.texts, [{ epoch: 0, member: w.owner.enc, wrap: WRAP(5) }]))).toBe("400 wrap_invalid");
-      expect((await w.place(list, removal.texts, [{ epoch: 1, member: w.owner.enc, wrap: WRAP(6) }])).status).toBe(200);
-      expect(await wrapsOf(w.owner.enc)).toEqual([{ epoch: 0, wrap: WRAP(1) }, { epoch: 1, wrap: WRAP(6) }]);
-      expect(refusal(await w.call("GET", `/v2/lists/${list}/wraps`, undefined, w.token))).toBe("400 invalid_request");
-      const pc = machine();
-      await listPc(w, pc);
-      expect((await pcCall(w, pc, "/v2/pc/list/wraps", { list, member: w.owner.enc })).body.wraps).toEqual([{ epoch: 0, wrap: WRAP(1) }, { epoch: 1, wrap: WRAP(6) }]);
-      expect(refusal(await pcCall(w, machine(), "/v2/pc/list/wraps", { list, member: w.owner.enc }))).toBe("404 not_found");
-    });
-  });
+      expect([refusal(await w.place(list, removal.texts, [{ epoch: 1, member: phone.enc, wrap: WRAP(5) }])), refusal(await w.place(list, removal.texts, [{ epoch: 0, member: w.owner.enc, wrap: WRAP(5) }])),
+        (await w.place(list, removal.texts, [{ epoch: 1, member: w.owner.enc, wrap: WRAP(6) }])).status, refusal(await w.call("GET", `/v2/lists/${list}/wraps`, undefined, w.token))])
+        .toEqual(["400 wrap_invalid", "400 wrap_invalid", 200, "400 invalid_request"]);
+      const expectedWraps = [{ epoch: 0, wrap: WRAP(1) }, { epoch: 1, wrap: WRAP(6) }];
+      const pc = await w.listPc();
+      expect([(await w.wraps(list, w.owner.enc)).body.wraps, (await w.pcCall(pc, "/v2/pc/list/wraps", { list, member: w.owner.enc })).body.wraps, refusal(await w.pcCall(machine(), "/v2/pc/list/wraps", { list, member: w.owner.enc }))])
+        .toEqual([expectedWraps, expectedWraps, "404 not_found"]);
 
-  describe("wraps by the service's clock", () => {
-    test("an open auto invite's own key takes a wrap until its exp, by the service's clock, and none after", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const pool = await newKey();
-      const invited = await chain(list, head, [[w.owner, inviteOf(pool, w.seconds() + 60)]], w.seconds());
-      expect((await w.place(list, invited.texts, [{ epoch: 0, member: pool.key, wrap: WRAP(3) }])).status).toBe(200);
-      w.tick(61_000);
-      const phone = await newKey();
-      await w.claim(list, phone);
-      // names cannot be sealed while an open invite is past its exp: this device carries none
-      const later = await chain(list, invited.head, [[w.owner, { ...(await deviceOf(phone, list)), sealed: null } as ListKind]], w.seconds());
-      const refused = await w.place(list, later.texts, [{ epoch: 0, member: pool.key, wrap: WRAP(4) }]);
-      expect([refusal(refused), refused.body.error?.index]).toEqual(["400 wrap_invalid", 0]);
-      expect((await w.place(list, later.texts, [{ epoch: 0, member: phone.enc, wrap: WRAP(4) }])).status).toBe(200);
+      const { w: w2, list: l2, head: h2 } = await started();
+      const invited = await w2.append(l2, h2, [[w2.owner, inviteOf(pool, w2.seconds() + 60)]], [{ epoch: 0, member: pool.key, wrap: WRAP(3) }]);
+      w2.tick(61_000);
+      const p2 = await newKey();
+      await w2.claim(l2, p2);
+      const later = await chain(l2, invited.head, [[w2.owner, await deviceOf(p2, l2, false, undefined, null)]], w2.seconds());
+      expect([errAt(await w2.place(l2, later.texts, [{ epoch: 0, member: pool.key, wrap: WRAP(4) }])), (await w2.place(l2, later.texts, [{ epoch: 0, member: p2.enc, wrap: WRAP(4) }])).status]).toEqual([["400 wrap_invalid", 0], 200]);
     });
-  });
 
-  describe("the second lock", () => {
-    test("a device entry is placed only on a live claim of its key, which the placement uses up", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await newKey();
+    test("device claim lifecycle, claim card/auth/takeover rules, and new-PC listing in a list account", async () => {
+      const { w, list, head } = await started({ opensAll: true });
+      const [phone, tablet, next] = await newKeys(3) as [Key, Key, Key];
       const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
-      const unclaimed = await w.place(list, added.texts);
-      expect([refusal(unclaimed), unclaimed.body.error?.index]).toEqual(["403 not_claimed", 0]);
-      const newcomer = w.service.issueToken(ACCOUNT);
-      const claimed = await w.claim(list, phone, newcomer);
-      expect(claimed.body).toEqual({ now: w.seconds(), key: phone.key, until: Math.floor((T0 + LIST_CLAIM_MS) / 1000) });
-      expect(w.service.accountList(ACCOUNT)?.claims.map(({ key }) => key)).toEqual([phone.key]);
-      expect((await w.call("GET", `/v2/lists/${list}/claims`, undefined, w.token)).body.claims).toEqual([{ key: phone.key, enc: phone.enc, card: expect.any(String), until: claimed.body.until! }]);
-      // a claim lasts ten minutes
+      expect(errAt(await w.place(list, added.texts))).toEqual(["403 not_claimed", 0]);
+      const claimed = await w.claim(list, phone, w.tok());
+      expect([claimed.body, w.acct()?.claims.map((c) => c.key), (await w.claims(list)).body.claims])
+        .toEqual([{ now: w.seconds(), key: phone.key, until: Math.floor((T0 + LIST_CLAIM_MS) / 1000) }, [phone.key], [{ key: phone.key, enc: phone.enc, card: expect.any(String), until: claimed.body.until! }]]);
       w.tick(LIST_CLAIM_MS + 1000);
-      expect(refusal(await w.place(list, added.texts))).toBe("403 not_claimed");
-      expect((await w.call("GET", `/v2/lists/${list}/claims`, undefined, w.token)).body.claims).toEqual([]);
-      // a claim whose sign-in has signed out since is no claim
-      const fresh = w.service.issueToken(ACCOUNT);
-      expect((await w.claim(list, phone, fresh)).status).toBe(200);
-      expect((await w.call("POST", "/v1/signout", undefined, fresh)).status).toBe(204);
-      expect(refusal(await w.place(list, added.texts))).toBe("403 not_claimed");
-      const again = w.service.issueToken(ACCOUNT);
-      expect((await w.claim(list, phone, again)).status).toBe(200);
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      expect((await w.call("GET", `/v2/lists/${list}/claims`, undefined, w.token)).body.claims).toEqual([]);
-    });
+      expect([refusal(await w.place(list, added.texts)), (await w.claims(list)).body.claims]).toEqual(["403 not_claimed", []]);
+      const fresh = w.tok();
+      expect([(await w.claim(list, phone, fresh)).status, (await w.call("POST", "/v1/signout", undefined, fresh)).status, refusal(await w.place(list, added.texts)),
+        (await w.claim(list, phone, w.tok())).status, (await w.place(list, added.texts)).status, (await w.claims(list)).body.claims]).toEqual([200, 204, "403 not_claimed", 200, 200, []]);
+      const rotated = await chain(list, added.head, [[w.owner, await deviceOf(next, list, true)]], w.seconds());
+      expect([refusal(await w.place(list, rotated.texts)), (await w.claim(list, next, w.tok())).status, (await w.place(list, rotated.texts)).status]).toEqual(["403 not_claimed", 200, 200]);
 
-    test("a claim takes the key's own card, from an own sign-in that is fresh or proves its key; claiming another key drops the earlier", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const { list } = await w.start();
-      const phone = await newKey();
-      const tablet = await newKey();
-      expect(refusal(await w.claim(list, phone, w.token, { card: await cardOf(tablet, list) }))).toBe("400 card_invalid");
-      expect(refusal(await w.claim(list, phone, w.token, { card: await cardOf(phone, list, "ab".repeat(32)) }))).toBe("400 card_invalid");
-      expect(refusal(await w.claim(list, phone, w.service.issueToken(ACCOUNT, { device: true })))).toBe("403 own_sign_in_required");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/claims`, { key: phone.key, enc: phone.enc }, w.token))).toBe("400 invalid_request");
-      const signedIn = await newKey();
-      const stale = staleSignIn(w, signedIn);
-      expect(refusal(await w.claim(list, phone, stale))).toBe("403 session_not_fresh");
-      const proof = await keyProof(w, stale, signedIn, "list-claim", list, phone.key);
-      expect((await w.claim(list, phone, stale, { key_proof: proof })).status).toBe(200);
-      expect(refusal(await w.claim(list, phone, stale, { key_proof: proof }))).toBe("400 challenge_invalid");
-      const claimed = async () => (await w.call("GET", `/v2/lists/${list}/claims`, undefined, w.token)).body.claims?.map(({ key }) => key);
-      const other = w.service.issueToken(ACCOUNT);
-      w.tick(1000);
-      expect((await w.claim(list, tablet, other)).status).toBe(200);
-      expect(await claimed()).toEqual([phone.key, tablet.key]);
-      // one claim per key: another sign-in's claim of it takes it over, and drops that sign-in's earlier claim
-      expect((await w.claim(list, phone, other)).status).toBe(200);
-      expect(await claimed()).toEqual([phone.key]);
-      expect(refusal(await w.claim(list, phone, other, { card: "A".repeat(85) }))).toBe("400 invalid_request");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/claims`, { key: "nokey", enc: phone.enc, card: await cardOf(phone, list) }, other))).toBe("400 invalid_request");
-    });
+      const { w: w2, list: l2 } = await started({ opensAll: true });
+      for (const [ans, expected] of [
+        [await w2.claim(l2, phone, w2.token, { card: await cardOf(tablet, l2) }), "400 card_invalid"],
+        [await w2.claim(l2, phone, w2.token, { card: await cardOf(phone, l2, "ab".repeat(32)) }), "400 card_invalid"],
+        [await w2.claim(l2, phone, w2.devTok()), "403 own_sign_in_required"],
+        [await w2.call("POST", `/v2/lists/${l2}/claims`, { key: phone.key, enc: phone.enc }, w2.token), "400 invalid_request"],
+      ] as const) expect(refusal(ans)).toBe(expected);
+      const reg = await newKey();
+      const stale = w2.staleSignIn(reg);
+      const kp = await w2.keyProof(stale, reg, "list-claim", l2, phone.key);
+      expect([refusal(await w2.claim(l2, phone, stale)), (await w2.claim(l2, phone, stale, { key_proof: kp })).status, refusal(await w2.claim(l2, phone, stale, { key_proof: kp }))]).toEqual(["403 session_not_fresh", 200, "400 challenge_invalid"]);
+      const other = w2.tok();
+      w2.tick(1000);
+      expect([(await w2.claim(l2, tablet, other)).status, (await w2.claims(l2)).body.claims?.map((c) => c.key), (await w2.claim(l2, phone, other)).status, (await w2.claims(l2)).body.claims?.map((c) => c.key),
+        refusal(await w2.claim(l2, phone, other, { card: "A".repeat(85) })), refusal(await w2.call("POST", `/v2/lists/${l2}/claims`, { key: "nokey", enc: phone.enc, card: await cardOf(phone, l2) }, other))])
+        .toEqual([200, [phone.key, tablet.key], 200, [phone.key], "400 invalid_request", "400 invalid_request"]);
 
-    test("a rotation asks the claim of the new key", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const next = await newKey();
-      const rotated = await chain(list, head, [[w.owner, await deviceOf(next, list, true)]], w.seconds());
-      expect(refusal(await w.place(list, rotated.texts))).toBe("403 not_claimed");
-      await w.claim(list, next);
-      expect((await w.place(list, rotated.texts)).status).toBe(200);
-    });
-
-    test("a pc entry is placed only on a live post of its key and relay key, by a PC the account lists", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const pc = machine();
-      const key = await newKey();
-      const post = async (on: Machine, card?: string) => pcCall(w, on, "/v2/pc/list/keys", { list, key: key.key, enc: key.enc, card: card ?? await cardOf(key, list, on.endpoint) });
-      expect(refusal(await post(pc))).toBe("404 not_found");
-      await listPc(w, pc);
-      expect(refusal(await post(pc, await cardOf(key, list)))).toBe("400 card_invalid");
-      const added = await chain(list, head, [[w.owner, await pcOf(key, list, pc.endpoint)]], w.seconds());
-      const unposted = await w.place(list, added.texts);
-      expect([refusal(unposted), unposted.body.error?.index]).toEqual(["403 not_posted", 0]);
-      const posted = await post(pc);
-      expect(w.service.accountList(ACCOUNT)?.posts.map(({ endpoint, key: posted }) => [endpoint, posted])).toEqual([[pc.endpoint, key.key]]);
-      expect(posted.body).toEqual({ now: w.seconds(), endpoint: pc.endpoint, key: key.key, until: Math.floor((T0 + LIST_CLAIM_MS) / 1000) });
-      expect((await w.call("GET", `/v2/lists/${list}/posts`, undefined, w.token)).body.posts).toEqual([{ endpoint: pc.endpoint, server_id: pc.serverId, key: key.key, enc: key.enc, card: expect.any(String), until: posted.body.until!, attempt: null }]);
-      w.tick(LIST_CLAIM_MS + 1000);
-      expect(refusal(await w.place(list, added.texts))).toBe("403 not_posted");
-      await post(pc);
-      expect((await w.call("DELETE", `/v1/pcs/${pc.serverId}`, undefined, w.service.issueToken(ACCOUNT))).status).toBe(204);
-      expect(refusal(await w.place(list, added.texts))).toBe("403 not_posted");
-      // an account that has a list lists a new PC only from a sign-in that may add one: a fresh one here
-      await listPc(w, pc, w.service.issueToken(ACCOUNT));
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      // the post is used up by the entry it let in
-      expect((await w.call("GET", `/v2/lists/${list}/posts`, undefined, w.token)).body.posts).toEqual([]);
-    });
-
-    test("a post carries the number comparison: the adder opens an attempt, the PC answers it once, the adder reveals", async () => {
-      const w = await world();
-      const { list } = await w.start();
-      const pc = machine();
-      await listPc(w, pc);
-      const key = await newKey();
-      const adder = w.owner.key;
-      const post = async (as = key) => pcCall(w, pc, "/v2/pc/list/keys", { list, key: as.key, enc: as.enc, card: await cardOf(as, list, pc.endpoint) });
-      const nonce = (n: number) => toBase64Url(new Uint8Array(32).fill(n));
-      const open = (body: Record<string, unknown>) => w.call("POST", `/v2/lists/${list}/posts/${pc.endpoint}/attempt`, { key: key.key, adder, commitment: nonce(1), ...body }, w.token);
-      const atPc = (body: Record<string, unknown> = {}) => pcCall(w, pc, "/v2/pc/list/attempt", { list, ...body });
-      expect(refusal(await open({}))).toBe("409 post_changed");
-      expect((await post()).status).toBe(200);
-      expect((await atPc()).body.attempt).toBeNull();
-      expect((await open({})).body).toMatchObject({ endpoint: pc.endpoint, key: key.key, attempt: { adder, commitment: nonce(1), nonce: null, reveal: null } });
-      // a reveal before the PC's nonce, or for another commitment, is not the open attempt's
-      expect(refusal(await open({ reveal: nonce(9) }))).toBe("409 attempt_changed");
-      expect(refusal(await atPc({ commitment: nonce(1) }))).toBe("400 invalid_request");
-      expect(refusal(await atPc({ commitment: nonce(2), nonce: nonce(5) }))).toBe("409 attempt_changed");
-      expect((await atPc({ commitment: nonce(1), nonce: nonce(5) })).body.attempt).toMatchObject({ nonce: nonce(5) });
-      expect((await atPc({ commitment: nonce(1), nonce: nonce(5) })).status).toBe(200);
-      expect(refusal(await atPc({ commitment: nonce(1), nonce: nonce(6) }))).toBe("409 attempt_changed");
-      expect((await open({ commitment: nonce(1), reveal: nonce(9) })).body.attempt).toEqual({ adder, commitment: nonce(1), nonce: nonce(5), reveal: nonce(9) });
-      expect((await open({ commitment: nonce(1), reveal: nonce(9) })).status).toBe(200);
-      expect(refusal(await open({ commitment: nonce(1), reveal: nonce(8) }))).toBe("409 attempt_changed");
-      expect((await w.call("GET", `/v2/lists/${list}/posts`, undefined, w.token)).body.posts?.[0]).toMatchObject({ attempt: { reveal: nonce(9) } });
-      // the same keys posted again keep the comparison while the post stands; other keys are another card, and it goes
-      expect((await post()).status).toBe(200);
-      expect((await atPc()).body.attempt).toMatchObject({ reveal: nonce(9) });
-      const other = await newKey();
-      expect((await post(other)).status).toBe(200);
-      expect((await atPc()).body.attempt).toBeNull();
-      expect(refusal(await open({}))).toBe("409 post_changed");
-      // a reveal is taken once: the same again is the same answer, another is not this attempt's
-      // (tested above through the PC's own answer; here the counting) six openings per PC post in ten minutes: only a
-      // call that opens one counts, so the one that found no post did not; a reveal is not counted
-      expect((await post()).status).toBe(200);
-      for (let opened = 2; opened <= 6; opened++) expect((await open({})).status).toBe(200);
-      const spent = await open({});
-      expect([refusal(spent), spent.headers.get("retry-after")]).toEqual(["429 attempts_spent", "600"]);
-      expect(refusal(await open({ commitment: nonce(3) }))).toBe("429 attempts_spent");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/posts/${pc.endpoint}/attempt`, { key: key.key, adder, commitment: "short" }, w.token))).toBe("400 invalid_request");
-      expect(refusal(await pcCall(w, machine(), "/v2/pc/list/attempt", { list }))).toBe("404 not_found");
-      // a post that ran out is over: posting the same keys again starts with no comparison
-      expect((await atPc()).body.attempt).not.toBeNull();
-      w.tick(LIST_CLAIM_MS + 1000);
-      expect((await post()).status).toBe(200);
-      expect((await atPc()).body.attempt).toBeNull();
-    });
-
-    test("a join is placed only through the PC route, by the PC whose relay key it names, after that PC redeemed that invite", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const pool = await newKey();
-      const invited = await chain(list, head, [[w.owner, inviteOf(pool, w.seconds() + 600)]], w.seconds());
-      expect((await w.place(list, invited.texts)).status).toBe(200);
-      const pc = machine();
-      const key = await newKey();
-      const joined = await chain(list, invited.head, [[pool, await joinOf(key, list, pc.endpoint, pool)]], w.seconds());
-      // listed by a device code's sign-in, as an agent can: no redeem of that invite by this PC, no join
-      await listPc(w, pc, w.service.issueToken(ACCOUNT, { device: true }));
-      const unredeemed = await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: joined.texts });
-      expect([refusal(unredeemed), unredeemed.body.error?.index]).toEqual(["403 not_redeemed", 0]);
-      const byDevice = await w.place(list, joined.texts);
-      expect([refusal(byDevice), byDevice.body.error?.index]).toEqual(["403 pc_proof_required", 0]);
-      // a machine neither listed nor in the list learns nothing, whatever it sends
-      expect(refusal(await pcCall(w, machine(), "/v2/pc/list/entries", { list, entries: joined.texts }))).toBe("404 not_found");
-      expect(refusal(await pcCall(w, machine(), "/v2/pc/list/entries", { list, entries: ["x.y"] }))).toBe("404 not_found");
-      // the PC redeems that very invite (an invite key is an invite once, at the service); a device code's listing of it
-      // since then is not one an own sign-in made or let in: not_listed
-      const relist = async (bearer: string) => {
-        expect((await w.call("DELETE", `/v1/pcs/${pc.serverId}`, undefined, w.service.issueToken(ACCOUNT))).status).toBe(204);
-        await listPc(w, pc, bearer);
-      };
-      expect((await w.call("DELETE", `/v1/pcs/${pc.serverId}`, undefined, w.service.issueToken(ACCOUNT))).status).toBe(204);
-      await redeem(w, pc, pool);
-      await relist(w.service.issueToken(ACCOUNT, { device: true }));
-      const unlisted = await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: joined.texts });
-      expect([refusal(unlisted), unlisted.body.error?.index]).toEqual(["403 not_listed", 0]);
-      // listed by an own sign-in (as the auto redeem itself lists it): its join is placed
-      await relist(w.service.issueToken(ACCOUNT));
-      expect((await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: joined.texts })).body).toMatchObject({ head: joined.head, placed: 1 });
-      // now in the list, the PC places what it is given; a join naming another relay key is still not its to place
-      const other = machine();
-      const spare = await newKey();
-      // (the used invite is out of the list, so names wait for the next epoch: these carry none)
-      const again = await chain(list, joined.head, [[w.owner, inviteOf(spare, w.seconds() + 600, true, 1, null)]], w.seconds());
-      expect((await w.place(list, again.texts)).status).toBe(200);
-      const second = await chain(list, again.head, [[spare, await joinOf(await newKey(), list, other.endpoint, spare, null)]], w.seconds());
-      expect(refusal(await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: second.texts }))).toBe("403 pc_proof_required");
-      expect(refusal(await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: ["x.y"] }))).toBe("400 entry_malformed");
-      // an invite lets a PC in with nobody else awake: a PC's key alone places none
-      const invite = await chain(list, again.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      expect(refusal(await pcCall(w, pc, "/v2/pc/list/entries", { list, entries: invite.texts }))).toBe("403 sign_in_required");
-    });
-  });
-
-  describe("the mailbox's with_list", () => {
-    test("adds the list's id and head for a PC the account lists confirmed, null for one that only asks to join, nothing without the member", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const pc = machine();
-      const asking = machine();
-      await listPc(w, pc);
-      await listPc(w, asking, w.service.issueToken(ACCOUNT, { device: true }));
-      expect((await pull(w, pc)).list).toBeNull();
-      const { list, head } = await w.start();
-      expect((await pull(w, pc)).list).toEqual({ id: list, head });
-      expect((await pull(w, asking)).list).toBeNull();
-      expect("list" in await pull(w, pc, false)).toBe(false);
-    });
-  });
-
-  describe("listing a new PC in an account that has a list", () => {
-    test("an account that has a list lists a new PC only by a sign-in that may add one, whatever the list rule's switch says; an account without a list lists as it did", async () => {
-      const w = await world();
-      w.service.listProofRequired = false;
-      const put = (pc: Machine, bearer: string, more: Record<string, unknown> = {}) =>
-        w.call("PUT", `/v1/pcs/${pc.serverId}`, { label: "tower", public_key: pc.endpoint, relay: "wss://relay.test", ...more }, bearer);
-      const registered = await newKey();
-      const old = staleSignIn(w, registered);
-      // no list yet: the switch decides, and it is off here
+      // listing a new PC in a list account always requires fresh sign-in or key proof
+      const w3 = await world();
+      w3.service.listProofRequired = false;
+      const put = (pc: Machine, bearer: string, more: Record<string, unknown> = {}) => w3.call("PUT", `/v1/pcs/${pc.serverId}`, { label: "tower", public_key: pc.endpoint, relay: "wss://relay.test", ...more }, bearer);
+      const reg3 = await newKey();
+      const old = w3.staleSignIn(reg3);
       expect((await put(machine(), old)).status).toBe(200);
-      const genesis = await sign(w.owner, { seq: 0, list: "", prev: "" }, genesisOf(w.owner), w.seconds());
-      expect((await w.call("POST", "/v2/lists", { entry: genesis.text }, w.service.issueToken(ACCOUNT))).status).toBe(201);
-      // with a list: an old own sign-in lists nothing new without its key's proof, and writes nothing
-      const fresh = machine();
-      const refused = await put(fresh, old);
-      expect([refused.status, (refused.body as unknown as { error: { code: string } }).error.code]).toEqual([403, "session_not_fresh"]);
-      expect(w.service.pcs(ACCOUNT).some((row) => row.server_id === fresh.serverId)).toBe(false);
-      w.service.opensAll = true;
-      const challenge = await (await w.service.fetch(new Request(`${BASE}/v1/pcs/challenge`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${old}` } }))).json() as { challenge_id: string; challenge: string };
-      const signature = toBase64Url(new Uint8Array(await crypto.subtle.sign(SIGN, registered.pair.privateKey, pcAddSigningBytes("list", ACCOUNT, fresh.serverId, "", challenge.challenge_id, challenge.challenge))));
-      expect((await put(fresh, old, { key_proof: { challenge_id: challenge.challenge_id, signature } })).status).toBe(200);
-      // upkeep of a listed PC and a device code's listing are as before
-      expect((await put(fresh, old)).status).toBe(200);
-      expect((await put(machine(), w.service.issueToken(ACCOUNT, { device: true }))).status).toBe(200);
+      expect((await w3.create({ entry: (await sign(w3.owner, AT0, genesisOf(w3.owner), w3.seconds())).text }, w3.tok())).status).toBe(201);
+      const freshPc = machine();
+      expect([refusal(await put(freshPc, old)), w3.service.pcs(ACCOUNT).some((row) => row.server_id === freshPc.serverId)]).toEqual(["403 session_not_fresh", false]);
+      w3.service.opensAll = true;
+      expect([(await put(freshPc, old, { key_proof: await w3.keyProof(old, reg3, "list", freshPc.serverId) })).status, (await put(freshPc, old)).status, (await put(machine(), w3.devTok())).status]).toEqual([200, 200, 200]);
+    });
+
+    test("pc post lifecycle, number-comparison attempt flow & rate limit, and join PC-route/redeem lock", async () => {
+      const { w, list, head } = await started();
+      const [pc, [key, otherKey]] = [machine(), await newKeys(2) as [Key, Key]];
+      expect(refusal(await w.postKeys(pc, list, key))).toBe("404 not_found");
+      await w.listPc(pc);
+      expect(refusal(await w.postKeys(pc, list, key, { card: await cardOf(key, list) }))).toBe("400 card_invalid");
+      const added = await chain(list, head, [[w.owner, await pcOf(key, list, pc.endpoint)]], w.seconds());
+      const open = (body: Record<string, unknown> = {}) => w.call("POST", `/v2/lists/${list}/posts/${pc.endpoint}/attempt`, { key: key.key, adder: w.owner.key, commitment: NONCE(1), ...body }, w.token);
+      const atPc = (body: Record<string, unknown> = {}) => w.pcCall(pc, "/v2/pc/list/attempt", { list, ...body });
+      expect([errAt(await w.place(list, added.texts)), refusal(await open())]).toEqual([["403 not_posted", 0], "409 post_changed"]);
+      const posted = await w.postKeys(pc, list, key);
+      expect([w.acct()?.posts.map((p) => [p.endpoint, p.key]), posted.body, (await w.posts(list)).body.posts, (await atPc()).body.attempt])
+        .toEqual([[[pc.endpoint, key.key]], { now: w.seconds(), endpoint: pc.endpoint, key: key.key, until: Math.floor((T0 + LIST_CLAIM_MS) / 1000) },
+          [{ endpoint: pc.endpoint, server_id: pc.serverId, key: key.key, enc: key.enc, card: expect.any(String), until: posted.body.until!, attempt: null }], null]);
+      expect((await open()).body).toMatchObject({ endpoint: pc.endpoint, key: key.key, attempt: { adder: w.owner.key, commitment: NONCE(1), nonce: null, reveal: null } });
+      expect([refusal(await open({ reveal: NONCE(9) })), refusal(await atPc({ commitment: NONCE(1) })), refusal(await atPc({ commitment: NONCE(2), nonce: NONCE(5) })),
+        (await atPc({ commitment: NONCE(1), nonce: NONCE(5) })).body.attempt, (await atPc({ commitment: NONCE(1), nonce: NONCE(5) })).status, refusal(await atPc({ commitment: NONCE(1), nonce: NONCE(6) })),
+        (await open({ commitment: NONCE(1), reveal: NONCE(9) })).body.attempt, (await open({ commitment: NONCE(1), reveal: NONCE(9) })).status, refusal(await open({ commitment: NONCE(1), reveal: NONCE(8) })),
+        (await w.posts(list)).body.posts?.[0]])
+        .toEqual(["409 attempt_changed", "400 invalid_request", "409 attempt_changed", expect.objectContaining({ nonce: NONCE(5) }), 200, "409 attempt_changed",
+          { adder: w.owner.key, commitment: NONCE(1), nonce: NONCE(5), reveal: NONCE(9) }, 200, "409 attempt_changed", expect.objectContaining({ attempt: expect.objectContaining({ reveal: NONCE(9) }) })]);
+      expect([(await w.postKeys(pc, list, key)).status, (await atPc()).body.attempt, (await w.postKeys(pc, list, otherKey)).status, (await atPc()).body.attempt, refusal(await open())])
+        .toEqual([200, expect.objectContaining({ reveal: NONCE(9) }), 200, null, "409 post_changed"]);
+      expect((await w.postKeys(pc, list, key)).status).toBe(200);
+      for (let i = 2; i <= 6; i++) expect((await open()).status).toBe(200);
+      const spent = await open();
+      expect([refusal(spent), spent.headers.get("retry-after"), refusal(await open({ commitment: NONCE(3) })),
+        refusal(await w.call("POST", `/v2/lists/${list}/posts/${pc.endpoint}/attempt`, { key: key.key, adder: w.owner.key, commitment: "short" }, w.token)),
+        refusal(await w.pcCall(machine(), "/v2/pc/list/attempt", { list })), (await atPc()).body.attempt !== null])
+        .toEqual(["429 attempts_spent", "600", "429 attempts_spent", "400 invalid_request", "404 not_found", true]);
+      w.tick(LIST_CLAIM_MS + 1000);
+      expect([refusal(await w.place(list, added.texts)), (await w.postKeys(pc, list, key)).status, (await atPc()).body.attempt, (await w.delPc(pc, w.tok())).status, refusal(await w.place(list, added.texts))])
+        .toEqual(["403 not_posted", 200, null, 204, "403 not_posted"]);
+      await w.listPc(pc, w.tok());
+      expect([(await w.place(list, added.texts)).status, (await w.posts(list)).body.posts]).toEqual([200, []]);
+
+      const { w: w2, list: l2, head: h2 } = await started();
+      const [pool, pcKey, spare] = await newKeys(3) as [Key, Key, Key];
+      const invited = await w2.append(l2, h2, [[w2.owner, inviteOf(pool, w2.seconds() + 600)]]);
+      const jPc = await w2.listPc(machine(), w2.devTok());
+      const joined = await chain(l2, invited.head, [[pool, await joinOf(pcKey, l2, jPc.endpoint, pool)]], w2.seconds());
+      expect([errAt(await w2.pcCall(jPc, "/v2/pc/list/entries", { list: l2, entries: joined.texts })), errAt(await w2.place(l2, joined.texts)),
+        refusal(await w2.pcCall(machine(), "/v2/pc/list/entries", { list: l2, entries: joined.texts })), refusal(await w2.pcCall(machine(), "/v2/pc/list/entries", { list: l2, entries: ["x.y"] }))])
+        .toEqual([["403 not_redeemed", 0], ["403 pc_proof_required", 0], "404 not_found", "404 not_found"]);
+      expect((await w2.delPc(jPc, w2.tok())).status).toBe(204);
+      await w2.redeem(jPc, pool);
+      expect((await w2.delPc(jPc, w2.tok())).status).toBe(204);
+      await w2.listPc(jPc, w2.devTok());
+      expect(errAt(await w2.pcCall(jPc, "/v2/pc/list/entries", { list: l2, entries: joined.texts }))).toEqual(["403 not_listed", 0]);
+      expect((await w2.delPc(jPc, w2.tok())).status).toBe(204);
+      await w2.listPc(jPc, w2.tok());
+      expect((await w2.pcCall(jPc, "/v2/pc/list/entries", { list: l2, entries: joined.texts })).body).toMatchObject({ head: joined.head, placed: 1 });
+      const again = await w2.append(l2, joined.head, [[w2.owner, inviteOf(spare, w2.seconds() + 600, true, 1, null)]]);
+      const second = await chain(l2, again.head, [[spare, await joinOf(await newKey(), l2, machine().endpoint, spare, null)]], w2.seconds());
+      const invBatch = await chain(l2, again.head, [[w2.owner, await w2.inv()]], w2.seconds());
+      expect([refusal(await w2.pcCall(jPc, "/v2/pc/list/entries", { list: l2, entries: second.texts })), refusal(await w2.pcCall(jPc, "/v2/pc/list/entries", { list: l2, entries: ["x.y"] })),
+        refusal(await w2.pcCall(jPc, "/v2/pc/list/entries", { list: l2, entries: invBatch.texts }))]).toEqual(["403 pc_proof_required", "400 entry_malformed", "403 sign_in_required"]);
     });
   });
 
   describe("the account service review's reproducing cases (PR 73) the fake refuses too", () => {
-    test("R1, R1c: a person-added PC lists a machine with a device-code sign-in, new or two hours old: that listing locks no pc entry", async () => {
+    test("R1, R1b, R1c: device-code listings never lock a pc entry or join without own-sign-in Add or redeem", async () => {
       for (const age of [0, 120 * MINUTE]) {
-        const w = await world();
-        w.service.opensAll = true;
-        const { list, head } = await w.start();
-        const a = await addPc(w, list, head);
-        const tokenA = w.service.issueToken(ACCOUNT, { device: true });
+        const { w, list, head } = await started({ opensAll: true });
+        const a = await w.addPc(list, head);
+        const tokenA = w.devTok();
         w.tick(age);
-        const machineB = machine();
-        await listPc(w, machineB, tokenA);
-        const keyB = await newKey();
-        expect((await pcCall(w, machineB, "/v2/pc/list/keys", { list, key: keyB.key, enc: keyB.enc, card: await cardOf(keyB, list, machineB.endpoint) })).status).toBe(200);
+        const [machineB, keyB] = [await w.listPc(machine(), tokenA), await newKey()];
+        expect((await w.postKeys(machineB, list, keyB)).status).toBe(200);
         const entry = await chain(list, a.head, [[a.key, await pcOf(keyB, list, machineB.endpoint)]], w.seconds());
         const wraps = [{ epoch: 0, member: keyB.enc, wrap: WRAP(5) }];
-        const byProof = await pcCall(w, a.pc, "/v2/pc/list/entries", { list, entries: entry.texts, wraps });
-        expect([age, refusal(byProof), byProof.body.error?.index]).toEqual([age, "403 not_posted", 0]);
-        expect(refusal(await w.place(list, entry.texts, wraps, tokenA))).toBe("403 own_sign_in_required");
-        expect(w.service.accountList(ACCOUNT)?.head).toEqual(a.head);
-        // what does let B in is a person: an own sign-in's Add, inside the listing's ten minutes
-        const admitted = await w.call("POST", `/v1/pcs/${machineB.serverId}/admit`, {}, w.service.issueToken(ACCOUNT));
-        expect(admitted.status).toBe(age === 0 ? 200 : 409);
-        expect((await pcCall(w, a.pc, "/v2/pc/list/entries", { list, entries: entry.texts, wraps })).status).toBe(age === 0 ? 200 : 403);
+        expect([errAt(await w.pcCall(a.pc, "/v2/pc/list/entries", { list, entries: entry.texts, wraps })), refusal(await w.place(list, entry.texts, wraps, tokenA)), w.acct()?.head,
+          (await w.call("POST", `/v1/pcs/${machineB.serverId}/admit`, {}, w.tok())).status, (await w.pcCall(a.pc, "/v2/pc/list/entries", { list, entries: entry.texts, wraps })).status])
+          .toEqual([["403 not_posted", 0], "403 own_sign_in_required", a.head, age === 0 ? 200 : 409, age === 0 ? 200 : 403]);
       }
-    });
-
-    test("R1b: an agent with an auto invite's line and any device-code sign-in lists a second machine: no join without that machine's own redeem", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
+      const { w, list, head } = await started();
       const pool = await newKey();
-      const invited = await chain(list, head, [[w.owner, inviteOf(pool, w.seconds() + 600)]], w.seconds());
-      expect((await w.place(list, invited.texts)).status).toBe(200);
-      const q = machine();
-      await listPc(w, q, w.service.issueToken(ACCOUNT, { device: true }));
+      const invited = await w.append(list, head, [[w.owner, inviteOf(pool, w.seconds() + 600)]]);
+      const q = await w.listPc(machine(), w.devTok());
       const join = await chain(list, invited.head, [[pool, await joinOf(await newKey(), list, q.endpoint, pool)]], w.seconds());
-      const placed = await pcCall(w, q, "/v2/pc/list/entries", { list, entries: join.texts });
-      expect([refusal(placed), placed.body.error?.index]).toEqual(["403 not_redeemed", 0]);
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(invited.head);
+      expect([errAt(await w.pcCall(q, "/v2/pc/list/entries", { list, entries: join.texts })), w.acct()?.head]).toEqual([["403 not_redeemed", 0], invited.head]);
     });
 
-    test("R2, R2b: an old remove, an old epoch and an old removal batch sent again spend nothing of their signer's removal counter", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const d1 = await addDevice(w, list, head);
-      const d2 = await addDevice(w, list, d1.head);
-      const d3 = await addDevice(w, list, d2.head);
-      const removals = () => counted(w, `removals:${w.owner.key}:${ACCOUNT}`);
-      const requests = () => counted(w, `requests:${ACCOUNT}`);
-      const bare = await chain(list, d3.head, [[w.owner, removeOf(d1.key)]], w.seconds());
-      expect((await w.place(list, bare.texts)).status).toBe(200);
-      const pair = await chain(list, bare.head, [[w.owner, removeOf(d2.key)], [w.owner, epochOf(0)]], w.seconds());
-      expect((await w.place(list, pair.texts)).status).toBe(200);
-      expect(removals()).toBe(2);
-      // a device-code sign-in (the one a compromised PC holds) and an own sign-in replay each of them
-      const typed = w.service.issueToken(ACCOUNT, { device: true });
-      const own = w.service.issueToken(ACCOUNT);
+    test("R2, R2b, R3: removal counter replay safety and epoch_not_needed / epoch_no_use gates", async () => {
+      const { w, list, head } = await started();
+      const d1 = await w.addDevice(list, head);
+      const d2 = await w.addDevice(list, d1.head);
+      const d3 = await w.addDevice(list, d2.head);
+      const removals = () => w.counted(`removals:${w.owner.key}:${ACCOUNT}`);
+      const requests = () => w.counted(`requests:${ACCOUNT}`);
+      const bare = await w.append(list, d3.head, [[w.owner, removeOf(d1.key)]]);
+      const pair = await w.append(list, bare.head, [[w.owner, removeOf(d2.key)], [w.owner, epochOf(0)]]);
+      const [typed, own] = [w.devTok(), w.tok()];
       const answers = new Set<string>();
       for (const batch of [bare.texts, pair.texts.slice(1), pair.texts]) {
-        for (let sent = 0; sent < 10; sent++) {
-          const by = sent % 2 === 0 ? typed : own;
-          const answer = await w.place(list, batch, undefined, by);
-          answers.add(`${by === typed ? "device code" : "own"}: ${answer.status} ${answer.body.error?.code ?? `placed ${answer.body.placed}`}`);
-        }
+        for (let i = 0; i < 10; i++) { const by = i % 2 === 0 ? typed : own; const ans = await w.place(list, batch, undefined, by); answers.add(`${by === typed ? "device code" : "own"}: ${ans.status} ${ans.body.error?.code ?? `placed ${ans.body.placed}`}`); }
       }
-      expect([...answers].sort()).toEqual(["device code: 403 own_sign_in_required", "own: 200 placed 0"]);
-      expect(removals()).toBe(2);
-      // the signer's own next removal, at the head, from a sign-in that may not write: refused, and not on its counter
       const next = await chain(list, pair.head, [[w.owner, removeOf(d3.key)]], w.seconds());
-      expect(refusal(await w.place(list, next.texts, undefined, typed))).toBe("403 own_sign_in_required");
-      expect(removals()).toBe(2);
-      // `remove` entries with at most one `epoch` after them: with two, it is counted as any other batch
-      const twice = await chain(list, pair.head, [[w.owner, removeOf(d3.key)], [w.owner, epochOf(1)], [w.owner, epochOf(2)]], w.seconds());
+      expect([[...answers].sort(), refusal(await w.place(list, next.texts, undefined, typed)), removals()]).toEqual([["device code: 403 own_sign_in_required", "own: 200 placed 0"], "403 own_sign_in_required", 2]);
       const before = requests();
-      const refused = await w.place(list, twice.texts);
-      expect([refused.body.error?.reason, removals(), requests()]).toEqual(["epoch_not_needed", 2, before + 1]);
-      // the removal alone is placed on the signer's counter; the epoch it calls for, sent alone afterwards, is no removal
-      expect((await w.place(list, next.texts)).status).toBe(200);
-      expect([removals(), requests()]).toEqual([3, before + 1]);
-      expect((await w.place(list, (await chain(list, next.head, [[w.owner, epochOf(1)]], w.seconds())).texts)).status).toBe(200);
+      const refused = await w.tryAppend(list, pair.head, [[w.owner, removeOf(d3.key)], [w.owner, epochOf(1)], [w.owner, epochOf(2)]]);
+      expect([refused.body.error?.reason, removals(), requests(), (await w.place(list, next.texts)).status, removals(), requests()]).toEqual(["epoch_not_needed", 2, before + 1, 200, 3, before + 1]);
+      await w.append(list, next.head, [[w.owner, epochOf(1)]]);
       expect([removals(), requests()]).toEqual([3, before + 2]);
-    });
 
-    test("R3: one full signer alone cannot grow the list with epoch entries: none is placed that nobody needs", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const a = await addPc(w, list, head);
-      const send = (texts: readonly string[]) => pcCall(w, a.pc, "/v2/pc/list/entries", { list, entries: texts });
-      const flood = await chain(list, a.head, Array.from({ length: 16 }, (_, made) => [a.key, epochOf(made)] as const), w.seconds());
-      for (const answer of [await send(flood.texts), await send(flood.texts.slice(0, 1)), await w.place(list, flood.texts.slice(0, 1))]) {
-        expect([refusal(answer), answer.body.error?.index, answer.body.error?.outcome, answer.body.error?.reason]).toEqual(["400 entry_refused", 0, "service", "epoch_not_needed"]);
-      }
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(a.head);
-      // a removal calls for one epoch, and for one only
-      const phone = await addDevice(w, list, a.head);
-      const twice = await chain(list, phone.head, [[a.key, removeOf(phone.key)], [a.key, epochOf(0)], [a.key, epochOf(1)]], w.seconds());
-      const refused = await send(twice.texts);
-      expect([refusal(refused), refused.body.error?.index, refused.body.error?.reason]).toEqual(["400 entry_refused", 2, "epoch_not_needed"]);
-      const once = await chain(list, phone.head, [[a.key, removeOf(phone.key)], [a.key, epochOf(0)]], w.seconds());
-      expect((await send(once.texts)).status).toBe(200);
-      expect((await send((await chain(list, once.head, [[a.key, epochOf(1)]], w.seconds())).texts)).body.error?.reason).toBe("epoch_not_needed");
-      // an invite left open past its hour makes names unsealable until it is put out: an epoch meanwhile changes nothing
+      // R3
+      const { w: w3, list: l3, head: h3 } = await started();
+      const a = await w3.addPc(l3, h3);
+      const send = (texts: readonly string[]) => w3.pcCall(a.pc, "/v2/pc/list/entries", { list: l3, entries: texts });
+      const flood = await chain(l3, a.head, Array.from({ length: 16 }, (_, i) => [a.key, epochOf(i)] as const), w3.seconds());
+      for (const ans of [await send(flood.texts), await send(flood.texts.slice(0, 1)), await w3.place(l3, flood.texts.slice(0, 1))]) expect(errInfo(ans)).toEqual(["400 entry_refused", 0, "service", "epoch_not_needed"]);
+      const phone = await w3.addDevice(l3, a.head);
+      expect(errReason(await send((await chain(l3, phone.head, [[a.key, removeOf(phone.key)], [a.key, epochOf(0)], [a.key, epochOf(1)]], w3.seconds())).texts))).toEqual(["400 entry_refused", 2, "epoch_not_needed"]);
+      const once = await chain(l3, phone.head, [[a.key, removeOf(phone.key)], [a.key, epochOf(0)]], w3.seconds());
+      expect([(await send(once.texts)).status, (await send((await chain(l3, once.head, [[a.key, epochOf(1)]], w3.seconds())).texts)).body.error?.reason]).toEqual([200, "epoch_not_needed"]);
       const pool = await newKey();
-      const invited = await chain(list, once.head, [[w.owner, inviteOf(pool, w.seconds() + 60, true, 1, sealed(1))]], w.seconds());
-      expect((await w.place(list, invited.texts)).status).toBe(200);
-      const other = await addDevice(w, list, invited.head, sealed(1));
-      w.tick(2 * MINUTE);
-      const useless = await send((await chain(list, other.head, [[a.key, epochOf(1)]], w.seconds())).texts);
-      expect([refusal(useless), useless.body.error?.outcome, useless.body.error?.reason]).toEqual(["400 entry_refused", "service", "epoch_no_use"]);
-      // a member is put out with its epoch all the same: a removal is never held up by what else is stale
-      const gone = await chain(list, other.head, [[a.key, removeOf(other.key)], [a.key, epochOf(1)]], w.seconds());
+      const invited = await w3.append(l3, once.head, [[w3.owner, inviteOf(pool, w3.seconds() + 60, true, 1, sealed(1))]]);
+      const other = await w3.addDevice(l3, invited.head, sealed(1));
+      w3.tick(2 * MINUTE);
+      expect(errInfo(await send((await chain(l3, other.head, [[a.key, epochOf(1)]], w3.seconds())).texts))).toEqual(["400 entry_refused", 0, "service", "epoch_no_use"]);
+      const gone = await chain(l3, other.head, [[a.key, removeOf(other.key)], [a.key, epochOf(1)]], w3.seconds());
       expect((await send(gone.texts)).status).toBe(200);
-      const end = await chain(list, gone.head, [[a.key, removeOf(pool)], [a.key, epochOf(2)]], w.seconds());
+      const end = await chain(l3, gone.head, [[a.key, removeOf(pool)], [a.key, epochOf(2)]], w3.seconds());
       expect((await send(end.texts)).status).toBe(200);
-      // and the owner still lets a new phone in
-      await addDevice(w, list, end.head, null);
+      await w3.addDevice(l3, end.head, null);
     });
 
-    test("R4: a machine with no standing learns nothing of a list from a join-shaped batch: not that it is there, not where its head stands", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await addDevice(w, list, head);
-      const outsider = machine();
-      const invite = await newKey();
-      const fake = await sign(invite, { seq: 40, list, prev: "0".repeat(64) }, await joinOf(await newKey(), list, outsider.endpoint, invite), w.seconds());
-      const atHead = await chain(list, phone.head, [[invite, await joinOf(await newKey(), list, outsider.endpoint, invite)]], w.seconds());
+    test("R4, R5, R7, R9, R10, R11, R12, R13, R14: opacity, atomicity, timestamps, reveals, proofs, and cross-account isolation", async () => {
+      const { w, list, head } = await started({ opensAll: true });
+      const phone = await w.addDevice(list, head);
+      // R4 & R13
+      const [outsider, invKey] = [machine(), await newKey()];
+      const fake = await sign(invKey, { seq: 40, list, prev: "0".repeat(64) }, await joinOf(await newKey(), list, outsider.endpoint, invKey), w.seconds());
+      const atHead = await chain(list, phone.head, [[invKey, await joinOf(await newKey(), list, outsider.endpoint, invKey)]], w.seconds());
       for (const batch of [[fake.text], atHead.texts, ["no entry"]]) {
-        const answer = await pcCall(w, outsider, "/v2/pc/list/entries", { list, entries: batch });
-        expect([answer.status, answer.body.error]).toEqual([404, { code: "not_found", message: "Unknown request" }]);
+        const ans = await w.pcCall(outsider, "/v2/pc/list/entries", { list, entries: batch });
+        expect([ans.status, ans.body.error]).toEqual([404, { code: "not_found", message: "Unknown request" }]);
       }
-      expect(refusal(await pcCall(w, outsider, "/v2/pc/list/entries", { list: "0".repeat(64), entries: [fake.text] }))).toBe("404 not_found");
-    });
+      expect([refusal(await w.pcCall(outsider, "/v2/pc/list/entries", { list: "0".repeat(64), entries: [fake.text] })),
+        refusal(await w.pcCall(outsider, "/v2/pc/list/keys", { list, key: (await newKey()).key, enc: (await newKey()).enc, card: "A".repeat(86) }))]).toEqual(["404 not_found", "404 not_found"]);
 
-    test("R7: no entry is placed that is dated more than ten minutes ahead of the service's clock, the first one of a list included", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await addDevice(w, list, head);
+      // R7
       const far = w.seconds() + 10 * 365 * 86400;
-      for (const one of [
-        await chain(list, phone.head, [[w.owner, removeOf(phone.key)]], far),
-        await chain(list, phone.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 900)]], w.seconds() + 11 * 60),
-      ]) {
-        const answer = await w.place(list, one.texts);
-        expect([refusal(answer), answer.body.error?.index, answer.body.error?.outcome, answer.body.error?.reason]).toEqual(["400 entry_refused", 0, "service", "issued_at_ahead"]);
+      for (const ans of [await w.tryAppend(list, phone.head, [[w.owner, removeOf(phone.key)]], undefined, w.token, far), await w.tryAppend(list, phone.head, [[w.owner, await w.inv(900)]], undefined, w.token, w.seconds() + 11 * 60)]) {
+        expect(errInfo(ans)).toEqual(["400 entry_refused", 0, "service", "issued_at_ahead"]);
       }
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(phone.head);
-      expect((await w.place(list, (await chain(list, phone.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 900)]], w.seconds() + 9 * 60)).texts)).status).toBe(200);
-      // a genesis from the future starts no list
-      const other = w.service.issueToken("acct_2");
-      const first = await newKey();
-      const zero = await sign(first, { seq: 0, list: "", prev: "" }, { ...genesisOf(first, "acct_2"), sealed: null } as ListKind, far);
-      const made = await w.call("POST", "/v2/lists", { entry: zero.text }, other);
-      expect([refusal(made), made.body.error?.index, made.body.error?.reason]).toEqual(["400 entry_refused", 0, "issued_at_ahead"]);
-      expect(w.service.accountList("acct_2")).toBeNull();
-    });
+      await w.append(list, phone.head, [[w.owner, await w.inv(900)]], undefined, w.token, w.seconds() + 9 * 60);
+      const first2 = await newKey();
+      const futureGen = await sign(first2, AT0, { ...genesisOf(first2, "acct_2"), sealed: null } as ListKind, far);
+      expect([errReason(await w.create({ entry: futureGen.text }, w.tok("acct_2"))), w.acct("acct_2")]).toEqual([["400 entry_refused", 0, "issued_at_ahead"], null]);
 
-    test("R9: a reveal is taken once: another for the same attempt, from any sign-in, changes nothing", async () => {
-      const w = await world();
-      const { list } = await w.start();
-      const pc = machine();
-      await listPc(w, pc);
-      const keys = await newKey();
-      expect((await pcCall(w, pc, "/v2/pc/list/keys", { list, key: keys.key, enc: keys.enc, card: await cardOf(keys, list, pc.endpoint) })).status).toBe(200);
-      const value = (n: number) => toBase64Url(new Uint8Array(32).fill(n));
-      const path = `/v2/lists/${list}/posts/${pc.endpoint}/attempt`;
-      const body = { key: keys.key, adder: (await newKey()).key, commitment: value(1) };
-      expect((await w.call("POST", path, body, w.token)).status).toBe(200);
-      expect((await pcCall(w, pc, "/v2/pc/list/attempt", { list, commitment: value(1), nonce: value(2) })).status).toBe(200);
-      expect((await w.call("POST", path, { ...body, reveal: value(3) }, w.token)).status).toBe(200);
-      const other = w.service.issueToken(ACCOUNT);
-      expect(refusal(await w.call("POST", path, { ...body, reveal: value(4) }, other))).toBe("409 attempt_changed");
-      expect((await w.call("POST", path, { ...body, reveal: value(3) }, other)).body.attempt).toMatchObject({ reveal: value(3) });
-      expect((await pcCall(w, pc, "/v2/pc/list/attempt", { list })).body.attempt).toMatchObject({ nonce: value(2), reveal: value(3) });
-    });
-
-    test("R11: an own sign-in two hours old with no key proof places no invite; with the make proof it does, and a batch holds one", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const { list, head } = await w.start();
-      const a = await addPc(w, list, head);
-      const registered = await newKey();
-      const copied = staleSignIn(w, registered);
-      w.tick(110 * MINUTE);
-      const pool = await newKey();
-      const signed = await chain(list, a.head, [[a.key, inviteOf(pool, w.seconds() + 600)]], w.seconds());
-      expect(refusal(await w.place(list, signed.texts, undefined, copied))).toBe("403 session_not_fresh");
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(a.head);
-      // a key proof needs an invite to prove
-      const lone = await chain(list, a.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)], [w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      const twoInvites = await w.place(list, lone.texts, undefined, w.service.issueToken(ACCOUNT));
-      expect([refusal(twoInvites), twoInvites.body.error?.index, twoInvites.body.error?.reason]).toEqual(["400 entry_refused", 1, "invite_alone"]);
-      const phone = await newKey();
-      await w.claim(list, phone, w.service.issueToken(ACCOUNT));
-      const plain = await chain(list, a.head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
-      const proofFor = async (purpose: string, slot: string) => keyProof(w, copied, registered, purpose as PcAddPurpose, "", slot);
-      const stray = await w.call("POST", `/v2/lists/${list}/entries`, { entries: plain.texts, key_proof: await proofFor("invite-auto", pool.key) }, w.service.issueToken(ACCOUNT));
-      expect(refusal(stray)).toBe("400 invalid_request");
-      // a proof for the plain purpose, or for another key, proves nothing for an auto invite; the make proof places it
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: signed.texts, key_proof: await proofFor("invite", pool.key) }, copied))).toBe("403 session_not_fresh");
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: signed.texts, key_proof: await proofFor("invite-auto", phone.key) }, copied))).toBe("403 session_not_fresh");
-      expect((await w.call("POST", `/v2/lists/${list}/entries`, { entries: signed.texts, key_proof: await proofFor("invite-auto", pool.key) }, copied)).status).toBe(200);
-    });
-
-    test("R14: attempts that open nothing spend nothing: a sign-in cannot lock a PC's Add out before the PC has posted", async () => {
-      const w = await world();
-      const { list } = await w.start();
-      const pc = machine();
-      const copied = w.service.issueToken(ACCOUNT);
+      // R9, R12, R14
+      const [rPc, staleCopied] = [machine(), w.tok()];
+      const attemptPath = `/v2/lists/${list}/posts/${rPc.endpoint}/attempt`;
       w.tick(120 * MINUTE);
-      const value = (n: number) => toBase64Url(new Uint8Array(32).fill(n));
-      const path = `/v2/lists/${list}/posts/${pc.endpoint}/attempt`;
-      for (let sent = 0; sent < 8; sent++) expect(refusal(await w.call("POST", path, { key: (await newKey()).key, adder: (await newKey()).key, commitment: value(sent + 1) }, copied))).toBe("409 post_changed");
-      expect(counted(w, `list_attempts:${pc.endpoint}:${ACCOUNT}`)).toBe(0);
-      await listPc(w, pc, w.service.issueToken(ACCOUNT));
+      for (let i = 0; i < 8; i++) expect(refusal(await w.call("POST", attemptPath, { key: (await newKey()).key, adder: (await newKey()).key, commitment: NONCE(i + 1) }, staleCopied))).toBe("409 post_changed");
+      expect(w.counted(`list_attempts:${rPc.endpoint}:${ACCOUNT}`)).toBe(0);
+      await w.listPc(rPc, w.tok());
       const keys = await newKey();
-      expect((await pcCall(w, pc, "/v2/pc/list/keys", { list, key: keys.key, enc: keys.enc, card: await cardOf(keys, list, pc.endpoint) })).status).toBe(200);
-      for (let sent = 0; sent < 8; sent++) expect((await w.call("POST", path, { key: (await newKey()).key, adder: w.owner.key, commitment: value(sent + 1) }, copied)).status).toBe(409);
-      expect((await w.call("POST", path, { key: keys.key, adder: w.owner.key, commitment: value(9) }, w.service.issueToken(ACCOUNT))).status).toBe(200);
-      expect(counted(w, `list_attempts:${pc.endpoint}:${ACCOUNT}`)).toBe(1);
-    });
+      expect((await w.postKeys(rPc, list, keys)).status).toBe(200);
+      for (let i = 0; i < 8; i++) expect((await w.call("POST", attemptPath, { key: (await newKey()).key, adder: w.owner.key, commitment: NONCE(i + 1) }, staleCopied)).status).toBe(409);
+      const attBody = { key: keys.key, adder: w.owner.key, commitment: NONCE(9) };
+      const otherTok = w.tok();
+      expect([(await w.call("POST", attemptPath, attBody, w.tok())).status, w.counted(`list_attempts:${rPc.endpoint}:${ACCOUNT}`),
+        (await w.pcCall(rPc, "/v2/pc/list/attempt", { list, commitment: NONCE(9), nonce: NONCE(2) })).status,
+        (await w.call("POST", attemptPath, { ...attBody, reveal: NONCE(3) }, w.tok())).status,
+        refusal(await w.call("POST", attemptPath, { ...attBody, reveal: NONCE(4) }, otherTok)),
+        (await w.call("POST", attemptPath, { ...attBody, reveal: NONCE(3) }, otherTok)).body.attempt,
+        (await w.pcCall(rPc, "/v2/pc/list/attempt", { list })).body.attempt,
+        refusal(await w.create({ entry: (await sign(w.owner, AT0, genesisOf(w.owner), w.seconds())).text }, staleCopied))])
+        .toEqual([200, 1, 200, 200, "409 attempt_changed", expect.objectContaining({ reveal: NONCE(3) }), expect.objectContaining({ nonce: NONCE(2), reveal: NONCE(3) }), "409 list_exists"]);
 
-    test("R5: a batch whose second entry the service refuses stores nothing, not its wraps, and the first's claim stays; an entry that counts only after the one before it is placed with it", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await newKey();
-      expect((await w.claim(list, phone, w.service.issueToken(ACCOUNT))).status).toBe(200);
-      const first = await sign(w.owner, { seq: head.seq + 1, list, prev: head.hash }, await deviceOf(phone, list), w.seconds());
-      const second = await sign(w.owner, { seq: first.head.seq + 1, list, prev: first.head.hash }, inviteOf(await newKey(), w.seconds() + 4000), w.seconds() + 3600);
-      const answer = await w.place(list, [first.text, second.text], [{ epoch: 0, member: phone.enc, wrap: WRAP(2) }]);
-      expect([refusal(answer), answer.body.error?.index, answer.body.error?.reason]).toEqual(["400 entry_refused", 1, "issued_at_ahead"]);
-      const held = w.service.accountList(ACCOUNT)!;
+      // R11
+      const { w: w11, list: l11, head: h11 } = await started({ opensAll: true });
+      const a = await w11.addPc(l11, h11);
+      const [reg, pool, dev] = await newKeys(3) as [Key, Key, Key];
+      const copied = w11.staleSignIn(reg);
+      w11.tick(110 * MINUTE);
+      const signed = await chain(l11, a.head, [[a.key, inviteOf(pool, w11.seconds() + 600)]], w11.seconds());
+      await w11.claim(l11, dev, w11.tok());
+      const plain = await chain(l11, a.head, [[w11.owner, await deviceOf(dev, l11)]], w11.seconds());
+      const pf = (purpose: string, slot: string) => w11.keyProof(copied, reg, purpose as PcAddPurpose, "", slot);
+      expect([
+        refusal(await w11.place(l11, signed.texts, undefined, copied)), w11.acct()?.head,
+        errReason(await w11.tryAppend(l11, a.head, [[w11.owner, await w11.inv()], [w11.owner, await w11.inv()]], undefined, w11.tok())),
+        refusal(await w11.call("POST", `/v2/lists/${l11}/entries`, { entries: plain.texts, key_proof: await pf("invite-auto", pool.key) }, w11.tok())),
+        refusal(await w11.call("POST", `/v2/lists/${l11}/entries`, { entries: signed.texts, key_proof: await pf("invite", pool.key) }, copied)),
+        refusal(await w11.call("POST", `/v2/lists/${l11}/entries`, { entries: signed.texts, key_proof: await pf("invite-auto", dev.key) }, copied)),
+        (await w11.call("POST", `/v2/lists/${l11}/entries`, { entries: signed.texts, key_proof: await pf("invite-auto", pool.key) }, copied)).status,
+      ]).toEqual(["403 session_not_fresh", a.head, ["400 entry_refused", 1, "invite_alone"], "400 invalid_request", "403 session_not_fresh", "403 session_not_fresh", 200]);
+
+      // R5 & R10
+      const { w: w5, list: l5, head: h5 } = await started();
+      const [p5, gone, yOwner, who] = await newKeys(4) as [Key, Key, Key, Key];
+      expect((await w5.claim(l5, p5, w5.tok())).status).toBe(200);
+      const f1 = await sign(w5.owner, { seq: h5.seq + 1, list: l5, prev: h5.hash }, await deviceOf(p5, l5), w5.seconds());
+      const f2 = await sign(w5.owner, { seq: f1.head.seq + 1, list: l5, prev: f1.head.hash }, await w5.inv(4000), w5.seconds() + 3600);
+      expect(errReason(await w5.place(l5, [f1.text, f2.text], [{ epoch: 0, member: p5.enc, wrap: WRAP(2) }]))).toEqual(["400 entry_refused", 1, "issued_at_ahead"]);
+      const held = w5.acct()!;
       expect([held.entries.length, held.wraps.length, held.claims.length]).toEqual([1, 1, 1]);
-      const gone = await newKey();
-      await w.claim(list, gone);
-      const addGone = await chain(list, head, [[w.owner, await deviceOf(gone, list)]], w.seconds());
-      expect((await w.place(list, addGone.texts)).status).toBe(200);
-      const together = await chain(list, addGone.head, [[w.owner, removeOf(gone)], [w.owner, epochOf(0)], [w.owner, { ...(await deviceOf(phone, list)), sealed: sealed(1) } as ListKind]], w.seconds());
-      expect((await w.place(list, together.texts)).status).toBe(200);
-    });
-
-    test("R10: a PC listed in account X posts to account Y's list, and Y's member signs its pc: refused both ways; X reads nothing of Y", async () => {
-      const w = await world();
-      await w.start();
-      const yToken = w.service.issueToken("acct_2");
-      const yOwner = await newKey();
-      const yGenesis = await sign(yOwner, { seq: 0, list: "", prev: "" }, genesisOf(yOwner, "acct_2"), w.seconds());
-      const y = (await w.call("POST", "/v2/lists", { entry: yGenesis.text }, yToken)).body.list as string;
-      const x = w.service.accountList(ACCOUNT)!.id;
-      const pc = machine();
-      await listPc(w, pc);
-      const who = await newKey();
-      const postTo = async (list: string) => pcCall(w, pc, "/v2/pc/list/keys", { list, key: who.key, enc: who.enc, card: await cardOf(who, list, pc.endpoint) });
-      expect(refusal(await postTo(y))).toBe("404 not_found");
-      expect((await postTo(x)).status).toBe(200);
-      const inY = await chain(y, yGenesis.head, [[yOwner, await pcOf(who, y, pc.endpoint)]], w.seconds());
-      expect(refusal(await w.place(y, inY.texts, undefined, yToken))).toBe("403 not_posted");
-      expect(refusal(await w.log(y))).toBe("404 not_found");
-      expect(refusal(await w.call("GET", `/v2/lists/${y}/claims`, undefined, w.token))).toBe("404 not_found");
-    });
-
-    test("R12: a second genesis from a sign-in older than ten minutes answers 409 list_exists, not 403", async () => {
-      const w = await world();
-      await w.start();
-      const old = w.service.issueToken(ACCOUNT);
-      w.tick(30 * MINUTE);
-      const again = await sign(w.owner, { seq: 0, list: "", prev: "" }, genesisOf(w.owner), w.seconds());
-      expect(refusal(await w.call("POST", "/v2/lists", { entry: again.text }, old))).toBe("409 list_exists");
-    });
-
-    test("R13: an unlisted PC posting a card that does not hold sees the unknown route", async () => {
-      const w = await world();
-      const { list } = await w.start();
-      const who = await newKey();
-      expect(refusal(await pcCall(w, machine(), "/v2/pc/list/keys", { list, key: who.key, enc: who.enc, card: "A".repeat(86) }))).toBe("404 not_found");
+      await w5.claim(l5, gone);
+      const addGone = await w5.append(l5, h5, [[w5.owner, await deviceOf(gone, l5)]]);
+      await w5.append(l5, addGone.head, [[w5.owner, removeOf(gone)], [w5.owner, epochOf(0)], [w5.owner, await deviceOf(p5, l5, false, undefined, sealed(1))]]);
+      const yToken = w5.tok("acct_2");
+      const yGenesis = await sign(yOwner, AT0, genesisOf(yOwner, "acct_2"), w5.seconds());
+      const y = (await w5.create({ entry: yGenesis.text }, yToken)).body.list as string;
+      const pc = await w5.listPc();
+      expect([refusal(await w5.postKeys(pc, y, who)), (await w5.postKeys(pc, l5, who)).status,
+        refusal(await w5.tryAppend(y, yGenesis.head, [[yOwner, await pcOf(who, y, pc.endpoint)]], undefined, yToken)), refusal(await w5.log(y)), refusal(await w5.claims(y))])
+        .toEqual(["404 not_found", 200, "403 not_posted", "404 not_found", "404 not_found"]);
     });
   });
 
   describe("tamper mode: each lie is served", () => {
-    /** A list of four entries: genesis, an invite, a device and another invite, and the device's sign-in. */
     async function told() {
-      const w = await world();
-      const { list, head, first } = await w.start();
-      const phone = await newKey();
-      const phoneToken = w.service.issueToken(ACCOUNT);
+      const { w, list, head, first } = await started();
+      const [phone, phoneToken] = [await newKey(), w.tok()];
       await w.claim(list, phone, phoneToken);
-      const placed = await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)], [w.owner, await deviceOf(phone, list)]], w.seconds());
-      expect((await w.place(list, placed.texts, [{ epoch: 0, member: phone.enc, wrap: WRAP(2) }])).status).toBe(200);
-      const more = await chain(list, placed.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      expect((await w.place(list, more.texts)).status).toBe(200);
+      const placed = await w.append(list, head, [[w.owner, await w.inv()], [w.owner, await deviceOf(phone, list)]], [{ epoch: 0, member: phone.enc, wrap: WRAP(2) }]);
+      const more = await w.append(list, placed.head, [[w.owner, await w.inv()]]);
       return { w, list, all: [first, ...placed.texts, ...more.texts], head: more.head, phone, phoneToken };
     }
 
-    test("inject: an entry of a key that is no member is served after the log, and a member passes it over", async () => {
-      const { w, list, all, head } = await told();
-      const stranger = await newKey();
-      const invited = await newKey();
-      const injected = await chain(list, head, [[stranger, inviteOf(invited, w.seconds() + 600)]], w.seconds());
-      w.service.tamperList(list, { inject: injected.texts });
-      const served = await w.log(list);
-      expect([served.body.entries, served.body.head]).toEqual([[...all, ...injected.texts], injected.head]);
-      const replayed = await replayList(served.body.entries!, 1, { saved: null });
-      expect(replayed.stopped).toBeNull();
-      expect([replayed.member?.state.signers[stranger.key], replayed.member?.state.signers[invited.key], replayed.member?.state.invites[invited.key]]).toEqual([undefined, undefined, undefined]);
-      expect(w.service.accountList(ACCOUNT)?.entries).toEqual(all);
-    });
-
-    test("wraps: a wrap of the service's own is served in place of the stored one", async () => {
-      const { w, list, phone } = await told();
-      w.service.tamperList(list, { wraps: [{ epoch: 0, member: phone.enc, wrap: WRAP(66) }] });
-      expect((await w.call("GET", `/v2/lists/${list}/wraps?member=${phone.enc}`, undefined, w.token)).body.wraps).toEqual([{ epoch: 0, wrap: WRAP(66) }]);
-    });
-
-    test("withholdAfter: one reader's log ends at that seq, its head with it, while the others read on", async () => {
-      const { w, list, all, phoneToken } = await told();
-      w.service.tamperList(list, { reader: { token: phoneToken }, withholdAfter: 1 });
-      const lied = await w.log(list, "", phoneToken);
-      expect([lied.body.entries, lied.body.head?.seq, lied.body.more]).toEqual([all.slice(0, 2), 1, false]);
-      expect((await w.call("GET", "/v2/lists/mine", undefined, phoneToken)).body.head?.seq).toBe(1);
-      expect((await w.log(list)).body.entries).toEqual(all);
-      const pc = machine();
-      await listPc(w, pc);
-      w.service.tamperList(list, { reader: { server_id: pc.serverId }, withholdAfter: 2 });
-      expect(((await pull(w, pc)).list as { head: ListPlace }).head.seq).toBe(2);
-      expect((await pcCall(w, pc, "/v2/pc/list/log", { list })).body.entries).toEqual(all.slice(0, 3));
-    });
-
-    test("withholdAfter for every reader replays an old prefix: a member that holds more keeps its head", async () => {
-      const { w, list, all } = await told();
-      const member = (await replayList(all, 1, { saved: null })).member!;
-      w.service.tamperList(list, { withholdAfter: 1 });
-      expect((await w.log(list)).body.entries).toEqual(all.slice(0, 2));
-      const served = await w.log(list, "?after=3");
-      expect([served.body.entries, served.body.head?.seq]).toEqual([[], 1]);
-      const shown = await shownList(member, { after: 3, entries: served.body.entries!, head: served.body.head! });
-      expect([shown.member.entries, shown.stuck]).toEqual([all, false]);
-    });
-
-    test("head: every answer reports a head the log does not reach, or an old one", async () => {
-      const { w, list, all, head } = await told();
-      const beyond = { seq: head.seq + 5, hash: "ab".repeat(32) };
-      w.service.tamperList(list, { head: beyond });
-      const served = await w.log(list);
-      expect([served.body.entries, served.body.head, served.body.more]).toEqual([all, beyond, false]);
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body.head).toEqual(beyond);
-      w.service.untamperList(list);
-      w.service.tamperList(list, { head: { seq: 1, hash: entryHash(entryFromText(all[1]!).body) } });
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body.head?.seq).toBe(1);
-      expect((await w.log(list)).body.entries).toEqual(all);
-    });
-
-    test("fork: two readers are served two valid member-signed continuations at the same seq", async () => {
-      const { w, list, all, head, phoneToken } = await told();
-      const ours = await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      expect((await w.place(list, ours.texts)).status).toBe(200);
-      const theirs = await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      w.service.tamperList(list, { reader: { token: phoneToken }, fork: theirs.texts });
-      const toPhone = await w.log(list, "", phoneToken);
-      const toOwner = await w.log(list);
-      expect([toPhone.body.entries, toPhone.body.head]).toEqual([[...all, ...theirs.texts], theirs.head]);
-      expect([toOwner.body.entries, toOwner.body.head]).toEqual([[...all, ...ours.texts], ours.head]);
-      for (const entries of [toPhone.body.entries!, toOwner.body.entries!]) expect((await replayList(entries, 1, { saved: null })).stopped).toBeNull();
-    });
-
-    test("pages: pages end after the cuts with more true, and asking on after the last seq joins the whole log", async () => {
-      const { w, list, all } = await told();
-      w.service.tamperList(list, { pages: [0, 2] });
-      const pages: (readonly string[])[] = [];
-      let after: number | null = null;
-      for (let more = true; more;) {
-        const page: Called = await w.log(list, after === null ? "" : `?after=${after}`);
-        pages.push(page.body.entries!);
-        after = (after ?? -1) + page.body.entries!.length;
-        more = page.body.more!;
-      }
-      expect(pages.map((page) => page.length)).toEqual([1, 2, 1]);
-      expect(pages.flat()).toEqual(all);
-    });
-
-    test("listId: another id is reported as the account's list while the log is unchanged", async () => {
-      const { w, list, all } = await told();
-      const pc = machine();
-      await listPc(w, pc);
-      const wrong = OPENS(9);
-      w.service.tamperList(list, { listId: wrong });
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body.list).toBe(wrong);
-      expect((await pcCall(w, pc, "/v2/pc/list", { account: ACCOUNT })).body.list).toBe(wrong);
-      expect(((await pull(w, pc)).list as { id: string }).id).toBe(wrong);
-      expect((await w.log(list)).body).toMatchObject({ list, entries: all });
-      expect(w.service.accountList(ACCOUNT)?.id).toBe(list);
-    });
-
-    test("answerList: another account's list is answered under this one's id, and its entry 0 is not the pinned one", async () => {
-      const { w, list } = await told();
-      const elsewhere = w.service.issueToken("acct_2");
-      const stranger = await newKey();
-      const theirs = await sign(stranger, { seq: 0, list: "", prev: "" }, genesisOf(stranger, "acct_2"), w.seconds());
-      const made = await w.call("POST", "/v2/lists", { entry: theirs.text }, elsewhere);
-      w.service.tamperList(list, { answerList: made.body.list as string });
-      const served = await w.log(list);
-      expect([served.body.list, served.body.entries]).toEqual([list, [theirs.text]]);
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body.list).toBe(made.body.list);
-      expect((await replayList(served.body.entries!, 1, { saved: null, given: list })).stopped?.code).toBe("list_mismatch");
-    });
-
-    test("flipEntry and flipWrap: one byte of an entry or a wrap is flipped as served", async () => {
-      const { w, list, all, phone } = await told();
-      w.service.tamperList(list, { flipEntry: { seq: 2 }, flipWrap: { member: phone.enc, epoch: 0, byte: 0 } });
-      const served = await w.log(list);
-      expect(served.body.entries?.filter((text, seq) => text !== all[seq])).toHaveLength(1);
-      const stopped = (await replayList(served.body.entries!, 1, { saved: null })).stopped;
-      expect([stopped?.seq, ["signature_invalid", "entry_malformed"].includes(stopped?.code ?? "")]).toEqual([2, true]);
-      const wrap = (await w.call("GET", `/v2/lists/${list}/wraps?member=${phone.enc}`, undefined, w.token)).body.wraps![0]!.wrap;
-      expect(Array.from(fromBase64Url(wrap)).filter((byte, at) => byte !== fromBase64Url(WRAP(2))[at])).toHaveLength(1);
-    });
-
-    test("headMoved: every placement is refused head_moved forever, and nothing is placed", async () => {
-      const { w, list, head } = await told();
-      w.service.tamperList(list, { headMoved: true });
-      const batch = await chain(list, head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const refused = await w.place(list, batch.texts);
-        expect([refusal(refused), refused.body.error?.head]).toEqual(["409 head_moved", head]);
-      }
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(head);
-    });
-
-    test("dropWraps: a placed batch's entries are stored and its wraps are not", async () => {
-      const { w, list, head } = await told();
-      w.service.tamperList(list, { dropWraps: true });
-      const tablet = await newKey();
-      await w.claim(list, tablet);
-      const added = await chain(list, head, [[w.owner, await deviceOf(tablet, list)]], w.seconds());
-      expect((await w.place(list, added.texts, [{ epoch: 0, member: tablet.enc, wrap: WRAP(3) }])).status).toBe(200);
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(added.head);
-      expect((await w.call("GET", `/v2/lists/${list}/wraps?member=${tablet.enc}`, undefined, w.token)).body.wraps).toEqual([]);
-      expect(w.service.accountList(ACCOUNT)?.wraps.map(({ member }) => member)).not.toContain(tablet.enc);
-    });
-
-    test("rebuilding and stopped: placements, and a PC's reads whose only right is its row in the list, answer 503", async () => {
-      const { w, list, head } = await told();
-      const confirmed = machine();
-      await listPc(w, confirmed);
-      const added = await addPc(w, list, head);
-      // the PC added by the list is then dropped from the directory: its only right is its row
-      expect((await w.call("DELETE", `/v1/pcs/${added.pc.serverId}`, undefined, w.service.issueToken(ACCOUNT))).status).toBe(204);
-      const batch = await chain(list, added.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 600)]], w.seconds());
-      w.service.tamperList(list, { rebuilding: true });
-      const busy = await w.place(list, batch.texts);
-      expect([refusal(busy), busy.headers.get("retry-after")]).toEqual(["503 list_rebuilding", "1"]);
-      expect(refusal(await pcCall(w, added.pc, "/v2/pc/list/log", { list }))).toBe("503 list_rebuilding");
-      expect((await pcCall(w, confirmed, "/v2/pc/list/log", { list })).status).toBe(200);
-      w.service.untamperList(list);
-      w.service.tamperList(list, { stopped: true });
-      expect(refusal(await w.place(list, batch.texts))).toBe("503 list_stopped");
-      expect(refusal(await pcCall(w, added.pc, "/v2/pc/list", { account: ACCOUNT }))).toBe("503 list_stopped");
-      w.service.untamperList(list);
-      expect((await w.place(list, batch.texts)).status).toBe(200);
-    });
+    test.each([
+      ["inject, wraps, flipEntry, and flipWrap", async () => {
+        const { w, list, all, head, phone } = await told();
+        const [stranger, invited] = await newKeys(2) as [Key, Key];
+        const injected = await chain(list, head, [[stranger, inviteOf(invited, w.seconds() + 600)]], w.seconds());
+        w.service.tamperList(list, { inject: injected.texts });
+        const served = await w.log(list);
+        const replayed = await replayList(served.body.entries!, 1, { saved: null });
+        expect([served.body.entries, served.body.head, replayed.stopped, replayed.member?.state.signers[stranger.key], replayed.member?.state.signers[invited.key], replayed.member?.state.invites[invited.key], w.acct()?.entries])
+          .toEqual([[...all, ...injected.texts], injected.head, null, undefined, undefined, undefined, all]);
+        w.service.untamperList(list);
+        w.service.tamperList(list, { wraps: [{ epoch: 0, member: phone.enc, wrap: WRAP(66) }] });
+        expect((await w.wraps(list, phone.enc)).body.wraps).toEqual([{ epoch: 0, wrap: WRAP(66) }]);
+        w.service.untamperList(list);
+        w.service.tamperList(list, { flipEntry: { seq: 2 }, flipWrap: { member: phone.enc, epoch: 0, byte: 0 } });
+        const flipped = await w.log(list);
+        const stopped = (await replayList(flipped.body.entries!, 1, { saved: null })).stopped;
+        const wrap = (await w.wraps(list, phone.enc)).body.wraps![0]!.wrap;
+        expect([flipped.body.entries?.filter((t, i) => t !== all[i]).length, stopped?.seq, ["signature_invalid", "entry_malformed"].includes(stopped?.code ?? ""),
+          Array.from(fromBase64Url(wrap)).filter((b, i) => b !== fromBase64Url(WRAP(2))[i]).length]).toEqual([1, 2, true, 1]);
+      }],
+      ["withholdAfter (scoped & global) and head tampering", async () => {
+        const { w, list, all, head, phoneToken } = await told();
+        w.service.tamperList(list, { reader: { token: phoneToken }, withholdAfter: 1 });
+        const lied = await w.log(list, "", phoneToken);
+        const pc = await w.listPc();
+        w.service.tamperList(list, { reader: { server_id: pc.serverId }, withholdAfter: 2 });
+        expect([lied.body.entries, lied.body.head?.seq, lied.body.more, (await w.mine(phoneToken)).body.head?.seq, (await w.log(list)).body.entries,
+          ((await w.pull(pc)).list as { head: ListPlace }).head.seq, (await w.pcCall(pc, "/v2/pc/list/log", { list })).body.entries])
+          .toEqual([all.slice(0, 2), 1, false, 1, all, 2, all.slice(0, 3)]);
+        w.service.untamperList(list);
+        const member = (await replayList(all, 1, { saved: null })).member!;
+        w.service.tamperList(list, { withholdAfter: 1 });
+        const served = await w.log(list, "?after=3");
+        const shown = await shownList(member, { after: 3, entries: served.body.entries!, head: served.body.head! });
+        expect([(await w.log(list)).body.entries, served.body.entries, served.body.head?.seq, shown.member.entries, shown.stuck]).toEqual([all.slice(0, 2), [], 1, all, false]);
+        w.service.untamperList(list);
+        const beyond = { seq: head.seq + 5, hash: "ab".repeat(32) };
+        w.service.tamperList(list, { head: beyond });
+        const high = await w.log(list);
+        expect([high.body.entries, high.body.head, high.body.more, (await w.mine()).body.head]).toEqual([all, beyond, false, beyond]);
+        w.service.untamperList(list);
+        w.service.tamperList(list, { head: { seq: 1, hash: entryHash(entryFromText(all[1]!).body) } });
+        expect([(await w.mine()).body.head?.seq, (await w.log(list)).body.entries]).toEqual([1, all]);
+      }],
+      ["fork, pages, listId, and answerList", async () => {
+        const { w, list, all, head, phoneToken } = await told();
+        const ours = await w.append(list, head, [[w.owner, await w.inv()]]);
+        const theirs = await chain(list, head, [[w.owner, await w.inv()]], w.seconds());
+        w.service.tamperList(list, { reader: { token: phoneToken }, fork: theirs.texts });
+        const [toPhone, toOwner] = [await w.log(list, "", phoneToken), await w.log(list)];
+        expect([toPhone.body.entries, toPhone.body.head, toOwner.body.entries, toOwner.body.head]).toEqual([[...all, ...theirs.texts], theirs.head, [...all, ...ours.texts], ours.head]);
+        for (const entries of [toPhone.body.entries!, toOwner.body.entries!]) expect((await replayList(entries, 1, { saved: null })).stopped).toBeNull();
+        w.service.untamperList(list);
+        w.service.tamperList(list, { pages: [0, 2] });
+        const pages: (readonly string[])[] = [];
+        for (let after: number | null = null, more = true; more;) { const p: Called = await w.log(list, after === null ? "" : `?after=${after}`); pages.push(p.body.entries!); after = (after ?? -1) + p.body.entries!.length; more = p.body.more!; }
+        expect([pages.map((p) => p.length), pages.flat()]).toEqual([[1, 2, 2], [...all, ...ours.texts]]);
+        w.service.untamperList(list);
+        const pc = await w.listPc();
+        const wrong = OPENS(9);
+        w.service.tamperList(list, { listId: wrong });
+        expect([(await w.mine()).body.list, (await w.pcCall(pc, "/v2/pc/list", { account: ACCOUNT })).body.list, ((await w.pull(pc)).list as { id: string }).id, (await w.log(list)).body.list, w.acct()?.id]).toEqual([wrong, wrong, wrong, list, list]);
+        w.service.untamperList(list);
+        const stranger = await newKey();
+        const foreign = await sign(stranger, AT0, genesisOf(stranger, "acct_2"), w.seconds());
+        const made = await w.create({ entry: foreign.text }, w.tok("acct_2"));
+        w.service.tamperList(list, { answerList: made.body.list as string });
+        const served = await w.log(list);
+        expect([served.body.list, served.body.entries, (await w.mine()).body.list, (await replayList(served.body.entries!, 1, { saved: null, given: list })).stopped?.code]).toEqual([list, [foreign.text], made.body.list, "list_mismatch"]);
+      }],
+      ["headMoved, dropWraps, rebuilding, and stopped", async () => {
+        const { w, list, head } = await told();
+        w.service.tamperList(list, { headMoved: true });
+        const batch = await chain(list, head, [[w.owner, await w.inv()]], w.seconds());
+        for (let i = 0; i < 3; i++) { const r = await w.place(list, batch.texts); expect([refusal(r), r.body.error?.head]).toEqual(["409 head_moved", head]); }
+        expect(w.acct()?.head).toEqual(head);
+        w.service.untamperList(list);
+        w.service.tamperList(list, { dropWraps: true });
+        const tablet = await newKey();
+        await w.claim(list, tablet);
+        const added = await w.append(list, head, [[w.owner, await deviceOf(tablet, list)]], [{ epoch: 0, member: tablet.enc, wrap: WRAP(3) }]);
+        expect([w.acct()?.head, (await w.wraps(list, tablet.enc)).body.wraps, w.acct()?.wraps.some((r) => r.member === tablet.enc)]).toEqual([added.head, [], false]);
+        w.service.untamperList(list);
+        const [confirmed, pcRow] = [await w.listPc(), await w.addPc(list, added.head)];
+        expect((await w.delPc(pcRow.pc, w.tok())).status).toBe(204);
+        const nextBatch = await chain(list, pcRow.head, [[w.owner, await w.inv()]], w.seconds());
+        w.service.tamperList(list, { rebuilding: true });
+        const busy = await w.place(list, nextBatch.texts);
+        expect([refusal(busy), busy.headers.get("retry-after"), refusal(await w.pcCall(pcRow.pc, "/v2/pc/list/log", { list })), (await w.pcCall(confirmed, "/v2/pc/list/log", { list })).status])
+          .toEqual(["503 list_rebuilding", "1", "503 list_rebuilding", 200]);
+        w.service.untamperList(list);
+        w.service.tamperList(list, { stopped: true });
+        expect([refusal(await w.place(list, nextBatch.texts)), refusal(await w.pcCall(pcRow.pc, "/v2/pc/list", { account: ACCOUNT }))]).toEqual(["503 list_stopped", "503 list_stopped"]);
+        w.service.untamperList(list);
+        expect((await w.place(list, nextBatch.texts)).status).toBe(200);
+      }],
+    ])("%s", async (_name, run) => { await run(); });
   });
 
   describe("S2: the link, the snapshot, one invite, wraps with no entry (D11)", () => {
-    test("D11.2's vector: a link's two halves are over the library's 357 bytes, each under its own key and no other", async () => {
+    test("D11.2's vector & link validation across genesis, claim, /links, link_taken, rotation, and removed-key drop", async () => {
       const vector = {
         account: "TEST-ONLY-account", list: "1e02680cc5e01ec2c5c7ebaf0a37a1007dd79352492b040879f664cfc142d54c",
         key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5lhuexKpDRsxAK4WTOjTQTjBurzk0iGngvCpNGetUiwtppuB-SgVWvMwkHCQe6FNPoAzLJZntcFyjzv0sk82Bg",
@@ -1469,619 +914,333 @@ describe("the fake account service's list routes (Part D)", () => {
       const member = canonicalBase64Url("kCfnXvVzpgmrcZ2AnxdsTl2XM_JV-2xWQwnmfQ1eUtA1VqiFxWFChAUe5Lu5FBdWFK_EpbV637LNW0pE77Grig")!;
       const device = canonicalBase64Url("aqWL_uCE1CQy0sJiiBk_kzmmjM8Z-r6OY0uM9wxp5sGJ1we7IeDKSmjqkZm6_-iS-qhVAgbuFy4kdQhat4eCQg")!;
       const bytes = linkBytes(vector);
-      expect([bytes.length, bytesToHex(bytes.slice(0, 16))]).toEqual([357, "6f7669732d6c6973742d6c696e6b2f31"]);
-      expect([await verifySignature(bytes, member, vector.key), await verifySignature(bytes, device, vector.device)]).toEqual([true, true]);
-      expect([await verifySignature(bytes, member, vector.device), await verifySignature(bytes, device, vector.key)]).toEqual([false, false]);
-      expect(await verifySignature(linkBytes({ ...vector, key: vector.device, device: vector.key }), member, vector.key)).toBe(false);
-    });
+      expect([bytes.length, bytesToHex(bytes.slice(0, 16)), await verifySignature(bytes, member, vector.key), await verifySignature(bytes, device, vector.device),
+        await verifySignature(bytes, member, vector.device), await verifySignature(bytes, device, vector.key), await verifySignature(linkBytes({ ...vector, key: vector.device, device: vector.key }), member, vector.key)])
+        .toEqual([357, "6f7669732d6c6973742d6c696e6b2f31", true, true, false, false, false]);
 
-    test("a link rides on the genesis, a claim or the links route, only with the registered key's own signature: a bare text is link_unsigned, any other half link_invalid", async () => {
       const w = await world();
-      const ownerReg = await newKey();
-      const ownerTok = signedIn(w, ownerReg);
-      const first = await sign(w.owner, { seq: 0, list: "", prev: "" }, genesisOf(w.owner), w.seconds());
+      const [ownerReg, phone, phoneReg, laterReg, stranger] = await newKeys(5) as [Key, Key, Key, Key, Key];
+      const ownerTok = w.signedIn(ownerReg);
+      const first = await sign(w.owner, AT0, genesisOf(w.owner), w.seconds());
       const list = first.head.hash;
       const good = await linkOf(list, w.owner, ownerReg);
-      const make = (link: unknown, bearer = ownerTok) => w.call("POST", "/v2/lists", { entry: first.text, link }, bearer);
-      expect(refusal(await make(good.member))).toBe("400 link_unsigned");
-      expect(refusal(await make({ member: good.member }))).toBe("400 invalid_request");
-      expect(refusal(await make({ member: good.member, device: good.member }))).toBe("400 link_invalid");
-      // another sign-in's registered key, or a sign-in that registered none, is not what the link names
-      expect(refusal(await make(good, signedIn(w, await newKey())))).toBe("400 link_invalid");
-      expect(refusal(await make(good, w.token))).toBe("400 link_invalid");
-      expect(w.service.accountList(ACCOUNT)).toBeNull();
-      expect((await make(good)).status).toBe(201);
-      expect(w.service.accountList(ACCOUNT)?.links).toEqual([{ key: w.owner.key, device: ownerReg.key }]);
-      // a claim keeps its link, written with the member when its entry is placed
-      const phone = await newKey();
-      const phoneReg = await newKey();
-      const phoneTok = signedIn(w, phoneReg);
-      expect(refusal(await w.claim(list, phone, phoneTok, { link: (await linkOf(list, phone, phoneReg)).member }))).toBe("400 link_unsigned");
-      expect(refusal(await w.claim(list, phone, phoneTok, { link: await linkOf(list, phone, ownerReg) }))).toBe("400 link_invalid");
-      expect((await w.claim(list, phone, phoneTok, { link: await linkOf(list, phone, phoneReg) })).status).toBe(200);
-      expect(w.service.accountList(ACCOUNT)?.links).toHaveLength(1);
-      const added = await chain(list, w.service.accountList(ACCOUNT)!.head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      expect(w.service.accountList(ACCOUNT)?.links).toContainEqual({ key: phone.key, device: phoneReg.key });
-      // the links route: for a device that is in, the link of this very sign-in's key
+      const make = (link: unknown, bearer = ownerTok) => w.create({ entry: first.text, link }, bearer);
+      expect([refusal(await make(good.member)), refusal(await make({ member: good.member })), refusal(await make({ member: good.member, device: good.member })),
+        refusal(await make(good, w.signedIn(await newKey()))), refusal(await make(good, w.token)), w.acct(), (await make(good)).status, w.acct()?.links])
+        .toEqual(["400 link_unsigned", "400 invalid_request", "400 link_invalid", "400 link_invalid", "400 link_invalid", null, 201, [{ key: w.owner.key, device: ownerReg.key }]]);
+      const phoneTok = w.signedIn(phoneReg);
+      expect([refusal(await w.claim(list, phone, phoneTok, { link: (await linkOf(list, phone, phoneReg)).member })), refusal(await w.claim(list, phone, phoneTok, { link: await linkOf(list, phone, ownerReg) })),
+        (await w.claim(list, phone, phoneTok, { link: await linkOf(list, phone, phoneReg) })).status, w.acct()?.links.length]).toEqual(["400 link_unsigned", "400 link_invalid", 200, 1]);
+      await w.append(list, first.head, [[w.owner, await deviceOf(phone, list)]]);
+      expect(w.acct()?.links).toContainEqual({ key: phone.key, device: phoneReg.key });
       const links = (key: string, link: unknown, bearer: string) => w.call("POST", `/v2/lists/${list}/links`, { key, link }, bearer);
-      const laterReg = await newKey();
-      const laterTok = signedIn(w, laterReg);
-      expect(refusal(await links(phone.key, (await linkOf(list, phone, laterReg)).member, laterTok))).toBe("400 link_unsigned");
-      expect(refusal(await links(phone.key, await linkOf(list, phone, phoneReg), laterTok))).toBe("400 link_invalid");
+      const laterTok = w.signedIn(laterReg);
+      expect([refusal(await links(phone.key, (await linkOf(list, phone, laterReg)).member, laterTok)), refusal(await links(phone.key, await linkOf(list, phone, phoneReg), laterTok)),
+        refusal(await links(stranger.key, await linkOf(list, stranger, laterReg), laterTok)), refusal(await links("no key", good, laterTok)), refusal(await links(phone.key, good, w.devTok()))])
+        .toEqual(["400 link_unsigned", "400 link_invalid", "409 not_member", "400 invalid_request", "403 own_sign_in_required"]);
+      expect([(await links(phone.key, await linkOf(list, phone, laterReg), laterTok)).body, w.acct()?.links])
+        .toEqual([expect.objectContaining({ key: phone.key, linked: true }), [{ key: w.owner.key, device: ownerReg.key }, { key: phone.key, device: laterReg.key }]]);
+
+      const w2 = await world();
+      const { list: l2, head: h2 } = await w2.startLinked();
+      const d1 = await w2.addLinked(l2, h2);
+      const d2 = await w2.addLinked(l2, d1.head, { link: false });
+      expect(refusal(await w2.call("POST", `/v2/lists/${l2}/links`, { key: d2.key.key, link: await linkOf(l2, d2.key, d1.reg) }, d1.bearer))).toBe("409 link_taken");
+      const [next, d3, d3Reg] = await newKeys(3) as [Key, Key, Key];
+      const d3Tok = w2.signedIn(d3Reg);
+      expect((await w2.claim(l2, d3, d3Tok, { link: await linkOf(l2, d3, d3Reg) })).status).toBe(200);
+      w2.service.removeDevice(ACCOUNT, d3Reg.key);
+      const addedD3 = await w2.append(l2, d2.head, [[w2.owner, await deviceOf(d3, l2)]]);
+      expect([w2.acct()?.links.some((r) => r.key === d3.key), (await w2.claim(l2, next, d1.bearer, { link: await linkOf(l2, next, d1.reg) })).status]).toEqual([false, 200]);
+      await w2.append(l2, addedD3.head, [[d1.key, await deviceOf(next, l2, true)]]);
+      const lnks = w2.acct()!.links;
+      expect([lnks.some((r) => r.key === d1.key.key), lnks.find((r) => r.key === next.key)?.device,
+        (await w2.call("POST", `/v2/lists/${l2}/links`, { key: d2.key.key, link: await linkOf(l2, d2.key, d2.reg) }, d2.bearer)).status]).toEqual([false, d1.reg.key, 200]);
+    });
+
+    test("snapshot eligibility chain, tamper states, removal sign-out, and wraps with no entry", async () => {
+      const w = await world({ opensAll: true });
+      const { list, head, ownerReg } = await w.startLinked();
+      const pc = await w.listPc();
+      const phone = await w.addLinked(list, head);
+      const bare = await w.addLinked(list, phone.head, { link: false });
       const stranger = await newKey();
-      expect(refusal(await links(stranger.key, await linkOf(list, stranger, laterReg), laterTok))).toBe("409 not_member");
-      expect(refusal(await links("no key", good, laterTok))).toBe("400 invalid_request");
-      expect(refusal(await links(phone.key, good, w.service.issueToken(ACCOUNT, { device: true })))).toBe("403 own_sign_in_required");
-      // the phone's holder signed in again: its new key takes the member key's link, the earlier one is replaced
-      expect((await links(phone.key, await linkOf(list, phone, laterReg), laterTok)).body).toMatchObject({ key: phone.key, linked: true });
-      expect(w.service.accountList(ACCOUNT)?.links).toEqual([{ key: w.owner.key, device: ownerReg.key }, { key: phone.key, device: laterReg.key }]);
-    });
-
-    test("a sign-in is one device: its key is linked to one member key that is in, a second link is link_taken, and a key that changed hands its link on", async () => {
-      const w = await world();
-      const { list, head } = await startLinked(w);
-      const phone = await addLinked(w, list, head);
-      const tablet = await addLinked(w, list, phone.head, { link: false });
-      const taken = await w.call("POST", `/v2/lists/${list}/links`, { key: tablet.key.key, link: await linkOf(list, tablet.key, phone.reg) }, phone.bearer);
-      expect(refusal(taken)).toBe("409 link_taken");
-      // a claim taken over by a sign-in that sends no link carries none
-      const next = await newKey();
-      expect((await w.claim(list, next, phone.bearer, { link: await linkOf(list, next, phone.reg) })).status).toBe(200);
-      const rotated = await chain(list, tablet.head, [[phone.key, await deviceOf(next, list, true)]], w.seconds());
-      expect((await w.place(list, rotated.texts)).status).toBe(200);
-      const links = w.service.accountList(ACCOUNT)!.links;
-      expect([links.some(({ key }) => key === phone.key.key), links.find(({ key }) => key === next.key)?.device]).toEqual([false, phone.reg.key]);
-      // the phone's old key is out, so a link that named it gives way to the tablet's
-      expect((await w.call("POST", `/v2/lists/${list}/links`, { key: tablet.key.key, link: await linkOf(list, tablet.key, tablet.reg) }, tablet.bearer)).status).toBe(200);
-    });
-
-    test("a claim's link is written only while the sign-in that claimed still holds the key it named; its device is let in all the same", async () => {
-      const w = await world();
-      const { list, head } = await startLinked(w);
-      const phone = await newKey();
-      const phoneReg = await newKey();
-      const phoneTok = signedIn(w, phoneReg);
-      expect((await w.claim(list, phone, phoneTok, { link: await linkOf(list, phone, phoneReg) })).status).toBe(200);
-      w.service.removeDevice(ACCOUNT, phoneReg.key);
-      const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      expect(w.service.accountList(ACCOUNT)?.links.map(({ key }) => key)).toEqual([w.owner.key]);
-    });
-
-    test("the snapshot of a list account: Step 2's rules, plus at once a device another member allowed and linked while a member up the chain passes them, whatever the switch says", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const { list, head, ownerReg } = await startLinked(w);
-      const pc = machine();
-      await listPc(w, pc);
-      const phone = await addLinked(w, list, head);
-      const bare = await addLinked(w, list, phone.head, { link: false });
-      const stranger = await newKey();
-      signedIn(w, stranger, false);
-      const read = await snapshotOf(w, pc);
-      expect([read.eligible[ownerReg.key], read.eligible[phone.reg.key], read.eligible[bare.reg.key], read.eligible[stranger.key]]).toEqual([true, true, false, false]);
-      // "has a list" is the list itself, whatever OVIS_LIST_ACCOUNTS says
+      w.signedIn(stranger, false);
+      const snap = await w.snapshotOf(pc);
+      expect([snap.eligible[ownerReg.key], snap.eligible[phone.reg.key], snap.eligible[bare.reg.key], snap.eligible[stranger.key]]).toEqual([true, true, false, false]);
       w.service.listAccounts = "";
-      expect((await snapshotOf(w, pc)).eligible[phone.reg.key]).toBe(true);
+      expect((await w.snapshotOf(pc)).eligible[phone.reg.key]).toBe(true);
       w.service.listAccounts = "*";
-      // a stopped list adds nobody; one read again answers 503 and the PC keeps what it read
       w.service.tamperList(list, { stopped: true });
-      expect((await snapshotOf(w, pc)).eligible[phone.reg.key]).toBe(false);
+      expect((await w.snapshotOf(pc)).eligible[phone.reg.key]).toBe(false);
       w.service.untamperList(list);
       w.service.tamperList(list, { rebuilding: true });
-      const busy = await pcCall(w, pc, "/v1/pc/snapshot", { account: ACCOUNT });
+      const busy = await w.pcCall(pc, "/v1/pc/snapshot", { account: ACCOUNT });
       expect([refusal(busy), busy.headers.get("retry-after")]).toEqual(["503 list_rebuilding", "1"]);
       w.service.untamperList(list);
-      // the chain: once nobody up it passes Step 2, the phone waits on its own sign-in's rules
-      w.service.removeDevice(ACCOUNT, ownerReg.key);
-      expect((await snapshotOf(w, pc)).eligible[phone.reg.key]).toBe(false);
-    });
-
-    test("a device put out of the list is signed out and its registered key removed in the same write; one that only changed its key stays", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const { list, head } = await startLinked(w);
-      const pc = machine();
-      await listPc(w, pc);
-      const phone = await addLinked(w, list, head);
-      const unlinked = await addLinked(w, list, phone.head, { link: false });
+      // wraps with no entry (PUT /wraps & /v2/pc/list/wraps/put)
+      const putW = (wList: unknown, bearer: string) => w.call("PUT", `/v2/lists/${list}/wraps`, { wraps: wList }, bearer);
+      const mineW = { epoch: 0, member: phone.key.enc, wrap: WRAP(7) };
+      expect([refusal(await putW([mineW], w.token)), refusal(await putW([], phone.bearer)), errAt(await putW([mineW, { ...mineW, epoch: 1 }], phone.bearer)),
+        (await putW([mineW], phone.bearer)).body, (await putW([{ ...mineW, wrap: WRAP(8) }, { epoch: 0, member: w.owner.enc, wrap: WRAP(8) }], phone.bearer)).body, (await w.wraps(list, phone.key.enc)).body.wraps])
+        .toEqual(["403 not_linked", "400 invalid_request", ["400 wrap_invalid", 1], expect.objectContaining({ list, stored: 1 }), expect.objectContaining({ stored: 0 }), [{ epoch: 0, wrap: WRAP(7) }]]);
+      const a = await w.addPc(list, bare.head);
+      const d2 = await w.addLinked(list, a.head);
+      const theirs = [{ epoch: 0, member: d2.key.enc, wrap: WRAP(9) }];
+      expect([(await w.pcCall(a.pc, "/v2/pc/list/wraps/put", { list, wraps: theirs })).body, refusal(await w.pcCall(await w.listPc(), "/v2/pc/list/wraps/put", { list, wraps: theirs }))])
+        .toEqual([expect.objectContaining({ list, stored: 1 }), "404 not_found"]);
+      // rotation keeps sign-in; removal signs out linked device; elder removal drops downstream eligibility
       const next = await newKey();
       expect((await w.claim(list, next, phone.bearer, { link: await linkOf(list, next, phone.reg) })).status).toBe(200);
-      const rotated = await chain(list, unlinked.head, [[phone.key, await deviceOf(next, list, true)]], w.seconds());
-      expect((await w.place(list, rotated.texts)).status).toBe(200);
-      expect((await w.call("GET", "/v2/lists/mine", undefined, phone.bearer)).status).toBe(200);
-      const out = await chain(list, rotated.head, [[w.owner, removeOf(next)], [w.owner, removeOf(unlinked.key)]], w.seconds());
-      expect((await w.place(list, out.texts)).status).toBe(200);
-      expect(refusal(await w.call("GET", "/v2/lists/mine", undefined, phone.bearer))).toBe("401 unauthorized");
-      // a device that never linked is not signed out: the service does not know its sign-in
-      expect((await w.call("GET", "/v2/lists/mine", undefined, unlinked.bearer)).status).toBe(200);
-      const read = await snapshotOf(w, pc);
-      expect([read.removed.includes(phone.reg.key), phone.reg.key in read.eligible, read.removed.includes(unlinked.reg.key)]).toEqual([true, false, false]);
+      const rotated = await w.append(list, d2.head, [[phone.key, await deviceOf(next, list, true)]]);
+      expect((await w.mine(phone.bearer)).status).toBe(200);
+      await w.append(list, rotated.head, [[w.owner, removeOf(next)], [w.owner, removeOf(bare.key)]]);
+      const afterOut = await w.snapshotOf(pc);
+      expect([refusal(await w.mine(phone.bearer)), (await w.mine(bare.bearer)).status, afterOut.removed.includes(phone.reg.key), phone.reg.key in afterOut.eligible, afterOut.removed.includes(bare.reg.key), afterOut.eligible[d2.reg.key]])
+        .toEqual(["401 unauthorized", 200, true, false, false, true]);
+      w.service.removeDevice(ACCOUNT, ownerReg.key);
+      expect((await w.snapshotOf(pc)).eligible[d2.reg.key]).toBe(false);
     });
 
-    test("placing a list's invite makes the service's invite of that key, to the entry's exp; a PC redeems one only while the list holds it open", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const pool = await newKey();
+    test("list invite <-> service invite bridge, error gates, revocation on remove, and one-press admission refusal", async () => {
+      const wp = await world({ opensAll: true });
+      const prePc = await wp.listPc(machine(), wp.devTok());
+      const takeAdm = (who = prePc) => wp.pcCall(who, "/v1/pc/admission", { account: ACCOUNT });
+      expect([(await wp.call("POST", `/v1/pcs/${prePc.serverId}/admit`, {}, wp.tok())).status, (await takeAdm()).status]).toEqual([200, 200]);
+      await wp.start();
+      expect([refusal(await takeAdm()), refusal(await takeAdm(await wp.listPc()))]).toEqual(["409 list_add", "404 no_admission"]);
+
+      const { w, list, head } = await started();
+      const [pool, unused, used, brief] = await newKeys(4) as [Key, Key, Key, Key];
       const pc = machine();
-      // an invite made by POST /v1/pc-invites alone redeems nothing for an account that has a list
-      expect((await w.call("POST", "/v1/pc-invites", { invite_key: pool.key, auto: true }, w.service.issueToken(ACCOUNT))).status).toBe(200);
-      expect(refusal(await redeemCall(w, pc, pool))).toBe("409 invite_not_in_list");
-      // the entry takes that invite as it is (same key, same auto, an exp within its end): no second one is made
-      const invited = await chain(list, head, [[w.owner, inviteOf(pool, w.seconds() + 600)]], w.seconds());
-      expect((await w.place(list, invited.texts)).status).toBe(200);
-      const shown = async () => (await w.call("GET", "/v1/pc-invites", undefined, w.token)).body as unknown as { invites: { auto: boolean; expires_at: string; yours: boolean; used_at: string | null }[] };
-      expect((await shown()).invites).toHaveLength(1);
+      expect([(await w.call("POST", "/v1/pc-invites", { invite_key: pool.key, auto: true }, w.tok())).status, refusal(await w.redeemCall(pc, pool))]).toEqual([200, "409 invite_not_in_list"]);
+      const invited = await w.append(list, head, [[w.owner, inviteOf(pool, w.seconds() + 600)]]);
+      const shown = async () => ((await w.call("GET", "/v1/pc-invites", undefined, w.token)).body as unknown as { invites: { auto: boolean; expires_at: string; yours: boolean; used_at: string | null }[] }).invites;
+      expect(await shown()).toHaveLength(1);
       w.service.tamperList(list, { rebuilding: true });
-      expect(refusal(await redeemCall(w, pc, pool))).toBe("503 list_rebuilding");
+      expect(refusal(await w.redeemCall(pc, pool))).toBe("503 list_rebuilding");
       w.service.untamperList(list);
-      expect((await redeemCall(w, pc, pool)).status).toBe(200);
-      // an entry alone makes the service's invite, by the sign-in that placed it, ending at the entry's exp
-      const plain = await chain(list, invited.head, [[w.owner, inviteOf(await newKey(), w.seconds() + 300, false, 1, null)]], w.seconds());
-      expect((await w.place(list, plain.texts)).status).toBe(200);
-      expect((await shown()).invites.find((invite) => !invite.auto)).toMatchObject({ expires_at: new Date((w.seconds() + 300) * 1000).toISOString(), yours: true, used_at: null });
-    });
+      expect((await w.redeemCall(pc, pool)).status).toBe(200);
+      const plain = await w.append(list, invited.head, [[w.owner, await w.inv(300, false, 1, null)]]);
+      expect((await shown()).find((i) => !i.auto)).toMatchObject({ expires_at: new Date((w.seconds() + 300) * 1000).toISOString(), yours: true, used_at: null });
+      const hA = (await w.append(list, plain.head, [[w.owner, inviteOf(unused, w.seconds() + 600, true, 1, null)]])).head;
+      const hB = (await w.append(list, hA, [[w.owner, inviteOf(used, w.seconds() + 600, true, 1, null)]])).head;
+      await w.redeem(machine(), used);
+      const hC = (await w.append(list, hB, [[w.owner, removeOf(unused)], [w.owner, removeOf(used)]])).head;
+      expect([(await shown()).filter((i) => i.auto).map((i) => i.used_at !== null), refusal(await w.redeemCall(machine(), unused))]).toEqual([[true, true], "400 invite_invalid"]);
+      await w.append(list, hC, [[w.owner, inviteOf(brief, w.seconds() + 600, true, 1, null)], [w.owner, removeOf(brief)]]);
+      expect(refusal(await w.redeemCall(machine(), brief))).toBe("400 invite_invalid");
 
-    test("an invite entry whose service invite cannot be made is not placed: exp_too_late, uses_one, invite_key_used, invites_full, pc_add_cap", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const one = async (kind: ListKind) => w.place(list, (await chain(list, head, [[w.owner, kind]], w.seconds())).texts);
-      const reasonOf = (called: Called) => [refusal(called), called.body.error?.index, called.body.error?.reason];
-      expect(reasonOf(await one(inviteOf(await newKey(), w.seconds() + 901)))).toEqual(["400 entry_refused", 0, "exp_too_late"]);
-      expect(reasonOf(await one(inviteOf(await newKey(), w.seconds() + 600, true, 2)))).toEqual(["400 entry_refused", 0, "uses_one"]);
-      // a key an invite had (here of the other kind), or one a device registered, is never an invite's
-      const made = await newKey();
-      expect((await w.call("POST", "/v1/pc-invites", { invite_key: made.key, auto: false }, w.service.issueToken(ACCOUNT))).status).toBe(200);
-      expect(refusal(await one(inviteOf(made, w.seconds() + 600, true)))).toBe("409 invite_key_used");
-      const device = await newKey();
-      signedIn(w, device);
-      expect(refusal(await one(inviteOf(device, w.seconds() + 600)))).toBe("409 invite_key_used");
-      // the invite made first ends before this exp
-      w.tick(5 * MINUTE);
-      expect(reasonOf(await one(inviteOf(made, w.seconds() + 700, false)))).toEqual(["400 entry_refused", 0, "exp_too_late"]);
-      // an auto invite stops at the day's one-press adds; a plain one does not
-      (w.service as unknown as { admitTimes: Map<string, number[]> }).admitTimes.set(ACCOUNT, [T0, T0, T0]);
-      const capped = await one(inviteOf(await newKey(), w.seconds() + 600));
+      const { w: w2, list: l2, head: h2 } = await started();
+      const one = (kind: ListKind) => w2.tryAppend(l2, h2, [[w2.owner, kind]]);
+      const [madeKey, devKey] = await newKeys(2) as [Key, Key];
+      w2.signedIn(devKey);
+      expect((await w2.call("POST", "/v1/pc-invites", { invite_key: madeKey.key, auto: false }, w2.tok())).status).toBe(200);
+      expect([errReason(await one(await w2.inv(901))), errReason(await one(await w2.inv(600, true, 2))),
+        refusal(await one(inviteOf(madeKey, w2.seconds() + 600, true))), refusal(await one(inviteOf(devKey, w2.seconds() + 600)))])
+        .toEqual([["400 entry_refused", 0, "exp_too_late"], ["400 entry_refused", 0, "uses_one"], "409 invite_key_used", "409 invite_key_used"]);
+      w2.tick(5 * MINUTE);
+      expect(errReason(await one(inviteOf(madeKey, w2.seconds() + 700, false)))).toEqual(["400 entry_refused", 0, "exp_too_late"]);
+      (w2.service as unknown as { admitTimes: Map<string, number[]> }).admitTimes.set(ACCOUNT, [T0, T0, T0]);
+      const capped = await one(await w2.inv(600));
       expect([refusal(capped), Number(capped.headers.get("retry-after")) > 0]).toEqual(["429 pc_add_cap", true]);
-      // five open invites, the list's among them
-      for (let made = 0; made < 4; made++) expect((await w.call("POST", "/v1/pc-invites", { invite_key: (await newKey()).key }, w.service.issueToken(ACCOUNT))).status).toBe(200);
-      expect(refusal(await one(inviteOf(await newKey(), w.seconds() + 600, false)))).toBe("409 invites_full");
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(head);
-    });
-
-    test("a counted remove of an invite's key revokes its service invite while nobody used it; one a PC used is left as it is", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const pool = await newKey();
-      const used = await newKey();
-      const first = await chain(list, head, [[w.owner, inviteOf(pool, w.seconds() + 600, true, 1, null)]], w.seconds());
-      expect((await w.place(list, first.texts)).status).toBe(200);
-      const second = await chain(list, first.head, [[w.owner, inviteOf(used, w.seconds() + 600, true, 1, null)]], w.seconds());
-      expect((await w.place(list, second.texts)).status).toBe(200);
-      await redeem(w, machine(), used);
-      const out = await chain(list, second.head, [[w.owner, removeOf(pool)], [w.owner, removeOf(used)]], w.seconds());
-      expect((await w.place(list, out.texts)).status).toBe(200);
-      const shown = (await w.call("GET", "/v1/pc-invites", undefined, w.token)).body as unknown as { invites: { used_at: string | null }[] };
-      expect(shown.invites.map((invite) => invite.used_at !== null)).toEqual([true]);
-      expect(refusal(await redeemCall(w, machine(), pool))).toBe("400 invite_invalid");
-      // an invite placed and put out in one batch leaves no open invite at the service
-      const brief = await newKey();
-      const both = await chain(list, out.head, [[w.owner, inviteOf(brief, w.seconds() + 600, true, 1, null)], [w.owner, removeOf(brief)]], w.seconds());
-      expect((await w.place(list, both.texts)).status).toBe(200);
-      expect(refusal(await redeemCall(w, machine(), brief))).toBe("400 invite_invalid");
-    });
-
-    test("an account that has a list hands out no one-press admission: the PC's take is refused, a retry of one taken before the list too", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const pc = machine();
-      await listPc(w, pc, w.service.issueToken(ACCOUNT, { device: true }));
-      expect((await w.call("POST", `/v1/pcs/${pc.serverId}/admit`, {}, w.service.issueToken(ACCOUNT))).status).toBe(200);
-      const take = (who = pc) => pcCall(w, who, "/v1/pc/admission", { account: ACCOUNT });
-      expect((await take()).status).toBe(200);
-      await w.start();
-      expect(refusal(await take())).toBe("409 list_add");
-      // told only to a PC an admission waits for
-      const other = machine();
-      await listPc(w, other);
-      expect(refusal(await take(other))).toBe("404 no_admission");
-    });
-
-    test("wraps with no entry: for the current epoch and a key it is wrapped to, never over one that stands, from a sign-in linked to a device that is in, or a PC in the list", async () => {
-      const w = await world();
-      const { list, head } = await startLinked(w);
-      const phone = await addLinked(w, list, head);
-      const put = (wraps: unknown, bearer: string) => w.call("PUT", `/v2/lists/${list}/wraps`, { wraps }, bearer);
-      const mine = { epoch: 0, member: phone.key.enc, wrap: WRAP(7) };
-      expect(refusal(await put([mine], w.token))).toBe("403 not_linked");
-      expect(refusal(await put([], phone.bearer))).toBe("400 invalid_request");
-      const stale = await put([mine, { ...mine, epoch: 1 }], phone.bearer);
-      expect([refusal(stale), stale.body.error?.index]).toEqual(["400 wrap_invalid", 1]);
-      expect((await put([mine], phone.bearer)).body).toMatchObject({ list, stored: 1 });
-      expect((await put([{ ...mine, wrap: WRAP(8) }, { epoch: 0, member: w.owner.enc, wrap: WRAP(8) }], phone.bearer)).body).toMatchObject({ stored: 0 });
-      expect((await w.call("GET", `/v2/lists/${list}/wraps?member=${phone.key.enc}`, undefined, w.token)).body.wraps).toEqual([{ epoch: 0, wrap: WRAP(7) }]);
-      // a PC in the list stores them as a device does; a PC the account lists that is not in it has no such route
-      const a = await addPc(w, list, phone.head);
-      const tablet = await addLinked(w, list, a.head);
-      const theirs = [{ epoch: 0, member: tablet.key.enc, wrap: WRAP(9) }];
-      expect((await pcCall(w, a.pc, "/v2/pc/list/wraps/put", { list, wraps: theirs })).body).toMatchObject({ list, stored: 1 });
-      const outsider = machine();
-      await listPc(w, outsider);
-      expect(refusal(await pcCall(w, outsider, "/v2/pc/list/wraps/put", { list, wraps: theirs }))).toBe("404 not_found");
+      for (let i = 0; i < 4; i++) expect((await w2.call("POST", "/v1/pc-invites", { invite_key: (await newKey()).key }, w2.tok())).status).toBe(200);
+      expect([refusal(await one(await w2.inv(600, false))), w2.acct()?.head]).toEqual(["409 invites_full", h2]);
     });
   });
 
-  describe("the one-request birth and the later hand-over (Part F, F10b)", () => {
-    test("a birth places entry 0, its carried keys and PCs, the hand-over and its epoch in one request, with the hand-over's link", async () => {
+  describe("the one-request birth, hand-over, carried self-links, completion, line proof, and migration tamper", () => {
+    test("one-request birth: switch, validation, commit, and list_exists replay", async () => {
       const w = await world();
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      expect((await w.call("GET", "/v2/lists/mine", undefined, firstTok)).body).not.toHaveProperty("migrate");
+      const [first, phone, next, waiting, tablet, late, typed] = await newKeys(7) as [Key, Key, Key, Key, Key, Key, Key];
+      const firstTok = w.signedIn(first);
+      expect((await w.mine(firstTok)).body).not.toHaveProperty("migrate");
+      const offBorn = await w.birthOf(first, next, []);
+      expect(errReason(await w.create({ entry: offBorn.entry, entries: offBorn.entries }, firstTok))).toEqual(["400 entry_refused", 1, "carried_not_open"]);
       w.service.listMigrateAccounts = ACCOUNT;
-      expect((await w.call("GET", "/v2/lists/mine", undefined, firstTok)).body).toMatchObject({ list: null, migrate: true });
-      const phone = await newKey();
-      signedIn(w, phone);
-      const pc = machine();
-      await listPc(w, pc);
-      const next = await newKey();
-      const born = await birthOf(w, first, next, [carriedKey(phone), carriedPc(pc)]);
-      const made = await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries, wraps: [{ epoch: 1, member: next.enc, wrap: WRAP(1) }], link: await linkOf(born.list, next, first) }, firstTok);
-      expect([made.status, made.body.list, made.body.head]).toEqual([201, born.list, born.head]);
-      const held = w.service.accountList(ACCOUNT)!;
-      expect([held.head.seq, held.state.epoch, held.state.carrying, held.links, held.wraps]).toEqual([4, 1, false, [{ key: next.key, device: first.key }], [{ epoch: 1, member: next.enc, wrap: WRAP(1) }]]);
-      expect([rowOf(held.state.devices, phone.key)?.carried, rowOf(held.state.pcs, pc.endpoint)?.how]).toEqual([true, "carried"]);
-      // sent again, its answer lost: list_exists with its own id, which the device takes as placed, before its run is read
-      const again = await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries.slice(0, 2) }, firstTok);
-      expect([refusal(again), again.body.error?.list]).toEqual(["409 list_exists", born.list]);
-      expect((await w.call("GET", "/v2/lists/mine", undefined, firstTok)).body).not.toHaveProperty("migrate");
+      expect((await w.mine(firstTok)).body).toMatchObject({ list: null, migrate: true });
+      for (const body of [{ entries: offBorn.entries.slice(0, 1) }, { entries: Array<string>(67).fill(offBorn.entries[0]!) },
+        { entries: offBorn.entries, key_proof: { challenge_id: "0".repeat(32), signature: "A".repeat(86) } }]) {
+        expect(refusal(await w.create({ entry: offBorn.entry, ...body }, firstTok))).toBe("400 invalid_request");
+      }
+      const send = (born: { entry: string; entries: readonly string[] }, more: Record<string, unknown> = {}) => w.create({ entry: born.entry, entries: born.entries, ...more }, firstTok);
+      const waitingTok = w.signedIn(waiting, false);
+      const byWaiting = await w.birthOf(waiting, next, []);
+      expect([errReason(await send(await w.birthOf(await newKey(), next, []))), errReason(await w.create({ entry: byWaiting.entry, entries: byWaiting.entries }, waitingTok))])
+        .toEqual([["400 entry_refused", 0, "first_signer"], ["403 not_carried", 0, null]]);
+      w.signedIn(phone);
+      w.signedIn(tablet);
+      w.signedIn(late, false);
+      w.service.registerSessionKey(w.devTok(), typed.key, "typed");
+      const zero = await sign(first, AT0, genesisOf(first), w.seconds());
+      const zList = zero.head.hash;
+      for (const [steps, expected] of [
+        [[[first, await deviceOf(next, zList, true)], [next, epochOf(0)], [next, removeOf(first)]], ["400 entry_refused", 3, "birth_shape"]],
+        [[[first, carriedKey(phone)], [first, epochOf(0)]], ["400 entry_refused", 2, "birth_shape"]],
+        [[[first, carriedKey(phone)], [first, carriedKey(tablet)]], ["400 entry_refused", 3, "birth_shape"]],
+        [[[first, carriedKey(late)], [first, carriedKey(phone)]], ["400 entry_refused", 3, "birth_shape"]],
+      ] as const) expect(errReason(await send({ entry: zero.text, entries: (await chain(zList, zero.head, steps, w.seconds())).texts }))).toEqual([...expected]);
+      const typedPc = await w.listPc(machine(), w.devTok());
+      for (const [carried, idx] of [[[carriedKey(phone), carriedKey(late)], 2], [[carriedKey(typed)], 1], [[carriedPc(machine())], 1], [[carriedPc(typedPc)], 1]] as const) {
+        expect(errReason(await send(await w.birthOf(first, next, carried)))).toEqual(["403 not_carried", idx, null]);
+      }
+      const pc = await w.listPc();
+      const born = await w.birthOf(first, next, [carriedKey(phone), carriedPc(pc)]);
+      expect([errReason(await send(born, { wraps: [{ epoch: 0, member: next.enc, wrap: WRAP(1) }] })), errReason(await send(born, { link: await linkOf(born.list, next, phone) })), w.acct()])
+        .toEqual([["400 wrap_invalid", 0, null], ["400 link_invalid", undefined, null], null]);
+      const made = await send(born, { wraps: [{ epoch: 1, member: next.enc, wrap: WRAP(1) }], link: await linkOf(born.list, next, first) });
+      const held = w.acct()!;
+      const again = await send({ entry: born.entry, entries: born.entries.slice(0, 2) });
+      expect([made.status, made.body.list, made.body.head, held.head.seq, held.state.epoch, held.state.carrying, held.links, held.wraps,
+        rowOf(held.state.devices, phone.key)?.carried, rowOf(held.state.pcs, pc.endpoint)?.how, refusal(again), again.body.error?.list])
+        .toEqual([201, born.list, born.head, 4, 1, false, [{ key: next.key, device: first.key }], [{ epoch: 1, member: next.enc, wrap: WRAP(1) }], true, "carried", "409 list_exists", born.list]);
+      expect((await w.mine(firstTok)).body).not.toHaveProperty("migrate");
     });
 
-    test("off the migrate switch a birth carries nobody in (carried_not_open); with a key proof, or fewer than 2 or more than 66 texts, it is out of form", async () => {
-      const w = await world();
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      const born = await birthOf(w, first, await newKey(), []);
-      const send = (body: Record<string, unknown>) => w.call("POST", "/v2/lists", { entry: born.entry, ...body }, firstTok);
-      const off = await send({ entries: born.entries });
-      expect([refusal(off), off.body.error?.index, off.body.error?.reason]).toEqual(["400 entry_refused", 1, "carried_not_open"]);
-      w.service.listMigrateAccounts = "*";
-      expect(refusal(await send({ entries: born.entries.slice(0, 1) }))).toBe("400 invalid_request");
-      expect(refusal(await send({ entries: Array<string>(67).fill(born.entries[0]!) }))).toBe("400 invalid_request");
-      expect(refusal(await send({ entries: born.entries, key_proof: { challenge_id: "0".repeat(32), signature: "A".repeat(86) } }))).toBe("400 invalid_request");
-      expect(w.service.accountList(ACCOUNT)).toBeNull();
+    test("later hand-over, non-carried rotation claim, and carried self-link/relink/snapshot chain", async () => {
+      const b1 = await birthWorld({ extraPhones: 2 });
+      const [phone, tablet] = b1.phones as [Key, Key];
+      const [phoneTok, tabletTok] = b1.phoneToks as [string, string];
+      expect((await b1.w.call("PUT", `/v2/lists/${b1.list}/wraps`, { wraps: [{ epoch: 1, member: b1.next.enc, wrap: WRAP(3) }] }, phoneTok)).body).toMatchObject({ stored: 1 });
+      b1.w.service.listLimits.additionsPerWindow = 0;
+      const [phone2, other] = await newKeys(2) as [Key, Key];
+      const handOver = await chain(b1.list, b1.head, [[phone, await deviceOf(phone2, b1.list, true, undefined, sealed(1))]], b1.w.seconds());
+      const link = await linkOf(b1.list, phone2, phone);
+      const plain = await chain(b1.list, b1.head, [[b1.next, await deviceOf(other, b1.list, false, undefined, sealed(1))]], b1.w.seconds());
+      expect([refusal(await b1.w.call("POST", `/v2/lists/${b1.list}/entries`, { entries: plain.texts, link }, b1.firstTok)), (await b1.w.claim(b1.list, other, b1.firstTok)).status,
+        refusal(await b1.w.call("POST", `/v2/lists/${b1.list}/entries`, { entries: plain.texts, link }, b1.firstTok)), refusal(await b1.w.place(b1.list, handOver.texts, undefined, b1.firstTok))])
+        .toEqual(["403 not_claimed", 200, "400 invalid_request", "403 not_claimed"]);
+      expect((await b1.w.call("POST", `/v2/lists/${b1.list}/entries`, { entries: handOver.texts, link }, phoneTok)).body).toMatchObject({ head: handOver.head, placed: 1 });
+      expect(b1.w.acct()?.links).toContainEqual({ key: phone2.key, device: phone.key });
+      await b1.w.append(b1.list, handOver.head, [[b1.next, removeOf(tablet)]], undefined, b1.firstTok);
+      expect([refusal(await b1.w.mine(tabletTok)), (await b1.w.mine(phoneTok)).status]).toEqual(["401 unauthorized", 200]);
+
+      const { w: wP, list: lP, head: hP } = await started();
+      const [pA, pB] = await newKeys(2) as [Key, Key];
+      const pATok = wP.signedIn(pA);
+      expect((await wP.claim(lP, pA, pATok)).status).toBe(200);
+      const aP = await wP.append(lP, hP, [[wP.owner, await deviceOf(pA, lP)]]);
+      const rot = await chain(lP, aP.head, [[pA, await deviceOf(pB, lP, true, undefined, null)]], wP.seconds());
+      expect([refusal(await wP.place(lP, rot.texts, undefined, pATok)), (await wP.claim(lP, pB, pATok)).status, (await wP.place(lP, rot.texts, undefined, pATok)).status]).toEqual(["403 not_claimed", 200, 200]);
+
+      const b2 = await birthWorld();
+      const [[c2], [c2Tok], sec] = [b2.phones as [Key], b2.phoneToks as [string], await newKey()];
+      expect((await b2.w.claim(b2.list, sec, c2Tok, { link: await linkOf(b2.list, sec, c2) })).status).toBe(200);
+      const a2 = await b2.w.append(b2.list, b2.head, [[c2, await deviceOf(sec, b2.list, false, undefined, null)]], undefined, c2Tok);
+      expect([b2.w.acct()?.links.some((r) => r.key === sec.key), refusal(await b2.w.call("POST", `/v2/lists/${b2.list}/links`, { key: sec.key, link: await linkOf(b2.list, sec, c2) }, c2Tok))]).toEqual([false, "409 link_taken"]);
+      await b2.w.append(b2.list, a2.head, [[b2.next, removeOf(c2)]], undefined, b2.firstTok);
+      expect(refusal(await b2.w.mine(c2Tok))).toBe("401 unauthorized");
+
+      const b3 = await birthWorld();
+      const [[c3], [c3Tok], elsewhere] = [b3.phones as [Key], b3.phoneToks as [string], await newKey()];
+      const elsewhereTok = b3.w.signedIn(elsewhere);
+      expect([(await b3.w.call("POST", `/v2/lists/${b3.list}/links`, { key: c3.key, link: await linkOf(b3.list, c3, elsewhere) }, elsewhereTok)).status,
+        refusal(await b3.w.call("PUT", `/v2/lists/${b3.list}/wraps`, { wraps: [{ epoch: 1, member: b3.next.enc, wrap: WRAP(3) }] }, c3Tok))]).toEqual([200, "403 not_linked"]);
+      await b3.w.append(b3.list, b3.head, [[b3.next, removeOf(c3)]], undefined, b3.firstTok);
+      expect([refusal(await b3.w.mine(elsewhereTok)), refusal(await b3.w.mine(c3Tok))]).toEqual(["401 unauthorized", "401 unauthorized"]);
+
+      const b4 = await birthWorld({ opensAll: true, withPc: true });
+      const [[c4], [d4, d4Reg]] = [b4.phones as [Key], await newKeys(2) as [Key, Key]];
+      const d4Tok = b4.w.signedIn(d4Reg, false);
+      expect((await b4.w.claim(b4.list, d4, d4Tok, { link: await linkOf(b4.list, d4, d4Reg) })).status).toBe(200);
+      await b4.w.append(b4.list, b4.head, [[c4, await deviceOf(d4, b4.list, false, undefined, sealed(1))]]);
+      expect((await b4.w.snapshotOf(b4.pc!)).eligible[d4Reg.key]).toBe(true);
+      b4.w.service.removeDevice(ACCOUNT, c4.key);
+      expect((await b4.w.snapshotOf(b4.pc!)).eligible[d4Reg.key]).toBe(false);
     });
 
-    test("a birth holds whole or not at all: first_signer, birth_shape and not_carried name their index, a wrap for epoch 0 is wrap_invalid, a link for another key link_invalid", async () => {
-      const w = await world();
-      w.service.listMigrateAccounts = ACCOUNT;
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      const next = await newKey();
-      const send = (born: { entry: string; entries: readonly string[] }, more: Record<string, unknown> = {}) => w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries, ...more }, firstTok);
-      const at = (called: Called) => [refusal(called), called.body.error?.index, called.body.error?.reason ?? null];
-      expect(at(await send(await birthOf(w, await newKey(), next, [])))).toEqual(["400 entry_refused", 0, "first_signer"]);
-      // entry 0's signer is held to what a carried key is: a sign-in Step 2 keeps waiting starts no birth
-      const waiting = await newKey();
-      const waitingTok = signedIn(w, waiting, false);
-      const byWaiting = await birthOf(w, waiting, next, []);
-      expect(at(await w.call("POST", "/v2/lists", { entry: byWaiting.entry, entries: byWaiting.entries }, waitingTok))).toEqual(["403 not_carried", 0, null]);
-      // read in order: anything after the epoch, an epoch with no hand-over before it, a run that stops before its hand-over
-      const zero = await sign(first, { seq: 0, list: "", prev: "" }, genesisOf(first), w.seconds());
-      const list = zero.head.hash;
-      const after = await chain(list, zero.head, [[first, await deviceOf(next, list, true)], [next, epochOf(0)], [next, removeOf(first)]], w.seconds());
-      expect(at(await send({ entry: zero.text, entries: after.texts }))).toEqual(["400 entry_refused", 3, "birth_shape"]);
-      const phone = await newKey();
-      signedIn(w, phone);
-      const early = await chain(list, zero.head, [[first, carriedKey(phone)], [first, epochOf(0)]], w.seconds());
-      expect(at(await send({ entry: zero.text, entries: early.texts }))).toEqual(["400 entry_refused", 2, "birth_shape"]);
-      const tablet = await newKey();
-      signedIn(w, tablet);
-      const short = await chain(list, zero.head, [[first, carriedKey(phone)], [first, carriedKey(tablet)]], w.seconds());
-      expect(at(await send({ entry: zero.text, entries: short.texts }))).toEqual(["400 entry_refused", 3, "birth_shape"]);
-      // a key Step 2 does not let in today, a device code's sign-in's key, a PC the account does not list
-      const late = await newKey();
-      signedIn(w, late, false);
-      const typed = await newKey();
-      w.service.registerSessionKey(w.service.issueToken(ACCOUNT, { device: true }), typed.key, "typed");
-      expect(at(await send(await birthOf(w, first, next, [carriedKey(phone), carriedKey(late)])))).toEqual(["403 not_carried", 2, null]);
-      // the service's word on the carried keys comes after the whole run is judged: a run cut short is birth_shape first
-      const cut = await chain(list, zero.head, [[first, carriedKey(late)], [first, carriedKey(phone)]], w.seconds());
-      expect(at(await send({ entry: zero.text, entries: cut.texts }))).toEqual(["400 entry_refused", 3, "birth_shape"]);
-      expect(at(await send(await birthOf(w, first, next, [carriedKey(typed)])))).toEqual(["403 not_carried", 1, null]);
-      expect(at(await send(await birthOf(w, first, next, [carriedPc(machine())])))).toEqual(["403 not_carried", 1, null]);
-      const typedPc = machine();
-      await listPc(w, typedPc, w.service.issueToken(ACCOUNT, { device: true }));
-      expect(at(await send(await birthOf(w, first, next, [carriedPc(typedPc)])))).toEqual(["403 not_carried", 1, null]);
-      const born = await birthOf(w, first, next, [carriedKey(phone)]);
-      expect(at(await send(born, { wraps: [{ epoch: 0, member: next.enc, wrap: WRAP(1) }] }))).toEqual(["400 wrap_invalid", 0, null]);
-      expect(at(await send(born, { link: await linkOf(born.list, next, phone) }))).toEqual(["400 link_invalid", undefined, null]);
-      expect(w.service.accountList(ACCOUNT)).toBeNull();
-    });
-
-    test("a later hand-over: one device entry ending the key its sign-in registered needs no claim, is outside the budget and takes its link; a carried key's removal signs its sign-in out", async () => {
-      const w = await world();
-      w.service.listMigrateAccounts = ACCOUNT;
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      const phone = await newKey();
-      const phoneTok = signedIn(w, phone);
-      const tablet = await newKey();
-      const tabletTok = signedIn(w, tablet);
-      const next = await newKey();
-      const born = await birthOf(w, first, next, [carriedKey(phone), carriedKey(tablet)]);
-      expect((await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries }, firstTok)).status).toBe(201);
-      const list = born.list;
-      // a carried sign-in is in the list by its own key: it stores wraps without a link
-      expect((await w.call("PUT", `/v2/lists/${list}/wraps`, { wraps: [{ epoch: 1, member: next.enc, wrap: WRAP(3) }] }, phoneTok)).body).toMatchObject({ stored: 1 });
-      w.service.listLimits.additionsPerWindow = 0;
-      const phone2 = await newKey();
-      // names under epoch 1, the one the birth opened
-      const handOver = await chain(list, born.head, [[phone, { ...await deviceOf(phone2, list, true), sealed: sealed(1) } as ListKind]], w.seconds());
-      const link = await linkOf(list, phone2, phone);
-      // a link goes with a hand-over alone, refused after the second lock; the same entry sent by another sign-in is a device
-      // entry that asks a claim
-      const other = await newKey();
-      const plain = await chain(list, born.head, [[next, { ...await deviceOf(other, list), sealed: sealed(1) } as ListKind]], w.seconds());
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: plain.texts, link }, firstTok))).toBe("403 not_claimed");
-      expect((await w.claim(list, other, firstTok)).status).toBe(200);
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/entries`, { entries: plain.texts, link }, firstTok))).toBe("400 invalid_request");
-      expect(refusal(await w.place(list, handOver.texts, undefined, firstTok))).toBe("403 not_claimed");
-      expect((await w.call("POST", `/v2/lists/${list}/entries`, { entries: handOver.texts, link }, phoneTok)).body).toMatchObject({ head: handOver.head, placed: 1 });
-      expect(w.service.accountList(ACCOUNT)?.links).toContainEqual({ key: phone2.key, device: phone.key });
-      // the tablet never handed over: its registered key is its member key, and its removal ends that sign-in
-      const out = await chain(list, handOver.head, [[next, removeOf(tablet)]], w.seconds());
-      expect((await w.place(list, out.texts, undefined, firstTok)).status).toBe(200);
-      expect(refusal(await w.call("GET", "/v2/lists/mine", undefined, tabletTok))).toBe("401 unauthorized");
-      expect((await w.call("GET", "/v2/lists/mine", undefined, phoneTok)).status).toBe(200);
-    });
-  });
-
-  describe("a registered key that is its own link", () => {
-    test("a lone rotating device takes no claim only for a key carried in: on any other list it needs its claim", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      const phone = await newKey();
-      const phoneTok = signedIn(w, phone);
-      expect((await w.claim(list, phone, phoneTok)).status).toBe(200);
-      const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
-      expect((await w.place(list, added.texts)).status).toBe(200);
-      const next = await newKey();
-      const rotated = await chain(list, added.head, [[phone, { ...await deviceOf(next, list, true), sealed: null } as ListKind]], w.seconds());
-      expect(refusal(await w.place(list, rotated.texts, undefined, phoneTok))).toBe("403 not_claimed");
-      expect((await w.claim(list, next, phoneTok)).status).toBe(200);
-      expect((await w.place(list, rotated.texts, undefined, phoneTok)).status).toBe(200);
-    });
-
-    test("a carried key in the list is its sign-in's link: another link of that key is link_taken, a claim's is not written, and its removal signs it out", async () => {
-      const w = await world();
-      w.service.listMigrateAccounts = ACCOUNT;
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      const phone = await newKey();
-      const phoneTok = signedIn(w, phone);
-      const next = await newKey();
-      const born = await birthOf(w, first, next, [carriedKey(phone)]);
-      expect((await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries }, firstTok)).status).toBe(201);
-      const list = born.list;
-      const second = await newKey();
-      expect((await w.claim(list, second, phoneTok, { link: await linkOf(list, second, phone) })).status).toBe(200);
-      const added = await chain(list, born.head, [[phone, { ...await deviceOf(second, list), sealed: null } as ListKind]], w.seconds());
-      expect((await w.place(list, added.texts, undefined, phoneTok)).status).toBe(200);
-      expect(w.service.accountList(ACCOUNT)?.links.map(({ key }) => key)).not.toContain(second.key);
-      expect(refusal(await w.call("POST", `/v2/lists/${list}/links`, { key: second.key, link: await linkOf(list, second, phone) }, phoneTok))).toBe("409 link_taken");
-      const out = await chain(list, added.head, [[next, removeOf(phone)]], w.seconds());
-      expect((await w.place(list, out.texts, undefined, firstTok)).status).toBe(200);
-      expect(refusal(await w.call("GET", "/v2/lists/mine", undefined, phoneTok))).toBe("401 unauthorized");
-    });
-
-    test("a carried key that the table links to another sign-in's key stands for that one, not for its own; its removal signs both out", async () => {
-      const w = await world();
-      w.service.listMigrateAccounts = ACCOUNT;
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      const phone = await newKey();
-      const phoneTok = signedIn(w, phone);
-      const next = await newKey();
-      const born = await birthOf(w, first, next, [carriedKey(phone)]);
-      expect((await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries }, firstTok)).status).toBe(201);
-      // the phone's holder signs in again elsewhere and links the carried key to that sign-in's key
-      const elsewhere = await newKey();
-      const elsewhereTok = signedIn(w, elsewhere);
-      expect((await w.call("POST", `/v2/lists/${born.list}/links`, { key: phone.key, link: await linkOf(born.list, phone, elsewhere) }, elsewhereTok)).status).toBe(200);
-      // the phone's own sign-in stores no wraps for it now; the key's removal retires the linked sign-in, and the registered
-      // key that is the key itself, as the service does
-      expect(refusal(await w.call("PUT", `/v2/lists/${born.list}/wraps`, { wraps: [{ epoch: 1, member: next.enc, wrap: WRAP(3) }] }, phoneTok))).toBe("403 not_linked");
-      const out = await chain(born.list, born.head, [[next, removeOf(phone)]], w.seconds());
-      expect((await w.place(born.list, out.texts, undefined, firstTok)).status).toBe(200);
-      expect([refusal(await w.call("GET", "/v2/lists/mine", undefined, elsewhereTok)), refusal(await w.call("GET", "/v2/lists/mine", undefined, phoneTok))]).toEqual(["401 unauthorized", "401 unauthorized"]);
-    });
-
-    test("a carried key stands up the snapshot's chain for a device it let in, as a link would", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      w.service.listMigrateAccounts = ACCOUNT;
-      const pc = machine();
-      await listPc(w, pc);
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      const phone = await newKey();
-      signedIn(w, phone);
-      const next = await newKey();
-      const born = await birthOf(w, first, next, [carriedKey(phone)]);
-      expect((await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries }, firstTok)).status).toBe(201);
-      // the carried phone lets a new device in; that device's sign-in passes no Step 2 rule of its own
-      const tablet = await newKey();
-      const tabletReg = await newKey();
-      const tabletTok = signedIn(w, tabletReg, false);
-      expect((await w.claim(born.list, tablet, tabletTok, { link: await linkOf(born.list, tablet, tabletReg) })).status).toBe(200);
-      const added = await chain(born.list, born.head, [[phone, { ...await deviceOf(tablet, born.list), sealed: sealed(1) } as ListKind]], w.seconds());
-      expect((await w.place(born.list, added.texts)).status).toBe(200);
-      expect((await snapshotOf(w, pc)).eligible[tabletReg.key]).toBe(true);
-      // once the phone's own sign-in no longer passes Step 2, nobody up the chain does
-      w.service.removeDevice(ACCOUNT, phone.key);
-      expect((await snapshotOf(w, pc)).eligible[tabletReg.key]).toBe(false);
-    });
-  });
-
-  describe("a list account's PC completes its listing", () => {
-    test("on its own mailbox pull, as the service accepts any confirmed listing a PC pulled since: a list hands out no admission to take", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      await w.start();
+    test("PC completion on mailbox pull and plain-invite line proof validation", async () => {
+      const { w } = await started({ opensAll: true });
       const complete = async (pc: Machine, listing: string) => {
         const scope = { account: ACCOUNT, listing_id: listing };
-        const challenge = await (await w.service.fetch(new Request(`${BASE}/v1/pc/challenge`, { method: "POST", body: JSON.stringify({ server_id: pc.serverId, public_key: pc.endpoint, completion: scope }) }))).json() as { challenge_id: string; frame: string };
-        const answer = answerServerChallenge(challenge.frame, pc.keys.secretKey, { server_id: pc.serverId, role: "account", connection_id: `pc-complete/1:${ACCOUNT}:${listing}:${challenge.challenge_id}` });
-        return await w.call("POST", "/v1/pc/complete", { server_id: pc.serverId, ...scope, challenge_id: challenge.challenge_id, proof: answer });
+        const ch = (await w.call("POST", "/v1/pc/challenge", { server_id: pc.serverId, public_key: pc.endpoint, completion: scope })).body as unknown as { challenge_id: string; frame: string };
+        return w.call("POST", "/v1/pc/complete", { server_id: pc.serverId, ...scope, challenge_id: ch.challenge_id, proof: answerServerChallenge(ch.frame, pc.keys.secretKey, { server_id: pc.serverId, role: "account", connection_id: `pc-complete/1:${ACCOUNT}:${listing}:${ch.challenge_id}` }) });
       };
-      const pullListing = async (pc: Machine) => (await (await w.service.fetch(new Request(`${BASE}/v1/pc/mailbox`, { method: "POST",
-        body: JSON.stringify({ ...(await proof(w, pc)), ack: null, account: ACCOUNT, with_listing_id: true }) }))).json() as { listing_id: string | null }).listing_id;
-      const listingOf = (pc: Machine) => w.service.pcs(ACCOUNT).find((row) => row.server_id === pc.serverId)!.listing_id!;
-      const pc = machine();
-      await listPc(w, pc);
-      // before its first pull, with no admission to take, nothing is the listing's evidence
-      expect(refusal(await complete(pc, listingOf(pc)))).toBe("409 listing_changed");
-      expect(refusal(await pcCall(w, pc, "/v1/pc/admission", { account: ACCOUNT }))).toBe("404 no_admission");
-      expect(await pullListing(pc)).toBe(listingOf(pc));
-      expect((await complete(pc, listingOf(pc))).status).toBe(200);
-      // a listing a device code made that nobody confirmed completes on no pull
-      const typed = machine();
-      await listPc(w, typed, w.service.issueToken(ACCOUNT, { device: true }));
-      expect(await pullListing(typed)).toBeNull();
-      expect(refusal(await complete(typed, listingOf(typed)))).toBe("409 listing_changed");
-    });
-  });
+      const pullListing = async (pc: Machine) => ((await w.pcCall(pc, "/v1/pc/mailbox", { ack: null, account: ACCOUNT, with_listing_id: true })).body as unknown as { listing_id: string | null }).listing_id;
+      const listingOf = (pc: Machine) => w.service.pcs(ACCOUNT).find((r) => r.server_id === pc.serverId)!.listing_id!;
+      const [pc, typed] = [await w.listPc(), await w.listPc(machine(), w.devTok())];
+      expect([refusal(await complete(pc, listingOf(pc))), refusal(await w.pcCall(pc, "/v1/pc/admission", { account: ACCOUNT })), await pullListing(pc), (await complete(pc, listingOf(pc))).status,
+        await pullListing(typed), refusal(await complete(typed, listingOf(typed)))])
+        .toEqual(["409 listing_changed", "404 no_admission", listingOf(pc), 200, null, "409 listing_changed"]);
 
-  describe("the plain invite's line proof on a PC's post", () => {
-    /** A list that holds a plain invite of `line`, and a PC the account lists, with the keys it posts. */
-    async function withPlainInvite() {
-      const w = await world();
-      const { list, head } = await w.start();
-      const line = await newKey();
-      const invited = await chain(list, head, [[w.owner, inviteOf(line, w.seconds() + 600, false, 1, null)]], w.seconds());
-      expect((await w.place(list, invited.texts)).status).toBe(200);
-      const pc = machine();
-      await listPc(w, pc);
-      const key = await newKey();
-      const post = async (more: Record<string, unknown> = {}) => pcCall(w, pc, "/v2/pc/list/keys", { list, key: key.key, enc: key.enc, card: await cardOf(key, list, pc.endpoint), ...more });
-      const posts = async () => ((await w.call("GET", `/v2/lists/${list}/posts`, undefined, w.token)).body.posts ?? []) as unknown as Record<string, unknown>[];
-      return { w, list, head: invited.head, line, pc, key, post, posts };
-    }
-
-    test("a PC posts its keys with the plain invite's key and the line's proof: carried on the post and shown to the account's devices; a post without them clears them", async () => {
-      const { list, line, pc, key, post, posts } = await withPlainInvite();
-      const proof = await lineProof(list, pc, key, line);
-      const posted = await post({ invite: line.key, invite_proof: proof });
-      expect([posted.status, posted.body.key]).toEqual([200, key.key]);
-      expect(await posts()).toEqual([expect.objectContaining({ endpoint: pc.endpoint, key: key.key, invite: line.key, invite_proof: proof })]);
-      expect((await post()).status).toBe(200);
-      const plain = await posts();
+      // plain-invite line proof
+      const { w: wp, list, head } = await started();
+      const [line, key, stranger, other] = await newKeys(4) as [Key, Key, Key, Key];
+      await wp.append(list, head, [[wp.owner, inviteOf(line, wp.seconds() + 600, false, 1, null)]]);
+      const pPc = await wp.listPc();
+      const post = (more: Record<string, unknown> = {}) => wp.postKeys(pPc, list, key, more);
+      const getPosts = async () => ((await wp.posts(list)).body.posts ?? []) as unknown as Record<string, unknown>[];
+      const good = await lineProof(list, pPc, key, line);
+      for (const over of [{ invite: line.key }, { invite_proof: good }, { invite: "not a key", invite_proof: good }, { invite: line.key, invite_proof: 7 }]) expect(refusal(await post(over))).toBe("400 invalid_request");
+      expect(refusal(await post({ invite: stranger.key, invite_proof: await lineProof(list, pPc, key, stranger) }))).toBe("409 invite_not_in_list");
+      for (const bad of [await lineProof(list, pPc, key, other), await lineProof(list, machine(), key, line), await lineProof(list, pPc, key, line, "acct_2"),
+        await lineProof(list, pPc, other, line), await redeemOverLineChallenge(list, pPc, other, line), await redeemOverLineChallenge(list, pPc, key, line), "A".repeat(86)]) {
+        expect(refusal(await post({ invite: line.key, invite_proof: bad }))).toBe("400 invite_proof_invalid");
+      }
+      expect(await getPosts()).toEqual([]);
+      const posted = await post({ invite: line.key, invite_proof: good });
+      expect([posted.status, posted.body.key, await getPosts(), (await post()).status]).toEqual([200, key.key, [expect.objectContaining({ endpoint: pPc.endpoint, key: key.key, invite: line.key, invite_proof: good })], 200]);
+      const plain = await getPosts();
       expect([plain.length, Object.hasOwn(plain[0] ?? {}, "invite"), Object.hasOwn(plain[0] ?? {}, "invite_proof")]).toEqual([1, false, false]);
+      const { w: w2, list: l2, head: h2 } = await started();
+      const inv2 = await w2.append(l2, h2, [[w2.owner, inviteOf(line, w2.seconds() + 600, false, 1, null)]]);
+      const pc2 = await w2.listPc();
+      await w2.append(l2, inv2.head, [[w2.owner, removeOf(line)]]);
+      expect([refusal(await w2.postKeys(pc2, l2, key, { invite: line.key, invite_proof: await lineProof(l2, pc2, key, line) })), (await w2.posts(l2)).body.posts]).toEqual(["409 invite_not_in_list", []]);
     });
 
-    test("the invite and its proof go together, in their forms; an invite the list does not hold open is invite_not_in_list; a proof not the line's is invite_proof_invalid; nothing is posted", async () => {
-      const { w, list, head, line, pc, key, post, posts } = await withPlainInvite();
-      const proof = await lineProof(list, pc, key, line);
-      for (const over of [{ invite: line.key }, { invite_proof: proof }, { invite: "not a key", invite_proof: proof }, { invite: line.key, invite_proof: 7 }]) {
-        expect([Object.keys(over), refusal(await post(over))]).toEqual([Object.keys(over), "400 invalid_request"]);
-      }
-      const stranger = await newKey();
-      expect(refusal(await post({ invite: stranger.key, invite_proof: await lineProof(list, pc, key, stranger) }))).toBe("409 invite_not_in_list");
-      const other = await newKey();
-      const proofs = {
-        "another key's": await lineProof(list, pc, key, other),
-        "another PC's": await lineProof(list, machine(), key, line),
-        "another account's": await lineProof(list, pc, key, line, "acct_2"),
-        "another card's": await lineProof(list, pc, other, line),
-        // a lying service hands the line the challenge of a card of its own as a redeem challenge: that signature is no proof
-        "a redeem signature over another card's line challenge": await redeemOverLineChallenge(list, pc, other, line),
-        "a redeem signature over this card's line challenge": await redeemOverLineChallenge(list, pc, key, line),
-        "86 characters of junk": "A".repeat(86),
-      };
-      for (const [why, bad] of Object.entries(proofs)) expect([why, refusal(await post({ invite: line.key, invite_proof: bad }))]).toEqual([why, "400 invite_proof_invalid"]);
-      expect(await posts()).toEqual([]);
-      // the invite put out of the list by a member
-      const out = await chain(list, head, [[w.owner, removeOf(line)]], w.seconds());
-      expect((await w.place(list, out.texts)).status).toBe(200);
-      expect(refusal(await post({ invite: line.key, invite_proof: proof }))).toBe("409 invite_not_in_list");
-      expect(await posts()).toEqual([]);
-    });
-  });
-
-  describe("tamper mode: the migration's lies", () => {
-    test("forgeBirth: the service answers a birth of its own, by a key of its own carrying the account's registered keys, as the account's list", async () => {
-      const w = await world();
-      const phone = await newKey();
-      signedIn(w, phone);
-      const pc = machine();
-      await listPc(w, pc);
-      const forged = await w.service.forgeBirth(ACCOUNT, { endpoints: [pc.endpoint] });
-      expect((await w.call("GET", "/v2/lists/mine", undefined, w.token)).body.list).toBe(forged);
-      const served = await w.log(forged);
-      const replayed = await replayList(served.body.entries!, 1, { saved: null });
-      const state = replayed.member!.state;
-      expect([replayed.stopped, state.epoch, state.carrying, rowOf(state.devices, phone.key)?.carried, rowOf(state.pcs, pc.endpoint)?.how]).toEqual([null, 1, false, true, "carried"]);
-      const signer = readBody(entryFromText(served.body.entries![0]!).body).signer;
-      expect([signer === phone.key, signer === w.owner.key]).toEqual([false, false]);
-    });
-
-    test("a part of a birth: withholdAfter serves entry 0 and the carried entries, or everything but the epoch", async () => {
-      const w = await world();
-      w.service.listMigrateAccounts = ACCOUNT;
-      const first = await newKey();
-      const firstTok = signedIn(w, first);
-      const phone = await newKey();
-      signedIn(w, phone);
-      const born = await birthOf(w, first, await newKey(), [carriedKey(phone)]);
-      expect((await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries }, firstTok)).status).toBe(201);
-      for (const [after, epoch] of [[1, 0], [2, 0]] as const) {
-        w.service.untamperList(born.list);
-        w.service.tamperList(born.list, { withholdAfter: after });
-        const served = await w.log(born.list);
+    test.each([
+      ["forgeBirth: service answers a birth of its own carrying registered keys & PCs", async () => {
+        const w = await world();
+        const phone = await newKey();
+        w.signedIn(phone);
+        const pc = await w.listPc();
+        const forged = await w.service.forgeBirth(ACCOUNT, { endpoints: [pc.endpoint] });
+        const served = await w.log(forged);
         const replayed = await replayList(served.body.entries!, 1, { saved: null });
-        expect([served.body.entries!.length, served.body.head?.seq, replayed.member?.state.epoch]).toEqual([after + 1, after, epoch]);
-      }
-    });
-
-    test("withholdAnswer: a genesis, a birth and a placement are stored and their answers never come; sent again they answer list_exists or placed 0", async () => {
-      const w = await world();
-      const { list, head } = await w.start();
-      w.service.tamperAccount(ACCOUNT, { withholdAnswer: true });
-      const phone = await newKey();
-      expect((await w.claim(list, phone)).status).toBe(200);
-      const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
-      await expect(w.place(list, added.texts)).rejects.toThrow("withheld");
-      expect(w.service.accountList(ACCOUNT)?.head).toEqual(added.head);
-      // a genesis, and a birth, of another account told the same lie
-      w.service.listMigrateAccounts = "*";
-      const other = await newKey();
-      const otherTok = w.service.issueToken("acct_2");
-      w.service.registerSessionKey(otherTok, other.key, "first");
-      w.service.tamperAccount("acct_2", { withholdAnswer: true });
-      const born = await birthOf(w, other, await newKey(), [], "acct_2");
-      await expect(w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries }, otherTok)).rejects.toThrow("withheld");
-      expect(w.service.accountList("acct_2")?.head).toEqual(born.head);
-      w.service.untamperAccount(ACCOUNT);
-      w.service.untamperAccount("acct_2");
-      expect((await w.place(list, added.texts)).body.placed).toBe(0);
-      expect(refusal(await w.call("POST", "/v2/lists", { entry: born.entry, entries: born.entries }, otherTok))).toBe("409 list_exists");
-    });
-
-    test("eligibleAgain: a removed key is listed eligible in the snapshot again, until the lie ends", async () => {
-      const w = await world();
-      w.service.opensAll = true;
-      const pc = machine();
-      await listPc(w, pc);
-      const phone = await newKey();
-      signedIn(w, phone);
-      w.service.removeDevice(ACCOUNT, phone.key);
-      expect((await snapshotOf(w, pc)).removed).toEqual([phone.key]);
-      w.service.tamperAccount(ACCOUNT, { eligibleAgain: [phone.key] });
-      const lied = await snapshotOf(w, pc);
-      expect([lied.eligible[phone.key], lied.removed]).toEqual([true, []]);
-      w.service.untamperAccount(ACCOUNT);
-      expect((await snapshotOf(w, pc)).removed).toEqual([phone.key]);
-    });
+        const state = replayed.member!.state;
+        const signer = readBody(entryFromText(served.body.entries![0]!).body).signer;
+        expect([(await w.mine()).body.list, replayed.stopped, state.epoch, state.carrying, rowOf(state.devices, phone.key)?.carried, rowOf(state.pcs, pc.endpoint)?.how, signer === phone.key, signer === w.owner.key])
+          .toEqual([forged, null, 1, false, true, "carried", false, false]);
+      }],
+      ["withholdAfter on a birth serves partial prefixes at epoch 0", async () => {
+        const { w, list } = await birthWorld();
+        for (const [after, epoch] of [[1, 0], [2, 0]] as const) {
+          w.service.untamperList(list);
+          w.service.tamperList(list, { withholdAfter: after });
+          const served = await w.log(list);
+          expect([served.body.entries!.length, served.body.head?.seq, (await replayList(served.body.entries!, 1, { saved: null })).member?.state.epoch]).toEqual([after + 1, after, epoch]);
+        }
+      }],
+      ["withholdAnswer: placement and birth store state while throwing; retry answers placed 0 / list_exists", async () => {
+        const { w, list, head } = await started({ migrate: "*" });
+        w.service.tamperAccount(ACCOUNT, { withholdAnswer: true });
+        const [phone, other] = await newKeys(2) as [Key, Key];
+        expect((await w.claim(list, phone)).status).toBe(200);
+        const added = await chain(list, head, [[w.owner, await deviceOf(phone, list)]], w.seconds());
+        await expect(w.place(list, added.texts)).rejects.toThrow("withheld");
+        const otherTok = w.tok("acct_2");
+        w.service.registerSessionKey(otherTok, other.key, "first");
+        w.service.tamperAccount("acct_2", { withholdAnswer: true });
+        const born = await w.birthOf(other, await newKey(), [], "acct_2");
+        await expect(w.create({ entry: born.entry, entries: born.entries }, otherTok)).rejects.toThrow("withheld");
+        expect([w.acct()?.head, w.acct("acct_2")?.head]).toEqual([added.head, born.head]);
+        w.service.untamperAccount(ACCOUNT);
+        w.service.untamperAccount("acct_2");
+        expect([(await w.place(list, added.texts)).body.placed, refusal(await w.create({ entry: born.entry, entries: born.entries }, otherTok))]).toEqual([0, "409 list_exists"]);
+      }],
+      ["eligibleAgain: removed key appears eligible in snapshot until untampered", async () => {
+        const w = await world({ opensAll: true });
+        const [pc, phone] = [await w.listPc(), await newKey()];
+        w.signedIn(phone);
+        w.service.removeDevice(ACCOUNT, phone.key);
+        expect((await w.snapshotOf(pc)).removed).toEqual([phone.key]);
+        w.service.tamperAccount(ACCOUNT, { eligibleAgain: [phone.key] });
+        const lied = await w.snapshotOf(pc);
+        expect([lied.eligible[phone.key], lied.removed]).toEqual([true, []]);
+        w.service.untamperAccount(ACCOUNT);
+        expect((await w.snapshotOf(pc)).removed).toEqual([phone.key]);
+      }],
+    ])("%s", async (_name, run) => { await run(); });
   });
 });

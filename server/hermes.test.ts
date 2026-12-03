@@ -25,6 +25,7 @@ import { ConversationNotStarted, ConversationUnavailable, HistoryChanged, TRANSC
 import type { ConversationPart, ConversationTurn } from "../shared/protocol.ts";
 import { toolSummary } from "./transcript-records.ts";
 import { hermesLauncherArgv } from "./fixtures/hermes-installed-launcher.ts";
+import { withTempDir } from "../shared/fs-test-helpers.ts";
 
 describe("hermes paths", () => {
   it("computes default hermes home and db path", () => {
@@ -32,25 +33,20 @@ describe("hermes paths", () => {
     expect(hermesDbPath("/test/home/.hermes")).toBe("/test/home/.hermes/state.db");
   });
 
-  it("finds Windows Hermes where the pinned 0.21.5 keeps it, and an earlier build's root only while it alone holds a store", () => {
-    const root = mkdtempSync(join(tmpdir(), "hermes-home-"));
-    try {
-      const profile = join(root, "profile");
-      const local = join(root, "local");
-      const env = { LOCALAPPDATA: local };
-      const store = (dir: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "state.db"), ""); };
-      expect(defaultHermesHome(profile, env, "win32")).toBe(join(local, "hermes"));
-      expect(defaultHermesHome(profile, {}, "win32")).toBe(join(profile, "AppData", "Local", "hermes"));
-      store(join(profile, ".hermes"));
-      expect(defaultHermesHome(profile, env, "win32")).toBe(join(profile, ".hermes"));
-      store(join(local, "hermes"));
-      expect(hermesDbPath(defaultHermesHome(profile, env, "win32"))).toBe(join(local, "hermes", "state.db"));
-      expect(defaultHermesHome(profile, { ...env, HERMES_HOME: join(root, "set") }, "win32")).toBe(join(root, "set"));
-      expect(defaultHermesHome(profile, env, "linux")).toBe(join(profile, ".hermes"));
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  it("finds Windows Hermes where the pinned 0.21.5 keeps it, and an earlier build's root only while it alone holds a store", () => withTempDir("hermes-home-", (root) => {
+    const profile = join(root, "profile");
+    const local = join(root, "local");
+    const env = { LOCALAPPDATA: local };
+    const store = (dir: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "state.db"), ""); };
+    expect(defaultHermesHome(profile, env, "win32")).toBe(join(local, "hermes"));
+    expect(defaultHermesHome(profile, {}, "win32")).toBe(join(profile, "AppData", "Local", "hermes"));
+    store(join(profile, ".hermes"));
+    expect(defaultHermesHome(profile, env, "win32")).toBe(join(profile, ".hermes"));
+    store(join(local, "hermes"));
+    expect(hermesDbPath(defaultHermesHome(profile, env, "win32"))).toBe(join(local, "hermes", "state.db"));
+    expect(defaultHermesHome(profile, { ...env, HERMES_HOME: join(root, "set") }, "win32")).toBe(join(root, "set"));
+    expect(defaultHermesHome(profile, env, "linux")).toBe(join(profile, ".hermes"));
+  }));
 });
 
 describe("hermes process identification", () => {

@@ -1,23 +1,21 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { tempTracker } from "../server-test-helpers.ts";
 import { AccountDeviceStore, EXPIRY_DAYS, type AccountRowPorts } from "./account-devices.ts";
+import { keyOf, listOrigins, nameOf, SERVER, snapshotList as list } from "./account-devices.test-helpers.ts";
 import { DeviceJournal, JOURNAL_FILE, JOURNAL_MAX } from "./device-journal.ts";
+import { ITS_ME_MIN_AGE_MS, JOIN_HOLD_MS, type Sayer } from "./join-hold.ts";
 import { listNotices } from "./list-notices.ts";
 import { RemovalEvidence } from "./removal-evidence.ts";
-import { keyOf, listOrigins, snapshotList as list, nameOf, SERVER } from "./account-devices.test-helpers.ts";
-import { ITS_ME_MIN_AGE_MS, JOIN_HOLD_MS, type Sayer } from "./join-hold.ts";
 
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const temps = tempTracker("s2-29-");
+afterEach(() => temps.cleanup());
 
 function machine(over: Partial<AccountRowPorts> = {}, first: { othersEver?: boolean; listKey?: string | null; otherRows?: boolean } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "s2-29-"));
-  dirs.push(dir);
+  const dir = temps.make();
   const clock = { now: 5 * ITS_ME_MIN_AGE_MS };
   const events: string[] = [];
-  const binding = { othersEver: first.othersEver ?? true, listKey: first.listKey === undefined || first.listKey === null ? null : keyOf(first.listKey), otherRows: first.otherRows ?? false };
+  const binding = { othersEver: first.othersEver ?? true, listKey: first.listKey ? keyOf(first.listKey) : null, otherRows: first.otherRows ?? false };
   const ports: AccountRowPorts = {
     admitListedRows: write => [...write()],
     journal: (entry) => { events.push(`journal ${entry.kind} ${nameOf(entry.key)}`); },
@@ -66,12 +64,13 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
       notices.publish(entry);
     } });
     const [held] = restarted.rows();
-    if (!held) throw new Error("Missing durable row");
-    expect(restarted.access(held.id)).toEqual({ refused: "catching_up" });
+    expect(held).toBeDefined();
+    expect(restarted.access(held!.id)).toEqual({ refused: "catching_up" });
     restarted.commitList(read);
-    expect(DeviceJournal.open(dir).openNotices().map(entry => entry.row)).toEqual([held.id]);
-    expect(restarted.access(held.id)).toEqual({ refused: "join_hold", seconds: 10 });
+    expect(DeviceJournal.open(dir).openNotices().map(e => e.row)).toEqual([held!.id]);
+    expect(restarted.access(held!.id)).toEqual({ refused: "join_hold", seconds: 10 });
   });
+
   test("P17/T42: a fresh read replaces a pre-fix snapshot-numbered notice before restarting the hold", () => {
     const { dir, clock, ports } = machine();
     const journal = DeviceJournal.open(dir);
@@ -92,14 +91,14 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
     const reopened = new AccountDeviceStore(dir, SERVER, { ...ports, ...listNotices(disk, RemovalEvidence.open(dir, null), () => {}) });
     reopened.commitList(read);
     expect(reopened.access(row.id)).toEqual({ refused: "join_hold", seconds: 10 });
-    const replay = disk.replay("older-member", (entry) => entry.no !== null && 5 < entry.no);
+    const replay = disk.replay("older-member", (e) => e.no !== null && 5 < e.no);
     expect(replay.notices).toMatchObject([{ row: row.id, open: true, no: 42, method: "google", two_step: "set" }]);
     const [replacement] = replay.notices;
-    if (!replacement) throw new Error("The repaired notice was not replayed");
-    expect(disk.openNotices().map((entry) => entry.id)).toEqual([replacement.id]);
-    expect(replacement.id).not.toBe(obsolete.id);
-    expect(DeviceJournal.open(dir).replay(observer, () => true).notices.find(entry => entry.id === obsolete.id)).toMatchObject({ open: false });
+    expect(disk.openNotices().map((e) => e.id)).toEqual([replacement!.id]);
+    expect(replacement!.id).not.toBe(obsolete.id);
+    expect(DeviceJournal.open(dir).replay(observer, () => true).notices.find(e => e.id === obsolete.id)).toMatchObject({ open: false });
   });
+
   test.each(["list change", "catch-up guard", "idle expiry", "PC leave", "identity reset"] as const)(
     "S2P-10: a listed drop after %s persists the acknowledged admission's close", (reason) => {
       const { dir, clock, ports } = machine();
@@ -117,37 +116,31 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
       if (!admission) throw new Error("Missing listed admission");
       journal.ack(observer, admission.seq);
       if (reason === "list change") store.commitList(list([], [], 2));
-      else if (reason === "catch-up guard") {
-        allowed = false;
-        store.commitList(list(["k-held"], [], 2));
-      } else if (reason === "idle expiry") {
-        clock.now += EXPIRY_DAYS * 24 * 60 * 60_000;
-        store.expire();
-      } else {
-        store.clear(reason === "PC leave" ? "remove" : "identity_reset");
-      }
+      else if (reason === "catch-up guard") { allowed = false; store.commitList(list(["k-held"], [], 2)); }
+      else if (reason === "idle expiry") { clock.now += EXPIRY_DAYS * 24 * 60 * 60_000; store.expire(); }
+      else store.clear(reason === "PC leave" ? "remove" : "identity_reset");
       expect(store.access(admission.row ?? "")).not.toEqual({ ok: true });
-      expect(atDrop?.notices.find(entry => entry.id === admission.id)).toMatchObject({ open: false });
+      expect(atDrop?.notices.find(e => e.id === admission.id)).toMatchObject({ open: false });
     },
   );
+
   test("H1/T42: reopening a held row requires a whole read and a new uninterrupted ten seconds", () => {
     const { store, clock, dir, ports } = machine();
     const read = list(["k-new"]);
     store.commitList(read);
     const [row] = store.rows();
-    if (!row) throw new Error("Missing held row");
     clock.now += JOIN_HOLD_MS * 2;
     const reopened = new AccountDeviceStore(dir, SERVER, ports);
-    // after a start the row first waits for a whole read (S2-27), whatever its hold says
-    expect(reopened.access(row.id)).toEqual({ refused: "catching_up" });
+    expect(reopened.access(row!.id)).toEqual({ refused: "catching_up" });
     reopened.commitList(read);
-    expect(reopened.access(row.id)).toEqual({ refused: "join_hold", seconds: 10 });
+    expect(reopened.access(row!.id)).toEqual({ refused: "join_hold", seconds: 10 });
     clock.now += JOIN_HOLD_MS - 1;
     reopened.commitList(read);
-    expect(reopened.access(row.id)).toEqual({ refused: "join_hold", seconds: 1 });
+    expect(reopened.access(row!.id)).toEqual({ refused: "join_hold", seconds: 1 });
     ++clock.now;
-    expect(reopened.access(row.id)).toEqual({ ok: true });
+    expect(reopened.access(row!.id)).toEqual({ ok: true });
   });
+
   test("T34: durable notice publication precedes any held row access and starts the ten seconds", () => {
     const { store, events, clock } = machine();
     store.commitList(list(["k-new"]));
@@ -159,7 +152,6 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
     clock.now += 1;
     expect(store.access(row!.id)).toEqual({ ok: true });
 
-    // a notice that could not be published starts no ten seconds: the row stays held however long it waits
     let diskFull = true;
     const failing = machine({ publish: () => { if (diskFull) throw new Error("journal unseen set not written"); } });
     failing.store.commitList(list(["k-new"]));
@@ -177,7 +169,6 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
     store.commitList({ ...list(["k-new"]), devices: [{ key: keyOf("k-new"), no: 5, label: "new", eligible: true }] });
     const [row] = store.rows();
 
-    // who may say "It's me": a driving, live row with a lower order number, admitted here over an hour ago
     const refusedBy: [string, Sayer][] = [
       ["watch row", established({ drives: false })],
       ["in its own hold", established({ state: "hold" })],
@@ -194,14 +185,12 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
     for (const [name, sayer] of refusedBy) expect({ name, ended: store.itsMe(row!.id, sayer) }).toEqual({ name, ended: false });
     expect(store.access(row!.id)).toMatchObject({ refused: "join_hold" });
 
-    // an established older row ends it, but only if the admission check still passes at that moment
     admits = false;
     expect(store.itsMe(row!.id, established())).toBe(false);
     admits = true;
     expect(store.itsMe(row!.id, established())).toBe(true);
     expect(store.access(row!.id)).toEqual({ ok: true });
 
-    // the timer also asks the admission check again: a row that fails it stays out after its ten seconds
     const timed = machine();
     timed.store.commitList(list(["k-new"]));
     const [later] = timed.store.rows();
@@ -215,7 +204,6 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
 
   test("T67: first-device bypass requires proved same key and no other key, row or history, and cannot happen twice", () => {
     const first = () => machine({}, { othersEver: false, listKey: "k-first", otherRows: false });
-
     const ok = first();
     ok.store.commitList(list(["k-first"]));
     expect(ok.events).toEqual(["others_ever", "journal admit k-first", "publish k-first"]);
@@ -231,11 +219,10 @@ describe("S2-29 the join hold and the first device (T34, T53, T67)", () => {
     ];
     for (const [name, pc, read] of cases) {
       pc.store.commitList(read);
-      const row = pc.store.rows().find((candidate) => candidate.key === keyOf("k-first"));
+      const row = pc.store.rows().find((c) => c.key === keyOf("k-first"));
       expect({ name, access: pc.store.access(row!.id) }).toEqual({ name, access: { refused: "join_hold", seconds: 10 } });
     }
 
-    // used up by its first use: the same key named again after it left takes the hold
     ok.store.commitList(list([]));
     ok.store.commitList(list(["k-first"]));
     expect(ok.store.access(ok.store.rows()[0]!.id)).toEqual({ refused: "join_hold", seconds: 10 });

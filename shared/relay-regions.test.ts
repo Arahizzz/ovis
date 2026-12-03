@@ -6,22 +6,13 @@ const link = (offer: unknown) => `#offer=${btoa(JSON.stringify(offer)).replace(/
 const at = (hash: string, origin = "https://app.ovis.sh", pathname = `/s/${ID}/`) => ({ origin, pathname, hash });
 const pairing = { v: 1, server_id: ID, server_public_key: "k", relay: "wss://relay-ap.ovis.sh", code: "123456" };
 
-it("opens a pairing link for a regional relay on the app's copy beside it, the fragment kept", () => {
+it("opens a regional pairing link on its regional copy and leaves every other page where it is", () => {
   const hash = link(pairing);
   expect(regionalAppUrl(at(hash), false)).toBe(`https://app-ap.ovis.sh/s/${ID}/${hash}`);
-});
-
-it("leaves every other page where it is", () => {
   for (const [location, native] of [
-    [at(link(pairing)), true],
-    [at(link({ ...pairing, relay: "wss://relay.ovis.sh" })), false],
-    [at(link({ ...pairing, code: undefined })), false],
-    [at(link(pairing), "https://app-ap.ovis.sh"), false],
-    [at(link(pairing), "https://pc.example.ts.net"), false],
-    [at(link(pairing), "https://app.ovis.sh", "/"), false],
-    [at(""), false],
-    [at("#offer=not*base64"), false],
-    [at(link([1])), false],
+    [at(hash), true], [at(link({ ...pairing, relay: "wss://relay.ovis.sh" })), false], [at(link({ ...pairing, code: undefined })), false],
+    [at(hash, "https://app-ap.ovis.sh"), false], [at(hash, "https://pc.example.ts.net"), false], [at(hash, "https://app.ovis.sh", "/"), false],
+    [at(""), false], [at("#offer=not*base64"), false], [at(link([1])), false],
   ] as const) expect([location, regionalAppUrl(location, native)]).toEqual([location, null]);
 });
 
@@ -32,9 +23,8 @@ it("moves only to a copy that answers with the build app.ovis.sh serves", async 
     return body === null ? new Response("", { status: 503 }) : Response.json(body);
   }) as typeof fetch;
   const copy = "https://app-ap.ovis.sh";
-  expect(await regionalAppReady(copy, builds({ revision: "a" }, { revision: "a" }))).toBe(true);
-  expect(await regionalAppReady(copy, builds({ revision: "a" }, { revision: "b" }))).toBe(false);
-  expect(await regionalAppReady(copy, builds({ revision: "a" }, null))).toBe(false);
-  expect(await regionalAppReady(copy, builds({ revision: "a" }, new TypeError("Failed to fetch")))).toBe(false);
-  expect(await regionalAppReady(copy, builds({}, {}))).toBe(false);
+  expect(await Promise.all([
+    [{ revision: "a" }, { revision: "a" }], [{ revision: "a" }, { revision: "b" }],
+    [{ revision: "a" }, null], [{ revision: "a" }, new TypeError("Failed to fetch")], [{}, {}],
+  ].map(([h, t]) => regionalAppReady(copy, builds(h, t))))).toEqual([true, false, false, false, false]);
 });

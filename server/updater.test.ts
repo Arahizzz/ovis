@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { symlinkSync } from "node:fs";
 import { HERDR_SOCKET_PATH } from "../shared/protocol.ts";
 import type { UpdateCommand } from "../shared/update.ts";
+import { withEnv, withTempDir } from "../shared/fs-test-helpers.ts";
 
 let directory: string, upstream: string, root: string, stateDir: string;
 let updater: Updater;
@@ -146,7 +147,45 @@ async function managedFixture(supervisor?: string, slowHealth = false, home?: st
     console.error(`managed process output:\n${existsSync(log) ? readFileSync(log, "utf8").slice(-8000) : "(none)"}`);
     throw error;
   };
-  return { launch, readStatus, until, request, health, origin, explain };
+  const checkAndInstall = async (contents: string, tag: string) => {
+    const target = await release(contents, tag);
+    await request("check");
+    await until(async () => (await readStatus())?.available === true);
+    await request("install");
+    return target;
+  };
+  return { launch, readStatus, until, request, health, origin, explain, checkAndInstall };
+}
+async function withManaged(
+  run: (f: Awaited<ReturnType<typeof managedFixture>> & { handle: ReturnType<typeof Bun.spawn>; relaunch(): Promise<void> }) => Promise<void>,
+  ...args: Parameters<typeof managedFixture>
+) {
+  const f = await managedFixture(...args);
+  let handle = f.launch();
+  try {
+    await run({
+      ...f,
+      get handle() { return handle; },
+      async relaunch() { handle.kill("SIGTERM"); await handle.exited; handle = f.launch(); },
+    });
+  } catch (error) {
+    await f.explain(error);
+  } finally {
+    handle.kill("SIGTERM");
+    await handle.exited;
+  }
+}
+async function runStandIn<T>(script: string, record: string, env: Record<string, string | undefined>): Promise<T> {
+  const child = Bun.spawn([process.execPath, script], { env: { ...process.env, HOST: "127.0.0.1", OVIS_AUTO_UPDATE: "0", ...env }, stdout: "pipe", stderr: "pipe" });
+  const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+  try {
+    expect(await child.exited).toBe(0);
+    if (!existsSync(record)) throw new Error(`no record was written; the stand-in printed:\n${(await output).join("\n")}`);
+    return JSON.parse(readFileSync(record, "utf8")) as T;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 const releaseSupervisor = (broken = false) => broken ? "process.exit(3);\n" : `
   import { appendFileSync } from "node:fs";
@@ -228,6 +267,20 @@ class CancelledTagFetch extends Updater {
 }
 const offlineUpdater = (plugin: string) => new OfflineUnshallow({ root: plugin, stateDir: join(directory, "plugin-state"),
   autoUpdate: false, pluginCheckout: true, publish() {}, activate: async (_next, persist) => persist() });
+async function withOfflineShallow(
+  fn: (ctx: { plugin: string; packDir: string; managed: OfflineUnshallow }) => Promise<void>,
+  beforeInit?: (ctx: { plugin: string; packDir: string; managed: OfflineUnshallow }) => void,
+) {
+  await git(upstream, "tag", "v0.1.0", "HEAD");
+  await commit("unreleased");
+  const plugin = await shallowPlugin();
+  const packDir = join(plugin, ".git", "objects", "pack");
+  const managed = offlineUpdater(plugin);
+  const ctx = { plugin, packDir, managed };
+  beforeInit?.(ctx);
+  await managed.initialize();
+  try { await fn(ctx); } finally { managed.stop(); }
+}
 
 describe("managed source updates with real Git repositories and builds", () => {
   it("gives each release preparation command ten minutes without slowing ordinary discovery", async () => {
@@ -253,14 +306,7 @@ describe("managed source updates with real Git repositories and builds", () => {
     const oldNode = join(directory, "old-node");
     mkdirSync(oldNode);
     writeFileSync(join(oldNode, "node"), "#!/bin/sh\necho 'SyntaxError: Unexpected token ?' >&2\nexit 1\n", { mode: 0o755 });
-    const path = process.env["PATH"];
-    process.env["PATH"] = `${oldNode}:${path ?? ""}`;
-    try {
-      await updater.request("install");
-    } finally {
-      if (path === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = path;
-    }
+    await withEnv({ PATH: `${oldNode}:${process.env["PATH"] ?? ""}` }, () => updater.request("install"));
     expect(updater.status.error).toBeNull();
     expect(steps).toContain("build");
   });
@@ -554,12 +600,7 @@ describe("managed source updates with real Git repositories and builds", () => {
 
   it("updates a herdr-managed plugin checkout: shallow, detached, owned by herdr", async () => {
     // What `herdr plugin install` leaves behind: a depth-1 fetch checked out as FETCH_HEAD.
-    const plugin = join(directory, "plugin");
-    mkdirSync(plugin);
-    await git(plugin, "init", "-q");
-    await git(plugin, "remote", "add", "origin", `file://${upstream}`);
-    await git(plugin, "fetch", "-q", "--depth", "1", "origin", "main");
-    await git(plugin, "checkout", "-q", "FETCH_HEAD");
+    const plugin = await shallowPlugin();
     const original = await git(plugin, "rev-parse", "HEAD");
     const pluginState = join(directory, "plugin-state");
     const make = (pluginCheckout: boolean) => new Updater({ root: plugin, stateDir: pluginState, autoUpdate: false, pluginCheckout,
@@ -662,12 +703,7 @@ describe("managed source updates with real Git repositories and builds", () => {
   it("treats a shallow plugin checkout ahead of the latest release as up to date", async () => {
     await git(upstream, "tag", "v0.1.0", "HEAD");
     await commit("unreleased");
-    const plugin = join(directory, "plugin");
-    mkdirSync(plugin);
-    await git(plugin, "init", "-q");
-    await git(plugin, "remote", "add", "origin", `file://${upstream}`);
-    await git(plugin, "fetch", "-q", "--depth", "1", "origin", "main");
-    await git(plugin, "checkout", "-q", "FETCH_HEAD");
+    const plugin = await shallowPlugin();
     const managed = new Updater({ root: plugin, stateDir: join(directory, "plugin-state"), autoUpdate: false, pluginCheckout: true,
       publish() {}, activate: async (_next, persist) => persist() });
     await managed.initialize();
@@ -682,15 +718,10 @@ describe("managed source updates with real Git repositories and builds", () => {
     managed.stop();
   });
 
-  it("holds a failed unshallow fetch off instead of retrying it on every check", async () => {
+  it("holds a failed unshallow fetch off instead of retrying it on every check", () => withOfflineShallow(async ({ managed }) => {
     // on a slow link, each 5-minute check re-downloaded the same history and left a half-written
     // tmp_pack_* behind: 17 GiB in three days (#1252). The plugin sits ahead of the latest
     // release, the one checkout shape whose ancestry the shallow grafts cannot answer.
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    await managed.initialize();
     await managed.request("check");
     expect(managed.fetches).toBe(1);
     expect(managed.status.phase).toBe("error");
@@ -698,22 +729,15 @@ describe("managed source updates with real Git repositories and builds", () => {
     await managed.request("check");
     expect(managed.fetches).toBe(1);
     expect(managed.status.error).toContain("not fully fetched");
-    managed.stop();
-  });
+  }));
 
-  it("tries the unshallow fetch again for a user's own request, without waiting the backoff out", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    await managed.initialize();
+  it("tries the unshallow fetch again for a user's own request, without waiting the backoff out", () => withOfflineShallow(async ({ managed }) => {
     await managed.request("check");
     expect(managed.fetches).toBe(1);
     await managed.request("check", true);
     expect(managed.fetches).toBe(2);
     expect(managed.status.error).toContain("unshallow fixture offline");
-    managed.stop();
-  });
+  }));
 
   it("marks the bridge's update commands as the user's own, and hands an install its revision", async () => {
     // Without the revision, the install's own check would install whatever release it
@@ -769,21 +793,13 @@ describe("managed source updates with real Git repositories and builds", () => {
       globalThis.fetch = realFetch;
       process.exit(0);
     `);
-    const child = Bun.spawn([process.execPath, script], { env: { ...process.env, PORT: "59999", HOST: "127.0.0.1",
-      OVIS_STATE_DIR: stateDir, XDG_CONFIG_HOME: join(stateDir, "config"), OVIS_AUTO_UPDATE: "0" }, stdout: "pipe", stderr: "pipe" });
-    const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
-    try {
-      expect(await child.exited).toBe(0);
-      if (!existsSync(record)) throw new Error(`no record was written; the stand-in printed:\n${(await output).join("\n")}`);
-      const told = JSON.parse(readFileSync(record, "utf8")) as { calls: unknown[]; sent: Array<{ type?: string; status?: { revision_bound_install?: unknown } }> };
-      expect(told.calls).toEqual([["check", true, null], ["install", true, offered]]);
-      const statuses = told.sent.filter((message) => message.type === "update-status");
-      expect(statuses.length).toBeGreaterThan(0);
-      expect(statuses.every((message) => message.status?.revision_bound_install === true)).toBe(true);
-    } finally {
-      clearTimeout(timer);
-    }
+    const told = await runStandIn<{ calls: unknown[]; sent: Array<{ type?: string; status?: { revision_bound_install?: unknown } }> }>(
+      script, record, { PORT: "59999", OVIS_STATE_DIR: stateDir, XDG_CONFIG_HOME: join(stateDir, "config") },
+    );
+    expect(told.calls).toEqual([["check", true, null], ["install", true, offered]]);
+    const statuses = told.sent.filter((message) => message.type === "update-status");
+    expect(statuses.length).toBeGreaterThan(0);
+    expect(statuses.every((message) => message.status?.revision_bound_install === true)).toBe(true);
   }, 20_000);
 
   it("takes a bridge by its own answer, or by the whole one when it predates the bridge-scope boot id, and tells it", async () => {
@@ -817,17 +833,10 @@ describe("managed source updates with real Git repositories and builds", () => {
         writeFileSync(${JSON.stringify(record)}, JSON.stringify({ urls, sent }));
         process.exit(0);
       `);
-      const child = Bun.spawn([process.execPath, script], { env: { ...process.env, PORT: "59998", HOST: "127.0.0.1", OVIS_STATE_DIR: stateDir,
-        XDG_CONFIG_HOME: join(stateDir, "config"), HERDR_SOCKET: herdrSocket ?? join(stateDir, "no-herdr.sock"), OVIS_AUTO_UPDATE: "0" }, stdout: "pipe", stderr: "pipe" });
-      const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-      const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
-      try {
-        expect(await child.exited).toBe(0);
-        if (!existsSync(record)) throw new Error(`no record was written; the stand-in printed:\n${(await output).join("\n")}`);
-        return JSON.parse(readFileSync(record, "utf8")) as { urls: string[]; sent: Array<{ type?: string }> };
-      } finally {
-        clearTimeout(timer);
-      }
+      return runStandIn<{ urls: string[]; sent: Array<{ type?: string }> }>(script, record, {
+        PORT: "59998", OVIS_STATE_DIR: stateDir, XDG_CONFIG_HOME: join(stateDir, "config"),
+        HERDR_SOCKET: herdrSocket ?? join(stateDir, "no-herdr.sock"),
+      });
     };
     const current = await asked(false);
     expect(current.urls).toEqual(["?scope=bridge"]);
@@ -854,19 +863,13 @@ describe("managed source updates with real Git repositories and builds", () => {
     }
   }, 60_000);
 
-  it("holds the timer off after a user's own failed unshallow fetch too", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    await managed.initialize();
+  it("holds the timer off after a user's own failed unshallow fetch too", () => withOfflineShallow(async ({ managed }) => {
     await managed.request("check", true);
     expect(managed.fetches).toBe(1);
     await managed.request("check");
     expect(managed.fetches).toBe(1);
     expect(managed.status.error).toContain("not fully fetched");
-    managed.stop();
-  });
+  }));
 
   it("runs the timer's checks as the timer's, never as a user's", () => {
     const flags: Array<boolean | undefined> = [];
@@ -883,12 +886,7 @@ describe("managed source updates with real Git repositories and builds", () => {
     expect(flags.every((flag) => !flag)).toBe(true);
   });
 
-  it("tries the unshallow fetch again once the backoff is over", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    await managed.initialize();
+  it("tries the unshallow fetch again once the backoff is over", () => withOfflineShallow(async ({ managed }) => {
     await managed.request("check");
     expect(managed.fetches).toBe(1);
     const start = Date.now();
@@ -899,15 +897,9 @@ describe("managed source updates with real Git repositories and builds", () => {
       setSystemTime();
     }
     expect(managed.fetches).toBe(2);
-    managed.stop();
-  });
+  }));
 
-  it("gives the unshallow fetch its own, much longer timeout than an ordinary command", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    await managed.initialize();
+  it("gives the unshallow fetch its own, much longer timeout than an ordinary command", () => withOfflineShallow(async ({ managed }) => {
     await managed.request("check");
     expect(managed.timeouts).toEqual([10 * 60_000]);
     const runs: Array<{ argv: string[]; timeout?: number }> = [];
@@ -916,8 +908,7 @@ describe("managed source updates with real Git repositories and builds", () => {
       return Promise.resolve("fixture run");
     });
     expect(runs).toEqual([{ argv: ["git", "fetch", "--no-tags", "--unshallow", "origin"], timeout: 10 * 60_000 }]);
-    managed.stop();
-  });
+  }));
 
   it("removes the tmp_pack_* a failed tag fetch left behind", async () => {
     // The tag fetch of every check is the same leak the unshallow one was: a failed fetch
@@ -945,69 +936,42 @@ describe("managed source updates with real Git repositories and builds", () => {
     managed.stop();
   });
 
-  it("removes the tmp_pack_* a failed unshallow fetch left behind", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    managed.leaves = ["tmp_pack_new"];
-    await managed.initialize();
+  it("removes the tmp_pack_* a failed unshallow fetch left behind", () => withOfflineShallow(async ({ packDir, managed }) => {
     await managed.request("check");
     expect(managed.status.phase).toBe("error");
     expect(managed.status.error).toContain("unshallow fixture offline");
-    expect(readdirSync(join(plugin, ".git", "objects", "pack"))).not.toContain("tmp_pack_new");
-    managed.stop();
-  });
+    expect(readdirSync(packDir)).not.toContain("tmp_pack_new");
+  }, ({ managed }) => { managed.leaves = ["tmp_pack_new"]; }));
 
-  it("keeps a tmp_pack_* that was there before the fetch", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const packDir = join(plugin, ".git", "objects", "pack");
-    writeFileSync(join(packDir, "tmp_pack_old"), "left by an earlier fetch");
-    const managed = offlineUpdater(plugin);
-    managed.leaves = ["tmp_pack_new"];
-    await managed.initialize();
+  it("keeps a tmp_pack_* that was there before the fetch", () => withOfflineShallow(async ({ packDir, managed }) => {
     await managed.request("check");
     expect(readdirSync(packDir)).toContain("tmp_pack_old");
     expect(readdirSync(packDir)).not.toContain("tmp_pack_new");
-    managed.stop();
-  });
+  }, ({ packDir, managed }) => {
+    writeFileSync(join(packDir, "tmp_pack_old"), "left by an earlier fetch");
+    managed.leaves = ["tmp_pack_new"];
+  }));
 
-  it("sweeps a tmp_pack_* left an hour or more ago, keeps a fresh one", async () => {
+  it("sweeps a tmp_pack_* left an hour or more ago, keeps a fresh one", () => withOfflineShallow(async ({ packDir, managed }) => {
     // packs leaked before this cleanup existed (879 files, 17 GiB in #1252), or orphaned when the
     // process exited before a failed fetch's cleanup ran, are swept once stale; a fresh one may
     // still be another git's live pack (index-pack keeps touching it)
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const packDir = join(plugin, ".git", "objects", "pack");
+    await managed.request("check");
+    expect(readdirSync(packDir)).not.toContain("tmp_pack_stale");
+    expect(readdirSync(packDir)).toContain("tmp_pack_fresh");
+  }, ({ packDir, managed }) => {
     const stale = join(packDir, "tmp_pack_stale");
     writeFileSync(stale, "leaked long ago");
     const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
     utimesSync(stale, twoHoursAgo, twoHoursAgo);
     writeFileSync(join(packDir, "tmp_pack_fresh"), "maybe still being written");
-    const managed = offlineUpdater(plugin);
     managed.succeeds = true;
-    await managed.initialize();
-    await managed.request("check");
-    expect(readdirSync(packDir)).not.toContain("tmp_pack_stale");
-    expect(readdirSync(packDir)).toContain("tmp_pack_fresh");
-    managed.stop();
-  });
+  }));
 
-  it("leaves the pack directory alone when another git holds a lock", async () => {
+  it("leaves the pack directory alone when another git holds a lock", () => withOfflineShallow(async ({ packDir, managed }) => {
     // a developer's own git pull or an IDE's auto-fetch in the same checkout: the updater's fetch
     // fails on the lock having downloaded nothing, and the tmp_pack_* that appeared meanwhile is
     // the other git's, still being written
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const packDir = join(plugin, ".git", "objects", "pack");
-    const managed = offlineUpdater(plugin);
-    managed.leaves = ["tmp_pack_other_git"];
-    managed.failure = `git fetch --no-tags failed: fatal: Unable to create '${plugin}/.git/shallow.lock': File exists.`;
-    await managed.initialize();
     await managed.request("check");
     expect(managed.status.error).toContain("File exists");
     expect(readdirSync(packDir)).toContain("tmp_pack_other_git");
@@ -1016,52 +980,31 @@ describe("managed source updates with real Git repositories and builds", () => {
     await managed.request("check", true);
     expect(managed.fetches).toBe(2);
     expect(readdirSync(packDir)).toContain("tmp_pack_other_ref");
-    managed.stop();
-  });
+  }, ({ plugin, managed }) => {
+    managed.leaves = ["tmp_pack_other_git"];
+    managed.failure = `git fetch --no-tags failed: fatal: Unable to create '${plugin}/.git/shallow.lock': File exists.`;
+  }));
 
-  it("touches no pack directory file but the fetch's own tmp_pack_*", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const packDir = join(plugin, ".git", "objects", "pack");
+  it("touches no pack directory file but the fetch's own tmp_pack_*", () => withOfflineShallow(async ({ packDir, managed }) => {
     const kept = readdirSync(packDir);
-    const managed = offlineUpdater(plugin);
-    managed.leaves = ["tmp_pack_new", "pack-while-fetching.pack"];
-    await managed.initialize();
     await managed.request("check");
     expect(readdirSync(packDir)).toContain("pack-while-fetching.pack");
     for (const name of kept) expect(readdirSync(packDir)).toContain(name);
     expect(readdirSync(packDir)).not.toContain("tmp_pack_new");
-    managed.stop();
-  });
+  }, ({ managed }) => { managed.leaves = ["tmp_pack_new", "pack-while-fetching.pack"]; }));
 
-  it("cleans up only after a failed fetch: a successful one keeps what it wrote", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    managed.leaves = ["tmp_pack_new"];
-    managed.succeeds = true;
-    await managed.initialize();
+  it("cleans up only after a failed fetch: a successful one keeps what it wrote", () => withOfflineShallow(async ({ packDir, managed }) => {
     await managed.request("check");
     expect(managed.fetches).toBeGreaterThan(0);
     expect(managed.status.error).toBeNull();
-    expect(readdirSync(join(plugin, ".git", "objects", "pack"))).toContain("tmp_pack_new");
-    managed.stop();
-  });
+    expect(readdirSync(packDir)).toContain("tmp_pack_new");
+  }, ({ managed }) => { managed.leaves = ["tmp_pack_new"]; managed.succeeds = true; }));
 
-  it("tells the fetch's own error even when removing a leftover fails", async () => {
-    await git(upstream, "tag", "v0.1.0", "HEAD");
-    await commit("unreleased");
-    const plugin = await shallowPlugin();
-    const managed = offlineUpdater(plugin);
-    managed.leaves = ["tmp_pack_new/"];
-    await managed.initialize();
+  it("tells the fetch's own error even when removing a leftover fails", () => withOfflineShallow(async ({ managed }) => {
     await managed.request("check");
     expect(managed.status.phase).toBe("error");
     expect(managed.status.error).toContain("unshallow fixture offline");
-    managed.stop();
-  });
+  }, ({ managed }) => { managed.leaves = ["tmp_pack_new/"]; }));
 
   it("leaves the current release intact on build failure and cleans the failed stage", async () => {
     const original = updater.release;
@@ -1160,66 +1103,38 @@ describe("managed source updates with real Git repositories and builds", () => {
     resumed.stop();
   });
 
-  it.skipIf(!liveHerdr)("restarts the real bridge over IPC, rolls back a failed boot, and resumes the saved release", async () => {
-    const { launch, readStatus, until, request, health, explain } = await managedFixture();
-    let processHandle = launch();
-    try {
-      await until(async () => (await readStatus())?.managed === true);
-      expect((await readStatus())?.revision_bound_install).toBe(true);
-      const target = await release("managed second", "v0.2.0");
-      await request("check");
-      await until(async () => (await readStatus())?.available === true);
-      await request("install");
-      await until(async () => { const s = await readStatus(); return s?.current_revision === target && s.phase === "idle"; });
-      expect((await readStatus())?.error).toBeNull();
-      expect((await health()).web_ui.revision).toBe(target);
+  it.skipIf(!liveHerdr)("restarts the real bridge over IPC, rolls back a failed boot, and resumes the saved release", () => withManaged(async ({ readStatus, until, health, checkAndInstall, relaunch }) => {
+    await until(async () => (await readStatus())?.managed === true);
+    expect((await readStatus())?.revision_bound_install).toBe(true);
+    const target = await checkAndInstall("managed second", "v0.2.0");
+    await until(async () => { const s = await readStatus(); return s?.current_revision === target && s.phase === "idle"; });
+    expect((await readStatus())?.error).toBeNull();
+    expect((await health()).web_ui.revision).toBe(target);
 
-      writeFileSync(join(upstream, "server/index.ts"), "throw new Error('fixture startup failure');");
-      await release("broken startup", "v0.3.0");
-      await request("check");
-      await until(async () => (await readStatus())?.available === true);
-      await request("install");
-      await until(async () => (await readStatus())?.phase === "error");
-      expect((await readStatus())?.current_revision).toBe(target);
-      expect((await readStatus())?.error).toContain("Previous version restored");
+    writeFileSync(join(upstream, "server/index.ts"), "throw new Error('fixture startup failure');");
+    await checkAndInstall("broken startup", "v0.3.0");
+    await until(async () => (await readStatus())?.phase === "error");
+    expect((await readStatus())?.current_revision).toBe(target);
+    expect((await readStatus())?.error).toContain("Previous version restored");
 
-      processHandle.kill("SIGTERM"); await processHandle.exited;
-      processHandle = launch();
-      await until(async () => (await readStatus())?.current_revision === target);
-      expect((await readStatus())?.phase).toBe("idle");
-    } catch (error) {
-      await explain(error);
-    } finally {
-      processHandle.kill("SIGTERM");
-      await processHandle.exited;
-    }
-  }, 30_000);
+    await relaunch();
+    await until(async () => (await readStatus())?.current_revision === target);
+    expect((await readStatus())?.phase).toBe("idle");
+  }), 30_000);
 
-  it.skipIf(!liveHerdr)("hands over to the installed release's own supervisor", async () => {
-    const { launch, readStatus, until, request, health, explain } = await managedFixture(releaseSupervisor());
+  it.skipIf(!liveHerdr)("hands over to the installed release's own supervisor", () => withManaged(async ({ readStatus, until, health, checkAndInstall, handle }) => {
     const marker = join(directory, "marker");
-    const handle = launch();
-    try {
-      await until(async () => (await readStatus())?.managed === true);
-      expect(existsSync(marker)).toBe(false);
-      const target = await release("handover", "v0.2.0");
-      await request("check");
-      await until(async () => (await readStatus())?.available === true);
-      await request("install");
-      await until(async () => { const s = await readStatus(); return existsSync(marker) && s?.current_revision === target && s.phase === "idle"; });
-      expect(readFileSync(marker, "utf8")).toBe("release\n");
-      expect((await health()).web_ui.revision).toBe(target);
-      expect((await readStatus())?.error).toBeNull();
-      // asserted here and not in `finally`, where it would replace the failure that came first
-      handle.kill("SIGTERM");
-      expect(await handle.exited).toBe(0);
-    } catch (error) {
-      await explain(error);
-    } finally {
-      handle.kill("SIGTERM");
-      await handle.exited;
-    }
-  }, 30_000);
+    await until(async () => (await readStatus())?.managed === true);
+    expect(existsSync(marker)).toBe(false);
+    const target = await checkAndInstall("handover", "v0.2.0");
+    await until(async () => { const s = await readStatus(); return existsSync(marker) && s?.current_revision === target && s.phase === "idle"; });
+    expect(readFileSync(marker, "utf8")).toBe("release\n");
+    expect((await health()).web_ui.revision).toBe(target);
+    expect((await readStatus())?.error).toBeNull();
+    // asserted here and not in `finally`, where it would replace the failure that came first
+    handle.kill("SIGTERM");
+    expect(await handle.exited).toBe(0);
+  }, releaseSupervisor()), 30_000);
 
   // $HOME as /home/<user> -> /data00/home/<user>: the launcher names the state dir through the link,
   // and Bun runs the installed release's supervisor from the real path (#2029)
@@ -1230,14 +1145,9 @@ describe("managed source updates with real Git repositories and builds", () => {
     const home = join(directory, "home");
     symlinkSync(volume, home);
     copySupervisor(upstream);
-    const { launch, readStatus, until, request, health, explain } = await managedFixture(undefined, false, home);
-    let handle = launch();
-    try {
+    await withManaged(async ({ readStatus, until, request, health, checkAndInstall, relaunch }) => {
       await until(async () => (await readStatus())?.managed === true);
-      const target = await release("symlinked home", "v0.2.0");
-      await request("check");
-      await until(async () => (await readStatus())?.available === true);
-      await request("install");
+      const target = await checkAndInstall("symlinked home", "v0.2.0");
       await until(async () => { const s = await readStatus(); return s?.current_revision === target && s.phase === "idle"; });
       expect((await health()).web_ui.revision).toBe(target);
       const checked = (await readStatus())?.checked_at ?? null;
@@ -1245,81 +1155,42 @@ describe("managed source updates with real Git repositories and builds", () => {
       await until(async () => { const s = await readStatus(); return (s?.checked_at ?? null) !== checked && s?.phase === "idle"; });
       expect((await readStatus())?.available).toBe(false);
 
-      handle.kill("SIGTERM"); await handle.exited;
-      handle = launch();
+      await relaunch();
       await until(async () => { const s = await readStatus(); return s?.current_revision === target && s.phase === "idle"; });
       expect((await health()).web_ui.revision).toBe(target);
-    } catch (error) {
-      await explain(error);
-    } finally {
-      handle.kill("SIGTERM");
-      await handle.exited;
-    }
+    }, undefined, false, home);
   }, 45_000);
 
-  it.skipIf(!liveHerdr)("installs an update asked for before the bridge's first health check has passed", async () => {
-    const { launch, readStatus, until, request, health, explain } = await managedFixture(undefined, true);
-    const handle = launch();
-    try {
-      await until(async () => (await readStatus())?.managed === true);
-      const target = await release("early", "v0.2.0");
-      await request("check");
-      await until(async () => (await readStatus())?.available === true);
-      await request("install");
-      await until(async () => { const s = await readStatus(); return s?.current_revision === target && s.phase === "idle"; });
-      expect((await readStatus())?.error).toBeNull();
-      expect((await health()).web_ui.revision).toBe(target);
-    } catch (error) {
-      await explain(error);
-    } finally {
-      handle.kill("SIGTERM");
-      await handle.exited;
-    }
-  }, 30_000);
+  it.skipIf(!liveHerdr)("installs an update asked for before the bridge's first health check has passed", () => withManaged(async ({ readStatus, until, health, checkAndInstall }) => {
+    await until(async () => (await readStatus())?.managed === true);
+    const target = await checkAndInstall("early", "v0.2.0");
+    await until(async () => { const s = await readStatus(); return s?.current_revision === target && s.phase === "idle"; });
+    expect((await readStatus())?.error).toBeNull();
+    expect((await health()).web_ui.revision).toBe(target);
+  }, undefined, true), 30_000);
 
-  it.skipIf(!liveHerdr)("falls back to the previous supervisor when the new one cannot start", async () => {
-    const { launch, readStatus, until, request, health, explain } = await managedFixture();
-    const handle = launch();
-    try {
-      await until(async () => (await readStatus())?.managed === true);
-      writeFileSync(join(upstream, "server/supervisor.ts"), releaseSupervisor(true));
-      const target = await release("broken supervisor", "v0.2.0");
-      await request("check");
-      await until(async () => (await readStatus())?.available === true);
-      await request("install");
-      await until(async () => (await readStatus())?.error?.includes("previous one") === true);
-      expect((await readStatus())?.current_revision).toBe(target);
-      expect((await health()).web_ui.revision).toBe(target);
-      expect(handle.exitCode).toBeNull();
-    } catch (error) {
-      await explain(error);
-    } finally {
-      handle.kill("SIGTERM");
-      await handle.exited;
-    }
-  }, 30_000);
+  it.skipIf(!liveHerdr)("falls back to the previous supervisor when the new one cannot start", () => withManaged(async ({ readStatus, until, health, checkAndInstall, handle }) => {
+    await until(async () => (await readStatus())?.managed === true);
+    writeFileSync(join(upstream, "server/supervisor.ts"), releaseSupervisor(true));
+    const target = await checkAndInstall("broken supervisor", "v0.2.0");
+    await until(async () => (await readStatus())?.error?.includes("previous one") === true);
+    expect((await readStatus())?.current_revision).toBe(target);
+    expect((await health()).web_ui.revision).toBe(target);
+    expect(handle.exitCode).toBeNull();
+  }), 30_000);
 
-  it.skipIf(!liveHerdr)("tells over HTTP that the checkout was replaced under the running server", async () => {
-    const { launch, readStatus, until, health, explain } = await managedFixture();
-    const handle = launch();
-    try {
-      await until(async () => /^[0-9a-f]{40}$/.test((await readStatus())?.current_revision ?? ""));
-      const running = (await readStatus())?.current_revision;
-      const replaced = await commit("replaced checkout");
-      await git(root, "pull", "--ff-only", "--quiet");
-      expect((await readStatus())?.served_revision ?? null).toBeNull();
-      mkdirSync(join(root, "dist"), { recursive: true });
-      writeFileSync(join(root, "dist", "build.json"), JSON.stringify({ revision: replaced }));
-      expect((await readStatus())?.served_revision).toBe(replaced);
-      expect((await readStatus())?.current_revision).toBe(running!);
-      expect((await health()).web_ui.revision).toBe(running!);
-    } catch (error) {
-      await explain(error);
-    } finally {
-      handle.kill("SIGTERM");
-      await handle.exited;
-    }
-  }, 30_000);
+  it.skipIf(!liveHerdr)("tells over HTTP that the checkout was replaced under the running server", () => withManaged(async ({ readStatus, until, health }) => {
+    await until(async () => /^[0-9a-f]{40}$/.test((await readStatus())?.current_revision ?? ""));
+    const running = (await readStatus())?.current_revision;
+    const replaced = await commit("replaced checkout");
+    await git(root, "pull", "--ff-only", "--quiet");
+    expect((await readStatus())?.served_revision ?? null).toBeNull();
+    mkdirSync(join(root, "dist"), { recursive: true });
+    writeFileSync(join(root, "dist", "build.json"), JSON.stringify({ revision: replaced }));
+    expect((await readStatus())?.served_revision).toBe(replaced);
+    expect((await readStatus())?.current_revision).toBe(running!);
+    expect((await health()).web_ui.revision).toBe(running!);
+  }), 30_000);
 });
 
 describe("a command that times out or is cancelled", () => {
@@ -1423,21 +1294,18 @@ setInterval(() => {}, 1000);`);
 });
 
 describe("a release's notes file", () => {
-  it("is read whole within its limit, from one descriptor, and only as a regular file", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-notes-file-"));
-    try {
-      writeFileSync(join(dir, "small.md"), "## [0.1.0]\n- one\n");
-      expect(readNotesFile(join(dir, "small.md"))).toBe("## [0.1.0]\n- one\n");
-      writeFileSync(join(dir, "large.md"), Buffer.alloc(NOTES_FILE_LIMIT + 1, 0x78));
-      expect(() => readNotesFile(join(dir, "large.md"))).toThrow(/not notes|too large/);
-      // a symlink is not followed: the release's own file is what is read, not where a link points
-      symlinkSync(join(dir, "small.md"), join(dir, "link.md"));
-      expect(() => readNotesFile(join(dir, "link.md"))).toThrow();
-      // a FIFO would hold the supervisor's synchronous read for a writer that never comes
-      if (spawnSync("mkfifo", [join(dir, "fifo.md")]).status === 0) expect(() => readNotesFile(join(dir, "fifo.md"))).toThrow(/not notes/);
-      expect(() => readNotesFile(join(dir, "missing.md"))).toThrow();
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+  it("is read whole within its limit, from one descriptor, and only as a regular file", () => withTempDir("herdr-notes-file-", (dir) => {
+    writeFileSync(join(dir, "small.md"), "## [0.1.0]\n- one\n");
+    expect(readNotesFile(join(dir, "small.md"))).toBe("## [0.1.0]\n- one\n");
+    writeFileSync(join(dir, "large.md"), Buffer.alloc(NOTES_FILE_LIMIT + 1, 0x78));
+    expect(() => readNotesFile(join(dir, "large.md"))).toThrow(/not notes|too large/);
+    // a symlink is not followed: the release's own file is what is read, not where a link points
+    symlinkSync(join(dir, "small.md"), join(dir, "link.md"));
+    expect(() => readNotesFile(join(dir, "link.md"))).toThrow();
+    // a FIFO would hold the supervisor's synchronous read for a writer that never comes
+    if (spawnSync("mkfifo", [join(dir, "fifo.md")]).status === 0) expect(() => readNotesFile(join(dir, "fifo.md"))).toThrow(/not notes/);
+    expect(() => readNotesFile(join(dir, "missing.md"))).toThrow();
+  }));
 });
 
 describe("update channels", () => {
@@ -1449,18 +1317,15 @@ describe("update channels", () => {
     expect(latestTag(["beta/v0.4.23-beta.2"], "stable")).toBeUndefined();
   });
 
-  it("reads the channel from OVIS_UPDATE_CHANNEL first, then the state dir's file, else stable", () => {
-    const appState = mkdtempSync(join(tmpdir(), "ovis-channel-"));
-    try {
-      expect(updateChannel({}, appState)).toBe("stable");
-      writeFileSync(join(appState, UPDATE_CHANNEL_FILE), " Beta\n");
-      expect(updateChannel({}, appState)).toBe("beta");
-      expect(updateChannel({ OVIS_UPDATE_CHANNEL: "stable" }, appState)).toBe("stable");
-      writeFileSync(join(appState, UPDATE_CHANNEL_FILE), "nightly");
-      expect(updateChannel({}, appState)).toBe("stable");
-      expect(updateChannel({ OVIS_UPDATE_CHANNEL: "beta" }, appState)).toBe("beta");
-    } finally { rmSync(appState, { recursive: true, force: true }); }
-  });
+  it("reads the channel from OVIS_UPDATE_CHANNEL first, then the state dir's file, else stable", () => withTempDir("ovis-channel-", (appState) => {
+    expect(updateChannel({}, appState)).toBe("stable");
+    writeFileSync(join(appState, UPDATE_CHANNEL_FILE), " Beta\n");
+    expect(updateChannel({}, appState)).toBe("beta");
+    expect(updateChannel({ OVIS_UPDATE_CHANNEL: "stable" }, appState)).toBe("stable");
+    writeFileSync(join(appState, UPDATE_CHANNEL_FILE), "nightly");
+    expect(updateChannel({}, appState)).toBe("stable");
+    expect(updateChannel({ OVIS_UPDATE_CHANNEL: "beta" }, appState)).toBe("beta");
+  }));
 });
 
 it("cancels an install while it builds: nothing is installed, its offer stays, and it is not taken for a failed release", async () => {

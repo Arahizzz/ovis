@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, win32 } from "node:path";
+import { tempTracker, withTempDir } from "../shared/fs-test-helpers.ts";
 import { describeProgress } from "../src/lib/bridgeProgress.ts";
 import type { SetupJob, SetupStepCode } from "../shared/machines.ts";
 import type { PanePromptResponse } from "../shared/protocol.ts";
@@ -22,6 +22,9 @@ import { recentSshOutput } from "./ssh.ts";
 import { RemoteResponseInvalid, RemoteResponseTooLarge } from "./remote-json.ts";
 
 const MiB = 1024 * 1024;
+const offline = async () => { throw new Error("local offline"); };
+const offlineManager = (dir: string, options?: ConstructorParameters<typeof MachineManager>[4]) =>
+  new MachineManager(dir, {} as PushService, new CompletionTracker(null), offline, options);
 function padded(value: unknown, total: number): { stream: ReadableStream<Uint8Array>; cancelled: Promise<void> } {
   const json = JSON.stringify(value);
   const space = new Uint8Array(64 * 1024).fill(0x20);
@@ -46,57 +49,46 @@ async function within(event: Promise<void>, what = "the remote answer was not ca
 }
 
 describe("machine settings recovery", () => {
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("logs the cause when settings are unreadable", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-machine-settings-"));
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("logs the cause when settings are unreadable", () => withTempDir("herdr-machine-settings-", (dir) => {
     const path = join(dir, "machine-settings.json");
     writeFileSync(path, "{}", { mode: 0o000 });
     const errors = spyOn(console, "error").mockImplementation(() => {});
     try {
-      const manager = new MachineManager(dir, {} as PushService, {} as CompletionTracker, async () => { throw new Error("local offline"); });
+      const manager = offlineManager(dir);
       manager.stop();
       expect(errors.mock.calls).toEqual([[expect.any(String), "EACCES"]]);
     } finally {
       errors.mockRestore();
       chmodSync(path, 0o600);
-      rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }));
 
-  it("logs damaged settings but stays quiet for valid or missing settings", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-machine-settings-"));
-    const originalError = console.error;
+  it("logs damaged settings but stays quiet for valid or missing settings", () => withTempDir("herdr-machine-settings-", (dir) => {
     const errors: unknown[][] = [];
-    console.error = (...args: unknown[]) => errors.push(args);
-    const createManager = () => new MachineManager(dir, {} as PushService, {} as CompletionTracker, async () => { throw new Error("local offline"); });
+    const errorSpy = spyOn(console, "error").mockImplementation((...args: unknown[]) => { errors.push(args); });
+    const createManager = () => offlineManager(dir);
     try {
-      const valid = createManager();
-      valid.stop();
+      createManager().stop();
       expect(errors).toEqual([]);
 
       const secret = "GATE_SECRET_1731";
       writeFileSync(join(dir, "machine-settings.json"), `{"token":${secret}}`);
-      const damaged = createManager();
-      damaged.stop();
+      createManager().stop();
       expect(errors).toHaveLength(1);
       expect(errors[0]?.[1]).toBe("not valid JSON");
       expect(errors.flat().map(String).join(" ")).not.toContain(secret);
 
       errors.length = 0;
       writeFileSync(join(dir, "machine-settings.json"), JSON.stringify({ auto_update_bridges: true }));
-      const repaired = createManager();
-      repaired.stop();
+      createManager().stop();
       expect(errors).toEqual([]);
-    } finally {
-      console.error = originalError;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    } finally { errorSpy.mockRestore(); }
+  }));
 });
 
 describe("independently managed bridge updates", () => {
-  it("requires the owning app's update controls before installing a remote bundle", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-bridge-owner-"));
-    const manager = new MachineManager(dir, {} as PushService, {} as CompletionTracker, async () => { throw new Error("local offline"); });
+  it("requires the owning app's update controls before installing a remote bundle", () => withTempDir("herdr-bridge-owner-", async (dir) => {
+    const manager = offlineManager(dir);
     const socket = "/home/u/.config/herdr/herdr.sock";
     const descriptor = { pid: process.pid, port: 7317, token: "a".repeat(64), socket_path: socket, bridge_protocol: 1, bundle_version: "older", managed_remote: false };
     const commands: string[] = [];
@@ -130,21 +122,47 @@ describe("independently managed bridge updates", () => {
       await expect(prepare(runtime)).rejects.toMatchObject({ action: "update_bridge" });
       expect(asked.every((request) => request.startsWith("GET "))).toBe(true);
       expect(commands.every(script => script.includes("uname") || script.includes("socket=") || script.includes("--version") || script.includes("kill -0"))).toBe(true);
-    } finally { manager.stop(); for (const tunnel of tunnels) tunnel.stop(true); rmSync(dir, { recursive: true, force: true }); }
-  });
+    } finally { manager.stop(); for (const tunnel of tunnels) tunnel.stop(true); }
+  }));
 });
 
 describe("machine boundaries", () => {
+  async function withProxyBridge(
+    prefix: string,
+    fetch: (request: Request) => Response | Promise<Response>,
+    run: (ctx: { manager: MachineManager; url: string; endpoint: ReturnType<typeof spyOn> }) => Promise<void>,
+    token = "fixture-token",
+  ) {
+    await withTempDir(prefix, async (dir) => {
+      const manager = offlineManager(dir);
+      const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
+      const url = `http://127.0.0.1:${bridge.port}`;
+      const endpoint = spyOn(manager, "endpoint").mockReturnValue({ url, token });
+      try { await run({ manager, url, endpoint }); }
+      finally { endpoint.mockRestore(); bridge.stop(true); manager.stop(); }
+    });
+  }
+  async function withWatchProxy(
+    run: (ctx: { hits: string[]; ask: (method: string, path: string, readOnly: boolean) => Promise<Response> }) => Promise<void>,
+  ) {
+    const hits: string[] = [];
+    await withProxyBridge("herdr-watch-proxy-", (request) => {
+      hits.push(`${request.method} ${new URL(request.url).pathname}`);
+      return Response.json({ ok: true, commands: [] });
+    }, async ({ manager }) => {
+      const ask = (method: string, path: string, readOnly: boolean) => handleMachineRequest(new Request(`http://localhost/api/machines/fixture/${path}`, {
+        method, headers: { origin: "http://localhost", "x-herdr-machine": "1", "content-type": "application/json" }, ...(method === "GET" ? {} : { body: "{}" }),
+      }), manager, undefined, undefined, readOnly);
+      await run({ hits, ask });
+    }, "fixture");
+  }
+
   for (const older of [false, true]) it(`strips command previews for observers while preserving ${older ? "older" : "current"} bridge responses`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-outcome-proxy-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
     const answer: PanePromptResponse = { prompt: null, ...(older ? {} : { outcomes: [{
       id: "send-1", pane_id: "pane-1", text: "/context", state: "accepted" as const, evidence: [],
       preview: "fixture-preview", result_text: "fixture-result", created_at: "2026-10-20T00:00:00Z", updated_at: "2026-10-20T00:00:00Z",
     }] }) };
-    const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(answer) });
-    const endpoint = spyOn(manager, "endpoint").mockReturnValue({ url: `http://127.0.0.1:${bridge.port}`, token: "fixture" });
-    try {
+    await withProxyBridge("herdr-outcome-proxy-", () => Response.json(answer), async ({ manager }) => {
       const request = new Request("http://localhost/api/machines/fixture/pane/prompt?pane_id=pane-1");
       const watched = await (await handleMachineRequest(request, manager, undefined, undefined, true)).json() as PanePromptResponse;
       expect(watched.prompt).toBeNull();
@@ -157,87 +175,81 @@ describe("machine boundaries", () => {
         expect(owner.outcomes?.[0]?.preview).toBe(answer.outcomes?.[0]?.preview);
         expect(owner.outcomes?.[0]?.result_text).toBe(answer.outcomes?.[0]?.result_text);
       }
-    } finally { endpoint.mockRestore(); bridge.stop(true); manager.stop(); rmSync(dir, { recursive: true, force: true }); }
+    }, "fixture");
   });
   it("redacts watched prompt after bounded read", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-watched-prompt-cap-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
     const answer = {
       prompt: { id: "prompt-1", agent: "claude", kind: "plan", title: "Plan", question: "Proceed?", body: "fixture-plan-text", options: [], multi_select: false, custom_option_index: null, plan_file: "/home/u/.claude/plans/fixture-plan.md" },
       outcomes: [{ id: "send-1", pane_id: "pane-1", text: "/context", state: "accepted", evidence: [], preview: "fixture-preview", result_text: "fixture-result", created_at: "2026-10-20T00:00:00Z", updated_at: "2026-10-20T00:00:00Z" }],
     } as PanePromptResponse;
     let serve = () => new Response("{}");
-    const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => serve() });
-    const url = `http://127.0.0.1:${bridge.port}`;
-    const endpoint = spyOn(manager, "endpoint").mockReturnValue({ url, token: "fixture-token" });
-    let tracked = 0;
-    const track = spyOn(manager, "trackTerminal").mockImplementation(() => { tracked++; return () => { tracked--; }; });
-    const logged: string[] = [];
-    const error = spyOn(console, "error").mockImplementation((...args: unknown[]) => { logged.push(args.join(" ")); });
-    const watch = () => handleMachineRequest(new Request("http://localhost/api/machines/fixture/pane/prompt?pane_id=pane-1"), manager, undefined, undefined, true);
-    try {
-      // exactly at its 1 MiB the answer is still parsed, and loses the plan file and the previews
-      serve = () => new Response(padded(answer, MiB).stream);
-      const kept = await watch();
-      expect(kept.status).toBe(200);
-      const card = await kept.json() as PanePromptResponse;
-      expect(card.prompt).toMatchObject({ question: "Proceed?", body: null });
-      expect(card.prompt).not.toHaveProperty("plan_file");
-      expect(card.outcomes?.[0]).not.toHaveProperty("preview");
-      expect(card.outcomes?.[0]).not.toHaveProperty("result_text");
-      // one byte past it, and the answer is refused rather than passed on unredacted
-      const over = padded(answer, MiB + 32 * MiB);
-      serve = () => new Response(over.stream);
-      const refused = await watch();
-      expect(refused.status).toBe(502);
-      const tooLarge = await refused.text();
-      expect(JSON.parse(tooLarge).error.code).toBe("remote_response_too_large");
-      await within(over.cancelled);
-      // an answer that is not JSON cannot be redacted, so none of it is passed on
-      serve = () => new Response(`{"prompt":{"plan_file":"fixture-plan-secret","body":"fixture-plan-text"`);
-      const malformed = await watch();
-      expect(malformed.status).toBe(502);
-      const invalid = await malformed.text();
-      expect(JSON.parse(invalid).error.code).toBe("remote_response_invalid");
-      for (const text of [tooLarge, invalid, logged.join("\n")]) {
-        expect(text).not.toContain("fixture-plan");
-        expect(text).not.toContain("fixture-token");
-        expect(text).not.toContain(url);
-      }
-      expect(tracked).toBe(0);
-    } finally { error.mockRestore(); track.mockRestore(); endpoint.mockRestore(); bridge.stop(true); manager.stop(); rmSync(dir, { recursive: true, force: true }); }
+    await withProxyBridge("herdr-watched-prompt-cap-", () => serve(), async ({ manager, url }) => {
+      let tracked = 0;
+      const track = spyOn(manager, "trackTerminal").mockImplementation(() => { tracked++; return () => { tracked--; }; });
+      const logged: string[] = [];
+      const error = spyOn(console, "error").mockImplementation((...args: unknown[]) => { logged.push(args.join(" ")); });
+      const watch = () => handleMachineRequest(new Request("http://localhost/api/machines/fixture/pane/prompt?pane_id=pane-1"), manager, undefined, undefined, true);
+      try {
+        // exactly at its 1 MiB the answer is still parsed, and loses the plan file and the previews
+        serve = () => new Response(padded(answer, MiB).stream);
+        const kept = await watch();
+        expect(kept.status).toBe(200);
+        const card = await kept.json() as PanePromptResponse;
+        expect(card.prompt).toMatchObject({ question: "Proceed?", body: null });
+        expect(card.prompt).not.toHaveProperty("plan_file");
+        expect(card.outcomes?.[0]).not.toHaveProperty("preview");
+        expect(card.outcomes?.[0]).not.toHaveProperty("result_text");
+        // one byte past it, and the answer is refused rather than passed on unredacted
+        const over = padded(answer, MiB + 32 * MiB);
+        serve = () => new Response(over.stream);
+        const refused = await watch();
+        expect(refused.status).toBe(502);
+        const tooLarge = await refused.text();
+        expect(JSON.parse(tooLarge).error.code).toBe("remote_response_too_large");
+        await within(over.cancelled);
+        // an answer that is not JSON cannot be redacted, so none of it is passed on
+        serve = () => new Response(`{"prompt":{"plan_file":"fixture-plan-secret","body":"fixture-plan-text"`);
+        const malformed = await watch();
+        expect(malformed.status).toBe(502);
+        const invalid = await malformed.text();
+        expect(JSON.parse(invalid).error.code).toBe("remote_response_invalid");
+        for (const text of [tooLarge, invalid, logged.join("\n")]) {
+          expect(text).not.toContain("fixture-plan");
+          expect(text).not.toContain("fixture-token");
+          expect(text).not.toContain(url);
+        }
+        expect(tracked).toBe(0);
+      } finally { error.mockRestore(); track.mockRestore(); }
+    });
   });
   it("caps a buffered proxy answer and recovers on the next one", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-proxy-cap-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
     let hits = 0;
     let serve = () => Response.json({ ok: true });
-    const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { hits++; return serve(); } });
-    const endpoint = spyOn(manager, "endpoint").mockReturnValue({ url: `http://127.0.0.1:${bridge.port}`, token: "fixture-token" });
-    const error = spyOn(console, "error").mockImplementation(() => {});
-    const ask = () => handleMachineRequest(new Request("http://localhost/api/machines/fixture/session"), manager);
-    try {
-      const over = padded({ snapshot: { secret: "fixture-session-secret" } }, 64 * MiB + 32 * MiB);
-      serve = () => new Response(over.stream, { headers: { "content-type": "application/json" } });
-      const refused = await ask();
-      expect(refused.status).toBe(502);
-      const text = await refused.text();
-      expect(JSON.parse(text).error.code).toBe("remote_response_too_large");
-      expect(text).not.toContain("fixture-session-secret");
-      await within(over.cancelled);
-      serve = () => Response.json({ ok: true });
-      const next = await ask();
-      expect(next.status).toBe(200);
-      expect(await next.json()).toEqual({ ok: true });
-      endpoint.mockReturnValue(undefined);
-      const before = hits;
-      expect((await ask()).status).toBe(503);
-      expect(hits).toBe(before);
-    } finally { error.mockRestore(); endpoint.mockRestore(); bridge.stop(true); manager.stop(); rmSync(dir, { recursive: true, force: true }); }
+    await withProxyBridge("herdr-proxy-cap-", () => { hits++; return serve(); }, async ({ manager, endpoint }) => {
+      const error = spyOn(console, "error").mockImplementation(() => {});
+      const ask = () => handleMachineRequest(new Request("http://localhost/api/machines/fixture/session"), manager);
+      try {
+        const over = padded({ snapshot: { secret: "fixture-session-secret" } }, 64 * MiB + 32 * MiB);
+        serve = () => new Response(over.stream, { headers: { "content-type": "application/json" } });
+        const refused = await ask();
+        expect(refused.status).toBe(502);
+        const text = await refused.text();
+        expect(JSON.parse(text).error.code).toBe("remote_response_too_large");
+        expect(text).not.toContain("fixture-session-secret");
+        await within(over.cancelled);
+        serve = () => Response.json({ ok: true });
+        const next = await ask();
+        expect(next.status).toBe(200);
+        expect(await next.json()).toEqual({ ok: true });
+        endpoint.mockReturnValue(undefined);
+        const before = hits;
+        expect((await ask()).status).toBe(503);
+        expect(hits).toBe(before);
+      } finally { error.mockRestore(); }
+    });
   });
-  it("tries again on a PC's read only while it waits to reconnect: a connected PC is read, a removed one left alone", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-proxy-retry-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
+  it("tries again on a PC's read only while it waits to reconnect: a connected PC is read, a removed one left alone", () => withTempDir("herdr-proxy-retry-", async (dir) => {
+    const manager = offlineManager(dir);
     const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ ok: true }) });
     const reconnect = spyOn(manager as unknown as { reconnect(runtime: unknown): Promise<void> }, "reconnect").mockResolvedValue(undefined);
     const on = manager["runtime"]({ id: "on", name: "on", kind: "relay", enabled: true, state: "connected", snapshot: null, error: null });
@@ -257,90 +269,68 @@ describe("machine boundaries", () => {
       expect(reconnect.mock.calls.map(([runtime]) => runtime)).toEqual([off]);
       expect((await ask("off")).status).toBe(503);
       expect(reconnect).toHaveBeenCalledTimes(1);
-    } finally { reconnect.mockRestore(); bridge.stop(true); manager.stop(); rmSync(dir, { recursive: true, force: true }); }
-  });
+    } finally { reconnect.mockRestore(); bridge.stop(true); manager.stop(); }
+  }));
   it("keeps file streaming and 304 bodyless", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-proxy-stream-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
     const rest = Promise.withResolvers<void>();
     const ranges: (string | null)[] = [];
-    const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/fs/file") {
-        ranges.push(request.headers.get("range"));
-        return new Response(new ReadableStream({ async start(controller) {
-          controller.enqueue(new TextEncoder().encode("first"));
-          await rest.promise;
-          controller.enqueue(new TextEncoder().encode("-rest"));
-          controller.close();
-        } }), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-9/100", "accept-ranges": "bytes", "set-cookie": "fixture=1" } });
-      }
-      if (request.headers.get("if-none-match") === '"v1"') return new Response(null, { status: 304, headers: { etag: '"v1"' } });
-      return Response.json({ messages: [] }, { headers: { etag: '"v1"' } });
-    } });
-    const endpoint = spyOn(manager, "endpoint").mockReturnValue({ url: `http://127.0.0.1:${bridge.port}`, token: "fixture-token" });
     try {
-      const file = await handleMachineRequest(new Request("http://localhost/api/machines/fixture/fs/file?path=/v.mp4", { headers: { range: "bytes=0-9" } }), manager);
-      expect(file.status).toBe(206);
-      expect(ranges).toEqual(["bytes=0-9"]);
-      expect(file.headers.get("content-range")).toBe("bytes 0-9/100");
-      expect(file.headers.get("set-cookie")).toBeNull();
-      const reader = file.body!.getReader();
-      expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
-      rest.resolve();
-      let tail = "";
-      for (;;) { const { done, value } = await reader.read(); if (done) break; tail += new TextDecoder().decode(value); }
-      expect(tail).toBe("-rest");
-      const unchanged = await handleMachineRequest(new Request("http://localhost/api/machines/fixture/pane/conversation?pane_id=p1", { headers: { "if-none-match": '"v1"' } }), manager);
-      expect(unchanged.status).toBe(304);
-      expect(unchanged.headers.get("etag")).toBe('"v1"');
-      expect(await unchanged.text()).toBe("");
-    } finally { rest.resolve(); endpoint.mockRestore(); bridge.stop(true); manager.stop(); rmSync(dir, { recursive: true, force: true }); }
+      await withProxyBridge("herdr-proxy-stream-", (request) => {
+        const path = new URL(request.url).pathname;
+        if (path === "/api/fs/file") {
+          ranges.push(request.headers.get("range"));
+          return new Response(new ReadableStream({ async start(controller) {
+            controller.enqueue(new TextEncoder().encode("first"));
+            await rest.promise;
+            controller.enqueue(new TextEncoder().encode("-rest"));
+            controller.close();
+          } }), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-9/100", "accept-ranges": "bytes", "set-cookie": "fixture=1" } });
+        }
+        if (request.headers.get("if-none-match") === '"v1"') return new Response(null, { status: 304, headers: { etag: '"v1"' } });
+        return Response.json({ messages: [] }, { headers: { etag: '"v1"' } });
+      }, async ({ manager }) => {
+        const file = await handleMachineRequest(new Request("http://localhost/api/machines/fixture/fs/file?path=/v.mp4", { headers: { range: "bytes=0-9" } }), manager);
+        expect(file.status).toBe(206);
+        expect(ranges).toEqual(["bytes=0-9"]);
+        expect(file.headers.get("content-range")).toBe("bytes 0-9/100");
+        expect(file.headers.get("set-cookie")).toBeNull();
+        const reader = file.body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+        rest.resolve();
+        let tail = "";
+        for (;;) { const { done, value } = await reader.read(); if (done) break; tail += new TextDecoder().decode(value); }
+        expect(tail).toBe("-rest");
+        const unchanged = await handleMachineRequest(new Request("http://localhost/api/machines/fixture/pane/conversation?pane_id=p1", { headers: { "if-none-match": '"v1"' } }), manager);
+        expect(unchanged.status).toBe(304);
+        expect(unchanged.headers.get("etag")).toBe('"v1"');
+        expect(await unchanged.text()).toBe("");
+      });
+    } finally { rest.resolve(); }
   });
-  it("refuses a watching connection's writes to another PC before anything reaches that PC", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-watch-proxy-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
-    const hits: string[] = [];
-    const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => { hits.push(`${request.method} ${new URL(request.url).pathname}`); return Response.json({ ok: true, commands: [] }); } });
-    const endpoint = spyOn(manager, "endpoint").mockReturnValue({ url: `http://127.0.0.1:${bridge.port}`, token: "fixture" });
-    const ask = (method: string, path: string, readOnly: boolean) => handleMachineRequest(new Request(`http://localhost/api/machines/fixture/${path}`, {
-      method, headers: { origin: "http://localhost", "x-herdr-machine": "1", "content-type": "application/json" }, ...(method === "GET" ? {} : { body: "{}" }),
-    }), manager, undefined, undefined, readOnly);
-    try {
-      for (const [method, path] of [["POST", "pane/input"], ["POST", "tab/create"]] as const) {
-        const refused = await ask(method, path, true);
-        expect(refused.status, path).toBe(403);
-        expect((await refused.json() as { error: { code: string } }).error.code, path).toBe("read_only");
-      }
-      expect(hits).toEqual([]);
-      // the block is the access check's own rule (index.ts `mutating`): what it lets a watcher send goes through
-      expect((await ask("GET", "pane/read?pane_id=p", true)).status).toBe(200);
-      expect((await ask("OPTIONS", "pane/input", true)).status).not.toBe(403);
-      expect(hits).toEqual(["GET /api/pane/read", "OPTIONS /api/pane/input"]);
-      expect((await ask("POST", "pane/input", false)).status).toBe(200);
-      expect(hits).toEqual(["GET /api/pane/read", "OPTIONS /api/pane/input", "POST /api/pane/input"]);
-    } finally { endpoint.mockRestore(); bridge.stop(true); manager.stop(); rmSync(dir, { recursive: true, force: true }); }
-  });
-  it("refuses a watching connection another PC's folder commands before anything reaches that PC", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-watch-proxy-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
-    const hits: string[] = [];
-    const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => { hits.push(`${request.method} ${new URL(request.url).pathname}`); return Response.json({ ok: true, commands: [] }); } });
-    const endpoint = spyOn(manager, "endpoint").mockReturnValue({ url: `http://127.0.0.1:${bridge.port}`, token: "fixture" });
-    const ask = (method: string, path: string, readOnly: boolean) => handleMachineRequest(new Request(`http://localhost/api/machines/fixture/${path}`, {
-      method, headers: { origin: "http://localhost", "x-herdr-machine": "1", "content-type": "application/json" }, ...(method === "GET" ? {} : { body: "{}" }),
-    }), manager, undefined, undefined, readOnly);
-    try {
-      for (const [method, path] of [["GET", "agent/commands?agent=claude"]] as const) {
-        const refused = await ask(method, path, true);
-        expect(refused.status, path).toBe(403);
-        expect((await refused.json() as { error: { code: string } }).error.code, path).toBe("read_only");
-      }
-      expect(hits).toEqual([]);
-      expect((await ask("GET", "agent/commands?agent=claude", false)).status).toBe(200);
-      expect(hits).toEqual(["GET /api/agent/commands"]);
-    } finally { endpoint.mockRestore(); bridge.stop(true); manager.stop(); rmSync(dir, { recursive: true, force: true }); }
-  });
+  it("refuses a watching connection's writes to another PC before anything reaches that PC", () => withWatchProxy(async ({ hits, ask }) => {
+    for (const [method, path] of [["POST", "pane/input"], ["POST", "tab/create"]] as const) {
+      const refused = await ask(method, path, true);
+      expect(refused.status, path).toBe(403);
+      expect((await refused.json() as { error: { code: string } }).error.code, path).toBe("read_only");
+    }
+    expect(hits).toEqual([]);
+    // the block is the access check's own rule (index.ts `mutating`): what it lets a watcher send goes through
+    expect((await ask("GET", "pane/read?pane_id=p", true)).status).toBe(200);
+    expect((await ask("OPTIONS", "pane/input", true)).status).not.toBe(403);
+    expect(hits).toEqual(["GET /api/pane/read", "OPTIONS /api/pane/input"]);
+    expect((await ask("POST", "pane/input", false)).status).toBe(200);
+    expect(hits).toEqual(["GET /api/pane/read", "OPTIONS /api/pane/input", "POST /api/pane/input"]);
+  }));
+  it("refuses a watching connection another PC's folder commands before anything reaches that PC", () => withWatchProxy(async ({ hits, ask }) => {
+    for (const [method, path] of [["GET", "agent/commands?agent=claude"]] as const) {
+      const refused = await ask(method, path, true);
+      expect(refused.status, path).toBe(403);
+      expect((await refused.json() as { error: { code: string } }).error.code, path).toBe("read_only");
+    }
+    expect(hits).toEqual([]);
+    expect((await ask("GET", "agent/commands?agent=claude", false)).status).toBe(200);
+    expect(hits).toEqual(["GET /api/agent/commands"]);
+  }));
   it("separates equal pane IDs while preserving historical local storage", () => {
     expect(paneStorageId("local", "p:1")).toBe("p:1");
     expect(new Set(["local", "one", "two"].map((id) => paneStorageId(id, "p:1"))).size).toBe(3);
@@ -383,16 +373,14 @@ describe("machine boundaries", () => {
 
 type TestJob = { public: SetupJob; abort: AbortController; timer: ReturnType<typeof setTimeout>; stageStartedAt: number; pending?: { resolve(value: string): void; reject(error: Error): void }; update: boolean; auto: boolean; finished: Promise<void>; headlessStart?: boolean };
 describe("setup job labels", () => {
-  const dirs: string[] = [];
+  const temps = tempTracker();
   const managers: MachineManager[] = [];
   afterEach(() => {
     for (const manager of managers.splice(0)) manager.stop();
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    temps.cleanup();
   });
   function fixture(phase: SetupJob["phase"], step: string, challenge: SetupJob["challenge"] = null) {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-machines-"));
-    dirs.push(dir);
-    const manager = new MachineManager(dir, {} as PushService, {} as CompletionTracker);
+    const manager = new MachineManager(temps.make("herdr-machines-"), {} as PushService, {} as CompletionTracker);
     managers.push(manager);
     const job: TestJob = {
       public: { id: "job", machine_id: "machine", target: { destination: "pc" }, phase, step, challenge, installations: [], error: null, ssh_output: null, progress: null },
@@ -747,11 +735,12 @@ describe("setup job labels", () => {
 
 describe("SSH output during setup", () => {
   const cleanups: (() => void)[] = [];
-  afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+  const temps = tempTracker();
+  afterEach(() => { while (cleanups.length) cleanups.pop()!(); temps.cleanup(); });
 
   /** A PC whose ssh prints a line and then waits for the user, like Tailscale SSH's browser check. */
   function waitingSsh(script: string): MachineManager {
-    const root = mkdtempSync(join(tmpdir(), "herdr-ssh-output-"));
+    const root = temps.make("herdr-ssh-output-");
     const bin = join(root, "bin");
     Bun.spawnSync(["mkdir", bin]);
     writeFileSync(join(bin, "ssh"), `#!/bin/sh\n${script}\n`);
@@ -759,7 +748,7 @@ describe("SSH output during setup", () => {
     const path = process.env["PATH"];
     process.env["PATH"] = `${bin}:${path}`;
     const manager = new MachineManager(join(root, "state"), {} as PushService, new CompletionTracker(null));
-    cleanups.push(() => { manager.stop(); process.env["PATH"] = path; rmSync(root, { recursive: true, force: true }); });
+    cleanups.push(() => { manager.stop(); process.env["PATH"] = path; });
     return manager;
   }
   async function until<T>(read: () => T | undefined | null | false): Promise<T> {
@@ -798,54 +787,44 @@ describe("a first connect that finds a bridge of another version", () => {
   const real = { start: SshConnection.prototype.start, run: SshConnection.prototype.run, close: SshConnection.prototype.close };
   afterEach(() => { Object.assign(SshConnection.prototype, real); });
 
-  it("fails the job with action_required, which the dialog's poll reads", async () => {
+  async function runSetup(prefix: string, desc: object, destination: string, check: (manager: MachineManager, job: SetupJob) => Promise<void> | void) {
     SshConnection.prototype.start = async () => {};
     SshConnection.prototype.run = (async (script: string) => {
-      if (script.includes("uname")) return `Linux\nx86_64\n/home/u\n/home/u/.config\n\n${JSON.stringify(descriptor)}\n`;
+      if (script.includes("uname")) return `Linux\nx86_64\n/home/u\n/home/u/.config\n\n${JSON.stringify(desc)}\n`;
       if (script.includes("socket=")) return socket;
       if (script.includes("kill -0")) return "live";
       throw new Error("Unexpected remote mutation");
     }) as typeof real.run;
     SshConnection.prototype.close = () => {};
-    const dir = mkdtempSync(join(tmpdir(), "herdr-stale-bridge-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null));
-    try {
-      const started = manager.setup({ destination: "stale-pc" });
-      for (let i = 0; i < 100 && !["failed", "connected"].includes(manager.job(started.id)?.phase ?? ""); i += 1) await Bun.sleep(25);
-      const job = manager.job(started.id)!;
-      expect(job.phase).toBe("failed");
-      expect(job.error).toContain("different version");
-      expect(job.action_required).toBe("update_bridge");
-      const response = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/setup/${started.id}`, { headers: { origin: "http://localhost:7317" } }), manager);
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ phase: "failed", action_required: "update_bridge" });
-      expect(manager.list().map((machine) => machine.kind)).toEqual(["local"]);
-    } finally { manager.stop(); rmSync(dir, { recursive: true, force: true }); }
-  });
+    await withTempDir(prefix, async (dir) => {
+      const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null));
+      try {
+        const started = manager.setup({ destination });
+        for (let i = 0; i < 100 && !["failed", "connected"].includes(manager.job(started.id)?.phase ?? ""); i += 1) await Bun.sleep(25);
+        await check(manager, manager.job(started.id)!);
+      } finally { manager.stop(); }
+    });
+  }
 
-  it("tells this app to update itself when an independently managed web server is newer", async () => {
+  it("fails the job with action_required, which the dialog's poll reads", () => runSetup("herdr-stale-bridge-", descriptor, "stale-pc", async (manager, job) => {
+    expect(job.phase).toBe("failed");
+    expect(job.error).toContain("different version");
+    expect(job.action_required).toBe("update_bridge");
+    const response = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/setup/${job.id}`, { headers: { origin: "http://localhost:7317" } }), manager);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ phase: "failed", action_required: "update_bridge" });
+    expect(manager.list().map((machine) => machine.kind)).toEqual(["local"]);
+  }));
+
+  it("tells this app to update itself when an independently managed web server is newer", () => {
     const newer = String(Number(REMOTE_BUNDLE_VERSION) + 1);
-    const independent = { ...descriptor, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: newer, managed_remote: false };
-    SshConnection.prototype.start = async () => {};
-    SshConnection.prototype.run = (async (script: string) => {
-      if (script.includes("uname")) return `Linux\nx86_64\n/home/u\n/home/u/.config\n\n${JSON.stringify(independent)}\n`;
-      if (script.includes("socket=")) return socket;
-      if (script.includes("kill -0")) return "live";
-      throw new Error("Unexpected remote mutation");
-    }) as typeof real.run;
-    SshConnection.prototype.close = () => {};
-    const dir = mkdtempSync(join(tmpdir(), "herdr-independent-bridge-"));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null));
-    try {
-      const started = manager.setup({ destination: "independent-pc" });
-      for (let i = 0; i < 100 && !["failed", "connected"].includes(manager.job(started.id)?.phase ?? ""); i += 1) await Bun.sleep(25);
-      const job = manager.job(started.id)!;
+    return runSetup("herdr-independent-bridge-", { ...descriptor, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: newer, managed_remote: false }, "independent-pc", (_manager, job) => {
       expect(job).toMatchObject({ phase: "failed", action_required: "setup" });
       expect(job.error).toContain("independently managed");
       expect(job.error).toContain(`(v${newer})`);
       expect(job.error).toContain("Update this app");
       expect(job.error).not.toContain("its own Settings");
-    } finally { manager.stop(); rmSync(dir, { recursive: true, force: true }); }
+    });
   });
 });
 
@@ -853,28 +832,30 @@ describe("a bridge update on a PC that cannot be reached", () => {
   const id = "0b9d6a52-7a5e-4f8e-9a51-2f3c4d5e6f70";
   const socket = "/home/u/.config/herdr/herdr.sock";
   const descriptor = { pid: 4242, port: 29431, token: "a".repeat(64), socket_path: socket, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: "0", managed_remote: true };
+  const savedList = JSON.stringify([{ id, name: "macbook", enabled: false, target: { destination: "macbook" }, snapshot: null }]);
   const real = { start: SshConnection.prototype.start, run: SshConnection.prototype.run, close: SshConnection.prototype.close, connected: SshConnection.prototype.connected };
   afterEach(() => { Object.assign(SshConnection.prototype, real); });
 
   async function updateOnce(options: { start: () => Promise<void>; connected?: boolean; failRun?: boolean }) {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-offline-update-"));
-    writeFileSync(join(dir, "machines.json"), JSON.stringify([{ id, name: "macbook", enabled: false, target: { destination: "macbook" }, snapshot: null }]));
-    SshConnection.prototype.start = options.start;
-    SshConnection.prototype.connected = () => options.connected ?? true;
-    SshConnection.prototype.run = (async (script: string) => {
-      if (script.includes("uname")) return `Linux\nx86_64\n/home/u\n/home/u/.config\n\n${JSON.stringify(descriptor)}\n`;
-      if (script.includes("socket=")) return socket;
-      if (script.includes("kill -0")) { if (options.failRun) throw new Error("Connection to macbook closed by remote host."); return "live"; }
-      throw new Error("Unexpected remote mutation");
-    }) as typeof real.run;
-    SshConnection.prototype.close = () => {};
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("local offline"); });
-    (manager as unknown as { machines: Map<string, { machine: { enabled: boolean } }> }).machines.get(id)!.machine.enabled = true;
-    try {
-      const started = manager.updateBridge(id);
-      for (let i = 0; i < 100 && manager.job(started.id)?.phase !== "failed"; i += 1) await Bun.sleep(25);
-      return structuredClone({ job: manager.job(started.id)!, machine: manager.list().find((machine) => machine.id === id)! });
-    } finally { manager.stop(); rmSync(dir, { recursive: true, force: true }); }
+    return withTempDir("herdr-offline-update-", async (dir) => {
+      writeFileSync(join(dir, "machines.json"), savedList);
+      SshConnection.prototype.start = options.start;
+      SshConnection.prototype.connected = () => options.connected ?? true;
+      SshConnection.prototype.run = (async (script: string) => {
+        if (script.includes("uname")) return `Linux\nx86_64\n/home/u\n/home/u/.config\n\n${JSON.stringify(descriptor)}\n`;
+        if (script.includes("socket=")) return socket;
+        if (script.includes("kill -0")) { if (options.failRun) throw new Error("Connection to macbook closed by remote host."); return "live"; }
+        throw new Error("Unexpected remote mutation");
+      }) as typeof real.run;
+      SshConnection.prototype.close = () => {};
+      const manager = offlineManager(dir);
+      (manager as unknown as { machines: Map<string, { machine: { enabled: boolean } }> }).machines.get(id)!.machine.enabled = true;
+      try {
+        const started = manager.updateBridge(id);
+        for (let i = 0; i < 100 && manager.job(started.id)?.phase !== "failed"; i += 1) await Bun.sleep(25);
+        return structuredClone({ job: manager.job(started.id)!, machine: manager.list().find((machine) => machine.id === id)! });
+      } finally { manager.stop(); }
+    });
   }
 
   it("waits as offline when SSH cannot reach the PC", async () => {
@@ -904,8 +885,7 @@ describe("a bridge update on a PC that cannot be reached", () => {
     expect(machine).toMatchObject({ state: "error", action_required: "update_bridge" });
   });
 
-  it("counts a killed SSH master as gone", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-killed-master-"));
+  it("counts a killed SSH master as gone", () => withTempDir("herdr-killed-master-", async (dir) => {
     for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       const ssh = new SshConnection({ destination: "macbook" }, dir);
       const master = Bun.spawn(["sleep", "30"]);
@@ -917,15 +897,13 @@ describe("a bridge update on a PC that cannot be reached", () => {
       expect(ssh.connected()).toBe(false);
       real.close.call(ssh);
     }
-    rmSync(dir, { recursive: true, force: true });
-  });
+  }));
 
-  it("lets the user's Update bridge take back a Cancel, and keeps a queued automatic update from undoing one", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-cancel-flag-"));
-    writeFileSync(join(dir, "machines.json"), JSON.stringify([{ id, name: "macbook", enabled: false, target: { destination: "macbook" }, snapshot: null }]));
+  it("lets the user's Update bridge take back a Cancel, and keeps a queued automatic update from undoing one", () => withTempDir("herdr-cancel-flag-", async (dir) => {
+    writeFileSync(join(dir, "machines.json"), savedList);
     SshConnection.prototype.start = async () => { throw new Error("ssh: connect to host macbook port 22: Connection timed out"); };
     SshConnection.prototype.close = () => {};
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("local offline"); });
+    const manager = offlineManager(dir);
     type Internals = { machines: Map<string, { updateCancelled?: boolean; machine: { enabled: boolean; state: string; action_required: string | null } }>; jobs: Map<string, { finished: Promise<void> }>; autoChain: Promise<void>; queueAutoUpdate(id: string): void };
     const internals = manager as unknown as Internals;
     const runtime = internals.machines.get(id)!;
@@ -940,12 +918,11 @@ describe("a bridge update on a PC that cannot be reached", () => {
       Object.assign(runtime.machine, { state: "error", action_required: "update_bridge" });
       await internals.jobs.get(manager.updateBridge(id).id)!.finished;
       expect(runtime.updateCancelled).toBe(false);
-    } finally { manager.stop(); rmSync(dir, { recursive: true, force: true }); }
-  });
+    } finally { manager.stop(); }
+  }));
 
-  it("reconnects after a cancelled update, and asks again only once the PC answers", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-cancelled-update-"));
-    writeFileSync(join(dir, "machines.json"), JSON.stringify([{ id, name: "macbook", enabled: false, target: { destination: "macbook" }, snapshot: null }]));
+  it("reconnects after a cancelled update, and asks again only once the PC answers", () => withTempDir("herdr-cancelled-update-", async (dir) => {
+    writeFileSync(join(dir, "machines.json"), savedList);
     let reachable = false;
     SshConnection.prototype.start = async () => { await Bun.sleep(100); if (!reachable) throw new Error("ssh: connect to host macbook port 22: Connection timed out"); };
     SshConnection.prototype.connected = () => true;
@@ -956,7 +933,7 @@ describe("a bridge update on a PC that cannot be reached", () => {
       throw new Error("Unexpected remote mutation");
     }) as typeof real.run;
     SshConnection.prototype.close = () => {};
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("local offline"); });
+    const manager = offlineManager(dir);
     const internals = manager as unknown as { machines: Map<string, { machine: { enabled: boolean; state: string; action_required: string | null; error: string | null } }>; jobs: Map<string, unknown> };
     const record = internals.machines.get(id)!.machine;
     Object.assign(record, { enabled: true, state: "error", action_required: "update_bridge", error: "mux_client_request_session: read from master failed: Broken pipe" });
@@ -972,17 +949,16 @@ describe("a bridge update on a PC that cannot be reached", () => {
       expect(view()).toMatchObject({ state: "error", action_required: "update_bridge", updating: null });
       await Bun.sleep(50);
       expect(internals.jobs.size).toBe(1);
-    } finally { manager.stop(); rmSync(dir, { recursive: true, force: true }); }
-  });
+    } finally { manager.stop(); }
+  }));
 
-  it("tries a waiting PC again when a chat asks for it, at most once per interval", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-retry-now-"));
-    writeFileSync(join(dir, "machines.json"), JSON.stringify([{ id, name: "macbook", enabled: false, target: { destination: "macbook" }, snapshot: null }]));
+  it("tries a waiting PC again when a chat asks for it, at most once per interval", () => withTempDir("herdr-retry-now-", async (dir) => {
+    writeFileSync(join(dir, "machines.json"), savedList);
     let starts = 0;
     SshConnection.prototype.start = async () => { starts += 1; throw new Error("ssh: connect to host macbook port 22: Network is unreachable"); };
     SshConnection.prototype.close = () => {};
     let clock = 0;
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("local offline"); }, { now: () => clock });
+    const manager = offlineManager(dir, { now: () => clock });
     type Waiting = { machine: { enabled: boolean; state: string }; attempts: number; retry?: unknown };
     const internals = manager as unknown as { machines: Map<string, Waiting>; retryLater(runtime: Waiting): void; jobs: Map<string, { finished: Promise<void> }> };
     const runtime = internals.machines.get(id)!;
@@ -1011,8 +987,8 @@ describe("a bridge update on a PC that cannot be reached", () => {
       clock += 5000;
       await conversation();
       expect(starts).toBe(3);
-    } finally { manager.stop(); rmSync(dir, { recursive: true, force: true }); }
-  });
+    } finally { manager.stop(); }
+  }));
 });
 
 describe("terminal attach capability", () => {
@@ -1126,13 +1102,13 @@ describe("bridge verification failures", () => {
   const GENERIC = (status: number) => `Bridge verification failed (${status}). Reconnect after checking the remote bridge.`;
   const socketBefore = process.env["HERDR_SOCKET"];
   const stops: (() => void)[] = [];
-  const dirs: string[] = [];
+  const temps = tempTracker();
   afterEach(() => {
     for (const stop of stops.splice(0)) stop();
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    temps.cleanup();
     if (socketBefore === undefined) delete process.env["HERDR_SOCKET"]; else process.env["HERDR_SOCKET"] = socketBefore;
   });
-  const temp = () => { const dir = mkdtempSync(join(tmpdir(), "herdr-bridge-verify-")); dirs.push(dir); return dir; };
+  const temp = () => temps.make("herdr-bridge-verify-");
   function bridge(socket: string): number {
     process.env["HERDR_SOCKET"] = socket;
     const server = createServer({ port: 0, hostname: "127.0.0.1", token: TOKEN, stateDir: temp(), machines: false, registerBridge: false, tailscaleOwner: null });
@@ -1317,10 +1293,9 @@ describe("bridge verification failures", () => {
 
 // A crash can leave machines.json its old length in NULs (#2044): the app must still start.
 describe("saved PCs that cannot be read", () => {
-  const offline = async () => { throw new Error("local offline"); };
-  const dirs: string[] = [];
-  afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-  const directory = () => { const dir = mkdtempSync(join(tmpdir(), "herdr-machines-state-")); dirs.push(dir); return dir; };
+  const temps = tempTracker();
+  afterEach(() => temps.cleanup());
+  const directory = () => temps.make("herdr-machines-state-");
 
   it("sets a file of NULs aside and starts without the PCs it held", () => {
     const dir = directory();
@@ -1329,7 +1304,7 @@ describe("saved PCs that cannot be read", () => {
     const error = spyOn(console, "error").mockImplementation(() => {});
     let manager: MachineManager | undefined;
     try {
-      manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), offline);
+      manager = offlineManager(dir);
       const aside = readdirSync(dir).filter((name) => name.startsWith("machines.json.corrupt-"));
       expect(aside).toHaveLength(1);
       expect(aside[0]).not.toContain(":");
@@ -1349,7 +1324,7 @@ describe("saved PCs that cannot be read", () => {
     const error = spyOn(console, "error").mockImplementation(() => {});
     let manager: MachineManager | undefined;
     try {
-      manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), offline);
+      manager = offlineManager(dir);
       expect(manager.settings().set_aside).toEqual([expect.stringMatching(/^herdr-profile-state\.json\.corrupt-/)]);
     } finally { manager?.stop(); error.mockRestore(); }
   });
@@ -1357,7 +1332,7 @@ describe("saved PCs that cannot be read", () => {
   it("writes an unchanged list again when its file was deleted or replaced on disk", () => {
     const dir = directory(), path = join(dir, "machines.json");
     writeFileSync(path, JSON.stringify([{ id: "11111111-1111-1111-1111-111111111111", name: "Saved PC", target: { destination: "BuildBox" }, enabled: false, snapshot: null }]));
-    const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), offline);
+    const manager = offlineManager(dir);
     try {
       const persist = () => (manager as unknown as { persist(): void }).persist();
       persist();
@@ -1377,16 +1352,15 @@ describe("saved PCs that cannot be read", () => {
   it("still refuses to start on JSON that is not a list of PCs, leaving it in place", () => {
     const dir = directory();
     writeFileSync(join(dir, "machines.json"), "{}");
-    expect(() => new MachineManager(dir, {} as PushService, new CompletionTracker(null), offline)).toThrow("Invalid machines.json");
+    expect(() => offlineManager(dir)).toThrow("Invalid machines.json");
     expect(readFileSync(join(dir, "machines.json"), "utf8")).toBe("{}");
     expect(readdirSync(dir).filter((name) => name.includes("corrupt"))).toEqual([]);
   });
 });
 
 describe("a Windows startup retried after a scheduler failure", () => {
-  it("does not read the previous attempt's startup status as this one's", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-windows-stale-status-"));
-    const manager = new MachineManager(dir, {} as never, {} as never, async () => { throw new Error("fixture local offline"); });
+  it("does not read the previous attempt's startup status as this one's", () => withTempDir("herdr-windows-stale-status-", async (dir) => {
+    const manager = offlineManager(dir);
     const runtime = manager["runtime"]({ id: "windows", name: "pc", kind: "ssh", enabled: true, state: "error", action_required: "windows_start_failed", target: { destination: "pc" }, snapshot: null, error: "Task registration denied" });
     manager["machines"].set("windows", runtime);
     const job = { public: { id: "review", machine_id: "windows", target: { destination: "pc" }, phase: "starting", step: "Starting", challenge: null, installations: [], error: null, ssh_output: null } as SetupJob, abort: new AbortController(), timer: setTimeout(() => {}, 600_000), update: false, auto: false, stageStartedAt: Date.now(), finished: Promise.resolve() };
@@ -1425,7 +1399,6 @@ describe("a Windows startup retried after a scheduler failure", () => {
     } finally {
       manager.stop(); clearTimeout(job.timer);
       for (const mock of mocks) mock.mockRestore();
-      rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }));
 });

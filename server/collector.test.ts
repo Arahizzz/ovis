@@ -138,104 +138,107 @@ describe("lifecycle invalidations", () => {
     } finally { again.stop(); }
   });
 
+  async function withCollector(
+    initial: HerdrPane[],
+    fn: (ctx: { herdr: ReturnType<typeof fakeHerdr>; log: ReturnType<typeof recorder>["log"]; handlers: StatusCollectorHandlers; collector: ReturnType<typeof startStatusCollector>; nextReconciled: (pred?: (panes: readonly HerdrPane[]) => boolean) => Promise<void> }) => Promise<void>,
+    opts: { autoStart?: "all" | "status"; extraDeps?: Partial<StatusCollectorDeps>; setupHandlers?: (handlers: StatusCollectorHandlers, log: ReturnType<typeof recorder>["log"]) => void } = {},
+  ) {
+    const herdr = fakeHerdr(initial);
+    const { log, handlers } = recorder();
+    opts.setupHandlers?.(handlers, log);
+    let deps: Partial<StatusCollectorDeps> = { ...herdr.deps, ...opts.extraDeps };
+    if (opts.autoStart) {
+      const subscribe = herdr.deps.subscribe!;
+      deps = {
+        ...deps,
+        subscribe: (subs, callbacks) => {
+          const connection = subscribe(subs, callbacks);
+          if (opts.autoStart === "all" || subs.some((sub) => sub.type === "pane.agent_status_changed")) {
+            queueMicrotask(() => callbacks.onStarted?.());
+          }
+          return connection;
+        },
+      };
+    }
+    const nextReconciled = (pred?: (panes: readonly HerdrPane[]) => boolean) => {
+      const d = Promise.withResolvers<void>();
+      handlers.onReconciled = (panes) => { if (!pred || pred(panes)) d.resolve(); };
+      return d.promise;
+    };
+    const collector = startStatusCollector(handlers, deps);
+    try { await fn({ herdr, log, handlers, collector, nextReconciled }); } finally { collector.stop(); }
+  }
+
   it("reports a tracked pane missing when the first lifecycle subscription starts", async () => {
-    const herdr = fakeHerdr([]);
-    const { handlers } = recorder();
     const ended: string[] = [];
-    handlers.onPaneEnded = (paneId) => ended.push(paneId);
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
+    await withCollector([], async ({ herdr, collector, nextReconciled }) => {
       await collector.ready;
-      const tracked = Promise.withResolvers<void>();
-      handlers.onReconciled = () => tracked.resolve();
+      const tracked = nextReconciled();
       herdr.setPanes([paneOf("w1:p2", "idle")]);
       collector.trackPane("w1:p2");
-      await tracked.promise;
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = () => reconciled.resolve();
+      await tracked;
+      const reconciled = nextReconciled();
       herdr.setPanes([]);
       herdr.lifecycle().start();
-      await reconciled.promise;
+      await reconciled;
       expect(ended).toEqual(["w1:p2"]);
-    } finally { collector.stop(); }
+    }, { setupHandlers: (h) => { h.onPaneEnded = (paneId) => ended.push(paneId); } });
   });
 
   it("does not end a pane registered after a missing snapshot was requested", async () => {
-    const herdr = fakeHerdr([]);
-    const { handlers } = recorder();
     const snapshot = Promise.withResolvers<{ panes: HerdrPane[] }>();
-    const reconciled = Promise.withResolvers<void>();
     const ended: string[] = [];
-    handlers.onPaneEnded = (paneId) => ended.push(paneId);
-    handlers.onReconciled = (panes) => { if (panes.length > 0) reconciled.resolve(); };
     let first = true;
-    const collector = startStatusCollector(handlers, {
-      ...herdr.deps,
-      snapshot: () => {
-        if (first) { first = false; return snapshot.promise; }
-        return Promise.resolve({ panes: [paneOf("w1:p2", "idle")] });
-      },
-    });
-    try {
+    let reconciled!: Promise<void>;
+    await withCollector([], async ({ collector }) => {
       collector.trackPane("w1:p2");
       snapshot.resolve({ panes: [] });
-      await reconciled.promise;
+      await reconciled;
       expect(ended).toEqual([]);
-    } finally { collector.stop(); }
+    }, {
+      setupHandlers: (h) => {
+        h.onPaneEnded = (paneId) => ended.push(paneId);
+        const d = Promise.withResolvers<void>();
+        reconciled = d.promise;
+        h.onReconciled = (panes) => { if (panes.length > 0) d.resolve(); };
+      },
+      extraDeps: { snapshot: () => (first ? (first = false, snapshot.promise) : Promise.resolve({ panes: [paneOf("w1:p2", "idle")] })) },
+    });
   });
 
   it("does not replay a tracked exit already delivered by the lifecycle stream", async () => {
-    const herdr = fakeHerdr([]);
-    const { handlers } = recorder();
     const ended: string[] = [];
-    handlers.onPaneEnded = (paneId) => ended.push(paneId);
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
+    await withCollector([], async ({ herdr, collector, nextReconciled }) => {
       await collector.ready;
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = () => reconciled.resolve();
+      const reconciled = nextReconciled();
       collector.trackPane("w1:p2");
       herdr.lifecycle().emit({ data: { type: "pane_exited", pane_id: "w1:p2" } });
-      await reconciled.promise;
+      await reconciled;
       expect(ended).toEqual(["w1:p2"]);
-    } finally { collector.stop(); }
+    }, { setupHandlers: (h) => { h.onPaneEnded = (paneId) => ended.push(paneId); } });
   });
 
   it("cleans up a closed pane without ending it, and a closed tracked pane is not reported ended by a later snapshot", async () => {
-    const herdr = fakeHerdr([]);
-    const { handlers } = recorder();
-    const ended: string[] = [];
-    const closed: string[] = [];
-    handlers.onPaneEnded = (paneId) => ended.push(paneId);
-    handlers.onPaneClosed = (paneId) => closed.push(paneId);
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
+    const ended: string[] = [], closed: string[] = [];
+    await withCollector([], async ({ herdr, collector, nextReconciled }) => {
       await collector.ready;
-      const tracked = Promise.withResolvers<void>();
-      handlers.onReconciled = () => tracked.resolve();
+      const tracked = nextReconciled();
       herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "idle")]);
       collector.trackPane("w1:p2");
-      await tracked.promise;
+      await tracked;
       herdr.setPanes([]);
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = () => reconciled.resolve();
+      const reconciled = nextReconciled();
       herdr.lifecycle().emit({ data: { type: "pane_closed", pane_id: "w1:p1" } });
       herdr.lifecycle().emit({ data: { type: "pane_closed", pane_id: "w1:p2" } });
-      await reconciled.promise;
+      await reconciled;
       expect(closed).toEqual(["w1:p1", "w1:p2"]);
       expect(ended).toEqual([]);
-    } finally { collector.stop(); }
+    }, { setupHandlers: (h) => { h.onPaneEnded = (id) => ended.push(id); h.onPaneClosed = (id) => closed.push(id); } });
   });
 
   it("does not clean up again a pane whose close follows its exit, but does once its ID is registered anew", async () => {
-    const herdr = fakeHerdr([]);
-    const { handlers } = recorder();
-    const ended: string[] = [];
-    const closed: string[] = [];
-    handlers.onPaneEnded = (paneId) => ended.push(paneId);
-    handlers.onPaneClosed = (paneId) => closed.push(paneId);
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
+    const ended: string[] = [], closed: string[] = [];
+    await withCollector([], async ({ herdr, collector }) => {
       await collector.ready;
       herdr.lifecycle().emit({ data: { type: "pane_exited", pane_id: "w1:p1" } });
       herdr.lifecycle().emit({ data: { type: "pane_closed", pane_id: "w1:p1" } });
@@ -245,28 +248,23 @@ describe("lifecycle invalidations", () => {
       collector.trackPane("w1:p2");
       herdr.lifecycle().emit({ data: { type: "pane_closed", pane_id: "w1:p2" } });
       expect(closed).toEqual(["w1:p2"]);
-    } finally { collector.stop(); }
+    }, { setupHandlers: (h) => { h.onPaneEnded = (id) => ended.push(id); h.onPaneClosed = (id) => closed.push(id); } });
   });
 
   it("cleans up on close a pane a snapshot showed again after its exit, and once only one it no longer showed", async () => {
-    const herdr = fakeHerdr([]);
-    const { handlers } = recorder();
     const closed: string[] = [];
-    handlers.onPaneClosed = (paneId) => closed.push(paneId);
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
+    await withCollector([], async ({ herdr, collector, nextReconciled }) => {
       await collector.ready;
       herdr.lifecycle().emit({ data: { type: "pane_exited", pane_id: "w1:p1" } });
       herdr.lifecycle().emit({ data: { type: "pane_exited", pane_id: "w1:p2" } });
       herdr.setPanes([paneOf("w1:p1", "idle")]);
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = () => reconciled.resolve();
+      const reconciled = nextReconciled();
       herdr.lifecycle().emit({ data: { type: "pane_created", pane_id: "w1:p1" } });
-      await reconciled.promise;
+      await reconciled;
       herdr.lifecycle().emit({ data: { type: "pane_closed", pane_id: "w1:p1" } });
       herdr.lifecycle().emit({ data: { type: "pane_closed", pane_id: "w1:p2" } });
       expect(closed).toEqual(["w1:p1"]);
-    } finally { collector.stop(); }
+    }, { setupHandlers: (h) => { h.onPaneClosed = (id) => closed.push(id); } });
   });
 
   const types = [
@@ -282,14 +280,10 @@ describe("lifecycle invalidations", () => {
   });
 
   it("coalesces a lifecycle burst into one push and authoritative reconciliation", async () => {
-    const herdr = fakeHerdr([]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
+    await withCollector([], async ({ herdr, log, handlers, collector, nextReconciled }) => {
       await collector.ready;
       const calls = herdr.snapshotCalls();
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = () => reconciled.resolve();
+      const reconciled = nextReconciled();
       const pushed = Promise.withResolvers<void>();
       handlers.onStructureChange = () => { log.structure += 1; pushed.resolve(); };
       for (const type of types) {
@@ -298,19 +292,15 @@ describe("lifecycle invalidations", () => {
       }
       expect(log.structure).toBe(0);
       await pushed.promise;
-      await reconciled.promise;
+      await reconciled;
       expect(log.structure).toBe(1);
       expect(herdr.snapshotCalls()).toBe(calls + 1);
-    } finally { collector.stop(); }
+    });
   });
 
   it("reads the panes again when a status event brings a new display_agent, and only then", async () => {
-    const herdr = fakeHerdr([{ ...paneOf("w1:p1", "idle"), display_agent: "agent · working" }]);
-    const { log, handlers } = recorder();
     const reconciled = Promise.withResolvers<void>();
-    handlers.onReconciled = () => reconciled.resolve();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
+    await withCollector([{ ...paneOf("w1:p1", "idle"), display_agent: "agent · working" }], async ({ herdr, log }) => {
       await until(() => herdr.status() !== undefined, "the status subscription");
       herdr.status()!.start();
       await reconciled.promise;
@@ -325,132 +315,71 @@ describe("lifecycle invalidations", () => {
       stream.emit(line());
       await until(() => log.structure === 2, "the refresh for no line");
       expect(log.statuses).toEqual(["w1:p1:idle", "w1:p1:idle", "w1:p1:idle"]);
-    } finally { collector.stop(); }
+    }, { setupHandlers: (h) => { h.onReconciled = () => reconciled.resolve(); } });
   });
 
   it("reopens the full status set when pane.moved changes IDs without close/create", async () => {
-    const herdr = fakeHerdr([]);
-    const { handlers } = recorder();
-    const subscribed = Promise.withResolvers<void>();
-    handlers.onReconciled = () => {
-      if (herdr.status()?.paneIds.includes("w1:p1")) subscribed.resolve();
-    };
-    const subscribe = herdr.deps.subscribe;
-    if (!subscribe) throw new Error("fake subscribe missing");
-    const collector = startStatusCollector(handlers, {
-      ...herdr.deps,
-      subscribe: (subs, callbacks) => {
-        const connection = subscribe(subs, callbacks);
-        if (subs.some((sub) => sub.type === "pane.agent_status_changed")) {
-          queueMicrotask(() => callbacks.onStarted?.());
-        }
-        return connection;
-      },
-    });
-    try {
+    await withCollector([], async ({ herdr, collector, nextReconciled }) => {
       await collector.ready;
+      const subscribed = nextReconciled(() => Boolean(herdr.status()?.paneIds.includes("w1:p1")));
       herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "idle")]);
       herdr.lifecycle().emit({ data: { type: "pane_created" } });
-      await subscribed.promise;
-      const old = herdr.status();
-      if (!old) throw new Error("status stream missing");
-      const moved = Promise.withResolvers<void>();
-      handlers.onReconciled = (panes) => {
-        if (panes.some((pane) => pane.pane_id === "w2:p1")) moved.resolve();
-      };
+      await subscribed;
+      const old = herdr.status()!;
+      const moved = nextReconciled((panes) => panes.some((pane) => pane.pane_id === "w2:p1"));
       herdr.setPanes([paneOf("w1:p2", "idle"), paneOf("w2:p1", "idle")]);
       herdr.lifecycle().emit({ data: { type: "pane_moved", previous_pane_id: "w1:p1", pane: { pane_id: "w2:p1", agent_status: "idle" } } });
-      await moved.promise;
+      await moved;
       expect(old.closedByCollector).toBe(true);
       expect(herdr.status()?.paneIds).toEqual(["w1:p2", "w2:p1"]);
-    } finally { collector.stop(); }
+    }, { autoStart: "status" });
   });
 
   it("tells a move to a new pane ID before the structure change, and no move that keeps the ID (#1503)", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "idle")]);
-    const { log, handlers } = recorder();
     const moves: string[] = [];
-    handlers.onPaneMoved = (from, to, status) => moves.push(`${from}->${to} ${status} after ${log.structure} structure changes`);
     const changed = Promise.withResolvers<void>();
-    handlers.onStructureChange = () => { log.structure += 1; changed.resolve(); };
-    const subscribe = herdr.deps.subscribe;
-    if (!subscribe) throw new Error("fake subscribe missing");
-    const collector = startStatusCollector(handlers, {
-      ...herdr.deps,
-      subscribe: (subs, callbacks) => {
-        const connection = subscribe(subs, callbacks);
-        queueMicrotask(() => callbacks.onStarted?.());
-        return connection;
-      },
-    });
-    try {
+    await withCollector([paneOf("w1:p1", "idle")], async ({ herdr, collector }) => {
       await collector.ready;
       herdr.lifecycle().emit({ data: { type: "pane_moved", previous_pane_id: "w1:p1", pane: { pane_id: "w1:p1", agent_status: "idle" } } });
       herdr.lifecycle().emit({ data: { type: "pane_moved", previous_pane_id: "w1:p1", pane: { pane_id: "w2:p1", agent_status: "idle" } } });
       expect(moves).toEqual(["w1:p1->w2:p1 idle after 0 structure changes"]);
       await changed.promise;
-    } finally { collector.stop(); }
+    }, {
+      autoStart: "all",
+      setupHandlers: (h, log) => {
+        h.onPaneMoved = (from, to, status) => moves.push(`${from}->${to} ${status} after ${log.structure} structure changes`);
+        h.onStructureChange = () => { log.structure += 1; changed.resolve(); };
+      },
+    });
   });
 
   for (const status of ["working", "blocked"] as const) it(`replays a completion when a ${status} move overtakes the old-ID status event`, async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "idle")]);
-    const { log, handlers } = recorder();
-    const subscribe = herdr.deps.subscribe;
-    if (!subscribe) throw new Error("fake subscribe missing");
-    const collector = startStatusCollector(handlers, {
-      ...herdr.deps,
-      subscribe: (subs, callbacks) => {
-        const connection = subscribe(subs, callbacks);
-        queueMicrotask(() => callbacks.onStarted?.());
-        return connection;
-      },
-    });
-    try {
+    await withCollector([paneOf("w1:p1", "idle")], async ({ herdr, log, collector, nextReconciled }) => {
       await collector.ready;
-      const old = herdr.status();
-      if (!old) throw new Error("status stream missing");
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = (panes) => {
-        if (panes.some((pane) => pane.pane_id === "w2:p1")) reconciled.resolve();
-      };
+      const old = herdr.status()!;
+      const reconciled = nextReconciled((panes) => panes.some((pane) => pane.pane_id === "w2:p1"));
       herdr.lifecycle().emit({ data: { type: "pane_moved", previous_pane_id: "w1:p1", pane: { pane_id: "w2:p1", agent_status: status, agent: "claude" } } });
       old.emit(statusFrame("w1:p1", status));
       herdr.setPanes([paneOf("w2:p1", "idle")]);
-      await reconciled.promise;
+      await reconciled;
       expect(log.statuses).toEqual([`w1:p1:${status}`, `w2:p1:idle (was ${status})`]);
       expect(old.closedByCollector).toBe(true);
       expect(herdr.status()?.paneIds).toEqual(["w2:p1"]);
-    } finally { collector.stop(); }
+    }, { autoStart: "all" });
   });
 
   it("keeps a finished pane finished when a delayed same-ID move still says working", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "idle")]);
-    const { log, handlers } = recorder();
-    const subscribe = herdr.deps.subscribe;
-    if (!subscribe) throw new Error("fake subscribe missing");
-    const collector = startStatusCollector(handlers, {
-      ...herdr.deps,
-      subscribe: (subs, callbacks) => {
-        const connection = subscribe(subs, callbacks);
-        queueMicrotask(() => callbacks.onStarted?.());
-        return connection;
-      },
-    });
-    try {
+    await withCollector([paneOf("w1:p1", "idle")], async ({ herdr, log, collector, nextReconciled }) => {
       await collector.ready;
-      const stream = herdr.status();
-      if (!stream) throw new Error("status stream missing");
+      const stream = herdr.status()!;
       stream.emit(statusFrame("w1:p1", "working"));
       stream.emit(statusFrame("w1:p1", "idle"));
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = (panes) => {
-        if (panes.some((pane) => pane.pane_id === "w1:p2")) reconciled.resolve();
-      };
+      const reconciled = nextReconciled((panes) => panes.some((pane) => pane.pane_id === "w1:p2"));
       herdr.lifecycle().emit({ data: { type: "pane_moved", previous_pane_id: "w1:p1", pane: { pane_id: "w1:p1", agent_status: "working", agent: "claude" } } });
       herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "idle")]);
-      await reconciled.promise;
+      await reconciled;
       expect(log.statuses.filter((entry) => entry.startsWith("w1:p1:idle"))).toHaveLength(1);
-    } finally { collector.stop(); }
+    }, { autoStart: "all" });
   });
 
   it("replays a completion after a working pane moves and finishes before reconciliation", async () => {
@@ -472,32 +401,17 @@ describe("lifecycle invalidations", () => {
       },
       event: "pane_moved",
     };
-    const herdr = fakeHerdr([paneOf("w5:p1", "working")]);
-    const { log, handlers } = recorder();
-    const subscribe = herdr.deps.subscribe;
-    if (!subscribe) throw new Error("fake subscribe missing");
-    const collector = startStatusCollector(handlers, {
-      ...herdr.deps,
-      subscribe: (subs, callbacks) => {
-        const connection = subscribe(subs, callbacks);
-        queueMicrotask(() => callbacks.onStarted?.());
-        return connection;
-      },
-    });
-    try {
+    await withCollector([paneOf("w5:p1", "working")], async ({ herdr, log, collector, nextReconciled }) => {
       await collector.ready;
       const old = herdr.status();
-      const reconciled = Promise.withResolvers<void>();
-      handlers.onReconciled = (panes) => {
-        if (panes.some((pane) => pane.pane_id === "w6:p1")) reconciled.resolve();
-      };
+      const reconciled = nextReconciled((panes) => panes.some((pane) => pane.pane_id === "w6:p1"));
       herdr.lifecycle().emit(moved);
       herdr.setPanes([paneOf("w6:p1", "idle")]);
-      await reconciled.promise;
+      await reconciled;
       expect(log.statuses).toEqual(["w6:p1:idle (was working)"]);
       expect(old?.closedByCollector).toBe(true);
       expect(herdr.status()?.paneIds).toEqual(["w6:p1"]);
-    } finally { collector.stop(); }
+    }, { autoStart: "all" });
   });
 });
 
@@ -558,6 +472,7 @@ function fakeHerdr(initial: HerdrPane[]) {
     hold: () => { autoAnswer = false; },
     answerAll: () => { for (const s of snapshots.splice(0)) s.resolve(); },
     status: () => subscriptions.filter((s) => s.types[0] === "pane.agent_status_changed" && !s.closedByCollector).at(-1),
+    focus: () => subscriptions.find((s) => s.types[0] === "pane.focused")!,
     lifecycle: () => subscriptions.filter((s) => s.types.includes("pane.created")).at(-1)!,
     lifecycles: () => subscriptions.filter((s) => s.types.includes("pane.created")),
   };
@@ -745,34 +660,41 @@ describe("a pane created while the collector listens", () => {
 });
 
 describe("startStatusCollector recovery", () => {
+  const activeCollectors: ReturnType<typeof startStatusCollector>[] = [];
   beforeEach(() => { jest.useFakeTimers(); });
-  afterEach(() => { jest.useRealTimers(); });
+  afterEach(() => { for (const c of activeCollectors.splice(0)) c.stop(); jest.useRealTimers(); });
+
+  async function started(panes: HerdrPane[], extraDeps: Partial<StatusCollectorDeps> = {}, startStatus = true) {
+    const herdr = fakeHerdr(panes);
+    const { log, handlers } = recorder();
+    const collector = startStatusCollector(handlers, { ...herdr.deps, ...extraDeps });
+    activeCollectors.push(collector);
+    await elapse();
+    if (startStatus) { herdr.status()!.start(); await elapse(20); }
+    return { herdr, log, handlers, collector };
+  }
+  const addPane = async (herdr: ReturnType<typeof fakeHerdr>, panes: HerdrPane[], paneId = "w2:p1", waitMs = 20) => {
+    herdr.setPanes(panes);
+    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: paneId } });
+    await elapse(waitMs);
+  };
+  const focusPane = (herdr: ReturnType<typeof fakeHerdr>, pane_id: string) =>
+    herdr.focus().emit({ event: "pane_focused", data: { type: "pane_focused", pane_id } });
 
   it("snapshots again once the status subscription has started, without resyncing", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "idle")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
+    const { herdr, log } = await started([paneOf("w1:p1", "idle")], {}, false);
     expect(herdr.status()?.paneIds).toEqual(["w1:p1"]);
     expect(herdr.snapshotCalls()).toBe(1);
     herdr.status()!.start();
     await elapse(20);
     expect(herdr.snapshotCalls()).toBe(2);
     expect(log.resyncs).toEqual([]);
-    collector.stop();
   });
 
   it("tells a status that changed while the subscription was reopened for another pane set", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working")]);
     const first = herdr.status()!;
-    herdr.setPanes([paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(20);
+    await addPane(herdr, [paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
     const second = herdr.status()!;
     expect(second).not.toBe(first);
     expect(second.paneIds).toEqual(["w1:p1", "w2:p1"]);
@@ -793,14 +715,10 @@ describe("startStatusCollector recovery", () => {
     await elapse();
     expect(log.statuses).toEqual(["w1:p1:idle (was working)", "w1:p1:working"]);
     expect(log.order).toEqual(["w1:p1:working", "reconciled w2:p1:idle"]);
-    collector.stop();
   });
 
   it("tells a change that fell into a subscription herdr refused for a pane that had gone", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working"), paneOf("w9:p1", "idle")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
+    const { herdr, log } = await started([paneOf("w1:p1", "working"), paneOf("w9:p1", "idle")], {}, false);
     herdr.setPanes([paneOf("w1:p1", "idle")]);
     herdr.status()!.drop("pane_not_found");
     await elapse();
@@ -810,57 +728,33 @@ describe("startStatusCollector recovery", () => {
     await elapse(20);
     expect(log.statuses).toEqual(["w1:p1:idle (was working)"]);
     expect(log.resyncs).toEqual([]);
-    collector.stop();
   });
 
   it("tells nothing from a snapshot that follows no gap, nor a finish herdr reads two ways", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, { ...herdr.deps, backstopMs: 15 });
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working")], { backstopMs: 15 });
     herdr.status()!.emit(statusFrame("w1:p1", "done"));
     herdr.setPanes([paneOf("w1:p1", "idle")]);
     await elapse(40);
     expect(herdr.snapshotCalls()).toBeGreaterThan(2);
     expect(log.statuses).toEqual(["w1:p1:done"]);
-    herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(30);
+    await addPane(herdr, [paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")], "w2:p1", 30);
     herdr.status()!.start();
     await elapse(20);
     expect(log.statuses).toEqual(["w1:p1:done", "w1:p1:idle (was done)"]);
-    collector.stop();
   });
 
   it("tells what the snapshot that closes the subscription already shows: the event for it is lost with the connection", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
-    herdr.setPanes([paneOf("w1:p1", "unknown"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working")]);
+    await addPane(herdr, [paneOf("w1:p1", "unknown"), paneOf("w2:p1", "idle")]);
     expect(log.statuses).toEqual(["w1:p1:unknown (was working)"]);
     herdr.status()!.start();
     await elapse(20);
     expect(log.statuses).toEqual(["w1:p1:unknown (was working)"]);
-    collector.stop();
   });
 
   it("lets an event that was on its way outrank the snapshot that overtook it", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "blocked")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, { ...herdr.deps, replaySettleMs: 40 });
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
-    herdr.setPanes([paneOf("w1:p1", "blocked"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(70);
+    const { herdr, log } = await started([paneOf("w1:p1", "blocked")], { replaySettleMs: 40 });
+    await addPane(herdr, [paneOf("w1:p1", "blocked"), paneOf("w2:p1", "idle")], "w2:p1", 70);
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
     const live = herdr.status()!;
     live.start();
@@ -869,95 +763,60 @@ describe("startStatusCollector recovery", () => {
     live.emit(statusFrame("w1:p1", "idle"));
     await elapse(60);
     expect(log.statuses).toEqual(["w1:p1:working", "w1:p1:idle"]);
-    collector.stop();
   });
 
   it("tells nothing of a pane closed, or once the subscription is lost, while a replay waits", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, { ...herdr.deps, replaySettleMs: 40 });
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
-    herdr.setPanes([paneOf("w1:p1", "working"), paneOf("w1:p2", "working"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(70);
+    const { herdr, log } = await started([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")], { replaySettleMs: 40 });
+    await addPane(herdr, [paneOf("w1:p1", "working"), paneOf("w1:p2", "working"), paneOf("w2:p1", "idle")], "w2:p1", 70);
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "idle"), paneOf("w2:p1", "idle")]);
     herdr.status()!.start();
     await elapse(10);
     herdr.lifecycle().emit({ event: "pane_closed", data: { type: "pane_closed", pane_id: "w1:p1" } });
     await elapse(60);
     expect(log.statuses).toEqual(["w1:p2:idle (was working)"]);
-    collector.stop();
 
-    const lost = fakeHerdr([paneOf("w1:p1", "working")]);
-    const second = recorder();
-    const other = startStatusCollector(second.handlers, { ...lost.deps, replaySettleMs: 40 });
-    await elapse();
-    lost.status()!.start();
-    await elapse(20);
-    lost.setPanes([paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
-    lost.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(70);
-    lost.setPanes([paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
-    lost.status()!.start();
+    const second = await started([paneOf("w1:p1", "working")], { replaySettleMs: 40 });
+    await addPane(second.herdr, [paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")], "w2:p1", 70);
+    second.herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
+    second.herdr.status()!.start();
     await elapse(10);
-    lost.status()!.drop();
+    second.herdr.status()!.drop();
     await elapse(60);
     expect(second.log.statuses).toEqual([]);
-    other.stop();
   });
 
   it("leaves out of the replay a pane that ended or came to the front while the snapshot was on its way", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
-    herdr.setPanes([paneOf("w1:p1", "working"), paneOf("w1:p2", "working"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
+    await addPane(herdr, [paneOf("w1:p1", "working"), paneOf("w1:p2", "working"), paneOf("w2:p1", "idle")]);
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "idle"), paneOf("w2:p1", "idle")]);
     herdr.hold();
     herdr.status()!.start();
     await elapse(20);
     herdr.lifecycle().emit({ event: "pane_exited", data: { type: "pane_exited", pane_id: "w1:p1" } });
-    herdr.subscriptions.find((s) => s.types[0] === "pane.focused")!.emit({ event: "pane_focused", data: { type: "pane_focused", pane_id: "w1:p2" } });
+    focusPane(herdr, "w1:p2");
     herdr.answerAll();
     await elapse();
     expect(log.statuses).toEqual([]);
-    collector.stop();
   });
 
   it("forgets what a pane was heard as once it came to the front, and recovers silently when a snapshot fails in a gap", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
-    herdr.subscriptions.find((s) => s.types[0] === "pane.focused")!.emit({ event: "pane_focused", data: { type: "pane_focused", pane_id: "w1:p1" } });
-    herdr.setPanes([paneOf("w1:p1", "working"), paneOf("w1:p2", "working"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
+    focusPane(herdr, "w1:p1");
+    await addPane(herdr, [paneOf("w1:p1", "working"), paneOf("w1:p2", "working"), paneOf("w2:p1", "idle")]);
     herdr.setPanes([paneOf("w1:p1", "working"), paneOf("w1:p2", "idle"), paneOf("w2:p1", "idle")]);
     herdr.status()!.start();
     await elapse(20);
     expect(log.statuses).toEqual(["w1:p2:idle (was working)"]);
-    collector.stop();
 
     const broken = fakeHerdr([paneOf("w1:p1", "working")]);
     const second = recorder();
     let failing = false;
     const snapshot = broken.deps.snapshot!;
-    const flaky = startStatusCollector(second.handlers, { ...broken.deps, snapshot: () => failing ? Promise.reject(new HerdrError("timeout", "no answer")) : snapshot() });
+    activeCollectors.push(startStatusCollector(second.handlers, { ...broken.deps, snapshot: () => failing ? Promise.reject(new HerdrError("timeout", "no answer")) : snapshot() }));
     await elapse();
     broken.status()!.start();
     await elapse(20);
-    broken.setPanes([paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
-    broken.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(20);
+    await addPane(broken, [paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
     failing = true;
     broken.status()!.start();
     await elapse(20);
@@ -966,57 +825,33 @@ describe("startStatusCollector recovery", () => {
     await elapse(30);
     expect(second.log.statuses).toEqual([]);
     expect(second.log.resyncs).toHaveLength(1);
-    flaky.stop();
   });
 
   it("still tells the finish of work that was brought to the front while it went on", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
-    herdr.subscriptions.find((s) => s.types[0] === "pane.focused")!.emit({ event: "pane_focused", data: { type: "pane_focused", pane_id: "w1:p1" } });
-    herdr.setPanes([paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(30);
+    const { herdr, log } = await started([paneOf("w1:p1", "working")]);
+    focusPane(herdr, "w1:p1");
+    await addPane(herdr, [paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")], "w2:p1", 30);
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
     herdr.status()!.start();
     await elapse(30);
     expect(log.statuses).toEqual(["w1:p1:idle (was working)"]);
-    collector.stop();
   });
 
   it("reads an event still on its way before it closes the connection, also when the snapshot shows nothing to replay", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, { ...herdr.deps, replaySettleMs: 40 });
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working")], { replaySettleMs: 40 });
     const live = herdr.status()!;
-    herdr.subscriptions.find((s) => s.types[0] === "pane.focused")!.emit({ event: "pane_focused", data: { type: "pane_focused", pane_id: "w1:p1" } });
-    herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(20);
+    focusPane(herdr, "w1:p1");
+    await addPane(herdr, [paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
     expect(live.closedByCollector).toBe(false);
     live.emit(statusFrame("w1:p1", "idle"));
     await elapse(60);
     expect(live.closedByCollector).toBe(true);
     expect(log.statuses).toEqual(["w1:p1:idle"]);
-    collector.stop();
   });
 
   it("recovers without telling when the reopened subscription could not connect", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
-    herdr.setPanes([paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
-    herdr.lifecycle().emit({ event: "pane_created", data: { type: "pane_created", pane_id: "w2:p1" } });
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working")]);
+    await addPane(herdr, [paneOf("w1:p1", "working"), paneOf("w2:p1", "idle")]);
     herdr.status()!.drop("connect_failed");
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w2:p1", "idle")]);
     await elapse();
@@ -1024,16 +859,10 @@ describe("startStatusCollector recovery", () => {
     await elapse(20);
     expect(log.statuses).toEqual([]);
     expect(log.resyncs).toHaveLength(1);
-    collector.stop();
   });
 
   it("resubscribes after events_lost and resyncs from a snapshot taken after the start", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
     const lost = herdr.status()!;
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "blocked")]);
     lost.drop();
@@ -1047,62 +876,43 @@ describe("startStatusCollector recovery", () => {
     expect(herdr.snapshotCalls()).toBe(before + 1);
     expect(log.resyncs).toEqual([{ panes: ["w1:p1", "w1:p2"], newer: [] }]);
     expect(log.structure).toBe(1);
-    collector.stop();
   });
 
   it("measures a display_agent event after a recovery against the line the resync showed", async () => {
-    const herdr = fakeHerdr([{ ...paneOf("w1:p1", "idle"), display_agent: "A" } as HerdrPane]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    try {
-      await elapse();
-      herdr.status()!.start();
-      await elapse(20);
-      expect(log.baselines).toBeGreaterThanOrEqual(2);
-      const lost = herdr.status()!;
-      herdr.setPanes([{ ...paneOf("w1:p1", "idle"), display_agent: "B" } as HerdrPane]);
-      lost.drop();
-      await elapse();
-      expect(herdr.status()).toBeDefined();
-      expect(herdr.status()).not.toBe(lost);
-      herdr.status()!.start();
-      await elapse(20);
-      expect(log.structure).toBe(1);
-      herdr.setPanes([{ ...paneOf("w1:p1", "idle"), display_agent: "A" } as HerdrPane]);
-      herdr.status()!.emit({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1", agent_status: "idle", agent: "claude", display_agent: "A" } });
-      await elapse(20);
-      expect(log.structure).toBe(2);
-    } finally { collector.stop(); }
+    const { herdr, log } = await started([{ ...paneOf("w1:p1", "idle"), display_agent: "A" } as HerdrPane]);
+    expect(log.baselines).toBeGreaterThanOrEqual(2);
+    const lost = herdr.status()!;
+    herdr.setPanes([{ ...paneOf("w1:p1", "idle"), display_agent: "B" } as HerdrPane]);
+    lost.drop();
+    await elapse();
+    expect(herdr.status()).toBeDefined();
+    expect(herdr.status()).not.toBe(lost);
+    herdr.status()!.start();
+    await elapse(20);
+    expect(log.structure).toBe(1);
+    herdr.setPanes([{ ...paneOf("w1:p1", "idle"), display_agent: "A" } as HerdrPane]);
+    herdr.status()!.emit({ event: "pane.agent_status_changed", data: { pane_id: "w1:p1", agent_status: "idle", agent: "claude", display_agent: "A" } });
+    await elapse(20);
+    expect(log.structure).toBe(2);
   });
 
   it("still resyncs a pane that only came to the front while the recovery snapshot was on its way", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "idle")]);
     herdr.status()!.drop();
     await elapse();
     herdr.hold();
     herdr.status()!.start();
     await elapse();
-    herdr.subscriptions.find((s) => s.types[0] === "pane.focused")!.emit({ event: "pane_focused", data: { type: "pane_focused", pane_id: "w1:p1" } });
+    focusPane(herdr, "w1:p1");
     herdr.lifecycle().emit({ event: "pane_exited", data: { type: "pane_exited", pane_id: "w1:p2" } });
     herdr.answerAll();
     await elapse(20);
     expect(log.resyncs).toEqual([{ panes: ["w1:p1", "w1:p2"], newer: ["w1:p2"] }]);
-    collector.stop();
   });
 
   it("leaves out of the resync a pane whose event arrived while the snapshot was on its way", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working"), paneOf("w1:p2", "working")]);
     herdr.status()!.drop();
     await elapse();
     herdr.hold();
@@ -1114,14 +924,10 @@ describe("startStatusCollector recovery", () => {
     await elapse();
     expect(log.statuses).toEqual(["w1:p2:idle"]);
     expect(log.resyncs).toEqual([{ panes: ["w1:p1", "w1:p2"], newer: ["w1:p2"] }]);
-    collector.stop();
   });
 
   it("reconciles when the lifecycle subscription comes back, not on its first start", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "idle")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
+    const { herdr, log } = await started([paneOf("w1:p1", "idle")], {}, false);
     herdr.lifecycle().start();
     await elapse(20);
     expect(log.structure).toBe(0);
@@ -1135,14 +941,11 @@ describe("startStatusCollector recovery", () => {
     expect(log.structure).toBe(1);
     expect(herdr.snapshotCalls()).toBeGreaterThan(calls);
     expect(herdr.status()?.paneIds).toEqual(["w1:p1", "w1:p2"]);
-    collector.stop();
   });
 
   it("backs off while a subscription keeps closing before it starts, and resets once one starts", async () => {
     const herdr = fakeHerdr([]);
     const { handlers } = recorder();
-    jest.useFakeTimers();
-    let collector: ReturnType<typeof startStatusCollector> | undefined;
     const reopensAfter = (delay: number): void => {
       const count = herdr.lifecycles().length;
       jest.advanceTimersByTime(delay - 1);
@@ -1150,28 +953,18 @@ describe("startStatusCollector recovery", () => {
       jest.advanceTimersByTime(1);
       expect(herdr.lifecycles().length).toBe(count + 1);
     };
-    try {
-      collector = startStatusCollector(handlers, { ...herdr.deps, reconnectMinMs: 20, reconnectMaxMs: 160 });
-      for (const delay of [20, 40, 80, 160, 160]) {
-        herdr.lifecycle().drop("connect_failed");
-        reopensAfter(delay);
-      }
-      herdr.lifecycle().start();
-      herdr.lifecycle().drop();
-      reopensAfter(20);
-    } finally {
-      collector?.stop();
-      jest.useRealTimers();
+    activeCollectors.push(startStatusCollector(handlers, { ...herdr.deps, reconnectMinMs: 20, reconnectMaxMs: 160 }));
+    for (const delay of [20, 40, 80, 160, 160]) {
+      herdr.lifecycle().drop("connect_failed");
+      reopensAfter(delay);
     }
+    herdr.lifecycle().start();
+    herdr.lifecycle().drop();
+    reopensAfter(20);
   });
 
   it("does not let a snapshot asked for a subscription that closed meanwhile end the recovery", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log } = await started([paneOf("w1:p1", "working")]);
     herdr.status()!.drop();
     await elapse();
     herdr.hold();
@@ -1190,14 +983,10 @@ describe("startStatusCollector recovery", () => {
     for (let i = 0; i < 4; i++) { await elapse(5); herdr.answerAll(); }
     await elapse(10);
     expect(log.resyncs).toEqual([{ panes: ["w1:p1"], newer: [] }]);
-    collector.stop();
   });
 
   it("reconciles when a lifecycle retry starts although the first attempt never did", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "idle")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
+    const { herdr, log } = await started([paneOf("w1:p1", "idle")], {}, false);
     herdr.setPanes([paneOf("w1:p1", "idle"), paneOf("w1:p2", "idle")]);
     herdr.lifecycle().drop("connect_failed");
     await elapse(10);
@@ -1206,16 +995,10 @@ describe("startStatusCollector recovery", () => {
     await elapse(20);
     expect(log.structure).toBe(1);
     expect(herdr.snapshotCalls()).toBeGreaterThan(calls);
-    collector.stop();
   });
 
   it("does nothing more once stopped, even mid-recovery", async () => {
-    const herdr = fakeHerdr([paneOf("w1:p1", "working")]);
-    const { log, handlers } = recorder();
-    const collector = startStatusCollector(handlers, herdr.deps);
-    await elapse();
-    herdr.status()!.start();
-    await elapse(20);
+    const { herdr, log, collector } = await started([paneOf("w1:p1", "working")]);
     herdr.status()!.drop();
     herdr.lifecycle().drop();
     collector.stop();

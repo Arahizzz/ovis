@@ -9,7 +9,6 @@ import { pairingPc, setUpFor } from "./pairing.test-helpers.ts";
 
 const ACCOUNT = "acct_refresh";
 const SERVICE = "https://account.test";
-const RELAY = "wss://relay.test";
 const LISTING = "a".repeat(32);
 const RELIST_MS = 9 * 60_000;
 const INVITATION_MS = 10 * 60_000;
@@ -20,50 +19,45 @@ afterEach(async () => {
   for (const close of closes.splice(0)) await close();
 });
 
-/**
- * `unusable`: the directory sends `listing` for the row, and the refresh route answers a structured 404 as an old service would.
- * `age`: how long ago the row was listed (stale by default, so the invitation is due for its refresh).
- */
+async function sessionStore(access_token: string, refresh_token: string, now: number) {
+  const store = memoryAccountStore();
+  await store.set("session", { account: ACCOUNT, provider: "github", service: SERVICE, access_token, refresh_token, expires_at: now + 3_600_000 });
+  return store;
+}
+
 async function fixture(mode: "bind" | "complete" | "completed" | "pending" | "refusal" | "unusable", listing: unknown = LISTING, age = 2 * INVITATION_MS) {
   const pc = await pairingPc({ server: { accountOpensAll: true } });
   let passSetup: Promise<Response> | undefined;
   closes.push(async () => { try { await passSetup; } finally { await pc.close(); } });
   pc.account.opensAll = true;
   const identity = pc.app.context.services.relay.currentIdentity();
-  if (identity === undefined || identity === null) throw new TypeError("The relay fixture needs its identity");
+  if (!identity) throw new TypeError("The relay fixture needs its identity");
   const serverId = identity.server_id;
   const path = `/v1/pcs/${serverId}`;
   const now = Date.now();
   const added = new Date(now - age).toISOString();
   let invitedAt = added;
-  const store = memoryAccountStore();
-  await store.set("session", { account: ACCOUNT, provider: "github", service: SERVICE, access_token: pc.account.issueToken(ACCOUNT), refresh_token: "fixture", expires_at: now + 3_600_000 });
-  const seed = new AccountService({ store, fetch: pc.account.fetch });
-  await seed.putPc(serverId, { label: "Desk", public_key: bytesToHex(importPublicKey(identity.public_key)), relay: RELAY });
+  const store = await sessionStore(pc.account.issueToken(ACCOUNT), "fixture", now);
+  await new AccountService({ store, fetch: pc.account.fetch }).putPc(serverId, { label: "Desk", public_key: bytesToHex(importPublicKey(identity.public_key)), relay: "wss://relay.test" });
   await setUpFor(pc, ACCOUNT);
 
-  const otherStore = memoryAccountStore();
-  await otherStore.set("session", { account: ACCOUNT, provider: "github", service: SERVICE, access_token: pc.account.issueToken(ACCOUNT, { twoStep: true }), refresh_token: "other-fixture", expires_at: now + 3_600_000 });
-  const admit = new AccountService({ store: otherStore, fetch: pc.account.fetch });
+  const admit = new AccountService({ store: await sessionStore(pc.account.issueToken(ACCOUNT, { twoStep: true }), "other-fixture", now), fetch: pc.account.fetch });
   const binds = mode === "bind" || mode === "complete";
   let raced = false;
   const bind = async () => {
     raced = true;
     expect(pc.devices.account()).toBeNull();
     await admit.admitPc(serverId);
-    const bound = await pc.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account: ACCOUNT } });
-    expect(bound.status).toBe(200);
+    expect((await pc.local("/api/account/one-press", { method: "POST", headers: { "x-herdr-machine": "1" }, body: { account: ACCOUNT } })).status).toBe(200);
   };
   const changes: string[] = [];
   const directory = new AccountService({ store, fetch: async (input, init) => {
     const request = new Request(input, init);
     const pathname = new URL(request.url).pathname;
     if (pathname === "/v1/pcs" && request.method === "GET") {
-      const response = await pc.account.fetch(request);
-      const body: unknown = await response.json();
-      if (typeof body !== "object" || body === null || !("pcs" in body) || !Array.isArray(body.pcs)) throw new TypeError("The account fake did not return its PC directory");
-      const pcs: readonly unknown[] = body.pcs;
-      return Response.json({ pcs: pcs.map((entry) =>
+      const body = await (await pc.account.fetch(request)).json() as { pcs?: unknown[] };
+      if (!Array.isArray(body?.pcs)) throw new TypeError("The account fake did not return its PC directory");
+      return Response.json({ pcs: body.pcs.map((entry) =>
         typeof entry === "object" && entry !== null && "server_id" in entry && entry.server_id === serverId
           ? { ...entry, added_at: added, listing_id: listing, invited_at: invitedAt, ...(mode === "completed" ? { completed_at: added } : {}) }
           : entry,
@@ -71,7 +65,6 @@ async function fixture(mode: "bind" | "complete" | "completed" | "pending" | "re
     }
     if (pathname === path || pathname === `${path}/refresh`) {
       changes.push(`${request.method} ${pathname}`);
-      // `unusable`: another add binds the PC after the last local membership read, right before a removal
       if (!raced && (binds || (mode === "unusable" && request.method === "DELETE"))) await bind();
       if (pathname === `${path}/refresh`) {
         if (mode === "unusable") return Response.json({ error: { code: "not_found" } }, { status: 404 });
@@ -94,15 +87,13 @@ async function fixture(mode: "bind" | "complete" | "completed" | "pending" | "re
     return reply;
   };
   setTransport({ ...nativeTransport, fetch: Object.assign(fetchPc, { preconnect: fetch.preconnect }) });
-  return { pc, directory, changes, now, added, serverId, refresh: `POST ${path}/refresh`, bind, raced: () => raced };
+  return { pc, directory, changes, serverId, refresh: `POST ${path}/refresh`, bind, raced: () => raced };
 }
 
 test.each(["bind", "complete"] as const)("refresh races a real one-press %s without removing the binding", async (mode) => {
   const f = await fixture(mode);
-
   const listed = await listThisPc(f.directory, { relistMs: RELIST_MS });
   await f.pc.app.context.services.accountMailbox.readSnapshot();
-
   expect(f.pc.devices.account()).toBe(ACCOUNT);
   expect(f.changes).toEqual([f.refresh]);
   expect(listed).toMatchObject({ membership: { account: ACCOUNT, enrolling: false } });
@@ -110,9 +101,7 @@ test.each(["bind", "complete"] as const)("refresh races a real one-press %s with
 
 test("a PC out of the account whose old add the account holds as complete is listed in place and added by a new press", async () => {
   const f = await fixture("completed");
-
   const listed = await listThisPc(f.directory, { relistMs: RELIST_MS });
-
   expect(listed.membership).toBeUndefined();
   expect(f.changes).toEqual([`PUT /v1/pcs/${f.serverId}`]);
   await f.bind();
@@ -121,28 +110,21 @@ test("a PC out of the account whose old add the account holds as complete is lis
 
 test("a changed-listing response never triggers legacy removal or recreates the row", async () => {
   const f = await fixture("refusal");
-
   await expect(listThisPc(f.directory, { relistMs: RELIST_MS })).rejects.toMatchObject({ code: "listing_changed" });
-
   expect(f.changes).toEqual([f.refresh]);
 });
 
 test.each([["malformed", "invalid"], ["null", null]] as const)("a %s listing ID the directory sent never falls back to removal on a 404, so a one-press bind stays", async (_kind, listing) => {
   const f = await fixture("unusable", listing);
-
   await expect(listThisPc(f.directory, { relistMs: RELIST_MS })).rejects.toMatchObject({ code: "invalid_answer" });
-  // the add failed without a directory write; the one-press that the removal would have raced still binds and stays bound
   if (!f.raced()) await f.bind();
   await f.pc.app.context.services.accountMailbox.readSnapshot();
-
   expect(f.changes).toEqual([]);
   expect(f.pc.devices.account()).toBe(ACCOUNT);
 });
 
 test.each([["a malformed", "invalid"], ["a numeric", 17], ["an empty", ""]] as const)("a fresh row with %s listing ID the directory sent is not listed again", async (_kind, listing) => {
   const f = await fixture("unusable", listing, 1_000);
-
   await expect(listThisPc(f.directory, { relistMs: RELIST_MS })).rejects.toMatchObject({ code: "invalid_answer" });
-
   expect(f.changes).toEqual([]);
 });

@@ -1,69 +1,74 @@
 /**
- * A relay pairing that proves its key (device-row-states rows T71, T72, S31; the hub's and security-triage's S2-13
- * conditions), end to end through a relay session: HELLO with key-proof-1, PAIR, KEY_CHALLENGE, KEY_PROVE,
- * KEY_PENDING, and a row only when this PC's screen approves that very key.
+ * A relay pairing that proves its key (device-row-states rows T71, T72, S31; S2-13), end to end through a relay session.
  */
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { FrameType, KEY_PROOF_FEATURE } from "../../shared/relay-mux.ts";
-import { MuxEngine } from "../../shared/relay-mux-engine.ts";
-import { bounded, deferred, relayConnection, TestClock } from "../relay/test-helpers.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { MuxEngine } from "../../shared/relay-mux-engine.ts";
+import { FrameType, KEY_PROOF_FEATURE } from "../../shared/relay-mux.ts";
+import { bounded, deferred, relayConnection, TestClock } from "../relay/test-helpers.ts";
 import { JOURNAL_FILE } from "./device-journal.ts";
-import { memberRow, pair, pairingPc, phone, setUpFor, vouchFor, type Pc } from "./pairing.test-helpers.ts";
 import { keyProofPc, provingDevice } from "./key-proof.test-helpers.ts";
+import { memberRow, pair, pairingPc, phone, setUpFor, vouchFor, type Pc } from "./pairing.test-helpers.ts";
 
 const pcs: Pc[] = [];
-afterEach(async () => { for (const pc of pcs.splice(0)) await pc.close(); });
+afterEach(async () => { for (const p of pcs.splice(0)) await p.close(); });
 
-async function pc(accountOpensAll: boolean, platform?: NodeJS.Platform) {
+async function pc(accountOpensAll = true, platform: NodeJS.Platform = "linux") {
   const made = await keyProofPc(accountOpensAll, platform);
   pcs.push(made);
   return made;
 }
+type ProofPc = Awaited<ReturnType<typeof pc>>;
+
+const prompts = (made: ProofPc) => (made.screen.told.at(-1)?.pending ?? []).filter((e) => e.action.kind === "approve_key");
+const hasKey = (made: Pc, spki: string) => made.stored().some((r) => r.relay_public_key === spki);
+const pendingList = async (made: Pc) => (await made.local("/api/devices/pending")).body.pending;
+
+async function startPending(made: ProofPc, code?: string) {
+  const paired = await provingDevice(made, code ?? await made.offerCode());
+  return Object.assign(paired, { pendingPayload: (await paired.pending).payload });
+}
+async function openPairFrame(made: Pc, code: string, opts: { features?: readonly string[]; label?: string; conn?: Parameters<typeof relayConnection>[1]; waitChallenge?: boolean } = {}) {
+  const device = await phone(), link = await relayConnection(made, opts.conn), challenged = deferred<void>();
+  if (opts.waitChallenge) link.onFrame = (f) => { if (f.type === FrameType.KEY_CHALLENGE) challenged.resolve(); };
+  await link.hello(opts.features ?? [KEY_PROOF_FEATURE]);
+  link.mux.sendSession({ type: FrameType.PAIR, flags: 0, stream_id: 0, payload: { code, label: opts.label ?? "New phone", public_key: device.spki } });
+  if (opts.waitChallenge) await bounded(challenged.promise);
+  return { device, link };
+}
+async function approveAndWait(made: ProofPc, paired: Awaited<ReturnType<typeof startPending>>, confirmId: string) {
+  const admitted = deferred<void>();
+  paired.link.onFrame = (f) => { if (f.type === FrameType.AUTH_OK) admitted.resolve(); };
+  made.screen.approve(confirmId);
+  await bounded(admitted.promise);
+}
 
 test("T71/T72: the device proves its key, waits, and is let in only when the PC's screen approves that key", async () => {
-  const made = await pc(true);
-  const code = await made.offerCode();
-  const paired = await provingDevice(made, code);
-  expect((await paired.pending).payload).toEqual({});
-  expect(made.stored().some((row) => row.relay_public_key === paired.device.spki)).toBe(false);
+  const made = await pc(true), paired = await startPending(made);
+  expect([paired.pendingPayload, hasKey(made, paired.device.spki)]).toEqual([{}, false]);
   const asked = made.screen.keyConfirm();
   expect(asked?.action).toEqual({ kind: "approve_key", pending: expect.any(String), fingerprint: paired.fingerprint });
-  const admitted = deferred<void>();
-  paired.link.onFrame = (frame) => { if (frame.type === FrameType.AUTH_OK) admitted.resolve(); };
-  made.screen.approve(asked!.id);
-  await bounded(admitted.promise);
-  expect(made.stored().find((row) => row.relay_public_key === paired.device.spki)).toBeDefined();
+  await approveAndWait(made, paired, asked!.id);
+  expect(hasKey(made, paired.device.spki)).toBe(true);
 });
 
 test("T72: a decline on the screen ends the pairing and lets nobody in", async () => {
-  const made = await pc(true);
-  const paired = await provingDevice(made, await made.offerCode());
-  await paired.pending;
+  const made = await pc(true), paired = await startPending(made);
   made.screen.decline(made.screen.keyConfirm()!.id);
-  expect(await bounded(paired.link.serverError)).toBe("auth_failed");
-  expect(made.stored().some((row) => row.relay_public_key === paired.device.spki)).toBe(false);
+  expect([await bounded(paired.link.serverError), hasKey(made, paired.device.spki)]).toEqual(["auth_failed", false]);
 });
 
 test("T71: an app that does not offer the proof is refused with a code an app from before it already shows, not left waiting", async () => {
   const made = await pc(true);
-  const device = await phone();
-  const link = await relayConnection(made);
-  await link.hello();
-  link.mux.sendSession({ type: FrameType.PAIR, flags: 0, stream_id: 0, payload: { code: await made.offerCode(), label: "Old app", public_key: device.spki } });
-  // unsupported_version is in every released decoder's list (shared/relay-mux.ts SESSION_ERRORS before key-proof-1)
+  const { link } = await openPairFrame(made, await made.offerCode(), { features: [], label: "Old app" });
   expect(await bounded(link.serverError)).toBe("unsupported_version");
 });
 
 test("T71: with the release flag off, pairing is today's: no challenge, the device is let in", async () => {
-  const made = await pc(false);
-  const device = await phone();
-  const link = await relayConnection(made);
-  const types: number[] = [];
-  link.onFrame = (frame) => { types.push(frame.type); };
-  const admitted = await link.pair(await made.offerCode(), device.spki);
-  expect(admitted.device_id).toMatch(/^[0-9a-f]{16}$/);
+  const made = await pc(false), link = await relayConnection(made), types: number[] = [];
+  link.onFrame = (f) => { types.push(f.type); };
+  expect((await link.pair(await made.offerCode(), (await phone()).spki)).device_id).toMatch(/^[0-9a-f]{16}$/);
   expect(types).not.toContain(FrameType.KEY_CHALLENGE);
 });
 
@@ -72,30 +77,20 @@ test("T71: on Linux, a pairing waits for the screen even when no screen path ans
   pcs.push(made);
   const paired = await provingDevice(made, await made.offerCode());
   await paired.pending;
-  expect(made.stored().some((row) => row.relay_public_key === paired.device.spki)).toBe(false);
+  expect(hasKey(made, paired.device.spki)).toBe(false);
 });
 
 test("T71: on a PC with no screen proof (macOS, Windows), pairing is today's, flag on or off", async () => {
   for (const platform of ["darwin", "win32"] as const) {
     const made = await pairingPc({ server: { accountOpensAll: true, platform } });
     pcs.push(made);
-    const device = await phone();
-    const link = await relayConnection(made);
-    const admitted = await link.pair(await made.offerCode(), device.spki);
-    expect(admitted.device_id).toMatch(/^[0-9a-f]{16}$/);
+    expect((await (await relayConnection(made)).pair(await made.offerCode(), (await phone()).spki)).device_id).toMatch(/^[0-9a-f]{16}$/);
   }
 });
 
 test("T72/S31: a device that goes away before it proves its key gives the code's use back, and its relay link counted it as pairing", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  const device = await phone();
-  const link = await relayConnection(made);
-  const challenged = deferred<void>();
-  link.onFrame = (frame) => { if (frame.type === FrameType.KEY_CHALLENGE) challenged.resolve(); };
-  await link.hello([KEY_PROOF_FEATURE]);
-  link.mux.sendSession({ type: FrameType.PAIR, flags: 0, stream_id: 0, payload: { code, label: "New phone", public_key: device.spki } });
-  await bounded(challenged.promise);
+  const made = await pc(), code = await made.offerCode();
+  const { device, link } = await openPairFrame(made, code, { waitChallenge: true });
   expect(link.session.pairing).toBe(true);
   link.stop();
   await bounded(link.closed);
@@ -103,43 +98,31 @@ test("T72/S31: a device that goes away before it proves its key gives the code's
 });
 
 test("T72/S31: a proved device waiting for the screen counts as pairing, and once it goes away it is no longer listed", async () => {
-  const made = await pc(true, "linux");
-  const paired = await provingDevice(made, await made.offerCode());
-  await paired.pending;
+  const made = await pc(), paired = await startPending(made);
   expect(paired.link.session.pairing).toBe(true);
   paired.link.stop();
   await bounded(paired.link.closed);
-  expect((await made.local("/api/devices/pending")).body.pending).toEqual([]);
+  expect(await pendingList(made)).toEqual([]);
 });
 
 test("T71/T72: a decline is journalled as a drop that names the device's key and name", async () => {
-  const made = await pc(true, "linux");
-  const paired = await provingDevice(made, await made.offerCode());
-  await paired.pending;
+  const made = await pc(), paired = await startPending(made);
   made.screen.decline(made.screen.keyConfirm()!.id);
   await bounded(paired.link.serverError);
   const entries = (JSON.parse(readFileSync(join(made.stateDir, JOURNAL_FILE), "utf8")) as { entries: { kind: string; key: string | null; label: string }[] }).entries;
-  expect(entries.filter((entry) => entry.kind === "drop")).toEqual([expect.objectContaining({ key: paired.device.spki, label: "New phone" })]);
+  expect(entries.filter((e) => e.kind === "drop")).toEqual([expect.objectContaining({ key: paired.device.spki, label: "New phone" })]);
 });
 
 test("S31/T71: while one proved device waits for the screen, a second device with the same code gets its own challenge", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  const first = await provingDevice(made, code);
-  await first.pending;
-  const second = await provingDevice(made, code);
-  await second.pending;
-  expect((await made.local("/api/devices/pending")).body.pending).toHaveLength(2);
+  const made = await pc(), code = await made.offerCode();
+  await startPending(made, code);
+  await startPending(made, code);
+  expect(await pendingList(made)).toHaveLength(2);
 });
 
 test("T71: a code that ends (cancelled here) drops the devices that wait on it", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  const paired = await provingDevice(made, code);
-  await paired.pending;
-  expect(made.devices.endPairing({ code })).toBe(true);
-  expect((await made.local("/api/devices/pending")).body.pending).toEqual([]);
-  expect(await bounded(paired.link.serverError)).toBe("auth_failed");
+  const made = await pc(), code = await made.offerCode(), paired = await startPending(made, code);
+  expect([made.devices.endPairing({ code }), await pendingList(made), await bounded(paired.link.serverError)]).toEqual([true, [], "auth_failed"]);
 });
 
 test("a first-link QR on an unbound Linux PC keeps Step 1's account-vouched first link", async () => {
@@ -153,132 +136,74 @@ test("a first-link QR on an unbound Linux PC keeps Step 1's account-vouched firs
 });
 
 test("T5/T71: a PC whose code pairing is paused for too many wrong codes starts no key proof", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  for (let index = 0; index < 20; index++) made.devices.noteRelayFailure("code");
-  const device = await phone();
-  const link = await relayConnection(made);
-  await link.hello([KEY_PROOF_FEATURE]);
-  link.mux.sendSession({ type: FrameType.PAIR, flags: 0, stream_id: 0, payload: { code, label: "New phone", public_key: device.spki } });
-  expect(await bounded(link.serverError)).toBe("auth_failed");
-  expect(made.screen.keyConfirm()).toBeUndefined();
+  const made = await pc(), code = await made.offerCode();
+  for (let i = 0; i < 20; i++) made.devices.noteRelayFailure("code");
+  const { link } = await openPairFrame(made, code);
+  expect([await bounded(link.serverError), made.screen.keyConfirm()]).toEqual(["auth_failed", undefined]);
 });
 
 test("T71: a relay pass that lets in no new device starts no key proof and puts nothing on the screen", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  const asked = deferred<void>();
-  const link = await relayConnection(made, { refuseNewDevice: () => { asked.resolve(); return true; } });
-  const device = await phone();
-  await link.hello([KEY_PROOF_FEATURE]);
-  link.mux.sendSession({ type: FrameType.PAIR, flags: 0, stream_id: 0, payload: { code, label: "New phone", public_key: device.spki } });
+  const made = await pc(), code = await made.offerCode(), asked = deferred<void>();
+  const { device } = await openPairFrame(made, code, { conn: { refuseNewDevice: () => { asked.resolve(); return true; } } });
   await bounded(asked.promise);
-  expect((await made.local("/api/devices/pending")).body.pending).toEqual([]);
+  expect([await pendingList(made), made.screen.keyConfirm()]).toEqual([[], undefined]);
   expect(made.devices.redeemCode(code, "code", device.spki)).toMatchObject({ ok: true });
-  expect(made.screen.keyConfirm()).toBeUndefined();
 });
-
-/** The approve_key prompts the PC's screen shows now. */
-const prompts = (made: Awaited<ReturnType<typeof pc>>) => (made.screen.told.at(-1)?.pending ?? []).filter((entry) => entry.action.kind === "approve_key");
 
 test("S31/T72: a device that goes away before its proof frees its slot: five other devices can still wait on the code", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  const gone = await relayConnection(made);
-  const challenged = deferred<void>();
-  gone.onFrame = (frame) => { if (frame.type === FrameType.KEY_CHALLENGE) challenged.resolve(); };
-  await gone.hello([KEY_PROOF_FEATURE]);
-  gone.mux.sendSession({ type: FrameType.PAIR, flags: 0, stream_id: 0, payload: { code, label: "Gone", public_key: (await phone()).spki } });
-  await bounded(challenged.promise);
+  const made = await pc(), code = await made.offerCode();
+  const { link: gone } = await openPairFrame(made, code, { label: "Gone", waitChallenge: true });
   gone.stop();
   await bounded(gone.closed);
-  for (let index = 0; index < 5; index++) await (await provingDevice(made, code)).pending;
-  expect((await made.local("/api/devices/pending")).body.pending).toHaveLength(5);
+  for (let i = 0; i < 5; i++) await startPending(made, code);
+  expect(await pendingList(made)).toHaveLength(5);
 });
 
-test("T71/T72: Revoke all while a prompt is up withdraws it; approving it then admits nobody and writes no row", async () => {
-  const made = await pc(true, "linux");
-  const paired = await provingDevice(made, await made.offerCode());
-  await paired.pending;
-  const stale = made.screen.keyConfirm()!;
-  made.devices.revokeAll();
-  expect(prompts(made)).toEqual([]);
-  made.screen.approve(stale.id);
-  expect(await bounded(paired.link.serverError)).toBe("auth_failed");
-  expect(made.stored().some((row) => row.relay_public_key === paired.device.spki)).toBe(false);
-});
-
-test("T71/T72: a relay identity reset while a prompt is up withdraws it; approving it then admits nobody", async () => {
-  const made = await pc(true, "linux");
-  const paired = await provingDevice(made, await made.offerCode());
-  await paired.pending;
-  const stale = made.screen.keyConfirm()!;
-  await made.app.context.services.relay.resetIdentity();
-  expect(prompts(made)).toEqual([]);
-  made.screen.approve(stale.id);
-  expect(made.stored().some((row) => row.relay_public_key === paired.device.spki)).toBe(false);
-});
-
-test("T71/T72: a device that goes away withdraws its prompt", async () => {
-  const made = await pc(true, "linux");
-  const paired = await provingDevice(made, await made.offerCode());
-  await paired.pending;
+test.each([
+  ["T71/T72: Revoke all while a prompt is up withdraws it; approving it then admits nobody and writes no row", "revoke"],
+  ["T71/T72: a relay identity reset while a prompt is up withdraws it; approving it then admits nobody", "reset"],
+  ["T71/T72: a device that goes away withdraws its prompt", "gone"],
+  ["T71/T72: a code that runs out drops the devices waiting on it and withdraws their prompts, with nobody looking", "expire"],
+] as const)("%s", async (_name, cause) => {
+  const made = await pc();
+  const clock = cause === "expire" ? new TestClock() : null;
+  if (clock) made.devices.useClock(clock);
+  const paired = await startPending(made);
   expect(prompts(made)).toHaveLength(1);
-  paired.link.stop();
-  await bounded(paired.link.closed);
+  const stale = made.screen.keyConfirm()!;
+  if (cause === "revoke") made.devices.revokeAll();
+  else if (cause === "reset") await made.app.context.services.relay.resetIdentity();
+  else if (cause === "gone") { paired.link.stop(); await bounded(paired.link.closed); }
+  else clock!.advance(10 * 60_000 + 1);
   expect(prompts(made)).toEqual([]);
+  if (cause === "revoke" || cause === "reset") {
+    made.screen.approve(stale.id);
+    if (cause === "revoke") expect(await bounded(paired.link.serverError)).toBe("auth_failed");
+    expect(hasKey(made, paired.device.spki)).toBe(false);
+  } else if (cause === "expire") {
+    expect([await bounded(paired.link.serverError), await pendingList(made)]).toEqual(["auth_failed", []]);
+  }
 });
 
 test("S31/T71: admitting one of two devices on a code withdraws the other's prompt, and approving that stale prompt admits nobody", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  const first = await provingDevice(made, code);
-  await first.pending;
-  const second = await provingDevice(made, code);
-  await second.pending;
-  const [one, two] = prompts(made);
-  const admitted = deferred<void>();
-  first.link.onFrame = (frame) => { if (frame.type === FrameType.AUTH_OK) admitted.resolve(); };
-  const firstPrompt = [one, two].find((entry) => entry!.action.fingerprint === first.fingerprint)!;
-  const secondPrompt = [one, two].find((entry) => entry!.action.fingerprint === second.fingerprint)!;
-  made.screen.approve(firstPrompt.id);
-  await bounded(admitted.promise);
-  expect(await bounded(second.link.serverError)).toBe("auth_failed");
-  expect(prompts(made)).toEqual([]);
-  made.screen.approve(secondPrompt.id);
-  expect(made.stored().some((row) => row.relay_public_key === second.device.spki)).toBe(false);
-});
-
-test("T71/T72: a code that runs out drops the devices waiting on it and withdraws their prompts, with nobody looking", async () => {
-  const made = await pc(true, "linux");
-  const clock = new TestClock();
-  made.devices.useClock(clock);
-  const paired = await provingDevice(made, await made.offerCode());
-  await paired.pending;
-  expect(prompts(made)).toHaveLength(1);
-  clock.advance(10 * 60_000 + 1);
-  expect(prompts(made)).toEqual([]);
-  expect(await bounded(paired.link.serverError)).toBe("auth_failed");
-  expect((await made.local("/api/devices/pending")).body.pending).toEqual([]);
+  const made = await pc(), code = await made.offerCode();
+  const [first, second] = [await startPending(made, code), await startPending(made, code)];
+  const current = prompts(made);
+  await approveAndWait(made, first, current.find((e) => e.action.fingerprint === first.fingerprint)!.id);
+  expect([await bounded(second.link.serverError), prompts(made)]).toEqual(["auth_failed", []]);
+  made.screen.approve(current.find((e) => e.action.fingerprint === second.fingerprint)!.id);
+  expect(hasKey(made, second.device.spki)).toBe(false);
 });
 
 test("S13-1: a code that ends after the proof is published, before the relay goes on, sends no KEY_PENDING and puts no prompt up", async () => {
-  const made = await pc(true, "linux");
-  const code = await made.offerCode();
-  const sent: number[] = [];
+  const made = await pc(), code = await made.offerCode(), sent: number[] = [];
   const asks = spyOn(made.app.context.services.localConfirms!, "request");
   const send = MuxEngine.prototype.sendSession;
   const outbound = spyOn(MuxEngine.prototype, "sendSession").mockImplementation(function (this: MuxEngine, frame) { sent.push(frame.type); return send.call(this, frame); });
-  // the code ends two turns after the entry is published: after KeyProofPairings.prove has named it for the session
-  // and resolved, before the relay session goes on to KEY_PENDING (the gate's handoff; one turn sooner the session is
-  // still unnamed and the prove() check refuses, one turn later KEY_PENDING has gone out legitimately)
   const stop = made.app.context.services.pendingRedemptions!.onChange(() => { stop(); queueMicrotask(() => queueMicrotask(() => { made.devices.endPairing({ code }); })); });
   try {
     const paired = await provingDevice(made, code);
-    expect(await bounded(paired.link.serverError)).toBe("auth_failed");
-    expect(sent).not.toContain(FrameType.KEY_PENDING);
+    expect([await bounded(paired.link.serverError), sent.includes(FrameType.KEY_PENDING), made.screen.keyConfirm(), await pendingList(made)]).toEqual(["auth_failed", false, undefined, []]);
     expect(asks).not.toHaveBeenCalled();
-    expect(made.screen.keyConfirm()).toBeUndefined();
-    expect((await made.local("/api/devices/pending")).body.pending).toEqual([]);
   } finally { outbound.mockRestore(); asks.mockRestore(); }
 });
