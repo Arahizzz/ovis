@@ -7,6 +7,91 @@ between releases do not reach them. Remote-PC runtime bundles are versioned sepa
 
 ## [Unreleased]
 
+## [0.5.15] - 2026-12-04
+
+### Added
+- Attach an ACP v1 agent by adding a driver spec. Its permission requests still go to a person.
+  ([#5232](https://github.com/devswha/ovis/pull/5232))
+- When this PC's firewall keeps phones off the direct connection's port, **Direct connection** in
+  Settings says so, with the one command that opens it for this PC's system (firewalld, ufw, macOS
+  or Windows) and **Copy**.
+  ([#5235](https://github.com/devswha/ovis/pull/5235))
+- FAP callers see a child's pending questions as `requests` in `thread_read` and answer them
+  with `request_answer`. Permission requests still go to a person.
+  ([#5232](https://github.com/devswha/ovis/pull/5232))
+- An agent can list its own closed children's sessions with FAP `sessions` and go on in one with
+  `thread_create({ session })`, for Claude Code, Codex, OmO and omp.
+  ([#5232](https://github.com/devswha/ovis/pull/5232))
+- Hide the separate Agents list when agents are shown under workspaces, giving the PCs list more room.
+  ([#5237](https://github.com/devswha/ovis/pull/5237) by @sskys18)
+- Ovis installed with `install.sh` on Linux or macOS now updates from Settings → **About** →
+  **Update and restart**, as other installs do: it downloads the new release's signed binary and
+  switches to it once it answers, instead of asking you to run the installer again. Windows still
+  updates by running the installer again.
+  ([#5231](https://github.com/devswha/ovis/pull/5231))
+- Settings → Appearance → **List switch atop the sidebar** (off by default) adds a switch at the top of
+  the sidebar that shows **All** lists as before, only **Workspaces**, or only **Agents**, each alone at
+  full height, remembered per device. Agents alone lists them by state (Needs you, Working, Done, Idle),
+  or in your named groups when you have some. The **+** at the end of the switch opens New tab with
+  agent… for the workspace you have open.
+  ([#5184](https://github.com/devswha/ovis/pull/5184) by @bjonathan)
+
+### Changed
+- An alert names the window its pane is in, when herdr has a name for it: the in-app card, the system
+  notification and the push say `distark_config · ovis` rather than the project alone, so the
+  sessions of one project send alerts telling them apart.
+  ([#5208](https://github.com/devswha/ovis/pull/5208) by @jtoy)
+- The Browser panel shows one card per agent: a picture of the page it works on (press it to watch
+  it large and take control) and one line of what it is doing now, such as
+  `Clicking “First post” on News`, with its earlier steps folded behind that line. It works the same
+  for the desktop app's built-in browser and a PC's own browser. The line names the field an agent
+  types in, not what it types, and leaves out the query of an address.
+  ([#5228](https://github.com/devswha/ovis/pull/5228))
+- On herdr-core, reading a working agent's screen for a waiting card no longer reads the whole core
+  each time: with 30 working agents the server sends herdr-core about half as many requests a second.
+  ([#5230](https://github.com/devswha/ovis/pull/5230))
+- In the phone apps and app.ovis.sh, Add PC is the sidebar's last row and in the header's PC menu, and
+  opens Add PC itself with Back to the PC: there is no list of PCs to pick from on the way.
+  ([#5234](https://github.com/devswha/ovis/pull/5234))
+
+### Fixed
+- A message sent to Agy with a terminal prompt's icons pasted in (Nerd Font private-use characters,
+  which Agy leaves out of what it records) no longer stays under the chat as still waiting.
+  ([#5240](https://github.com/devswha/ovis/pull/5240) by @Yoonwoo-Ha)
+- Android Nightly updates can install over the previous signed Nightly without losing paired PCs or settings. Switch from a debug-signed Nightly once by uninstalling it first.
+  ([#5239](https://github.com/devswha/ovis/pull/5239))
+- Copying or quoting rendered KaTeX formulas from chat now outputs clean LaTeX instead of
+  duplicated, broken MathML and visual glyphs.
+  ([#5257](https://github.com/devswha/ovis/pull/5257) by @ITCJ)
+- In the desktop app, an account PC whose first open failed no longer stays a plain link row with
+  no workspaces under it until the window is left and shown again: it is checked and opened again by
+  itself after 10 seconds, then less often. This was most visible right after signing in, when each
+  PC holds the new sign-in for ten seconds.
+  ([#5244](https://github.com/devswha/ovis/pull/5244))
+- A GJC pane no longer reads INPUT for good after a question it asked was interrupted without an
+  answer: the next prompt clears it, so the row shows the agent working again.
+  ([#5238](https://github.com/devswha/ovis/pull/5238) by @sskys18)
+- A new version that starts but then keeps stopping within its first ten minutes is replaced by the
+  version that ran before it, and Settings says so, instead of Ovis restarting it until it gives up
+  and stays down.
+  ([#5231](https://github.com/devswha/ovis/pull/5231))
+- The masked password field no longer stays up after the program has moved past its prompt when the
+  terminal was resized at the same moment (a phone turned, its keyboard closed).
+  ([#5233](https://github.com/devswha/ovis/pull/5233))
+- The phone apps' sidebar lists every PC of the account: a PC opened through the account rather than a
+  pairing is a tree of its own too, no PC shows twice, and the PCs that are off sit in one "N PCs off"
+  fold instead of looking on.
+  ([#5234](https://github.com/devswha/ovis/pull/5234))
+- The PC whose pane is shown in the phone apps unfolds to show its workspaces, and the top bar names
+  the PC the pane is on after moving between PCs, never an internal ID.
+  ([#5234](https://github.com/devswha/ovis/pull/5234))
+- Polling a PC whose built-in server browser is turned off no longer leaves unread 404 fetch
+  responses open in the renderer; error bodies are now drained or cancelled and polling backs off
+  to once a minute on `no_server_browser` (turning the browser on in Settings reads its tabs at
+  once), preventing Linux Electron renderers from exhausting
+  their file descriptor limit and turning black after ~30 minutes.
+  ([#5256](https://github.com/devswha/ovis/pull/5256) by @almaz-uno)
+
 ## [0.5.14] - 2026-12-02
 
 ### Added
@@ -15116,7 +15201,8 @@ First public version.
 - Installable PWA, a mobile key bar, web push alerts and optional token auth.
 - Distribution as a herdr plugin.
 
-[Unreleased]: https://github.com/devswha/ovis/compare/v0.5.14...HEAD
+[Unreleased]: https://github.com/devswha/ovis/compare/v0.5.15...HEAD
+[0.5.15]: https://github.com/devswha/ovis/compare/v0.5.14...v0.5.15
 [0.5.14]: https://github.com/devswha/ovis/compare/v0.5.13...v0.5.14
 [0.5.13]: https://github.com/devswha/ovis/compare/v0.5.12...v0.5.13
 [0.5.12]: https://github.com/devswha/ovis/compare/v0.5.11...v0.5.12
