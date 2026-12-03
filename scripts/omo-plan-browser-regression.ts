@@ -197,6 +197,7 @@ setInterval(() => {}, 1000);
         width: 390,
         height: 844,
         phone: true,
+        contextOptions: { deviceScaleFactor: 3 },
         language: "en",
         theme: "light",
         storage: { [`ovis:view:${paneId}`]: "chat" },

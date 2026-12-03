@@ -321,26 +321,33 @@ function buildIndex(root: string): RepoIndex {
 
   for (const script of scripts) {
     const ownScripts = new Set<string>([script]);
+    // a shared harness and what it loads are imports of the script, so a change there selects it, but their words are
+    // not the script's: they would tie every script that loads the harness to one another
+    const harnesses = new Set<string>();
     const direct = new Set<string>();
     const pending = [script];
     while (pending.length > 0) {
       const current = pending.pop()!;
       const text = readText(current);
-      for (const dep of importsIn(current)) {
-        if (!dep.startsWith("scripts/") || SHARED_HARNESS_SCRIPTS.has(dep)) {
+      const viaHarness = harnesses.has(current);
+      const follow = (dep: string): void => {
+        if (!dep.startsWith("scripts/")) {
           direct.add(dep);
+        } else if (viaHarness || SHARED_HARNESS_SCRIPTS.has(dep)) {
+          direct.add(dep);
+          if (!harnesses.has(dep) && !ownScripts.has(dep)) {
+            harnesses.add(dep);
+            pending.push(dep);
+          }
         } else if (!ownScripts.has(dep)) {
           ownScripts.add(dep);
           pending.push(dep);
         }
-      }
+      };
+      for (const dep of importsIn(current)) follow(dep);
       for (const match of text.matchAll(/import\.meta\.dir,\s*["']([\w.-]+\.tsx?)["']/g)) {
         const child = `scripts/${match[1]!}`;
-        if (SHARED_HARNESS_SCRIPTS.has(child)) direct.add(child);
-        else if (!ownScripts.has(child) && existsSync(join(root, child))) {
-          ownScripts.add(child);
-          pending.push(child);
-        }
+        if (existsSync(join(root, child))) follow(child);
       }
     }
     const tokens = new Set<string>();

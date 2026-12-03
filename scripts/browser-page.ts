@@ -9,6 +9,10 @@ export interface BrowserPageOptions {
   readonly viewport?: { width: number; height: number };
   readonly width?: number;
   readonly height?: number;
+  /**
+   * A touch phone: `isMobile` and `hasTouch` at the default scale of 1, and 390x844 unless sized otherwise. Never
+   * inferred from the width; a script that wants a device scale passes `deviceScaleFactor` in `contextOptions`.
+   */
   readonly phone?: boolean;
   readonly theme?: "light" | "dark";
   readonly language?: string;
@@ -66,7 +70,7 @@ export async function waitUntil(check: () => boolean | Promise<boolean>, label: 
 }
 
 export async function launchBrowser(args: string[] = ["--no-sandbox"], ignoreDefaultArgs?: string[]): Promise<Browser> {
-  return chromium.launch({ executablePath: chromePath(), headless: true, args, ignoreDefaultArgs });
+  return chromium.launch({ executablePath: chromePath(), headless: process.env["HEADED"] !== "1", args, ignoreDefaultArgs });
 }
 
 export async function withBrowser<T>(args: string[] | undefined, run: (browser: Browser) => Promise<T>, ignoreDefaultArgs?: string[]): Promise<T> {
@@ -83,8 +87,8 @@ export async function withBrowserPage<T>(
   options: BrowserPageOptions,
   run: (session: BrowserPageSession) => Promise<T>,
 ): Promise<T> {
-  const width = options.width ?? (options.phone ? 390 : undefined);
-  const phone = options.phone ?? (width !== undefined && width <= 500);
+  const phone = options.phone ?? false;
+  const width = options.width ?? (phone ? 390 : undefined);
   const viewport = options.viewport !== undefined
     ? options.viewport
     : width !== undefined
@@ -93,7 +97,7 @@ export async function withBrowserPage<T>(
   const locale = options.contextOptions?.locale ?? (options.language === "ko" ? "ko-KR" : "en-US");
   const contextOptions: BrowserContextOptions = {
     viewport,
-    ...(phone ? { deviceScaleFactor: 3, isMobile: true, hasTouch: true } : {}),
+    ...(phone ? { isMobile: true, hasTouch: true } : {}),
     locale,
     ...(options.theme ? { colorScheme: options.theme } : {}),
     ...options.contextOptions,

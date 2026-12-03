@@ -85,9 +85,11 @@ export async function withLiveBrowser<T>(
   } finally {
     const cleanupErrors: unknown[] = [];
     try { await browser?.close(); } catch (error) { cleanupErrors.push(error); }
-    try { server?.stop(); } catch (error) { cleanupErrors.push(error); }
+    try { await server?.stop(); } catch (error) { cleanupErrors.push(error); }
     for (const workspaceId of ownedWorkspaces.splice(0).reverse()) {
-      try { await workspaceClose(workspaceId); } catch {}
+      try { await workspaceClose(workspaceId); } catch (error) {
+        if ((error as { code?: unknown } | null)?.code !== "workspace_not_found") cleanupErrors.push(error);
+      }
     }
     try { rmSync(root, { recursive: true, force: true }); } catch (error) { cleanupErrors.push(error); }
     if (cleanupErrors.length > 0) {

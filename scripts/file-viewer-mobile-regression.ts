@@ -92,7 +92,6 @@ async function checkLayout(): Promise<void> {
       for (const scenario of cases.filter((item) => !process.env["FILE_VIEWER_CASE"] || item.name === process.env["FILE_VIEWER_CASE"])) {
         await withBrowserPage(browser, {
           width: scenario.width, height: scenario.height, phone: scenario.touch, timeoutMs: 10_000,
-          contextOptions: scenario.touch ? { deviceScaleFactor: 1 } : undefined,
         }, async ({ page, errors }) => {
           for (const image of ["tall", "wide"]) {
             const label = `${scenario.name}/${image}`;

@@ -443,6 +443,14 @@ describe("demo launches", () => {
     expect(demoLaunches("scripts/x.test.ts", second)).toEqual([]);
   });
 
+  it("counts a browser harness's launch, however it is imported, and not a function of the same name from elsewhere", () => {
+    const demo = "import { buildDemoApp } from \"./demo-build.ts\";\n";
+    expect(found(`${demo}import { launchBrowser, withBrowser } from "./browser-page.ts";\nconst browser = await launchBrowser();\nawait withBrowser(undefined, async () => {});`)).toBe(2);
+    expect(found(`${demo}import { launchBrowser as open } from "./browser-page.ts";\nimport * as fixture from "./fixture-browser-harness.ts";\nawait open();\nawait fixture.withBunFixtureBrowser({ tempPrefix: "x-", entry: "x.tsx" }, async () => {});`)).toBe(2);
+    expect(found(`${demo}const { withLiveBrowser: live } = await import("./live-browser-harness.ts");\nawait live({ tempPrefix: "x-" }, async () => {});`)).toBe(1);
+    expect(found(`${demo}import { withLiveBrowser } from "./verify-ui-live.ts";\nawait withLiveBrowser(async () => {});`)).toBe(0);
+  });
+
   it("counts none in a script that builds no demo, or leaves the launch to the harness", () => {
     expect(found("const server = await createServer();\nconst browser = await chromium.launch({ headless: true });")).toBe(0);
     expect(found("import { withDemoBrowser } from \"./demo-browser.ts\";\nawait withDemoBrowser({ tempPrefix: \"x-\" }, async ({ newContext }) => { await newContext(); });")).toBe(0);

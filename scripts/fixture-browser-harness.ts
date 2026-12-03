@@ -21,10 +21,13 @@ export interface BunFixtureBrowserOptions {
   readonly tempPrefix: string;
   readonly entry: string;
   readonly define?: Record<string, string>;
+  /** The page at `/`; by default the entry's bundle and stylesheet in a page with no doctype (quirks mode). */
   readonly html?: string;
   readonly fetch?: (request: Request, url: URL, root: string) => Response | null | undefined | Promise<Response | null | undefined>;
   readonly headers?: Record<string, string>;
   readonly args?: string[];
+  /** The browser to run in, in place of Chromium from `launchBrowser(args)`. */
+  readonly launch?: () => Promise<Browser>;
   beforeServe?(root: string): void | Promise<void>;
 }
 
@@ -34,7 +37,7 @@ export async function withBunFixtureBrowser<T>(
 ): Promise<T> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), options.tempPrefix)));
   const stem = basename(options.entry).replace(/\.[cm]?[jt]sx?$/, "");
-  const html = options.html ?? `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/${stem}.css"></head><body><div id="root"></div><script type="module" src="/${stem}.js"></script></body></html>`;
+  const html = options.html ?? `<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/${stem}.css"></head><body><div id="root"></div><script type="module" src="/${stem}.js"></script></body></html>`;
   let server: ReturnType<typeof Bun.serve> | undefined;
   let browser: Browser | undefined;
   try {
@@ -65,7 +68,7 @@ export async function withBunFixtureBrowser<T>(
         return options.headers ? new Response(file, { headers: options.headers }) : new Response(file);
       },
     });
-    const openedBrowser = browser = await launchBrowser(options.args);
+    const openedBrowser = browser = await (options.launch ?? (() => launchBrowser(options.args)))();
     const { port } = server;
     assert.ok(port, "the Bun fixture must listen on a TCP port");
     const origin = `http://127.0.0.1:${port}`;

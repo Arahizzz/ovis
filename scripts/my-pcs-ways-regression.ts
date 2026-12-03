@@ -37,12 +37,14 @@ interface App { readonly saved: readonly string[]; readonly names?: Readonly<Rec
 
 /** A page of the hosted shell in a phone app that saved `app`'s PCs, with Tailscale off on the phone. */
 async function withAppPage(browser: Browser, origin: string, width: number, app: App, run: (page: Page) => Promise<void>): Promise<void> {
+  const phone = width === 390;
   await withBrowserPage(browser, {
     width,
+    phone,
     language: "en",
     url: `${origin}/`,
     // reduced motion: More ways' glyph turns at once, so a picture never catches it half way
-    contextOptions: { reducedMotion: "reduce" },
+    contextOptions: { reducedMotion: "reduce", ...(phone ? { deviceScaleFactor: 3 } : {}) },
     checkErrors: `${width}px`,
     beforeGoto: async (_page, context) => {
       await context.addInitScript((saved: App) => {

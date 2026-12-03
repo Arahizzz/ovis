@@ -11,6 +11,7 @@ const asked: string[] = [];
 await withBunFixtureBrowser({
   tempPrefix: "ovis-visualization-qa-",
   entry: "scripts/chat-visualization-fixture.tsx",
+  html: '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/chat-visualization-fixture.css"></head><body><div id="root"></div><script type="module" src="/chat-visualization-fixture.js"></script></body></html>',
   define: { "process.env.NODE_ENV": '"production"' },
   headers: { "content-security-policy": CONTENT_SECURITY_POLICY },
   args: ["--no-sandbox", "--accept-lang=en-US"],

@@ -19,6 +19,7 @@ const terminalReads: string[] = [];
 await withBunFixtureBrowser({
   tempPrefix: "ovis-devin-chat-browser-",
   entry: "scripts/chat-virtual-fixture.tsx",
+  html: '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/chat-virtual-fixture.css"></head><body><div id="root"></div><script type="module" src="/chat-virtual-fixture.js"></script></body></html>',
   beforeServe(root) {
     dbPath = join(root, "sessions.db");
     const db = new Database(dbPath);

@@ -68,7 +68,7 @@ await withBunFixtureBrowser({
     // "ipad" is an iPad home-screen app in landscape: the platform and the portrait-valued screen iPadOS reports
     await openPage({
       url: `${origin}/?inset=${mobile ? 34 : 0}${scenario === "standalone" || scenario === "browser-short" ? "&short" : ""}`,
-      phone: false, checkErrors: true,
+      checkErrors: true,
       contextOptions: scenario === "ipad"
         ? { viewport: { width: 1180, height: 820 }, screen: { width: 820, height: 1180 }, isMobile: true, hasTouch: true }
         : { viewport: mobile ? { width: 393, height: 852 } : { width: 1280, height: 800 }, isMobile: mobile, hasTouch: mobile },
@@ -298,7 +298,7 @@ await withBunFixtureBrowser({
     ["phone landscape", { width: 852, height: 393 }, { width: 852, height: 393 }, 372, 1, false, true, false],
   ] as const) {
     await openPage({
-      phone: false, contextOptions: { viewport: size, screen, isMobile: true, hasTouch: true },
+      contextOptions: { viewport: size, screen, isMobile: true, hasTouch: true },
       beforeGoto: async (_page, context) => {
         await context.addInitScript(({ layout, visual, scale, pinched, standalone }) => {
           const fake = new EventTarget();
@@ -327,7 +327,7 @@ await withBunFixtureBrowser({
   // desktop browser never arms it
   for (const [ios, width] of [[true, 393], [true, 1180], [false, 1180]] as const) {
     await openPage({
-      phone: false, contextOptions: { viewport: { width, height: 820 }, hasTouch: ios },
+      contextOptions: { viewport: { width, height: 820 }, hasTouch: ios },
       beforeGoto: ios ? async (_page, context) => {
         await context.addInitScript(() => {
           Object.defineProperty(Navigator.prototype, "platform", { configurable: true, get: () => "MacIntel" });
@@ -411,7 +411,7 @@ await withBunFixtureBrowser({
   }
   for (const width of [393, 1180]) {
     await openPage({
-      phone: false, contextOptions: { viewport: { width, height: 820 }, hasTouch: true },
+      contextOptions: { viewport: { width, height: 820 }, hasTouch: true },
       beforeGoto: async (_page, context) => {
         await context.addInitScript(() => {
           Object.defineProperty(Navigator.prototype, "platform", { configurable: true, get: () => "iPhone" });
@@ -451,7 +451,7 @@ await withBunFixtureBrowser({
     ["desktop", 800, 1, air, false, true, false, true, null],
   ] as const) {
     await openPage({
-      phone: false, contextOptions: { viewport: { width, height: 820 }, screen, hasTouch: ipad },
+      contextOptions: { viewport: { width, height: 820 }, screen, hasTouch: ipad },
       beforeGoto: async (_page, context) => {
         await context.addInitScript(({ width, scale, portrait, standalone, ipad, os26 }) => {
           if (ipad) {

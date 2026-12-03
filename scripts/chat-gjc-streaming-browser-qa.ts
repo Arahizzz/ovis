@@ -157,7 +157,7 @@ await withBunFixtureBrowser({
         const rewriteAt = scenario === "todo" ? "call todo 2" : "call gamma";
 
         await openPage({
-          width, height: width === 390 ? 844 : 900, phone: false, language: "en", theme: "dark", timeoutMs: 15_000,
+          width, height: width === 390 ? 844 : 900, language: "en", theme: "dark", timeoutMs: 15_000,
           beforeGoto: async (_page, context) => {
             await context.addInitScript(() => {
               const qa = window as unknown as { qaBytes: number; fetch: (...args: Parameters<typeof fetch>) => Promise<Response> };

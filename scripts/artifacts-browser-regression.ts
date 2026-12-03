@@ -5,6 +5,7 @@ import { withBunFixtureBrowser } from "./fixture-browser-harness.ts";
 await withBunFixtureBrowser({
   tempPrefix: "ovis-artifacts-",
   entry: "scripts/artifacts-fixture.tsx",
+  html: '<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/artifacts-fixture.css"></head><body><div id="root"></div><script type="module" src="/artifacts-fixture.js"></script></body></html>',
   fetch(_request, { pathname }) {
     if (pathname !== "/api/pane/artifacts") return null;
     return Response.json({ artifacts: Array.from({ length: 40 }, (_, index) => ({
