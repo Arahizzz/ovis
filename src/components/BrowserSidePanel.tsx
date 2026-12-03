@@ -73,13 +73,14 @@ export function BrowserSidePanel({ browser, server = null, pane, agentOf, onOpen
   const artifacts = usePaneArtifacts(pane?.agent === "claude" ? pane.id : null, pane?.status, false);
   // in the person's own browser a card is named by that browser and where the agent's window is: there the agent is signed in as the person
   const own = server?.browser ?? null;
-  const cards: CardTab[] = server !== null
-    ? server.tabs.map((tab) => ({ key: tab.id, title: own === null ? tab.title : [own, shortAddress(tab.address)].filter(Boolean).join(" · "), address: tab.address, loading: false, held: false, agent: tab.agent, picture: () => serverBrowserPicture(server.machineId, tab.id), ...(onOpenServer ? { open: () => onOpenServer(tab.id) } : {}),
-      ...(own !== null && server.watching !== true ? { shown: { browser: own, show: () => showServerBrowserTab(server.machineId, tab.id) } } : {}) }))
-    : (browser?.tabs ?? []).filter((tab) => tab.profile === "agent").map((tab) => ({
+  const serverCards: CardTab[] = server === null ? [] : server.tabs.map((tab) => ({ key: tab.id, title: own === null ? tab.title : [own, shortAddress(tab.address)].filter(Boolean).join(" · "), address: tab.address, loading: false, held: false, agent: tab.agent, picture: () => serverBrowserPicture(server.machineId, tab.id), ...(onOpenServer ? { open: () => onOpenServer(tab.id) } : {}),
+      ...(own !== null && server.watching !== true ? { shown: { browser: own, show: () => showServerBrowserTab(server.machineId, tab.id) } } : {}) }));
+  // this PC's own built-in browser keeps the tabs of agents started on it before the person chose their own browser
+  const builtInCards: CardTab[] = server !== null && server.machineId !== "local" ? [] : (browser?.tabs ?? []).filter((tab) => tab.profile === "agent").map((tab) => ({
       key: String(tab.id), title: tab.title, address: tab.address, loading: tab.loading, held: tab.held, agent: tab.owner === null ? null : agentOf(tab.owner),
       picture: () => browserTabThumbnail(tab.id), close: () => closeBrowserTab(tab.id), open: () => onOpen(tab.id),
     }));
+  const cards = [...serverCards, ...builtInCards];
   // the agents told to browse here (Settings → Browser → Browser tool), so it is plain which one opens its pages in this panel
   const { settings } = useSettings();
   const users = BROWSER_TOOL_AGENTS.filter((agent) => settings.agentBrowserTools[agent] === BUILT_IN_BROWSER_TOOL).map(agentName);

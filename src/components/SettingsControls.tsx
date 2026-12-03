@@ -407,7 +407,7 @@ export function SettingsRow({ label, description, keywords, held = false, htmlFo
       <div className={`settings-row-text${Icon !== undefined || mark !== undefined ? " has-icon" : ""}`}>
         {changed || Icon !== undefined || mark !== undefined || lead !== undefined ? (
           <span className="settings-label-line">
-            {describedByRow(lead, description !== undefined ? sentenceId : undefined)}
+            <SettingsRowSentence.Provider value={description !== undefined ? sentenceId : undefined}>{describedByRow(lead, description !== undefined ? sentenceId : undefined)}</SettingsRowSentence.Provider>
             {mark !== undefined ? <span className="settings-row-icon settings-row-mark" aria-hidden="true">{mark}</span> : Icon !== undefined && <Icon className="settings-row-icon" aria-hidden="true" />}
             {label_}
             {changed && <button type="button" className="settings-reset" title={t("Restore defaults")} aria-label={`${t("Restore defaults")}: ${label}`} onClick={(event) => {
@@ -445,7 +445,9 @@ export function Toggle({ checked, label, onChange, disabled, id, describedBy }: 
  * label's `htmlFor`). The radios of one `name` are one question: the arrow keys move the choice between them.
  */
 export function SettingsRadio({ id, name, checked, onChoose }: { id: string; name: string; checked: boolean; onChoose: () => void }) {
-  return <label className="settings-radio"><input type="radio" id={id} name={name} checked={checked} onChange={onChoose} /></label>;
+  // a component of its own, so the row's sentence is given here (describedByRow reaches only native controls)
+  const sentence = useContext(SettingsRowSentence);
+  return <label className="settings-radio"><input type="radio" id={id} name={name} checked={checked} onChange={onChoose} aria-describedby={sentence} /></label>;
 }
 
 export function SettingsSelect({ className, children, ...props }: ComponentProps<"select">) {

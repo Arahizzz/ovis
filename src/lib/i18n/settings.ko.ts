@@ -332,7 +332,7 @@ export const SETTINGS_KO: Record<string, string> = {
   "Download Chrome": "Chrome 내려받기",
   "Downloading {percent}%": "내려받는 중 {percent}%",
   "Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Agents you start from Ovis afterwards browse here too (Settings → Browser → Browser tool). Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.": "웹 페이지를 이 앱 안의 탭으로 엽니다. 탭은 사이드바의 브라우저 아래에 모이고 패널 옆에 열립니다. 이후 Ovis에서 띄우는 에이전트도 여기서 브라우저를 씁니다(설정 → 브라우저 → 브라우저 도구). 이 탭은 다른 곳의 로그인을 쓰지 않고, 에이전트 탭의 쿠키는 따로 보관됩니다.",
-  "Agents never load these sites or their subdomains, in whichever browser they use. The built-in browser keeps them from your tabs too. One site per line.": "에이전트는 어느 브라우저를 쓰든 이 사이트와 하위 도메인을 열지 않습니다. 내장 브라우저는 내 탭에서도 열지 않습니다. 한 줄에 사이트 하나씩 적습니다.",
+  "Ovis never loads these sites or their subdomains for agents, in its browser or yours; a browser tool an agent runs itself is not covered. The built-in browser keeps them from your tabs too. One site per line.": "Ovis는 에이전트를 위해 이 사이트와 하위 도메인을 열지 않습니다. Ovis 브라우저든 내 브라우저든 같고, 에이전트가 따로 띄운 브라우저 도구는 해당하지 않습니다. 내장 브라우저는 내 탭에서도 열지 않습니다. 한 줄에 사이트 하나씩 적습니다.",
   "Browser agents use": "에이전트가 쓰는 브라우저",
   "My browser": "내 브라우저",
   "Agents browse in a browser of yours on this PC, signed in as you. Each gets a window of its own and never sees your tabs.": "에이전트가 이 PC에 있는 내 브라우저를 내 로그인 그대로 씁니다. 에이전트마다 자기 창에서만 일하고 내 탭은 보지 못합니다.",

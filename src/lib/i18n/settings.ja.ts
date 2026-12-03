@@ -332,7 +332,7 @@ export const SETTINGS_JA: Record<string, string> = {
   "Download Chrome": "Chrome をダウンロード",
   "Downloading {percent}%": "ダウンロード中 {percent}%",
   "Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Agents you start from Ovis afterwards browse here too (Settings → Browser → Browser tool). Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.": "Web ページをこのアプリ内のタブで開きます。タブはサイドバーのブラウザの下に並び、ペインの横に開きます。この後 Ovis から起動するエージェントもここでブラウズします（設定 → ブラウザー → ブラウザツール）。このタブは他で使うログインを使わず、エージェントのタブの Cookie は別に保たれます。",
-  "Agents never load these sites or their subdomains, in whichever browser they use. The built-in browser keeps them from your tabs too. One site per line.": "エージェントは、どのブラウザーを使っていても、これらのサイトとそのサブドメインを開きません。内蔵ブラウザーは自分のタブでも開きません。1 行に 1 サイトずつ書きます。",
+  "Ovis never loads these sites or their subdomains for agents, in its browser or yours; a browser tool an agent runs itself is not covered. The built-in browser keeps them from your tabs too. One site per line.": "Ovis はエージェントのためにこれらのサイトとそのサブドメインを開きません。Ovis のブラウザーでも自分のブラウザーでも同じで、エージェントが自分で動かすブラウザーツールは対象外です。内蔵ブラウザーは自分のタブでも開きません。1 行に 1 サイトずつ書きます。",
   "Browser agents use": "エージェントが使うブラウザー",
   "My browser": "自分のブラウザー",
   "Agents browse in a browser of yours on this PC, signed in as you. Each gets a window of its own and never sees your tabs.": "エージェントは、この PC にある自分のブラウザーを自分のログインのまま使います。エージェントごとに専用のウィンドウで動き、自分のタブは見えません。",

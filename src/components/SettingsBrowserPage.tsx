@@ -128,7 +128,8 @@ function AgentBrowserGroup({ pcName, app, builtInRow }: { pcName: string | null;
     : [...(found ?? []), { id: chosen.id, name: chosen.name, state: found === null ? null : "needs_step" }];
   const state = chosen === null ? null : browsers.find((browser) => browser.id === chosen.id)?.state ?? null;
   const choices = local && browsers.length > 0;
-  const blocked = chosen !== null || (builtInRow && settings.builtInBrowser);
+  // the built-in browser of a PC's desktop app is on there whether or not its switch is on this device's page
+  const blocked = chosen !== null || ((builtInRow || app) && settings.builtInBrowser);
   if (!choices && !blocked) return null;
   const choose = (id: OwnBrowserId) => update({ agentBrowser: id });
   return <SettingsGroup title={t("Browser agents use")} where={pcName} section="agent-browser">
@@ -185,7 +186,7 @@ function BlockedSitesRow() {
       if (box.dataset["edited"] === "true") update$.current({ browserBlockedSites: browserBlockedSites(box.value.split("\n")) });
     };
   }, []);
-  return <SettingsRow icon={Ban} label={t("Blocked sites")} description={t("Agents never load these sites or their subdomains, in whichever browser they use. The built-in browser keeps them from your tabs too. One site per line.")} wide reset={["browserBlockedSites"]}>
+  return <SettingsRow icon={Ban} label={t("Blocked sites")} description={t("Ovis never loads these sites or their subdomains for agents, in its browser or yours; a browser tool an agent runs itself is not covered. The built-in browser keeps them from your tabs too. One site per line.")} wide reset={["browserBlockedSites"]}>
     <textarea ref={holdBlockedBox} key={settings.browserBlockedSites.join("\n")} className="input settings-blocked-sites" rows={4} aria-label={t("Blocked sites")} placeholder="bank.example" defaultValue={settings.browserBlockedSites.join("\n")}
       autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} onInput={(event) => { event.currentTarget.dataset["edited"] = "true"; }} onBlur={(event) => {
         // what is kept, shown as kept: lines that are not a site are dropped from the box too

@@ -332,7 +332,7 @@ export const SETTINGS_ZH: Record<string, string> = {
   "Download Chrome": "下载 Chrome",
   "Downloading {percent}%": "正在下载 {percent}%",
   "Opens web pages in tabs inside this app: they are listed under Browser in the sidebar and open beside the pane. Agents you start from Ovis afterwards browse here too (Settings → Browser → Browser tool). Its tabs are signed in to nothing you use elsewhere, and an agent's tabs keep cookies of their own.": "在本应用内的标签页中打开网页：它们列在侧边栏的浏览器下，并在窗格旁打开。此后从 Ovis 启动的 Agent 也在这里浏览（设置 → 浏览器 → 浏览器工具）。这些标签页不使用你在别处的登录，Agent 的标签页单独保存 Cookie。",
-  "Agents never load these sites or their subdomains, in whichever browser they use. The built-in browser keeps them from your tabs too. One site per line.": "无论使用哪个浏览器，Agent 都不会打开这些网站及其子域名。内置浏览器在你自己的标签页中也不会打开。每行填写一个网站。",
+  "Ovis never loads these sites or their subdomains for agents, in its browser or yours; a browser tool an agent runs itself is not covered. The built-in browser keeps them from your tabs too. One site per line.": "Ovis 不会为 Agent 打开这些网站及其子域名，无论是 Ovis 的浏览器还是你自己的浏览器；Agent 自己运行的浏览器工具不在此列。内置浏览器在你自己的标签页中也不会打开。每行填写一个网站。",
   "Browser agents use": "Agent 使用的浏览器",
   "My browser": "我的浏览器",
   "Agents browse in a browser of yours on this PC, signed in as you. Each gets a window of its own and never sees your tabs.": "Agent 使用这台 PC 上你自己的浏览器，并沿用你的登录。每个 Agent 只在自己的窗口里工作，看不到你的标签页。",

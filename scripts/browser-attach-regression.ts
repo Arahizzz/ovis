@@ -24,13 +24,14 @@ const root = mkdtempSync(join(tmpdir(), "ovis-attach-regression-"));
 let portFile = process.argv[2];
 let chrome: ReturnType<typeof spawn> | null = null;
 if (portFile === undefined) {
-  const program = chromeProgram(process.platform, process.env);
+  // CI's browser lane names the Chromium it provisioned
+  const program = process.env["CHROME_PATH"] || chromeProgram(process.platform, process.env);
   if (program === null) {
     console.error("This PC has no Chrome or Edge.");
     process.exit(2);
   }
   const profile = join(root, "profile");
-  chrome = spawn(program, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "about:blank"], { stdio: "ignore" });
+  chrome = spawn(program, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain", "about:blank"], { stdio: "ignore" });
   portFile = join(profile, "DevToolsActivePort");
   for (const until = Date.now() + 30_000; !existsSync(portFile) && Date.now() < until;) await Bun.sleep(100);
 }
@@ -110,6 +111,14 @@ try {
   agentCdp.onmessage = (event) => { const answer = JSON.parse(String(event.data)) as Json; if (typeof answer["id"] === "number") replies.get(answer["id"])?.(answer); };
   let nextId = 1;
   const cdp = (method: string, params: Json = {}, sessionId?: string) => new Promise<Json>((answered) => { const id = nextId++; replies.set(id, answered); agentCdp.send(JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) })); });
+  // a tab the agent opens blank and fetches from at once: nothing leaves before its requests are screened
+  const before = reachedBlocked().length;
+  const blank = (await cdp("Target.createTarget", { url: "about:blank" }))["result"] as { targetId: string };
+  const blankSession = ((await cdp("Target.attachToTarget", { targetId: blank.targetId, flatten: true }))["result"] as { sessionId: string }).sessionId;
+  const raced = await Promise.all(Array.from({ length: 4 }, (_, n) => cdp("Runtime.evaluate", { expression: `fetch(${JSON.stringify(`${blocked}/raced-${n}`)}, { mode: "no-cors" }).then(() => "loaded", () => "refused")`, awaitPromise: true, returnByValue: true }, blankSession)));
+  const racedValues = raced.map((answer) => (answer["result"] as { result?: { value?: unknown } } | undefined)?.result?.value);
+  check("a blank tab's first requests are screened too", reachedBlocked().length === before && racedValues.every((value) => value === "refused"), racedValues);
+  await cdp("Target.closeTarget", { targetId: blank.targetId });
   const attached = (await cdp("Target.attachToTarget", { targetId: agentTab, flatten: true }))["result"] as { sessionId: string };
   const asked = await Promise.all([cdp("Network.getAllCookies", {}, attached.sessionId), cdp("Network.getCookies", { urls: ["https://bank.example/"] }, attached.sessionId), cdp("Storage.clearDataForOrigin", { origin: "https://bank.example", storageTypes: "all" }, attached.sessionId)]);
   const pageOwn = await cdp("Runtime.evaluate", { expression: "1 + 1", returnByValue: true }, attached.sessionId);

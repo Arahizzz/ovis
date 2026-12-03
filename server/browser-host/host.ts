@@ -235,6 +235,8 @@ class Running {
    * tab is screened by on the tab itself (ServerBrowser.screen); null for a browser Ovis started.
    */
   external: { browser: OwnAttach; rules: ProxyRules } | null = null;
+  /** set once Ovis lets go of the person's own browser: an agent's popup opened meanwhile is closed, not adopted */
+  stopping = false;
   /** told of each page the person's browser attached this connection to, paused until it is let go on (ServerBrowser.newPage) */
   onPage: (params: Record<string, unknown>) => void = () => {};
 
@@ -429,7 +431,7 @@ class Running {
         // a popup of a launch's tab is that launch's, within its limits
         const opener = info.openerId === undefined ? undefined : this.owners.get(info.openerId);
         if (message.method === "Target.targetCreated" && info.type === "page" && opener !== undefined) {
-          if (!this.roomFor(opener)) void this.pipe.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
+          if (this.stopping || !this.roomFor(opener)) void this.pipe.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
           else void this.adopt(info.targetId, opener).catch(() => {});
         }
         return;
@@ -839,7 +841,8 @@ export class ServerBrowser {
     // the next start waits for it: the profile is this one's until its process ended
     this.closing = running.then(async (each) => {
       for (const tab of [...each.owners.keys()]) each.holds.drop(tab);
-      // the person's own browser stays: only the agents' windows close
+      // the person's own browser stays: only the agents' windows close, a popup they open meanwhile too
+      each.stopping = true;
       if (each.external !== null) await Promise.allSettled([...each.owners.keys()].map((targetId) => each.pipe.send("Target.closeTarget", { targetId })));
       each.pipe.close();
       each.proxy?.stop();
