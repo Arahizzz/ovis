@@ -1,28 +1,43 @@
-import { readSeenPcs } from "./seenPcs.ts";
 import { describe, expect, it } from "bun:test";
 import { FakeAccountService } from "../../../shared/account-service-fake.ts";
 import type { AccountAddTarget } from "../../../shared/machines.ts";
 import { exportPublicKey, generateKeyPair, importPublicKey } from "../../../shared/relay-e2ee.ts";
 import { deriveServerId } from "../../../shared/relay-server-proof.ts";
+import { memoryStorage, withGlobals } from "../test-helpers.ts";
+import { readSeenPcs } from "./seenPcs.ts";
 import { AccountService } from "./service.ts";
 import { addOverSsh, sshAddListed, sshAddOffered, type SshTake } from "./sshAdd.ts";
 import { memoryAccountStore } from "./store.ts";
 
 const ACCOUNT = "acct_1";
 const SERVICE = "https://account.test";
+const ONLINE = { relay: { phase: "online", blocked: null } } as const;
 
 function pcFields(account: string | null = null): AccountAddTarget {
   const key = generateKeyPair().publicKey;
   return { server_id: deriveServerId(key), public_key: exportPublicKey(key), relay: "wss://relay.example", label: "nuc", account };
 }
 
-const ONLINE = { relay: { phase: "online", blocked: null } } as const;
+const endpointOf = (target: AccountAddTarget): string =>
+  Array.from(importPublicKey(target.public_key), (byte) => byte.toString(16).padStart(2, "0")).join("");
 
-async function window(options: { twoStep: boolean | null; used?: boolean; said?: SshTake; clock?: () => number }) {
+const withStorage = <T>(run: () => Promise<T>): Promise<T> =>
+  withGlobals({ localStorage: memoryStorage() }, run);
+
+async function waitForSeenPc(endpoint: string, label: string) {
+  const deadline = Date.now() + 2_000;
+  while (readSeenPcs(ACCOUNT).pcs[endpoint] === undefined) {
+    if (Date.now() > deadline) throw new Error(label);
+    await Bun.sleep(5);
+  }
+  return readSeenPcs(ACCOUNT).pcs[endpoint];
+}
+
+async function window(options: { twoStep: boolean | null; used?: boolean; said?: SshTake; clock?: () => number; admitAsksTwoStep?: boolean }) {
   const fake = new FakeAccountService(options.clock);
   fake.opensAll = true;
   // the rule these cases are about: an account service that asks a used account's admit for two-step
-  fake.admitAsksTwoStep = true;
+  fake.admitAsksTwoStep = options.admitAsksTwoStep ?? true;
   const store = memoryAccountStore();
   await store.set("session", { service: SERVICE, account: ACCOUNT, provider: "google", access_token: fake.issueToken(ACCOUNT, { twoStep: options.twoStep }), refresh_token: "r", expires_at: Date.now() + 3600_000 });
   const service = new AccountService({ store, fetch: fake.fetch });
@@ -42,22 +57,11 @@ describe("adding another PC to the account over SSH, from this PC's own window",
   it("lists that PC, admits it with this window's own two-step sign-in, then has this PC hand it the account", async () => {
     const { service, take, takes } = await window({ twoStep: true });
     const target = pcFields();
-    const kept = new Map<string, string>();
-    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => { kept.set(key, value); }, removeItem: (key: string) => { kept.delete(key); } } });
-    try {
+    await withStorage(async () => {
       expect(await addOverSsh(service, { id: "job-1", account_add: target }, { account: ACCOUNT, running: () => true, take })).toBe("added");
       // what this device did for that PC is kept in its own record of its PCs, by the relay key the PC gave
-      const endpoint = Array.from(importPublicKey(target.public_key), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      const deadline = Date.now() + 2_000;
-      while (readSeenPcs(ACCOUNT).pcs[endpoint] === undefined) {
-        if (Date.now() > deadline) throw new Error("the SSH add was not written to the record");
-        await Bun.sleep(5);
-      }
-      expect(readSeenPcs(ACCOUNT).pcs[endpoint]).toEqual({ how: "ssh" });
-    } finally {
-      if (saved) Object.defineProperty(globalThis, "localStorage", saved); else Reflect.deleteProperty(globalThis, "localStorage");
-    }
+      expect(await waitForSeenPc(endpointOf(target), "the SSH add was not written to the record")).toEqual({ how: "ssh" });
+    });
     expect(await listedIds(service)).toContain(target.server_id);
     expect(takes).toEqual([`job-1 ${target.server_id}`]);
   });
@@ -65,29 +69,17 @@ describe("adding another PC to the account over SSH, from this PC's own window",
   it("keeps the add as this device's own act once the account admitted the PC, whatever the hand-over then finds of the PC's relay", async () => {
     const { service } = await window({ twoStep: true });
     const target = pcFields();
-    const kept = new Map<string, string>();
-    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => { kept.set(key, value); }, removeItem: (key: string) => { kept.delete(key); } } });
-    try {
+    await withStorage(async () => {
       // the PC's relay is still connecting when it takes the account
       const outcome = await addOverSsh(service, { id: "job-1", account_add: target }, { account: ACCOUNT, running: () => true, take: async () => ({ relay: { phase: "connecting", blocked: null, error: null } } as unknown as SshTake) });
       expect(outcome).not.toBe("added");
-      const endpoint = Array.from(importPublicKey(target.public_key), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      const deadline = Date.now() + 2_000;
-      while (readSeenPcs(ACCOUNT).pcs[endpoint] === undefined) {
-        if (Date.now() > deadline) throw new Error(`the SSH add was not written to the record (${outcome})`);
-        await Bun.sleep(5);
-      }
-      expect(readSeenPcs(ACCOUNT).pcs[endpoint]).toEqual({ how: "ssh" });
-    } finally {
-      if (saved) Object.defineProperty(globalThis, "localStorage", saved); else Reflect.deleteProperty(globalThis, "localStorage");
-    }
+      expect(await waitForSeenPc(endpointOf(target), `the SSH add was not written to the record (${outcome})`)).toEqual({ how: "ssh" });
+    });
   });
 
   it("Google without two-step on a used account: told to add it with the number on that PC, and nothing is handed over", async () => {
     const { service, take, takes } = await window({ twoStep: false });
-    const target = pcFields();
-    expect(await addOverSsh(service, { id: "job-1", account_add: target }, { account: ACCOUNT, running: () => true, take })).toBe("number");
+    expect(await addOverSsh(service, { id: "job-1", account_add: pcFields() }, { account: ACCOUNT, running: () => true, take })).toBe("number");
     expect(takes).toEqual([]);
   });
 
@@ -250,17 +242,7 @@ describe("where Add a connection's relay tab lists the PCs to add over SSH", () 
   });
 });
 
-
 describe("what this device keeps as its own evidence of an add over SSH, and when (astra-sshapp)", () => {
-  /** The browser's storage for the record of this device's PCs, for the length of `run`. */
-  async function withStorage<T>(run: () => Promise<T>): Promise<T> {
-    const kept = new Map<string, string>();
-    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => { kept.set(key, value); }, removeItem: (key: string) => { kept.delete(key); } } });
-    try { return await run(); } finally { if (saved) Object.defineProperty(globalThis, "localStorage", saved); else Reflect.deleteProperty(globalThis, "localStorage"); }
-  }
-  const endpointOf = (target: AccountAddTarget) => Array.from(importPublicKey(target.public_key), (byte) => byte.toString(16).padStart(2, "0")).join("");
-
   it("a take that refused, or whose end is not known, keeps no evidence: nothing is written before the take, nor for a refusal", async () => {
     for (const code of ["list_cannot_add", "that_pc_old", "list_removed", "list_unbound", "list_not_added", "take_unanswered", "account_changed", "refused"]) {
       await withStorage(async () => {
@@ -273,6 +255,30 @@ describe("what this device keeps as its own evidence of an add over SSH, and whe
         expect([code, readSeenPcs(ACCOUNT).pcs[endpointOf(target)]]).toEqual([code, undefined]);
       });
     }
+  });
+
+  it.each(["list_cannot_add", "that_pc_old", "list_not_added"] as const)(
+    "no ssh row for a PC the add by the list ended %s for",
+    async (refused) => {
+      const { service } = await window({ twoStep: true, admitAsksTwoStep: false });
+      const target = pcFields();
+      const outcome = await withStorage(async () => {
+        const said = await addOverSsh(service, { id: "job-1", account_add: target }, { account: ACCOUNT, running: () => true, take: async (): Promise<SshTake> => ({ refused }) });
+        return { said, row: readSeenPcs(ACCOUNT).pcs[endpointOf(target)] };
+      });
+      expect(outcome.said).not.toBe("added");
+      expect(outcome.row?.how).not.toBe("ssh");
+    },
+  );
+
+  it("the two list refusals the step names have words of their own, and no refusal is shown as added", async () => {
+    const said: Record<string, string> = {};
+    for (const refused of ["list_cannot_add", "that_pc_old", "list_not_added", "other_adder", "take_unanswered"]) {
+      const { service } = await window({ twoStep: true, admitAsksTwoStep: false });
+      said[refused] = await withStorage(() => addOverSsh(service, { id: "job-1", account_add: pcFields() }, { account: ACCOUNT, running: () => true, take: async (): Promise<SshTake> => ({ refused }) }));
+    }
+    expect([said.list_cannot_add, said.that_pc_old]).toEqual(["list-cannot-add", "update-that-pc"]);
+    for (const outcome of Object.values(said)) expect(["added", "already", "added-unchecked", "already-unchecked", "added-unanswered", "already-unanswered"]).not.toContain(outcome);
   });
 
   it("a take that confirmed the add of that PC to that account keeps `ssh`, written only after it answered", async () => {

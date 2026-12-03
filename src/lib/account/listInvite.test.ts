@@ -1,10 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { listView, pcRemoval, signListEntries } from "../../../shared/account-list.ts";
+import { listView, pcRemoval, signCard, signListEntries } from "../../../shared/account-list.ts";
 import { entryFromText, readBody } from "../../../shared/account-list-entry.ts";
 import { inviteMakeBytes } from "../../../shared/account-list-invite.ts";
 import { JOIN_LINE_PREFIX, readJoinLine } from "../../../shared/account-list-join.ts";
 import { fromBase64Url } from "../../../shared/relay-pair-sas.ts";
-import { addListPc, listWorld, type WorldDevice } from "./accountList.test-helpers.ts";
+import { memoryStorage, withGlobals } from "../test-helpers.ts";
+import { addListPc, askingPc, listWorld, postPcKeys, type AskingPc, type WorldDevice } from "./accountList.test-helpers.ts";
+import type { ListPost } from "./listAnswers.ts";
+import { addInvitedPc, invitedPcs } from "./listInvited.ts";
 import { endPendingServiceInvites, INVITE_S, invitesOf, makeInvite, pendingInvite, revokeInvite, type MadeInvite } from "./listInvite.ts";
 import { allowDevice } from "./listAllow.ts";
 
@@ -187,14 +190,9 @@ describe("a device that is in the list makes an invite", () => {
       const body = await (await w.fake.fetch(request)).json() as { invites: Record<string, unknown>[] };
       return Response.json({ invites: body.invites.map((row) => ({ ...row, invite_key: invite.key })) });
     };
-    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    const kept = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", { value: { getItem: (name: string) => kept.get(name) ?? null, setItem: (name: string, value: string) => { kept.set(name, value); }, removeItem: (name: string) => { kept.delete(name); } }, configurable: true });
-    try {
+    await withGlobals({ localStorage: memoryStorage() }, async () => {
       expect(await revokeInvite(second.list, invite.key, noWait)).toEqual({ revoked: true });
-    } finally {
-      if (saved) Object.defineProperty(globalThis, "localStorage", saved); else Reflect.deleteProperty(globalThis, "localStorage");
-    }
+    });
     expect(routes(second).filter((route) => route.startsWith("DELETE /v1/pc-invites/"))).toHaveLength(1);
   });
 
@@ -220,14 +218,10 @@ describe("a device that is in the list makes an invite", () => {
 
   it("finds the account service's id of its invite in the page's memory where the browser's storage refuses a write", async () => {
     const { first } = await oneDevice();
-    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", { value: { getItem: () => null, setItem: () => { throw new Error("QuotaExceededError"); }, removeItem: () => {} }, configurable: true });
-    try {
+    await withGlobals({ localStorage: { getItem: () => null, setItem: () => { throw new Error("QuotaExceededError"); }, removeItem: () => {} } }, async () => {
       const invite = made(await makeInvite(first.list, { auto: false, ...noWait }));
       expect(await revokeInvite(first.list, invite.key, noWait)).toEqual({ revoked: true });
-    } finally {
-      if (saved) Object.defineProperty(globalThis, "localStorage", saved); else Reflect.deleteProperty(globalThis, "localStorage");
-    }
+    });
     expect(routes(first).filter((route) => route.startsWith("DELETE /v1/pc-invites/"))).toHaveLength(1);
   });
 
@@ -321,5 +315,111 @@ describe("the invites of a list, as a device shows them", () => {
     const placed = placements(first).length;
     expect(await revokeInvite(first.list, auto.key, noWait)).toEqual({ revoked: true });
     expect(placements(first).length).toBe(placed);
+  });
+});
+
+describe("P12b review: invite reload revoke, clock behind, invitedPcs and addInvitedPc guards", () => {
+  async function invited() {
+    const { w, first } = await oneDevice();
+    const invite = made(await makeInvite(first.list, { auto: false, ...noWait }));
+    return { w, first, invite, pc: await askingPc() };
+  }
+
+  async function posted(w: World, first: WorldDevice, invite: MadeInvite, pc: AskingPc, signedFor: AskingPc = pc): Promise<ListPost> {
+    const list = first.list.writer()!.list;
+    const card = await signCard({ key: pc.key, enc: pc.enc, list, endpoint: pc.endpoint, invite: null }, pc.signs);
+    const line = await readJoinLine(invite.line, { service: w.origin, followsLists: true });
+    const proof = await line.signLineProof({ server_id: signedFor.server_id, card: { key: signedFor.key, enc: signedFor.enc, endpoint: signedFor.endpoint } });
+    return { endpoint: pc.endpoint, server_id: pc.server_id, key: pc.key, enc: pc.enc, card, attempt: null, invite: invite.key, invite_proof: proof };
+  }
+
+  it("P12b-F4: Revoke on a page that did not make the invite (a reload) ends the account service's invite too", async () => {
+    await withGlobals({ localStorage: memoryStorage() }, async () => {
+      const { w, first } = await oneDevice();
+      const invite = made(await makeInvite(first.list, { auto: false, ...noWait }));
+      expect(localStorage.getItem(`ovis:invite-ids:${w.account}`)).toContain(invite.key);
+      expect(localStorage.getItem(`ovis:invite-ids:${w.account}`)).not.toContain(invite.line);
+      expect(await revokeInvite(first.list, invite.key, noWait)).toEqual({ revoked: true });
+      expect(listView(w.held().state).invites.map((row) => row.refusal)).toEqual(["invite_revoked"]);
+      const open = await (await w.fake.fetch(`${w.origin}/v1/pc-invites`, { headers: { authorization: `Bearer ${first.session.access_token}` } })).json() as { invites: unknown[] };
+      expect(open.invites).toEqual([]);
+    });
+  });
+
+  it("P12b-F5: an invite is never reported made where the list holds it expired from its first second", async () => {
+    const w = listWorld();
+    const clock = { label: "Mac", skew: 0 };
+    const first = await w.device(clock);
+    await first.list.sync();
+    w.clock.now += MINUTE;
+    clock.skew = -20 * MINUTE;
+    first.wire.answer = (request) => new URL(request.url).pathname === "/v1/pc-invites" && request.method === "POST"
+      ? Response.json({ id: "ab".repeat(16), account: w.account, expires_at: new Date(w.clock.now + 900_000).toISOString(), auto: false }) : null;
+    const outcome = await makeInvite(first.list, { auto: false, ...noWait });
+    const state = outcome.made ? invitesOf(first.list, w.clock.now + clock.skew).find((row) => row.key === outcome.invite.key)?.state : null;
+    expect(outcome.made && state !== "open").toBe(false);
+  });
+
+  it("P12b-F10: a Revoke placed right after another PC's entry is said as Revoked, not Used", async () => {
+    const { w, first, invite } = await invited();
+    await addListPc(w, first, "Desk");
+    expect(await revokeInvite(first.list, invite.key, noWait)).toEqual({ revoked: true });
+    expect(invitesOf(first.list, w.clock.now).find((row) => row.key === invite.key)?.state).toBe("revoked");
+  });
+
+  it("M42: keeps the line, and ends nothing at the service, where the account service kept asking for the request again", async () => {
+    const { first } = await oneDevice();
+    first.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries") ? Response.json({ error: { code: "try_again", message: "again" } }, { status: 409 }) : null;
+    const outcome = await makeInvite(first.list, { auto: false, ...noWait });
+    expect(outcome).toMatchObject({ made: false, why: "unknown" });
+    expect(outcome.made === false && outcome.pending !== undefined).toBe(true);
+    expect(routes(first).filter((route) => route.startsWith("DELETE /v1/pc-invites/"))).toEqual([]);
+  });
+
+  it("M22: offers no one-tap Add for an invite past its time by the floor this device saved, after its clock was set back", async () => {
+    const w = listWorld();
+    const clock = { label: "Dana's Mac", skew: 0 };
+    const first = await w.device(clock);
+    await first.list.sync();
+    const invite = made(await makeInvite(first.list, { auto: false, ...noWait }));
+    const post = await posted(w, first, invite, await askingPc());
+    w.clock.now = (invite.exp + 120) * 1000;
+    await first.list.sync({ read: true });
+    clock.skew = -600_000;
+    expect(Math.floor((w.clock.now + clock.skew) / 1000)).toBeLessThan(invite.exp);
+    expect(await invitedPcs(first.list, [post], w.clock.now + clock.skew)).toEqual([]);
+  });
+
+  it("M24: offers no one-tap Add where the post names another PC's id than its relay key gives", async () => {
+    const { w, first, invite, pc } = await invited();
+    const other = await askingPc();
+    const list = first.list.writer()!.list;
+    const card = await signCard({ key: pc.key, enc: pc.enc, list, endpoint: pc.endpoint, invite: null }, pc.signs);
+    const line = await readJoinLine(invite.line, { service: w.origin, followsLists: true });
+    const proof = await line.signLineProof({ server_id: other.server_id, card: { key: pc.key, enc: pc.enc, endpoint: pc.endpoint } });
+    const post: ListPost = { endpoint: pc.endpoint, server_id: other.server_id, key: pc.key, enc: pc.enc, card, attempt: null, invite: invite.key, invite_proof: proof };
+    expect(await invitedPcs(first.list, [post], w.clock.now)).toEqual([]);
+  });
+
+  it("M25: offers no one-tap Add for a post whose card is not its key's own, whatever the line signed", async () => {
+    const { w, first, invite, pc } = await invited();
+    const other = await askingPc();
+    const good = await posted(w, first, invite, pc);
+    const list = first.list.writer()!.list;
+    const forged = await signCard({ key: pc.key, enc: pc.enc, list, endpoint: pc.endpoint, invite: null }, other.signs);
+    expect(await invitedPcs(first.list, [{ ...good, card: forged }], w.clock.now)).toEqual([]);
+  });
+
+  it("M9: a one-tap Add for an invite that is over asks the account service to admit nothing", async () => {
+    const { w, first, invite, pc } = await invited();
+    const token = w.fake.issueToken(w.account, { device: true });
+    await w.fake.fetch(`${w.origin}/v1/pcs/${pc.server_id}`, { method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ label: "PC", public_key: pc.endpoint, relay: "wss://relay.test" }) });
+    await postPcKeys(w.fake.fetch, w.origin, token, pc, first.list.writer()!.list);
+    const [found] = await invitedPcs(first.list, [await posted(w, first, invite, pc)], w.clock.now);
+    if (found === undefined) throw new Error("not offered");
+    w.clock.now = (invite.exp + 60) * 1000;
+    let admitted = 0;
+    const outcome = await addInvitedPc(first.list, found, null, { ...noWait, admit: async () => { admitted += 1; } });
+    expect([outcome, admitted]).toEqual([{ added: false, why: "invite_ended", retryAfterMs: null }, 0]);
   });
 });

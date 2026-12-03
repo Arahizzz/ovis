@@ -5,6 +5,7 @@ import {
   admitsSession, ATTEMPT_ENTRIES_MAX, compareHeads, gossipHead, pinList, readSave, servePage, shownPcs, startRead, takePage,
   type FollowerCopy, type FollowRead, type ListPage,
 } from "../../../shared/account-list-follower.ts";
+import { memoryStorage } from "../test-helpers.ts";
 import { addListPc, listWorld, type WorldDevice } from "./accountList.test-helpers.ts";
 import { accountList, type AccountList } from "./accountList.ts";
 import { memoryListLock } from "./listStore.ts";
@@ -131,16 +132,29 @@ async function memoryPc(w: World, texts: readonly string[], options: { followsLi
 }
 
 /** A session with `pc` as the relay transport gives it: up, and following the list as the PC says. */
-function sessionOf(pc: { fetch: PcFetch; followsList: boolean }): GossipSession & { up(on: boolean): void } {
+function sessionOf(pc: { fetch: PcFetch; followsList?: boolean }): GossipSession & { up(on: boolean): void } {
   const listeners = new Set<() => void>();
   const session = {
-    followsList: pc.followsList,
+    followsList: pc.followsList !== false,
     route: "relay" as "relay" | "direct" | undefined,
     fetch: (input: string, init?: RequestInit) => pc.fetch(input, init),
     onRouteChange(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     up(on: boolean) { session.route = on ? "relay" : undefined; for (const listener of [...listeners]) listener(); },
   };
   return session;
+}
+
+/** A spend that allows `n` calls and counts them. */
+const allowing = (n: number) => { let left = n; return () => left-- > 0; };
+
+/** Fake timers for keepListGossip tests. */
+function fakeTimers(mono?: () => number) {
+  const queue: { run: () => void; ms: number; at: number }[] = [];
+  return {
+    queue,
+    setTimer: (run: () => void, ms: number) => { const entry = { run, ms, at: (mono?.() ?? 0) + ms }; queue.push(entry); return entry; },
+    clearTimer: (timer: unknown) => { const idx = queue.indexOf(timer as never); if (idx >= 0) queue.splice(idx, 1); },
+  };
 }
 
 /** Waits for `done` to hold, polling to a deadline: the exchanges run on their own. */
@@ -789,14 +803,12 @@ describe("a session keeps the list compared", () => {
   it("shares the minute's calls and a 429's wait among the tabs and reopenings that sign in to one PC with one key", async () => {
     const { w, first } = await account();
     const pc = await memoryPc(w, w.held().entries);
-    const stored = new Map<string, string>();
-    const storage = { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value); }, removeItem: (key: string) => { stored.delete(key); } };
+    const storage = memoryStorage();
     let clock = 1_000_000;
-    const timers: { run: () => void; at: number }[] = [];
+    const { queue: timers, setTimer, clearTimer } = fakeTimers(() => clock);
     const keep = (budgetKey: string) => keepListGossip(sessionOf(pc), {
       list: () => first.list, pc: knownPc(first.list), mono: () => clock, budget: gossipBudget(budgetKey, { perMinute: 1, storage, now: () => clock }),
-      setTimer: (run: () => void, ms: number) => { const timer = { run, at: clock + ms }; timers.push(timer); return timer; },
-      clearTimer: (timer: unknown) => { timers.splice(timers.indexOf(timer as never), 1); },
+      setTimer, clearTimer,
     });
     const one = keep("desk:key-a");
     await until(() => pc.calls.length === 1);
@@ -867,5 +879,362 @@ describe("a device its account's move onto the list carried in", () => {
     expect(laptop.device.list.holdsPc(carried.endpoint)).toBe(false);
     const after = await readSave(String(await laptop.device.lists.get("copy", world.account)));
     expect(after.read && [after.copy.me.key, shownPcs(after.copy).map((row) => row.endpoint).includes(carried.endpoint)]).toEqual([laptop.signIn, false]);
+  });
+});
+
+describe("deliverOnce, budgets, cross-tab alarms and exchange guards (P15 review)", () => {
+  it("R2: deliverOnce runs over a session whose carrier comes back within its 3 s", async () => {
+    const { w, first, desk } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    const session = sessionOf(pc);
+    session.up(false);
+    setTimeout(() => { session.up(true); }, 200);
+    await deliverOnce(session, first.list, gossipBudget("r2", { storage: null }), 3_000);
+    expect(pc.calls.map((call) => call.path)).toContain("/api/account/list/page");
+    expect(gossipHead(pc.copy())).toEqual(first.list.gossip()!);
+  });
+
+  it("R4: deliverOnce is not skipped because the session's 24 calls of the minute are spent", async () => {
+    const { w, first, desk } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    let clock = 1_000_000;
+    const budget = gossipBudget("r4", { storage: null, now: () => clock });
+    for (let call = 0; call < 24; call += 1) expect(budget.spend()).toBe(true);
+    await deliverOnce(sessionOf(pc), first.list, budget, 3_000);
+    expect(pc.calls.map((call) => call.path)).toContain("/api/account/list/page");
+  });
+
+  it("R5: a wall clock set back does not stretch a 60 s wait to hours, for every tab and reopening of that PC", () => {
+    const storage = memoryStorage();
+    let clock = 1_800_000_000_000;
+    const budget = gossipBudget("desk:key", { storage, now: () => clock });
+    budget.pause(60_000);
+    clock -= 6 * 3_600_000;
+    expect(budget.wait()).toBeLessThanOrEqual(60_000);
+    expect(gossipBudget("desk:key", { storage, now: () => clock }).spend()).toBe(true);
+  });
+
+  it("R3: an alarm another tab saved ends a writer this tab handed out before it", async () => {
+    const { w, first } = await account();
+    const fork = await otherHistory(w, first);
+    const pc = await memoryPc(w, [w.held().entries[0]!, ...fork]);
+    const tab = otherTab(w, first);
+    await tab.sync();
+    const newcomer = await w.device({ label: "Dana's laptop" });
+    await newcomer.list.sync();
+    const claims = Promise.withResolvers<void>();
+    const asked = Promise.withResolvers<void>();
+    first.wire.answer = async (request) => {
+      if (request.method === "GET" && new URL(request.url).pathname.endsWith("/claims")) { asked.resolve(); await claims.promise; }
+      return null;
+    };
+    const allow = allowDevice(first.list, { key: (await newcomer.keys()).key, label: "Dana's laptop", os: "macos" }, noWait);
+    await asked.promise;
+    expect((await gossipWithPc(pc.fetch, tab, null, always, handing)).end).toBe("alarm");
+    expect(tab.view().status).toMatchObject({ trouble: "fork" });
+    const placed = first.sent.filter((each) => each.route.endsWith("/entries")).length;
+    claims.resolve();
+    const outcome = await allow;
+    expect(first.sent.filter((each) => each.route.endsWith("/entries")).length).toBe(placed);
+    expect(outcome).toMatchObject({ allowed: false });
+  });
+
+  it("R6: a PC the device's list does not hold is not handed entries from 0 because it echoes the list's id", async () => {
+    const { first } = await account();
+    const mine = first.list.gossip()!;
+    const handed: number[] = [];
+    const stranger: PcFetch = async (path, init) => {
+      const body = JSON.parse(String(init?.body ?? "null")) as { list: string; entries?: string[] };
+      if (path === "/api/account/list/head") return json({ list: body.list, place: null, asks: { list: body.list, after: null } });
+      handed.push(...(body.entries ?? []).map((_, index) => index));
+      return json({ verdict: "caught_up", list: body.list, place: mine.place });
+    };
+    await gossipWithPc(stranger, first.list, null, always);
+    expect(handed.length).toBe(0);
+  });
+
+  it("R7: a PC the device just learned is out cannot raise the fork alarm through deliverOnce", async () => {
+    const { w, first, desk } = await account();
+    const before = first.list.gossip()!.place!;
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    const removal = first.list.placeAt(before.seq + 1)!;
+    expect(first.list.gossip()!.place!.seq).toBeGreaterThanOrEqual(removal.seq);
+    const { id } = w.held();
+    const endpoint = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const other = entryToText(await signEntry(kindBody({ issued_at: seconds(w), list: id, prev: before.hash, seq: removal.seq, signer: desk.key }, { kind: "carried", endpoint, sealed: null }), desk.signs));
+    const out: PcFetch = async (path, init) => {
+      const body = JSON.parse(String(init?.body ?? "null")) as { list: string };
+      if (path === "/api/account/list/head") {
+        return json({ list: body.list, place: { seq: removal.seq, hash: hashOf(other) }, page: { list: body.list, after: before.seq, entries: [other], head: { seq: removal.seq, hash: hashOf(other) } } });
+      }
+      return json({ verdict: "caught_up", list: body.list, place: before });
+    };
+    await deliverOnce({ followsList: true, route: "relay" as const, fetch: (input: string, init?: RequestInit) => out(input, init) }, first.list, gossipBudget("r7", { storage: null }), 3_000);
+    expect(first.list.view().status).not.toMatchObject({ trouble: "fork" });
+    expect(first.list.writer()).not.toBeNull();
+  });
+
+  it("R8: a session opened for one account tells the PC nothing of another account's list, and resumes once the first is back", async () => {
+    const { w, first, second } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    const other = listWorld("acct_other");
+    const elsewhere = await other.device({ label: "Same phone, other account" });
+    await elsewhere.list.sync();
+    expect(elsewhere.list.gossip()).not.toBeNull();
+    let current: AccountList = first.list;
+    const { queue: timers, setTimer, clearTimer } = fakeTimers();
+    const stop = keepListGossip(sessionOf(pc), { list: () => current, pc: knownPc(first.list), setTimer, clearTimer });
+    try {
+      await until(() => pc.calls.length === 1);
+      current = elsewhere.list;
+      await until(() => timers.length > 0);
+      timers.shift()!.run();
+      await until(() => timers.length > 0);
+      const told = pc.calls.map((call) => call.body.list);
+      current = first.list;
+      const removed = (await second.keys()).key;
+      await removeDevice(first, removed);
+      await until(() => timers.length > 0);
+      timers.shift()!.run();
+      await until(() => admitsSession(pc.copy(), removed, seconds(w)).why === "removed");
+      expect(told).not.toContain(elsewhere.list.gossip()!.list);
+      expect(admitsSession(pc.copy(), removed, seconds(w)).why).toBe("removed");
+    } finally { stop(); }
+  });
+
+  it("(A1) a hand-over ends where the PC asks again for a place it was handed in that hand-over", async () => {
+    const { first } = await account();
+    const mine = first.list.gossip()!;
+    let pages = 0;
+    const asksAgain: PcFetch = async (path, init) => {
+      const body = JSON.parse(String(init?.body ?? "null")) as { list: string };
+      if (path === "/api/account/list/head") return json({ list: body.list, place: { seq: 0, hash: body.list }, asks: { list: body.list, after: 0 } });
+      pages += 1;
+      return json({ verdict: "more", list: body.list, place: { seq: 0, hash: body.list }, asks: { list: body.list, after: 0 } });
+    };
+    expect(mine.place!.seq).toBeGreaterThan(0);
+    await gossipWithPc(asksAgain, first.list, null, allowing(10), handing);
+    expect(pages).toBe(1);
+  });
+
+  it("(A2) a PC that follows another list ends the exchange as not_my_list", async () => {
+    const { first } = await account();
+    const elsewhere: PcFetch = async () => json({ list: "ab".repeat(32), place: { seq: 3, hash: "cd".repeat(32) } });
+    expect((await gossipWithPc(elsewhere, first.list, null, always)).end).toBe("not_my_list");
+  });
+
+  it("(A3) a page whose save failed is not read on from in the same exchange", async () => {
+    const { w, first, second, desk } = await account();
+    w.fake.tamperList(w.held().id, { reader: { token: second.session.access_token }, withholdAfter: w.held().head.seq });
+    await addListPc(w, first, "Laptop");
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    const pc = await memoryPc(w, w.held().entries);
+    const oneAtATime: PcFetch = async (path, init) => {
+      const answer = await pc.fetch(path, init);
+      if (path !== "/api/account/list/head") return answer;
+      const body = await answer.json() as { page?: { entries: string[] } };
+      if (body.page !== undefined) body.page.entries = body.page.entries.slice(0, 1);
+      return json(body);
+    };
+    const failing = failingSaves(second);
+    try { await gossipWithPc(oneAtATime, second.list, null, always, handing); } finally { failing.mockRestore(); }
+    expect(pc.calls.filter((call) => call.path === "/api/account/list/head").length).toBe(1);
+  });
+
+  it("(A4) one exchange hands the PC over once, however often its answers ask", async () => {
+    const { first } = await account();
+    const top = first.list.gossip()!.place!;
+    const entry1 = first.list.pageAfter(0, 1)!.entries[0]!;
+    let pages = 0;
+    const both: PcFetch = async (path, init) => {
+      const body = JSON.parse(String(init?.body ?? "null")) as { list: string };
+      if (path === "/api/account/list/head") {
+        return json({ list: body.list, place: { seq: 1, hash: hashOf(entry1) }, asks: { list: body.list, after: 1 },
+          page: { list: body.list, after: 0, entries: [entry1], head: { seq: top.seq + 5, hash: "ef".repeat(32) } } });
+      }
+      pages += 1;
+      return json({ verdict: "caught_up", list: body.list, place: top });
+    };
+    await gossipWithPc(both, first.list, null, allowing(12), handing);
+    expect(pages).toBe(1);
+  });
+
+  it("(A7) a PC that followed another list on one carrier is asked again on the next", async () => {
+    const { w, first } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    let elsewhere = true;
+    const heads: string[] = [];
+    const session = sessionOf({ fetch: (async (path, init) => {
+      heads.push(path);
+      return elsewhere ? json({ list: "ab".repeat(32), place: { seq: 1, hash: "cd".repeat(32) } }) : pc.fetch(path, init);
+    }) as PcFetch });
+    const { queue: armed, setTimer, clearTimer } = fakeTimers();
+    const stop = keepListGossip(session, { list: () => first.list, pc: knownPc(first.list), setTimer, clearTimer });
+    try {
+      await until(() => heads.length === 1 && armed.length > 0);
+      elsewhere = false;
+      session.up(false);
+      session.up(true);
+      await until(() => heads.length === 2);
+    } finally { stop(); }
+  });
+
+  it("(A9) a 429's wait holds every call back until it is over", () => {
+    let clock = 1_800_000_000_000;
+    const budget = gossipBudget("a9", { storage: null, now: () => clock });
+    budget.pause(60_000);
+    expect(budget.spend()).toBe(false);
+    clock += 60_001;
+    expect(budget.spend()).toBe(true);
+  });
+
+  it("(A10) deliverOnce is over within its time whatever the PC does", async () => {
+    const { first, desk } = await account();
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    const silent = { followsList: true, route: "relay" as const, fetch: () => new Promise<Response>(() => {}) };
+    const began = performance.now();
+    await deliverOnce(silent, first.list, gossipBudget("a10", { storage: null }), 100);
+    expect(performance.now() - began).toBeLessThan(2_000);
+  });
+
+  it("(A13) a read begun on another list than the copy holds now takes nothing, and does not throw", async () => {
+    const { w, first } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    const page = servePage(pc.copy(), { list: pc.copy().list, after: 0 }, 256)!;
+    const foreign: FollowRead = { ...startRead(pc.copy(), "peer"), list: "ab".repeat(32), after: 0 };
+    expect(await first.list.takeFromPeer(page, foreign)).toBeNull();
+  });
+
+  it("(A14) a PC's page is no word of the account service: a device that did not reach it still shows so", async () => {
+    const { w, first, second, desk } = await account();
+    w.fake.tamperList(w.held().id, { reader: { token: second.session.access_token }, withholdAfter: w.held().head.seq });
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    const pc = await memoryPc(w, w.held().entries);
+    second.wire.answer = () => { throw new TypeError("offline"); };
+    w.clock.now += 60_000;
+    await second.list.sync().catch(() => undefined);
+    expect(second.list.view().reached).toBe(false);
+    second.wire.answer = null;
+    const ask = second.list.compare(gossipHead(pc.copy()))!;
+    expect(await second.list.takeFromPeer(servePage(pc.copy(), { list: ask.read!.list, after: ask.read!.after }, 256)!, ask.read)).toMatchObject({ saved: true });
+    expect(second.list.holdsPc(desk.endpoint)).toBe(false);
+    expect(second.list.view().reached).toBe(false);
+  });
+
+  it("(A17) a request signed while the alarm rose is never kept", async () => {
+    const { w, first, second } = await account();
+    const fork = await otherHistory(w, first);
+    const pc = await memoryPc(w, [w.held().entries[0]!, ...fork]);
+    const removed = (await second.keys()).key;
+    const sentBefore = await first.lists.get("sent", w.account);
+    const outcome = await writeToList(first.list, async (writer) => {
+      const request = await signedOn(writer, [{ kind: "remove", ends: removed }]);
+      expect((await gossipWithPc(pc.fetch, first.list, null, always, handing)).end).toBe("alarm");
+      return { request };
+    }, noWait);
+    expect(outcome).toMatchObject({ written: false, why: "blocked" });
+    expect(await first.lists.get("sent", w.account)).toBe(sentBefore);
+  });
+
+  it("(A18) a request kept while the alarm rose is not sent", async () => {
+    const { w, first, second } = await account();
+    const fork = await otherHistory(w, first);
+    const pc = await memoryPc(w, [w.held().entries[0]!, ...fork]);
+    const removed = (await second.keys()).key;
+    const placed = first.sent.filter((each) => each.route.endsWith("/entries")).length;
+    const swap = first.lists.swap.bind(first.lists);
+    let alarmed = false;
+    const hook = spyOn(first.lists, "swap").mockImplementation(async (...args: Parameters<typeof swap>) => {
+      if (args[0] === "sent" && !alarmed) {
+        alarmed = true;
+        expect((await gossipWithPc(pc.fetch, first.list, null, always, handing)).end).toBe("alarm");
+      }
+      return swap(...args);
+    });
+    let outcome: Awaited<ReturnType<typeof writeToList>>;
+    try { outcome = await writeToList(first.list, async (writer) => ({ request: await signedOn(writer, [{ kind: "remove", ends: removed }]) }), noWait); }
+    finally { hook.mockRestore(); }
+    expect(alarmed).toBe(true);
+    expect(first.sent.filter((each) => each.route.endsWith("/entries")).length).toBe(placed);
+    expect(outcome.written).toBe(false);
+  });
+
+  it("(A21) a removal a PC handed that could not be saved is written by the next round even offline", async () => {
+    const { w, first, second, desk } = await account();
+    w.fake.tamperList(w.held().id, { reader: { token: second.session.access_token }, withholdAfter: w.held().head.seq });
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    const pc = await memoryPc(w, w.held().entries);
+    const ask = second.list.compare(gossipHead(pc.copy()))!;
+    const failing = failingSaves(second);
+    try { expect(await second.list.takeFromPeer(servePage(pc.copy(), { list: ask.read!.list, after: ask.read!.after }, 256)!, ask.read)).toMatchObject({ saved: false }); }
+    finally { failing.mockRestore(); }
+    second.wire.answer = () => { throw new TypeError("offline"); };
+    w.clock.now += 60_000;
+    await second.list.sync().catch(() => undefined);
+    const read = await readSave(String(await second.lists.get("copy", w.account)));
+    expect(read.read && read.copy.entries.length).toBe(pc.copy().entries.length);
+  });
+
+  it("(A30) a call dated further ahead than a minute is not counted after the wall clock went back", () => {
+    let clock = 1_800_000_000_000;
+    const budget = gossipBudget("a30", { storage: null, perMinute: 1, now: () => clock });
+    expect(budget.spend()).toBe(true);
+    expect(budget.spend()).toBe(false);
+    clock -= 120_000;
+    expect(budget.spend()).toBe(true);
+  });
+
+  it("(A31) a head that moves while an exchange runs gets an exchange of its own right after it", async () => {
+    const { w, first, second } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    const gate = Promise.withResolvers<void>();
+    let held = true;
+    const session = sessionOf({ fetch: (async (path, init) => { if (held) { held = false; await gate.promise; } return pc.fetch(path, init); }) as PcFetch });
+    const { setTimer, clearTimer } = fakeTimers();
+    const stop = keepListGossip(session, { list: () => first.list, pc: knownPc(first.list), setTimer, clearTimer });
+    try {
+      const removed = (await second.keys()).key;
+      await removeDevice(first, removed);
+      gate.resolve();
+      await until(() => admitsSession(pc.copy(), removed, seconds(w)).why === "removed");
+    } finally { stop(); }
+  });
+
+  it("(A32) a PC that asks for a place of another list is handed nothing", async () => {
+    const { first } = await account();
+    let pages = 0;
+    const askOther: PcFetch = async (path, init) => {
+      const body = JSON.parse(String(init?.body ?? "null")) as { list: string };
+      if (path === "/api/account/list/head") return json({ list: body.list, place: { seq: 0, hash: body.list }, asks: { list: "ab".repeat(32), after: 0 } });
+      pages += 1;
+      return json({ verdict: "caught_up", list: body.list, place: { seq: 0, hash: body.list } });
+    };
+    await gossipWithPc(askOther, first.list, null, always, handing);
+    expect(pages).toBe(0);
+  });
+
+  it("(A33) deliverOnce asks nothing of a PC that follows no list", async () => {
+    const { w, first, desk } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    expect(await removeListPc(first.list, desk.endpoint, noWait)).toEqual({ removed: true });
+    await deliverOnce({ ...sessionOf(pc), followsList: false }, first.list, gossipBudget("a33", { storage: null }), 1_000);
+    expect(pc.calls).toEqual([]);
+  });
+
+  it("(A8) what the minute cut goes on as soon as the budget has room again, not at the 300 s timer", async () => {
+    const { w, first, second } = await account();
+    const pc = await memoryPc(w, w.held().entries);
+    await removeDevice(first, (await second.keys()).key);
+    let calls = 0;
+    let free = false;
+    const budget = { spend: () => { calls += 1; if (calls === 1) return true; free = true; return false; }, pause: () => {}, wait: () => (calls === 0 || free ? 0 : 60_000) };
+    const { queue: armed, setTimer, clearTimer } = fakeTimers();
+    const stop = keepListGossip(sessionOf(pc), { list: () => first.list, pc: knownPc(first.list), budget, setTimer, clearTimer });
+    try {
+      await until(() => armed.length > 0);
+      expect(armed[0]!.ms).toBe(0);
+    } finally { stop(); }
   });
 });

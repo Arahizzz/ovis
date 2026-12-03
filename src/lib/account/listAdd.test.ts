@@ -1,10 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import { readKind, signCard } from "../../../shared/account-list.ts";
 import { entryFromText, readBody } from "../../../shared/account-list-entry.ts";
-import { askingPc, listWorld, pcComparing, postPcKeys, type AskingPc, type WorldDevice } from "./accountList.test-helpers.ts";
+import { randomPairNonce, toBase64Url } from "../../../shared/relay-pair-sas.ts";
+import { addListPc, askingPc, listWorld, pcComparing, postPcKeys, type AskingPc, type WorldDevice } from "./accountList.test-helpers.ts";
 import type { AccountList } from "./accountList.ts";
+import type { PcFetch } from "./join.ts";
 import { addPostedPc, numberWith, postedPcs, type AddNumber } from "./listAdd.ts";
 import { allowDevice } from "./listAllow.ts";
+import { deviceListKeys } from "./listKeys.ts";
+import { nameListToPc } from "./listNamed.ts";
+import { memoryAccountStore } from "./store.ts";
 
 type World = ReturnType<typeof listWorld>;
 
@@ -268,5 +273,142 @@ describe("Add, beside the number", () => {
     expect(await addPostedPc(phone.list, number.post, null, { wait: async () => {}, admit: async () => {}, expect: { account: "acct_another", list: number.post.list } })).toMatchObject({ added: false, why: "changed" });
     expect(await addPostedPc(phone.list, { ...number.post, list: "ef".repeat(32) }, null, { wait: async () => {}, admit: async () => {} })).toMatchObject({ added: false, why: "changed" });
     expect(w.held().entries.length).toBe(before);
+  });
+
+  it("P12-M11: says added only where the list holds the PC by the very key of the card", async () => {
+    const w = listWorld();
+    const phone = await w.device({ label: "Dana's phone" });
+    const before = await addListPc(w, phone, "Desk");
+    const fresh = await askingPc();
+    const list = w.held().id;
+    const card = await signCard({ key: fresh.key, enc: fresh.enc, list, endpoint: before.endpoint, invite: null }, fresh.signs);
+    const outcome = await addPostedPc(phone.list, { list, endpoint: before.endpoint, server_id: before.server_id, key: fresh.key, enc: fresh.enc, card }, null, { wait: async () => {}, admit: async () => {} });
+    expect(outcome.added).toBe(false);
+    expect(w.held().state.pcs[before.endpoint]).toMatchObject({ key: before.key });
+  });
+});
+
+describe("P12 review: numberWith and nameListToPc guards", () => {
+  const noWait = async () => {};
+
+  /** A device in its list, and a PC that listed itself with a device token and posted its keys and card. */
+  async function numbered() {
+    const w = listWorld();
+    const phone = await w.device({ label: "Dana's phone" });
+    await phone.list.sync();
+    const pc = await askingPc();
+    await postPcKeys(w.fake.fetch, w.origin, w.fake.issueToken(w.account, { device: true }), pc, w.held().id);
+    const play = pcComparing(w, pc, w.held().id);
+    const [post] = await postedPcs(phone.list);
+    if (post === undefined) throw new Error("no post");
+    return { w, phone, pc, play, post };
+  }
+
+  /** A PC fetch handler for nameListToPc that posts the PC's keys and returns waiting. */
+  const waitingPcFetch = (w: World, phone: WorldDevice, pc: AskingPc): PcFetch => async (_path, init) => {
+    const body = JSON.parse(String(init?.body)) as { list: string };
+    const card = await signCard({ key: pc.key, enc: pc.enc, list: body.list, endpoint: pc.endpoint, invite: null }, pc.signs);
+    await postPcKeys(w.fake.fetch, w.origin, phone.session.access_token, pc, body.list);
+    return Response.json({ state: "waiting", standing: "waiting", key: pc.key, enc: pc.enc, card });
+  };
+
+  it("M4: a number is never worked out from a nonce that answers another commitment than this device's own", async () => {
+    const { phone, pc, post } = await numbered();
+    const other = await askingPc();
+    const theirs = { adder: other.key, commitment: toBase64Url(randomPairNonce()), nonce: toBase64Url(randomPairNonce()), reveal: null };
+    phone.wire.answer = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (request.method === "POST" && path.endsWith("/attempt") && (await request.clone().json() as { reveal?: string }).reveal !== undefined) return Response.json({ endpoint: pc.endpoint, key: post.key, attempt: theirs });
+      if (request.method !== "GET" || !path.endsWith("/posts")) return null;
+      return Response.json({ posts: [{ endpoint: pc.endpoint, server_id: pc.server_id, key: post.key, enc: post.enc, card: post.card, attempt: theirs }] });
+    };
+    expect(await numberWith(phone.list, post, { wait: noWait, waitMs: 5_000 })).toEqual({ shown: false, why: "gone" });
+  });
+
+  it("M5: shows no number whose reveal was answered only after the number's two minutes", async () => {
+    const { w, phone, play, post } = await numbered();
+    phone.wire.answer = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (request.method !== "POST" || !path.endsWith("/attempt")) return null;
+      const revealing = (await request.clone().json() as { reveal?: string }).reveal !== undefined;
+      const answer = await w.fake.fetch(request);
+      if (!revealing) await play.answer();
+      else w.clock.now += 121_000;
+      return answer;
+    };
+    expect(await numberWith(phone.list, post, { wait: noWait, now: () => w.clock.now })).toEqual({ shown: false, why: "silent" });
+  });
+
+  it("M17: sends the reveal three times at most while the account service says the PC has not answered", async () => {
+    const { w, phone, play, post } = await numbered();
+    let reveals = 0;
+    phone.wire.answer = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (request.method !== "POST" || !path.endsWith("/attempt")) return null;
+      if ((await request.clone().json() as { reveal?: string }).reveal === undefined) { const answer = await w.fake.fetch(request); await play.answer(); return answer; }
+      reveals += 1;
+      return reveals > 10 ? new Response("stop", { status: 500 }) : Response.json({ error: { code: "attempt_changed", message: "not yet" } }, { status: 409 });
+    };
+    expect(await numberWith(phone.list, post, { wait: noWait, now: () => w.clock.now })).toEqual({ shown: false, why: "gone" });
+    expect(reveals).toBe(3);
+  });
+
+  it("P12-F2: a QR add whose entry is in the list, where the placement's answer was lost and the log could not be read, is not reported as refused", async () => {
+    const w = listWorld();
+    const phone = await w.device({ label: "Dana's phone" });
+    await phone.list.sync();
+    const pc = await askingPc();
+    let placed = false;
+    phone.wire.answer = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (request.method === "POST" && path.endsWith("/entries")) { await w.fake.fetch(request); placed = true; return new Response("bad gateway", { status: 502 }); }
+      return placed && path.startsWith("/v2/") ? new Response("down", { status: 503 }) : null;
+    };
+    const outcome = await nameListToPc({ fetch: waitingPcFetch(w, phone, pc), list: phone.list, account: w.account, endpoint: pc.endpoint, names: { label: "Desk", os: "linux" }, admit: noWait, wait: noWait });
+    expect(w.held().state.pcs[pc.endpoint]).toMatchObject({ key: pc.key, removed: null });
+    expect(outcome.outcome).not.toBe("refused");
+  });
+
+  it("M30: names nothing to a PC whose scan was for another account than the one this device's list is of", async () => {
+    const w = listWorld();
+    const phone = await w.device({ label: "Dana's phone" });
+    await phone.list.sync();
+    const pc = await askingPc();
+    let asked = 0;
+    const fetch: PcFetch = async () => { asked += 1; return Response.json({ error: { code: "not_found" } }, { status: 404 }); };
+    expect(await nameListToPc({ fetch, list: phone.list, account: "acct_someone_else", endpoint: pc.endpoint, names: null, admit: noWait, wait: noWait })).toEqual({ outcome: "none" });
+    expect(asked).toBe(0);
+  });
+
+  it("M31: takes a 403 link_required at a later ask, after the entry was signed, as the PC's own refusal", async () => {
+    const w = listWorld();
+    const phone = await w.device({ label: "Dana's phone" });
+    await phone.list.sync();
+    const pc = await askingPc();
+    const firstAsk = waitingPcFetch(w, phone, pc);
+    let asks = 0;
+    const fetch: PcFetch = async (path, init) => (++asks > 1 ? Response.json({ error: { code: "link_required" } }, { status: 403 }) : firstAsk(path, init));
+    const outcome = await nameListToPc({ fetch, list: phone.list, account: w.account, endpoint: pc.endpoint, names: null, admit: noWait, wait: noWait });
+    expect(w.held().state.pcs[pc.endpoint]).toMatchObject({ key: pc.key });
+    expect(outcome).toEqual({ outcome: "refused", why: "link_required" });
+  });
+
+  it("M35: a QR add signs nothing under another member key than the one the naming began with", async () => {
+    const w = listWorld();
+    const phone = await w.device({ label: "Dana's phone" });
+    await phone.list.sync();
+    const pc = await askingPc();
+    const swap = { on: false };
+    const stranger = (await deviceListKeys(memoryAccountStore())).key;
+    const list = new Proxy(phone.list, {
+      get(target, prop) {
+        if (prop === "writer") return (options?: { readonly self?: boolean }) => { const own = target.writer(options); return own === null || !swap.on ? own : { ...own, keys: { ...own.keys, key: stranger } }; };
+        const value = Reflect.get(target, prop) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const outcome = await nameListToPc({ fetch: waitingPcFetch(w, phone, pc), list, account: w.account, endpoint: pc.endpoint, names: null, admit: async () => { swap.on = true; }, wait: noWait });
+    expect(outcome).toMatchObject({ outcome: "refused", why: "changed" });
+    expect(w.held().entries.length).toBe(1);
   });
 });

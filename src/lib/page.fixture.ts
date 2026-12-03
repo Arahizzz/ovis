@@ -7,6 +7,7 @@
 import { BrowserErrorCaptureEnum, Window } from "happy-dom";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { stubGlobals, stubWindowGlobals } from "./test-helpers.ts";
 
 const GLOBALS = ["window", "document", "navigator", "getComputedStyle", "IS_REACT_ACT_ENVIRONMENT"] as const;
 
@@ -43,6 +44,10 @@ export interface Page {
   one<E extends Element = HTMLElement>(selector: string): E;
   /** Types `value` into a text field the way a user does: React's onChange sees it. */
   type(field: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void>;
+  /** Stubs properties on `globalThis` and automatically restores them when `close()` runs. */
+  stubGlobals(overrides: Record<PropertyKey, unknown>): void;
+  /** Mirrors named properties from `page.window` onto `globalThis` and restores them in `close()`. */
+  mirrorGlobals(keys: readonly string[]): void;
   /** Unmounts the root and puts back the globals the page replaced, even when unmounting throws. */
   close(): Promise<void>;
 }
@@ -75,6 +80,7 @@ export function openPage(url = "http://localhost/"): Page {
   const container = window.document.createElement("div") as unknown as HTMLElement;
   window.document.body.appendChild(container as never);
   let root: Root | null = null;
+  const cleanups: Array<() => void> = [];
   return {
     window,
     container,
@@ -96,6 +102,12 @@ export function openPage(url = "http://localhost/"): Page {
         field.dispatchEvent(new window.Event("input", { bubbles: true }) as unknown as Event);
       });
     },
+    stubGlobals(overrides) {
+      cleanups.push(stubGlobals(overrides));
+    },
+    mirrorGlobals(keys) {
+      cleanups.push(stubWindowGlobals(window, keys));
+    },
     async close() {
       try {
         await act(async () => { root?.unmount(); });
@@ -104,6 +116,8 @@ export function openPage(url = "http://localhost/"): Page {
         try {
           await window.happyDOM.close();
         } finally {
+          for (let i = cleanups.length - 1; i >= 0; i -= 1) cleanups[i]!();
+          cleanups.length = 0;
           restoreClasses(classes);
           for (const [name, descriptor] of saved) {
             if (descriptor) Object.defineProperty(globalThis, name, descriptor);
@@ -113,4 +127,29 @@ export function openPage(url = "http://localhost/"): Page {
       }
     },
   };
+}
+
+/** Opens a happy-dom page, runs `fn(page)`, and always closes the page in `finally`. */
+export async function withPage<T>(fn: (page: Page) => Promise<T> | T, url?: string): Promise<T>;
+export async function withPage<T>(url: string, fn: (page: Page) => Promise<T> | T): Promise<T>;
+export async function withPage<T>(
+  first: string | ((page: Page) => Promise<T> | T),
+  second?: string | ((page: Page) => Promise<T> | T),
+): Promise<T> {
+  const url = typeof first === "string" ? first : (second as string | undefined);
+  const fn = typeof first === "function" ? first : (second as (page: Page) => Promise<T> | T);
+  const page = openPage(url);
+  try {
+    return await fn(page);
+  } finally {
+    await page.close();
+  }
+}
+
+/** Opens a happy-dom page, renders `node`, runs `fn(page)`, and always closes the page. */
+export async function withRendered<T>(node: ReactNode, fn: (page: Page) => Promise<T> | T, url?: string): Promise<T> {
+  return withPage(async (page) => {
+    await page.render(node);
+    return await fn(page);
+  }, url);
 }

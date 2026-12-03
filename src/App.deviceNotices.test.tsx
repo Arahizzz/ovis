@@ -1,9 +1,7 @@
 import { afterEach, expect, it, jest, spyOn } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { act } from "react";
 import { openPage, type Page } from "./lib/page.fixture.ts";
+import { stubProperties, withGlobals, withTempDir } from "./lib/test-helpers.ts";
 import { DeviceJournal, JOURNAL_MAX } from "../server/account/device-journal.ts";
 import { parseNoticeAnswer, type DeviceNotice } from "../shared/account-devices-api.ts";
 import { parseSafetyRecord, verifySafetyRecord, type BlockRecord } from "../shared/account-records.ts";
@@ -45,11 +43,6 @@ async function withDeviceNotices(
   for (const no of [1, 2, 3, 4]) {
     service.registerDevice(accountId, no === 4 ? target.public_spki : no === options.no && key !== undefined ? key.public_spki : String(no).repeat(43), `Device ${no}`);
   }
-  const originals = new Map<string, PropertyDescriptor | undefined>();
-  const install = (key: string, value: unknown): void => {
-    originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  };
   const location = new URL("http://localhost:4880/");
   const page = openPage(location.href);
   const matchMedia = () => Object.assign(new EventTarget(), { matches: false });
@@ -70,82 +63,70 @@ async function withDeviceNotices(
       }) }));
     }
   }
-  Object.defineProperty(page.window, "matchMedia", { configurable: true, value: matchMedia });
+  stubProperties(page.window, { matchMedia });
   page.window.happyDOM.setViewport({ width: 1440, height: 900 });
-  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-  Object.defineProperty(page.window.document, "hasFocus", { configurable: true, value: () => true });
-  Object.defineProperty(page.window.navigator, "languages", { configurable: true, value: ["en-US"] });
-  Object.defineProperty(page.window.navigator, "userAgent", { configurable: true, value: "Test" });
-  Object.defineProperty(page.window.navigator, "platform", { configurable: true, value: "Linux" });
-  Object.defineProperty(page.window.navigator, "onLine", { configurable: true, value: true });
-  install("localStorage", page.window.localStorage);
-  install("sessionStorage", page.window.sessionStorage);
-  install("location", page.window.location);
-  install("history", page.window.history);
-  install("matchMedia", matchMedia);
-  install("HTMLElement", page.window.HTMLElement);
-  install("requestAnimationFrame", page.window.requestAnimationFrame.bind(page.window));
-  install("cancelAnimationFrame", page.window.cancelAnimationFrame.bind(page.window));
-  install("MutationObserver", class { observe() {} disconnect() {} });
-  install("ResizeObserver", class { observe() {} disconnect() {} });
-  install("__HERDR_TEST_HOOKS__", false);
-  install("WebSocket", Wire);
-  install("EventSource", class extends EventTarget { close() {} });
-  install("fetch", async (input: string | URL, init?: RequestInit) => {
-    const url = new URL(input, location);
-    const { pathname } = url;
-    if (url.origin === "https://account.example" && pathname === "/v1/safety-records" && typeof init?.body === "string") {
-      const response = await service.fetch(url, init);
-      servicePosts.push({ body: JSON.parse(init.body), status: response.status });
-      blockPosted.resolve();
-      return response;
-    }
-    if (url.origin === "https://account.example" && pathname === "/v1/signout") return service.fetch(url, init);
-    if (pathname === "/api/devices/pending/decline" && options.decline !== undefined) return options.decline();
-    if (pathname === "/api/relay/joins" && options.ownJoins !== undefined) return options.ownJoins();
-    if (pathname === "/api/health") return Response.json({
-      auth: { required: false, authenticated: true, role: options.role?.() ?? "drive", ...(options.ownJoins === undefined ? {} : { via: "local" }) },
-      web_ui: { boot_id: null, revision: null, server_id: options.laptopId },
-    });
-    if (pathname === "/api/machines") return Response.json({ machines: [
-      { id: "local", name: "Laptop", kind: "local", enabled: true, state: "connected", error: null, snapshot: NOTICE_SNAPSHOT },
-      { id: "desk", server_id: "b".repeat(32), name: "Desk", kind: "address", enabled: true, state: "connected", error: null, snapshot: NOTICE_SNAPSHOT },
-    ] });
-    if ((pathname === "/api/machines/desk/account/records" || pathname === "/api/account/records") && init?.method === "POST" && typeof init.body === "string") {
-      const body: unknown = JSON.parse(init.body);
-      if (typeof body !== "object" || body === null || !("records" in body) || !Array.isArray(body.records)) return new Response(null, { status: 400 });
-      const receipts = [];
-      for (const input of body.records) {
-        const record = parseSafetyRecord(input);
-        if (record.kind !== "block") return new Response(null, { status: 400 });
-        delivered.push(record);
-        receipts.push({ outcome: "applied", id: record.id, n: 2 });
+  stubProperties(page.window.document, { visibilityState: "visible", hasFocus: () => true });
+  stubProperties(page.window.navigator, { languages: ["en-US"], userAgent: "Test", platform: "Linux", onLine: true });
+  page.mirrorGlobals(["localStorage", "sessionStorage", "location", "history", "HTMLElement"]);
+  page.stubGlobals({
+    matchMedia,
+    requestAnimationFrame: page.window.requestAnimationFrame.bind(page.window),
+    cancelAnimationFrame: page.window.cancelAnimationFrame.bind(page.window),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    __HERDR_TEST_HOOKS__: false,
+    WebSocket: Wire,
+    EventSource: class extends EventTarget { close() {} },
+    fetch: async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(input, location);
+      const { pathname } = url;
+      if (url.origin === "https://account.example" && pathname === "/v1/safety-records" && typeof init?.body === "string") {
+        const response = await service.fetch(url, init);
+        servicePosts.push({ body: JSON.parse(init.body), status: response.status });
+        blockPosted.resolve();
+        return response;
       }
-      return Response.json({ receipts });
-    }
-    return new Response(null, { status: 404 });
+      if (url.origin === "https://account.example" && pathname === "/v1/signout") return service.fetch(url, init);
+      if (pathname === "/api/devices/pending/decline" && options.decline !== undefined) return options.decline();
+      if (pathname === "/api/relay/joins" && options.ownJoins !== undefined) return options.ownJoins();
+      if (pathname === "/api/health") return Response.json({
+        auth: { required: false, authenticated: true, role: options.role?.() ?? "drive", ...(options.ownJoins === undefined ? {} : { via: "local" }) },
+        web_ui: { boot_id: null, revision: null, server_id: options.laptopId },
+      });
+      if (pathname === "/api/machines") return Response.json({ machines: [
+        { id: "local", name: "Laptop", kind: "local", enabled: true, state: "connected", error: null, snapshot: NOTICE_SNAPSHOT },
+        { id: "desk", server_id: "b".repeat(32), name: "Desk", kind: "address", enabled: true, state: "connected", error: null, snapshot: NOTICE_SNAPSHOT },
+      ] });
+      if ((pathname === "/api/machines/desk/account/records" || pathname === "/api/account/records") && init?.method === "POST" && typeof init.body === "string") {
+        const body: unknown = JSON.parse(init.body);
+        if (typeof body !== "object" || body === null || !("records" in body) || !Array.isArray(body.records)) return new Response(null, { status: 400 });
+        const receipts = [];
+        for (const input of body.records) {
+          const record = parseSafetyRecord(input);
+          if (record.kind !== "block") return new Response(null, { status: 400 });
+          delivered.push(record);
+          receipts.push({ outcome: "applied", id: record.id, n: 2 });
+        }
+        return Response.json({ receipts });
+      }
+      return new Response(null, { status: 404 });
+    },
   });
   // The notice fixture has no panes; do not start the placeholder terminal's WASM engine.
-  const terminal = spyOn(GhosttyTerminal.prototype, "open").mockImplementation(() => {});
-  const sessions = spyOn(MachineSessionRegistry.prototype, "peek").mockImplementation(function (this: MachineSessionRegistry, id) {
-    const session = this.get(id);
-    session.connect();
-    return session;
-  });
-  const account = spyOn(indexedAccountStore, "get").mockImplementation(keys.get);
-  const accountUpdate = spyOn(indexedAccountStore, "update").mockImplementation(keys.update);
-  const accountUpdateMany = spyOn(indexedAccountStore, "updateMany").mockImplementation(keys.updateMany);
+  const spies = [
+    spyOn(GhosttyTerminal.prototype, "open").mockImplementation(() => {}),
+    spyOn(MachineSessionRegistry.prototype, "peek").mockImplementation(function (this: MachineSessionRegistry, id) {
+      const session = this.get(id);
+      session.connect();
+      return session;
+    }),
+    spyOn(indexedAccountStore, "get").mockImplementation(keys.get),
+    spyOn(indexedAccountStore, "update").mockImplementation(keys.update),
+    spyOn(indexedAccountStore, "updateMany").mockImplementation(keys.updateMany),
+  ];
   closeFixture = async () => {
     await page.close();
-    terminal.mockRestore();
-    sessions.mockRestore();
-    account.mockRestore();
-    accountUpdate.mockRestore();
-    accountUpdateMany.mockRestore();
-    for (const [key, previous] of originals) {
-      if (previous) Object.defineProperty(globalThis, key, previous);
-      else Reflect.deleteProperty(globalThis, key);
-    }
+    for (const spy of spies) spy.mockRestore();
   };
   storeSelection(options.remoteNotice ? "desk" : "local", null);
   await page.render(<SettingsProvider><App /></SettingsProvider>);
@@ -304,14 +285,7 @@ it("T51: signing out hides Not me on an open admission without a fresh notice", 
     const card = page.one('[data-testid="device-notice"]');
     const actions = () => [...card.querySelectorAll("button")].filter((node) => node.textContent === "Not me");
     expect(actions()).toHaveLength(1);
-    const event = Object.getOwnPropertyDescriptor(globalThis, "Event");
-    Object.defineProperty(globalThis, "Event", { configurable: true, value: page.window.Event });
-    try {
-      await act(async () => { await indexedAccountService.signOut(); });
-    } finally {
-      if (event) Object.defineProperty(globalThis, "Event", event);
-      else Reflect.deleteProperty(globalThis, "Event");
-    }
+    await withGlobals({ Event: page.window.Event }, () => act(async () => { await indexedAccountService.signOut(); }));
     expect(await indexedAccountService.session()).toBeUndefined();
     expect(actions()).toHaveLength(0);
   });
@@ -371,8 +345,7 @@ it("S2P-10, T53: replayed closes clear a refusal and stop a locked press from re
   }
 });
 
-it.each(["refused", "locked"] as const)("S2P-10: a reconnect cut clears a %s open card after its close was trimmed", async (state) => {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-app-notice-cut-"));
+it.each(["refused", "locked"] as const)("S2P-10: a reconnect cut clears a %s open card after its close was trimmed", (state) => withTempDir("ovis-app-notice-cut-", async (dir) => {
   jest.useFakeTimers();
   try {
     const journal = DeviceJournal.open(dir);
@@ -426,9 +399,8 @@ it.each(["refused", "locked"] as const)("S2P-10: a reconnect cut clears a %s ope
     });
   } finally {
     jest.useRealTimers();
-    rmSync(dir, { recursive: true, force: true });
   }
-}, 30_000);
+}), 30_000);
 
 it("T71, T72: a delayed decline reply cannot restore a key removed by a newer PC event", async () => {
   const reply = Promise.withResolvers<Response>();

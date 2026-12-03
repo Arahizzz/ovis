@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { withLanguages } from "../lib/test-helpers.ts";
 
 import type { ConversationPart, ConversationTurn } from "../../shared/protocol.ts";
 import { ChatRowMemoryContext, type ChatRowMemory } from "../lib/chatRowState.tsx";
@@ -15,17 +16,12 @@ type Folds = { showThinking?: boolean; expandThinking?: boolean; foldWork?: bool
 
 const render = (parts: ConversationPart[], state: { live: boolean; waiting?: boolean }, role: ConversationTurn["role"] = "assistant", folds: Folds = {}, memory?: ChatRowMemory): string => {
   const turn: ConversationTurn = { role, ts: "2026-01-01T12:00:00Z", end_ts: "2026-01-01T12:01:00Z", parts };
-  const languages = Object.getOwnPropertyDescriptor(navigator, "languages");
-  Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
-  try {
+  return withLanguages(["en"], () => {
     const chat = createElement(SettingsProvider, { children: createElement(Turn, {
       paneId: "w1:p1", turn, rowKey: "turn:1", live: state.live, waiting: state.waiting ?? false, showThinking: false, ...folds,
     }) });
     return renderToStaticMarkup(memory === undefined ? chat : createElement(ChatRowMemoryContext.Provider, { value: memory, children: chat }));
-  } finally {
-    if (languages) Object.defineProperty(navigator, "languages", languages);
-    else Reflect.deleteProperty(navigator, "languages");
-  }
+  });
 };
 
 const titles = (html: string) => [...html.matchAll(/class="work-block-title">([^<]*)</g)].map((match) => match[1]);
@@ -174,17 +170,7 @@ describe("a run of todo updates, opened", () => {
   it("shows each update's own input and output, not only the list it left (#1601)", () => {
     const parts = [todo("t1", [{ op: "init", list: [{ phase: "Fix", items: LIST }] }], 0), todo("t2", [{ op: "done", task: LIST[0] }], 1)];
     const memory: ChatRowMemory = { toggles: new Map([["tool:0", true], ["tool:1", true]]), outputs: new Map(), runs: new Map(), dormant: new Map() };
-    const languages = Object.getOwnPropertyDescriptor(navigator, "languages");
-    Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
-    let html: string;
-    try {
-      html = renderToStaticMarkup(createElement(ChatRowMemoryContext.Provider, { value: memory, children: createElement(SettingsProvider, { children: createElement(Turn, {
-        paneId: "w1:p1", turn: { role: "assistant", ts: "2026-01-01T12:00:00Z", parts }, rowKey: "turn:1", live: true, waiting: false, showThinking: false,
-      }) }) }));
-    } finally {
-      if (languages) Object.defineProperty(navigator, "languages", languages);
-      else Reflect.deleteProperty(navigator, "languages");
-    }
+    const html = render(parts, { live: true }, "assistant", {}, memory);
     const attempts = html.slice(html.indexOf("work-todo-attempts"));
     expect(html).toContain("work-todo-attempts");
     expect(attempts.match(/aria-expanded="true"/g)?.length).toBe(2);
@@ -202,17 +188,7 @@ describe("a run of todo updates, opened", () => {
       output: "Todos updated: 1/3 completed, 1 in progress, 1 cancelled. In progress: \"Fix\"",
     };
     const memory: ChatRowMemory = { toggles: new Map([["tool:0", true]]), outputs: new Map(), runs: new Map(), dormant: new Map() };
-    const languages = Object.getOwnPropertyDescriptor(navigator, "languages");
-    Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
-    let html: string;
-    try {
-      html = renderToStaticMarkup(createElement(ChatRowMemoryContext.Provider, { value: memory, children: createElement(SettingsProvider, { children: createElement(Turn, {
-        paneId: "w1:p1", turn: { role: "assistant", ts: "2026-01-01T12:00:00Z", parts: [part] }, rowKey: "turn:1", live: true, waiting: false, showThinking: false,
-      }) }) }));
-    } finally {
-      if (languages) Object.defineProperty(navigator, "languages", languages);
-      else Reflect.deleteProperty(navigator, "languages");
-    }
+    const html = render([part], { live: true }, "assistant", {}, memory);
     expect([...html.matchAll(/class="todo-item is-([a-z_]+)"/g)].map((match) => match[1])).toEqual(["completed", "in_progress", "dropped"]);
   });
 });
@@ -222,7 +198,6 @@ describe("an agent turn's folded work, drawn again", () => {
   const answer = (value: string): ConversationPart => ({ kind: "text", text: value, phase: "final_answer" });
   let memory: ChatRowMemory;
   let page: Page;
-  let resizeObserver: PropertyDescriptor | undefined;
 
   const view = (parts: ConversationPart[], folds: Folds = {}) => createElement(ChatRowMemoryContext.Provider, { value: memory, children: createElement(SettingsProvider, { children: createElement(Turn, {
     paneId: "w1:p1", turn: { role: "assistant", ts: "2026-01-01T12:00:00Z", parts }, rowKey: "turn:1", live: true, waiting: false, showThinking: false, ...folds,
@@ -283,16 +258,11 @@ describe("an agent turn's folded work, drawn again", () => {
 
   beforeEach(() => {
     page = openPage();
-    resizeObserver = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
-    Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: page.window.ResizeObserver });
+    page.mirrorGlobals(["ResizeObserver"]);
     memory = { toggles: new Map(), outputs: new Map(), runs: new Map(), dormant: new Map() };
   });
 
-  afterEach(async () => {
-    await page.close();
-    if (resizeObserver) Object.defineProperty(globalThis, "ResizeObserver", resizeObserver);
-    else Reflect.deleteProperty(globalThis, "ResizeObserver");
-  });
+  afterEach(async () => { await page.close(); });
 
   it("keeps a block folded when the words before its tools join it (#2063)", async () => {
     for (const [before, after] of [[text("Checking."), commentary("Checking.")], [commentary(""), commentary("Checking.")]] as const) {

@@ -4,73 +4,67 @@ import { join } from "node:path";
 import type { GhosttyExports, GhosttyModule } from "../../shared/ghostty/engine.ts";
 import { TERMINAL_HISTORY_LINES } from "../../shared/terminal-flow.ts";
 import { createEmulatorLoader, MAX_COLS, MAX_ROWS } from "./ghostty.ts";
-import type { Emulator, EmulatorResult } from "./index.ts";
+import type { Emulator, EmulatorResult, EngineEvents } from "./index.ts";
 
 const wasmPath = join(import.meta.dir, "../../shared/ghostty/ghostty-vt.wasm");
 const bytesOf = (value: string): Uint8Array => new TextEncoder().encode(value);
 const text = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
+const readWasm = () => Bun.file(wasmPath).arrayBuffer();
+const errKind = (result: EmulatorResult<unknown>): string => (result.ok ? "ok" : result.error.kind);
+const freeCount = (log: string[]): number => log.filter((name) => name === "ghostty_terminal_free").length;
 
-/** a loader that counts its reads and keeps every module it made */
 function countingLoader() {
   const state = { reads: 0, modules: [] as GhosttyModule[] };
   const loader = createEmulatorLoader({
-    read: async () => {
-      state.reads++;
-      return Bun.file(wasmPath).arrayBuffer();
-    },
+    read: async () => { state.reads++; return readWasm(); },
     onModule: (module) => state.modules.push(module),
   });
   return { loader, state };
 }
 
-/** the emulator a created result holds, or a failed test */
+function loaderWith(onModule: (module: GhosttyModule) => void) {
+  return createEmulatorLoader({ read: readWasm, onModule });
+}
+
 function made(result: EmulatorResult<Emulator>): Emulator {
   if (!result.ok) throw new Error(`no emulator: ${result.error.kind}: ${result.error.message}`);
   return result.value;
 }
 
-/** what an emulator draws on row `y`, trailing blanks cut */
+type Loader = ReturnType<typeof createEmulatorLoader>;
+const create = async (loader: Loader, events: EngineEvents = {}, cols = 20, rows = 5) => made(await loader.create({ cols, rows, events }));
+
 function rowText(emulator: Emulator, y: number): string {
   let found = "";
-  const result = emulator.frameAll((row, runs) => {
+  expect(emulator.frameAll((row, runs) => {
     if (row === y) found = runs.flatMap((run) => run.cells.map((cell) => cell.text)).join("").trimEnd();
-  });
-  expect(result.ok).toBe(true);
+  }).ok).toBe(true);
   return found;
 }
 
-/**
- * a loader whose modules log, by name, every export the engine calls; `force` runs before each call and may throw. It keeps only
- * the newest module: a fuzz that kept them all would hold every wasm instance it made.
- */
 function recordingLoader(force?: (name: string) => void) {
   const log: string[] = [];
   let newest: GhosttyModule | null = null;
-  const loader = createEmulatorLoader({
-    read: async () => Bun.file(wasmPath).arrayBuffer(),
-    onModule: (module) => {
-      newest = module;
-      const logged: Record<string, unknown> = {};
-      for (const [name, value] of Object.entries(module.exports)) {
-        logged[name] = typeof value !== "function" ? value : (...args: unknown[]) => {
-          log.push(name);
-          force?.(name);
-          return (value as (...args: unknown[]) => unknown)(...args);
-        };
-      }
-      (module as { exports: GhosttyExports }).exports = logged as unknown as GhosttyExports;
-    },
+  const loader = loaderWith((module) => {
+    newest = module;
+    const logged: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(module.exports)) {
+      logged[name] = typeof value !== "function" ? value : (...args: unknown[]) => {
+        log.push(name);
+        force?.(name);
+        return (value as (...args: unknown[]) => unknown)(...args);
+      };
+    }
+    (module as { exports: GhosttyExports }).exports = logged as unknown as GhosttyExports;
   });
   return { loader, log, newest: () => newest };
 }
 
-/** what the engine called after it freed the terminal, other than the frees that end its own dispose */
 function callsAfterFree(log: string[]): string[] {
   const freed = log.indexOf("ghostty_terminal_free");
   return freed < 0 ? [] : log.slice(freed + 1).filter((name) => name !== "ghostty_wasm_free");
 }
 
-/** a small seeded generator (mulberry32), so that a fuzz run can be repeated */
 function seeded(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -81,83 +75,66 @@ function seeded(seed: number): () => number {
   };
 }
 
-/** every row an emulator draws, the cursor and the modes after it */
 function screenOf(emulator: Emulator) {
   const rows: string[] = [];
-  const drawn = emulator.frameAll((y, runs) => {
-    rows[y] = runs.flatMap((run) => run.cells.map((cell) => cell.text)).join("").trimEnd();
-  });
+  const drawn = emulator.frameAll((y, runs) => { rows[y] = runs.flatMap((run) => run.cells.map((cell) => cell.text)).join("").trimEnd(); });
   return { drawn, rows, cursor: emulator.cursorState(), modes: emulator.modes() };
 }
 
-/** an emulator with its replies collected */
-async function pane(loader: ReturnType<typeof countingLoader>["loader"], cols = 20, rows = 5) {
+async function pane(loader: Loader = countingLoader().loader, cols = 20, rows = 5) {
   const replies: string[] = [];
-  const emulator = made(await loader.create({ cols, rows, events: { onReply: (bytes) => replies.push(text(bytes)) } }));
-  return { emulator, replies };
+  return { emulator: await create(loader, { onReply: (bytes) => replies.push(text(bytes)) }, cols, rows), replies };
 }
 
 describe("emulator per pane", () => {
   it("refuses only complete Kitty graphics queries and exposes no payload in the grid", async () => {
-    const { emulator, replies } = await pane(countingLoader().loader);
+    const { emulator, replies } = await pane();
     const query = "\x1b_Ga=q,i=42,t=d,f=24,s=1,v=1;AAAA\x1b\\";
     emulator.write(bytesOf(`before${query.slice(0, -1)}`));
     expect(replies).toEqual([]);
     emulator.write(bytesOf("\\after"));
     expect(replies).toEqual(["\x1b_Gi=42;ENOTSUP:graphics are not supported\x1b\\"]);
     emulator.write(bytesOf("\x1b_Ga=q,i=13;AB\x18\x1b\\\x1b_Ga=T,i=14;AAAA\x1b\\\x1b_Ga=q,i=15,q=2;AA\x1b\\"));
-    expect(replies).toHaveLength(1);
-    expect(rowText(emulator, 0)).toBe("beforeafter");
+    expect([replies.length, rowText(emulator, 0)]).toEqual([1, "beforeafter"]);
   });
 
   it("answers a graphics query before what the engine answers to bytes written after it", async () => {
-    const { emulator, replies } = await pane(countingLoader().loader);
+    const { emulator, replies } = await pane();
     const query = "\x1b_Ga=q,i=31,t=d,f=24,s=1,v=1;AAAA\x1b\\";
     const refusal = "\x1b_Gi=31;ENOTSUP:graphics are not supported\x1b\\";
     const kind = (reply: string) => reply === refusal ? "refusal" : reply.startsWith("\x1b[?") && reply.endsWith("c") ? "attributes" : reply;
-    emulator.write(bytesOf(`${query}\x1b[c`));
-    expect(replies.map(kind)).toEqual(["refusal", "attributes"]);
-    replies.length = 0;
-    emulator.write(bytesOf(`\x1b[c${query}`));
-    expect(replies.map(kind)).toEqual(["attributes", "refusal"]);
-    replies.length = 0;
-    emulator.write(bytesOf(query.slice(0, -1)));
-    emulator.write(bytesOf("\\\x1b[c"));
-    expect(replies.map(kind)).toEqual(["refusal", "attributes"]);
+    for (const [chunks, expected] of [
+      [[`${query}\x1b[c`], ["refusal", "attributes"]],
+      [[`\x1b[c${query}`], ["attributes", "refusal"]],
+      [[query.slice(0, -1), "\\\x1b[c"], ["refusal", "attributes"]],
+    ] as const) {
+      replies.length = 0;
+      for (const chunk of chunks) emulator.write(bytesOf(chunk));
+      expect(replies.map(kind)).toEqual([...expected]);
+    }
   });
 
   it("writes the bytes after a refused query when the refusal's handler throws, and fails that write alone", async () => {
-    const { loader } = countingLoader();
-    const emulator = made(await loader.create({ cols: 40, rows: 4, events: { onReply: (bytes) => {
-      if (text(bytes).includes("ENOTSUP")) throw new Error("the handler failed");
-    } } }));
+    const emulator = await create(countingLoader().loader, {
+      onReply: (bytes) => { if (text(bytes).includes("ENOTSUP")) throw new Error("the handler failed"); },
+    }, 40, 4);
     const result = emulator.write(bytesOf("\x1b_Ga=q,i=1;AAAA\x1b\\TAIL-TEXT"));
     expect(result.ok ? "ok" : `${result.error.kind}: ${result.error.message}`).toBe("failed: the handler failed");
-    expect(rowText(emulator, 0)).toBe("TAIL-TEXT");
-    expect(emulator.write(bytesOf("!")).ok).toBe(true);
-    expect(rowText(emulator, 0)).toBe("TAIL-TEXT!");
+    expect([rowText(emulator, 0), emulator.write(bytesOf("!")).ok, rowText(emulator, 0)]).toEqual(["TAIL-TEXT", true, "TAIL-TEXT!"]);
   });
 
   it("shares no state between two emulators", async () => {
     const { loader } = countingLoader();
-    const a = await pane(loader);
-    const b = await pane(loader);
+    const [a, b] = [await pane(loader), await pane(loader)];
     a.emulator.write(bytesOf("alpha"));
     b.emulator.write(bytesOf("beta\r\n\x1b[6n"));
-    expect(rowText(a.emulator, 0)).toBe("alpha");
-    expect(rowText(b.emulator, 0)).toBe("beta");
-    expect(rowText(a.emulator, 1)).toBe("");
-    expect(a.replies).toEqual([]);
-    expect(b.replies).toEqual(["\x1b[2;1R"]);
+    expect([rowText(a.emulator, 0), rowText(b.emulator, 0), rowText(a.emulator, 1), a.replies, b.replies]).toEqual(["alpha", "beta", "", [], ["\x1b[2;1R"]]);
     a.emulator.write(bytesOf("\x1b[6n"));
-    expect(a.replies).toEqual(["\x1b[1;6R"]);
-    expect(b.replies).toEqual(["\x1b[2;1R"]);
+    expect([a.replies, b.replies]).toEqual([["\x1b[1;6R"], ["\x1b[2;1R"]]);
   });
 
   it("asks the engine for the core's width rule, no images and the shared history line", async () => {
-    const { loader } = countingLoader();
-    const { emulator, replies } = await pane(loader, 20, 3);
-    // a ZWJ family is one wide cell under the core's rule (two columns), six under xterm's
+    const { emulator, replies } = await pane(countingLoader().loader, 20, 3);
     emulator.write(bytesOf("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}x\x1b[6n"));
     expect(replies).toEqual(["\x1b[1;4R"]);
     replies.length = 0;
@@ -166,10 +143,8 @@ describe("emulator per pane", () => {
   });
 
   it("keeps about the shared history line count of rows, not the module's byte limit", async () => {
-    const { loader } = countingLoader();
-    const { emulator } = await pane(loader, 120, 40);
-    const line = "x".repeat(110) + "\r\n";
-    emulator.write(bytesOf(line.repeat(TERMINAL_HISTORY_LINES + 200)));
+    const { emulator } = await pane(countingLoader().loader, 120, 40);
+    emulator.write(bytesOf(("x".repeat(110) + "\r\n").repeat(TERMINAL_HISTORY_LINES + 200)));
     const history = emulator.history();
     expect(history.ok).toBe(true);
     const kept = history.ok ? history.value.scrollback : 0;
@@ -179,18 +154,9 @@ describe("emulator per pane", () => {
 
   it("frees on dispose and reports the error value afterwards", async () => {
     let frees = 0;
-    const loader = createEmulatorLoader({
-      read: async () => Bun.file(wasmPath).arrayBuffer(),
-      onModule: (module) => {
-        const real = module.exports;
-        (module as { exports: GhosttyExports }).exports = {
-          ...real,
-          ghostty_terminal_free: (terminal) => {
-            frees++;
-            return real.ghostty_terminal_free(terminal);
-          },
-        };
-      },
+    const loader = loaderWith((module) => {
+      const real = module.exports;
+      (module as { exports: GhosttyExports }).exports = { ...real, ghostty_terminal_free: (t) => { frees++; return real.ghostty_terminal_free(t); } };
     });
     const { emulator, replies } = await pane(loader);
     emulator.write(bytesOf("x"));
@@ -199,218 +165,121 @@ describe("emulator per pane", () => {
     expect(frees).toBe(1);
     emulator.dispose();
     expect(frees).toBe(1);
-    const after = emulator.write(bytesOf("\x1b[6n"));
-    expect(after.ok).toBe(false);
-    expect(!after.ok && after.error.kind).toBe("disposed");
-    const badSizeAfter = emulator.resize(0, 0, 8, 16);
-    expect(!badSizeAfter.ok && badSizeAfter.error.kind).toBe("disposed");
-    for (const result of [emulator.resize(30, 6, 8, 16), emulator.frameAll(() => {}), emulator.cursorState(), emulator.encodePaste("a")]) {
-      expect(!result.ok && result.error.kind).toBe("disposed");
+    for (const res of [emulator.write(bytesOf("\x1b[6n")), emulator.resize(0, 0, 8, 16), emulator.resize(30, 6, 8, 16), emulator.frameAll(() => {}), emulator.cursorState(), emulator.encodePaste("a")]) {
+      expect(errKind(res)).toBe("disposed");
     }
     expect(replies).toEqual([]);
 
-    const trapping = createEmulatorLoader({
-      read: async () => Bun.file(wasmPath).arrayBuffer(),
-      onModule: (module) => {
-        (module as { exports: GhosttyExports }).exports = {
-          ...module.exports,
-          ghostty_terminal_free: () => {
-            throw new WebAssembly.RuntimeError("forced trap");
-          },
-        };
-      },
-    });
-    const trapped = made(await trapping.create({ cols: 20, rows: 5, events: {} }));
-    expect(() => trapped.dispose()).not.toThrow();
-    expect(trapped.failure?.kind).toBe("trapped");
-    const afterTrap = trapped.write(bytesOf("x"));
-    expect(afterTrap.ok).toBe(false);
-
-    // a free that throws anything else is recorded as `failed`; the emulator is disposed all the same
-    const throwing = createEmulatorLoader({
-      read: async () => Bun.file(wasmPath).arrayBuffer(),
-      onModule: (module) => {
-        (module as { exports: GhosttyExports }).exports = {
-          ...module.exports,
-          ghostty_terminal_free: () => {
-            throw new Error("forced free error");
-          },
-        };
-      },
-    });
-    const broken = made(await throwing.create({ cols: 20, rows: 5, events: {} }));
-    expect(() => broken.dispose()).not.toThrow();
-    expect(broken.failure?.kind).toBe("failed");
-    const afterBroken = broken.write(bytesOf("x"));
-    expect(!afterBroken.ok && afterBroken.error.kind).toBe("disposed");
+    for (const [throwErr, kind] of [[new WebAssembly.RuntimeError("forced trap"), "trapped"], [new Error("forced free error"), "failed"]] as const) {
+      const bad = await create(loaderWith((module) => {
+        (module as { exports: GhosttyExports }).exports = { ...module.exports, ghostty_terminal_free: () => { throw throwErr; } };
+      }));
+      expect(() => bad.dispose()).not.toThrow();
+      expect([bad.failure?.kind, errKind(bad.write(bytesOf("x")))]).toEqual([kind, "disposed"]);
+    }
   });
 
   it("returns a value when a handler disposes the emulator during a call", async () => {
     const { loader } = countingLoader();
-    const bell = bytesOf("\x07");
-    const hold = bytesOf("\x1b[?2026h");
-    const reply = bytesOf("a\x1b[6nb");
-    const withHandler = async (name: "onReply" | "onEffect" | "onHold", bytes: Uint8Array) => {
+    for (const [name, input] of [["onReply", "a\x1b[6nb"], ["onEffect", "\x07"], ["onHold", "\x1b[?2026h"]] as const) {
       let emulator: Emulator | undefined;
-      emulator = made(await loader.create({ cols: 20, rows: 5, events: { [name]: () => emulator?.dispose() } }));
-      const result = emulator.write(bytes);
-      expect(result).toEqual({ ok: true, value: undefined });
-      const later = emulator.write(bytesOf("x"));
-      expect(!later.ok && later.error.kind).toBe("disposed");
-    };
-    await withHandler("onReply", reply);
-    await withHandler("onEffect", bell);
-    await withHandler("onHold", hold);
-
-    const drawn = made(await loader.create({ cols: 20, rows: 5, events: {} }));
+      emulator = await create(loader, { [name]: () => emulator?.dispose() });
+      expect([emulator.write(bytesOf(input)), errKind(emulator.write(bytesOf("x")))]).toEqual([{ ok: true, value: undefined }, "disposed"]);
+    }
+    const drawn = await create(loader);
     drawn.write(bytesOf("a"));
-    const result = drawn.frameAll(() => drawn.dispose());
-    expect(result).toEqual({ ok: true, value: undefined });
-    const later = drawn.frameAll(() => {});
-    expect(!later.ok && later.error.kind).toBe("disposed");
+    expect([drawn.frameAll(() => drawn.dispose()), errKind(drawn.frameAll(() => {}))]).toEqual([{ ok: true, value: undefined }, "disposed"]);
   });
 
   it("keeps a second emulator answering after the first one's engine throws", async () => {
     let armed = false;
     let trapReads = 0;
     const modules: GhosttyModule[] = [];
-    const loader = createEmulatorLoader({
-      read: async () => Bun.file(wasmPath).arrayBuffer(),
-      onModule: (module) => {
-        modules.push(module);
-        // a copy of the exports whose write can be made to trap, as a real out-of-bounds write does
-        const real = module.exports;
-        const first = modules.length === 1;
-        const forced: GhosttyExports = { ...real, ghostty_terminal_vt_write: (terminal, ptr, len) => {
+    const loader = loaderWith((module) => {
+      modules.push(module);
+      const real = module.exports;
+      const first = modules.length === 1;
+      (module as { exports: GhosttyExports }).exports = {
+        ...real,
+        ghostty_terminal_vt_write: (terminal, ptr, len) => {
           if (first && armed) throw new WebAssembly.RuntimeError("forced: memory access out of bounds");
           return real.ghostty_terminal_vt_write(terminal, ptr, len);
-        } };
-        (module as { exports: GhosttyExports }).exports = forced;
-        if (first) {
-          let recorded = module.trap;
-          Object.defineProperty(module, "trap", {
-            get: () => {
-              trapReads++;
-              return recorded;
-            },
-            set: (value) => {
-              recorded = value;
-            },
-          });
-        }
-      },
+        },
+      };
+      if (first) {
+        let recorded = module.trap;
+        Object.defineProperty(module, "trap", { get: () => { trapReads++; return recorded; }, set: (value) => { recorded = value; } });
+      }
     });
-    const a = await pane(loader);
-    const b = await pane(loader);
+    const [a, b] = [await pane(loader), await pane(loader)];
     armed = true;
     const failed = a.emulator.write(bytesOf("boom"));
-    expect(!failed.ok && failed.error.kind).toBe("trapped");
     const again = a.emulator.write(bytesOf("later"));
-    expect(!again.ok && again.error.kind).toBe("trapped");
     const laterFrame = a.emulator.frameAll(() => {});
-    expect(a.emulator.failure).not.toBeNull();
+    expect([errKind(failed), errKind(again), a.emulator.failure?.kind]).toEqual(["trapped", "trapped", "trapped"]);
     for (const result of [again, laterFrame]) expect(result.ok ? null : result.error).toBe(a.emulator.failure);
-    expect(a.emulator.failure?.kind).toBe("trapped");
     const readsAtDeath = trapReads;
     for (let n = 0; n < 3; n++) a.emulator.write(bytesOf("more"));
     expect(trapReads).toBe(readsAtDeath);
 
-    expect(b.emulator.write(bytesOf("alive\x1b[6n")).ok).toBe(true);
-    expect(b.replies).toEqual(["\x1b[1;6R"]);
-    expect(rowText(b.emulator, 0)).toBe("alive");
-
-    // the dead emulator's module is not reused: a new emulator gets a module of its own
+    expect([b.emulator.write(bytesOf("alive\x1b[6n")).ok, b.replies, rowText(b.emulator, 0)]).toEqual([true, ["\x1b[1;6R"], "alive"]);
     armed = false;
     const c = await pane(loader);
-    expect(modules).toHaveLength(3);
-    expect(modules[2]).not.toBe(modules[0]);
+    expect([modules.length, modules[2] !== modules[0]]).toEqual([3, true]);
     c.emulator.write(bytesOf("\x1b[6n"));
-    expect(c.replies).toEqual(["\x1b[1;1R"]);
-    const badSizeDead = a.emulator.resize(0, 0, 8, 16);
-    expect(!badSizeDead.ok && badSizeDead.error.kind).toBe("trapped");
+    expect([c.replies, errKind(a.emulator.resize(0, 0, 8, 16))]).toEqual([["\x1b[1;1R"], "trapped"]);
     a.emulator.dispose();
   });
 
   it("keeps the pane alive after an argument error", async () => {
-    const { loader } = countingLoader();
-    const { emulator, replies } = await pane(loader);
-    const bad = emulator.encodeKey({ key: "NO_SUCH_KEY" });
-    expect(!bad.ok && bad.error.kind).toBe("failed");
-    expect(emulator.failure).toBeNull();
-    expect(emulator.write(bytesOf("ok\x1b[6n")).ok).toBe(true);
-    expect(replies).toEqual(["\x1b[1;3R"]);
-    expect(rowText(emulator, 0)).toBe("ok");
+    const { emulator, replies } = await pane();
+    expect([errKind(emulator.encodeKey({ key: "NO_SUCH_KEY" })), emulator.failure, emulator.write(bytesOf("ok\x1b[6n")).ok, replies, rowText(emulator, 0)])
+      .toEqual(["failed", null, true, ["\x1b[1;3R"], "ok"]);
   });
 
   it("keeps the pane alive after a handler throws once", async () => {
     let throwNext = true;
     const replies: string[] = [];
-    const emulator = made(await countingLoader().loader.create({
-      cols: 10,
-      rows: 3,
-      events: {
-        onReply: (bytes) => {
-          if (throwNext) {
-            throwNext = false;
-            throw new Error("handler broke");
-          }
-          replies.push(text(bytes));
-        },
+    const emulator = await create(countingLoader().loader, {
+      onReply: (bytes) => {
+        if (throwNext) { throwNext = false; throw new Error("handler broke"); }
+        replies.push(text(bytes));
       },
-    }));
-    const result = emulator.write(bytesOf("\x1b[6n"));
-    expect(!result.ok && result.error.kind).toBe("failed");
-    expect(emulator.failure).toBeNull();
-    expect(emulator.write(bytesOf("a\x1b[6n")).ok).toBe(true);
-    expect(replies).toEqual(["\x1b[1;2R"]);
-    expect(emulator.frameAll(() => {}).ok).toBe(true);
+    }, 10, 3);
+    expect([errKind(emulator.write(bytesOf("\x1b[6n"))), emulator.failure, emulator.write(bytesOf("a\x1b[6n")).ok, replies, emulator.frameAll(() => {}).ok])
+      .toEqual(["failed", null, true, ["\x1b[1;2R"], true]);
     emulator.write(bytesOf("c"));
-    const thrownDraw = emulator.frame(() => {
-      throw new Error("draw broke");
-    });
-    expect(!thrownDraw.ok && thrownDraw.error.kind).toBe("failed");
-    expect(emulator.write(bytesOf("b")).ok).toBe(true);
+    expect([errKind(emulator.frame(() => { throw new Error("draw broke"); })), emulator.write(bytesOf("b")).ok]).toEqual(["failed", true]);
   });
 
   it("refuses a size outside the range before the engine sees it", async () => {
     const { loader } = countingLoader();
     const { emulator, replies } = await pane(loader);
-    const sizes: [number, number, number, number][] = [
+    for (const [cols, rows, cellW, cellH] of [
       [0, 5, 8, 16], [5, 0, 8, 16], [-1, -1, 8, 16], [65535, 65535, 8, 16], [MAX_COLS + 1, 5, 8, 16],
       [5, MAX_ROWS + 1, 8, 16], [1.5, 5, 8, 16], [Number.NaN, 5, 8, 16], [5, 5, Number.NaN, 16], [5, 5, Number.POSITIVE_INFINITY, 16],
-    ];
-    for (const [cols, rows, cellW, cellH] of sizes) {
-      const result = emulator.resize(cols, rows, cellW, cellH);
-      expect(!result.ok && result.error.kind).toBe("size");
+      [1001, 5, 8, 16], [5, 501, 8, 16],
+    ] as const) {
+      expect(errKind(emulator.resize(cols, rows, cellW, cellH))).toBe("size");
     }
     for (const [cols, rows] of [[0, 0], [-1, -1], [65535, 65535]] as const) {
-      const created = await loader.create({ cols, rows, events: {} });
-      expect(!created.ok && created.error.kind).toBe("size");
+      expect(errKind(await loader.create({ cols, rows, events: {} }))).toBe("size");
     }
     expect(emulator.failure).toBeNull();
-    const wide = emulator.resize(1001, 5, 8, 16);
-    expect(!wide.ok && wide.error.kind).toBe("size");
-    expect(emulator.resize(1000, 5, 8, 16).ok).toBe(true);
-    expect(emulator.resize(MAX_COLS, MAX_ROWS, 8, 16).ok).toBe(true);
-    const tall = emulator.resize(5, 501, 8, 16);
-    expect(!tall.ok && tall.error.kind).toBe("size");
-    expect(emulator.resize(5, 500, 8, 16).ok).toBe(true);
-    expect(emulator.resize(1, 1, 8, 16).ok).toBe(true);
+    for (const [cols, rows] of [[1000, 5], [MAX_COLS, MAX_ROWS], [5, 500], [1, 1]] as const) {
+      expect(emulator.resize(cols, rows, 8, 16).ok).toBe(true);
+    }
     emulator.write(bytesOf("\x1b[6n"));
     expect(replies).toEqual(["\x1b[1;1R"]);
   });
 
   it("takes a megabyte of random bytes without an exception", async () => {
-    const { loader } = countingLoader();
-    const { emulator } = await pane(loader, 80, 24);
+    const { emulator } = await pane(countingLoader().loader, 80, 24);
     const chunk = new Uint8Array(65536);
     for (let sent = 0; sent < 1 << 20; sent += chunk.length) {
       crypto.getRandomValues(chunk);
       const result = emulator.write(chunk);
-      if (!result.ok) {
-        expect(["trapped", "failed"]).toContain(result.error.kind);
-        break;
-      }
+      if (!result.ok) { expect(["trapped", "failed"]).toContain(result.error.kind); break; }
     }
     expect(() => emulator.frameAll(() => {})).not.toThrow();
   }, 60_000);
@@ -422,17 +291,9 @@ describe("calls from inside a running call", () => {
     for (const tail of [64, 256, 70000]) {
       let emulator: Emulator | undefined;
       let replies = 0;
-      emulator = made(await loader.create({ cols: 80, rows: 24, events: { onReply: () => {
-        replies++;
-        emulator?.dispose();
-      } } }));
+      emulator = await create(loader, { onReply: () => { replies++; emulator?.dispose(); } }, 80, 24);
       const result = emulator.write(bytesOf("\x1b[6n" + "x".repeat(tail) + "\x1b[6n"));
-      expect(result).toEqual({ ok: true, value: undefined });
-      expect(emulator.failure).toBeNull();
-      // the second query of the same write reaches no handler: the emulator was already disposed
-      expect(replies).toBe(1);
-      const later = emulator.write(bytesOf("x"));
-      expect(!later.ok && later.error.kind).toBe("disposed");
+      expect([result, emulator.failure, replies, errKind(emulator.write(bytesOf("x")))]).toEqual([{ ok: true, value: undefined }, null, 1, "disposed"]);
     }
   });
 
@@ -440,40 +301,24 @@ describe("calls from inside a running call", () => {
     const { loader, log } = recordingLoader();
     let emulator: Emulator | undefined;
     let freedInHandler: boolean | undefined;
-    emulator = made(await loader.create({ cols: 40, rows: 5, events: { onReply: () => {
-      emulator?.dispose();
-      freedInHandler = log.includes("ghostty_terminal_free");
-    } } }));
+    emulator = await create(loader, { onReply: () => { emulator?.dispose(); freedInHandler = log.includes("ghostty_terminal_free"); } }, 40, 5);
     log.length = 0;
-    // after the query the write goes on, and a hold makes the engine call the module again from its callback
     const result = emulator.write(bytesOf("a\x1b[6n" + "y".repeat(300) + "\x1b[?2026h" + "z".repeat(300)));
-    expect(result.ok).toBe(true);
-    expect(freedInHandler).toBe(false);
-    expect(log.filter((name) => name === "ghostty_terminal_free")).toHaveLength(1);
-    expect(log).toContain("ghostty_render_state_update");
+    expect([result.ok, freedInHandler, freeCount(log), log.includes("ghostty_render_state_update"), callsAfterFree(log)]).toEqual([true, false, 1, true, []]);
     expect(log.lastIndexOf("ghostty_render_state_update")).toBeLessThan(log.indexOf("ghostty_terminal_free"));
     expect(log.lastIndexOf("ghostty_terminal_vt_write")).toBeLessThan(log.indexOf("ghostty_terminal_free"));
-    expect(callsAfterFree(log)).toEqual([]);
     const calls = log.length;
     for (const later of [emulator.write(bytesOf("x")), emulator.frameAll(() => {}), emulator.cursorState(), emulator.reset()]) {
-      expect(!later.ok && later.error.kind).toBe("disposed");
+      expect(errKind(later)).toBe("disposed");
     }
     emulator.dispose();
     expect(log).toHaveLength(calls);
 
-    // a draw callback that disposes: the rest of the frame is not drawn, and the free comes after the frame
-    const drawn = made(await loader.create({ cols: 40, rows: 5, events: {} }));
+    const drawn = await create(loader, {}, 40, 5);
     drawn.write(bytesOf("one\r\ntwo\r\nthree"));
     log.length = 0;
     let rows = 0;
-    const frame = drawn.frameAll(() => {
-      rows++;
-      drawn.dispose();
-    });
-    expect(frame).toEqual({ ok: true, value: undefined });
-    expect(rows).toBe(1);
-    expect(log.filter((name) => name === "ghostty_terminal_free")).toHaveLength(1);
-    expect(callsAfterFree(log)).toEqual([]);
+    expect([drawn.frameAll(() => { rows++; drawn.dispose(); }), rows, freeCount(log), callsAfterFree(log)]).toEqual([{ ok: true, value: undefined }, 1, 1, []]);
   });
 
   it("answers disposed, not failed, when a handler disposes and then throws, and frees once", async () => {
@@ -482,43 +327,25 @@ describe("calls from inside a running call", () => {
       if (armed && name === "ghostty_render_state_update") throw new WebAssembly.RuntimeError("forced trap");
     });
     let emulator: Emulator | undefined;
-    emulator = made(await loader.create({ cols: 20, rows: 5, events: { onReply: () => {
-      emulator?.dispose();
-      throw new Error("handler broke after dispose");
-    } } }));
-    const result = emulator.write(bytesOf("\x1b[6n" + "x".repeat(500)));
-    expect(!result.ok && result.error.kind).toBe("disposed");
-    expect(emulator.failure).toBeNull();
-    const later = emulator.write(bytesOf("x"));
-    expect(!later.ok && later.error.kind).toBe("disposed");
-    expect(log.filter((name) => name === "ghostty_terminal_free")).toHaveLength(1);
-    expect(callsAfterFree(log)).toEqual([]);
+    emulator = await create(loader, { onReply: () => { emulator?.dispose(); throw new Error("handler broke after dispose"); } });
+    expect([errKind(emulator.write(bytesOf("\x1b[6n" + "x".repeat(500)))), emulator.failure, errKind(emulator.write(bytesOf("x"))), freeCount(log), callsAfterFree(log)])
+      .toEqual(["disposed", null, "disposed", 1, []]);
 
-    // a call that traps after its handler disposed the emulator (the second hold captures the screen again):
-    // that call answers the trap, later ones `disposed`
     let trapping: Emulator | undefined;
-    trapping = made(await loader.create({ cols: 20, rows: 5, events: { onHold: () => {
-      trapping?.dispose();
-      armed = true;
-    } } }));
+    trapping = await create(loader, { onHold: () => { trapping?.dispose(); armed = true; } });
     const trapped = trapping.write(bytesOf("\x1b[?2026h\x1b[?2026l\x1b[?2026h"));
     armed = false;
-    expect(!trapped.ok && trapped.error.kind).toBe("trapped");
-    expect(trapping.failure?.kind).toBe("trapped");
-    const next = trapping.write(bytesOf("x"));
-    expect(!next.ok && next.error.kind).toBe("disposed");
+    expect([errKind(trapped), trapping.failure?.kind, errKind(trapping.write(bytesOf("x")))]).toEqual(["trapped", "trapped", "disposed"]);
   });
 
   it("never traps when a reply handler disposes during 3000 seeded writes of 1 to 70000 bytes", async () => {
-    const seed = 54;
-    const random = seeded(seed);
+    const random = seeded(54);
     const { loader, log } = recordingLoader();
     const pieces = ["\x1b[6n", "\x1b[5n", "\x1b[?2026h", "\x1b[?2026l", "\x07", "\r\n", "\x1b[31m", "\x1b]0;t\x07", "\x1b[2J", "\u{D55C}"];
     const payload = (): Uint8Array => {
       const length = 1 + Math.floor(random() * 70000);
       const bytes = new Uint8Array(length);
-      let at = 0;
-      while (at < length) {
+      for (let at = 0; at < length;) {
         const pick = random();
         if (pick < 0.3) {
           const piece = bytesOf(pieces[Math.floor(random() * pieces.length)]!);
@@ -532,50 +359,42 @@ describe("calls from inside a running call", () => {
           at = end;
         }
       }
-      // one query that random bytes before it cannot swallow (CAN and ST end any sequence or string)
       const query = bytesOf("\x18\x1b\\\x1b[6n");
       bytes.set(query.subarray(0, length), Math.floor(random() * Math.max(1, length - query.length)));
       return bytes;
     };
     const answers = new Map<string, number>();
-    let writes = 0;
-    let disposedInCall = 0;
+    let [writes, disposedInCall] = [0, 0];
     const late: string[] = [];
     while (writes < 3000) {
       let emulator: Emulator | undefined;
       let repliesLeft = 1 + Math.floor(random() * 3);
-      emulator = made(await loader.create({ cols: 1 + Math.floor(random() * 200), rows: 1 + Math.floor(random() * 60), events: { onReply: () => {
-        if (--repliesLeft === 0) emulator?.dispose();
-      } } }));
+      emulator = await create(loader, { onReply: () => { if (--repliesLeft === 0) emulator?.dispose(); } }, 1 + Math.floor(random() * 200), 1 + Math.floor(random() * 60));
       log.length = 0;
       for (let round = 0; round < 4 && writes < 3000; round++) {
         writes++;
-        const result = emulator.write(payload());
-        const answer = result.ok ? "ok" : result.error.kind;
+        const answer = errKind(emulator.write(payload()));
         answers.set(answer, (answers.get(answer) ?? 0) + 1);
         if (answer === "disposed") break;
         if (repliesLeft <= 0 && answer === "ok") disposedInCall++;
       }
       late.push(...callsAfterFree(log));
-      if (repliesLeft <= 0) expect(log.filter((name) => name === "ghostty_terminal_free")).toHaveLength(1);
+      if (repliesLeft <= 0) expect(freeCount(log)).toBe(1);
       emulator.dispose();
     }
-    expect([...answers.keys()].filter((answer) => answer !== "ok" && answer !== "disposed")).toEqual([]);
-    expect(late).toEqual([]);
-    // most rounds really disposed from inside a running write
+    expect([[...answers.keys()].filter((a) => a !== "ok" && a !== "disposed"), late]).toEqual([[], []]);
     expect(disposedInCall).toBeGreaterThan(500);
   }, 60_000);
 
   const nestedCalls: Record<string, (emulator: Emulator) => EmulatorResult<unknown>> = {
-    write: (emulator) => emulator.write(bytesOf("NESTED")),
-    reset: (emulator) => emulator.reset(),
-    resize: (emulator) => emulator.resize(10, 2, 8, 16),
-    frame: (emulator) => emulator.frame(() => {}),
-    cursorState: (emulator) => emulator.cursorState(),
+    write: (e) => e.write(bytesOf("NESTED")),
+    reset: (e) => e.reset(),
+    resize: (e) => e.resize(10, 2, 8, 16),
+    frame: (e) => e.frame(() => {}),
+    cursorState: (e) => e.cursorState(),
   };
   const callbacks = ["onReply", "onEffect", "onHold", "draw"] as const;
 
-  /** one outer call whose callback (once) makes `nested` on its own emulator; the outer call's result and the screen after it */
   async function outerCall(loader: ReturnType<typeof recordingLoader>, callback: (typeof callbacks)[number], nested?: string) {
     let emulator: Emulator | undefined;
     let nestedResult: EmulatorResult<unknown> | undefined;
@@ -587,15 +406,11 @@ describe("calls from inside a running call", () => {
       nestedResult = nestedCalls[nested]!(emulator);
       nestedModuleCalls = loader.log.length - before;
     };
-    const events = {
-      onReply: (bytes: Uint8Array) => {
-        replies.push(text(bytes));
-        if (callback === "onReply") once();
-      },
+    emulator = await create(loader.loader, {
+      onReply: (bytes) => { replies.push(text(bytes)); if (callback === "onReply") once(); },
       onEffect: () => callback === "onEffect" && once(),
       onHold: () => callback === "onHold" && once(),
-    };
-    emulator = made(await loader.loader.create({ cols: 30, rows: 3, events }));
+    }, 30, 3);
     const input = { onReply: "A\x1b[6nB tail", onEffect: "A\x07B tail", onHold: "A\x1b[?2026hB tail\x1b[?2026l", draw: "A B tail" }[callback];
     let outer: EmulatorResult<unknown> = emulator.write(bytesOf(input));
     if (callback === "draw") outer = emulator.frameAll((y) => y === 0 && once());
@@ -610,11 +425,8 @@ describe("calls from inside a running call", () => {
       expect(control.outer.ok).toBe(true);
       for (const nested of Object.keys(nestedCalls)) {
         const run = await outerCall(loader, callback, nested);
-        expect({ callback, nested, kind: run.nestedResult && !run.nestedResult.ok && run.nestedResult.error.kind }).toEqual({ callback, nested, kind: "busy" });
-        expect(run.nestedModuleCalls).toBe(0);
-        expect(run.outer).toEqual(control.outer);
-        expect(run.screen).toEqual(control.screen);
-        expect(run.replies).toEqual(control.replies);
+        expect({ callback, nested, kind: run.nestedResult && errKind(run.nestedResult) }).toEqual({ callback, nested, kind: "busy" });
+        expect([run.nestedModuleCalls, run.outer, run.screen, run.replies]).toEqual([0, control.outer, control.screen, control.replies]);
       }
     }
   });
@@ -623,24 +435,15 @@ describe("calls from inside a running call", () => {
     const { loader } = recordingLoader();
     const b = await pane(loader, 30, 3);
     let fromA: EmulatorResult<unknown> | undefined;
-    const a = made(await loader.create({ cols: 30, rows: 3, events: { onReply: () => {
-      fromA = b.emulator.write(bytesOf("from-A\x1b[6n"));
-    } } }));
-    expect(a.write(bytesOf("A\x1b[6nB")).ok).toBe(true);
-    expect(fromA).toEqual({ ok: true, value: undefined });
-    expect(rowText(a, 0)).toBe("AB");
-    expect(rowText(b.emulator, 0)).toBe("from-A");
-    expect(b.replies).toEqual(["\x1b[1;7R"]);
+    const a = await create(loader, { onReply: () => { fromA = b.emulator.write(bytesOf("from-A\x1b[6n")); } }, 30, 3);
+    expect([a.write(bytesOf("A\x1b[6nB")).ok, fromA, rowText(a, 0), rowText(b.emulator, 0), b.replies]).toEqual([true, { ok: true, value: undefined }, "AB", "from-A", ["\x1b[1;7R"]]);
   });
 });
 
 describe("the options", () => {
   it("answers a missing or non-object options argument with a size error, before the engine file is read", async () => {
     const { loader, state } = countingLoader();
-    for (const options of [undefined, null, "80x24", 5, true]) {
-      const created = await loader.create(options as never);
-      expect(!created.ok && created.error.kind).toBe("size");
-    }
+    for (const options of [undefined, null, "80x24", 5, true]) expect(errKind(await loader.create(options as never))).toBe("size");
     expect(state.reads).toBe(0);
   });
 
@@ -652,17 +455,13 @@ describe("the options", () => {
     for (const events of [undefined, null]) {
       const emulator = made(await loader.create({ cols: 20, rows: 5, events: events as never }));
       const module = newest();
-      // only a screen's engine watches for mode 9001; a reply with no handler to take it is dropped
       expect(emulator.write(bytesOf("\x1b[?9001h\x1b[6n")).ok).toBe(true);
       const modes = emulator.modes();
       expect(modes.ok && modes.value.win32Input).toBe(true);
       armed = true;
       const failed = emulator.write(bytesOf("x"));
       armed = false;
-      expect(!failed.ok && failed.error.kind).toBe("trapped");
-      expect(module?.trap).toBeInstanceOf(WebAssembly.RuntimeError);
-      const next = emulator.cursorState();
-      expect(!next.ok && next.error.kind).toBe("trapped");
+      expect([errKind(failed), module?.trap instanceof WebAssembly.RuntimeError, errKind(emulator.cursorState())]).toEqual(["trapped", true, "trapped"]);
     }
   });
 });
@@ -698,12 +497,11 @@ describe("the engine file", () => {
       read: async () => {
         reads++;
         if (!exists) throw new Error("ENOENT: not there yet");
-        return Bun.file(wasmPath).arrayBuffer();
+        return readWasm();
       },
     });
     expect(reads).toBe(0);
-    const missing = await loader.create({ cols: 10, rows: 3, events: {} });
-    expect(!missing.ok && missing.error.kind).toBe("failed");
+    expect(errKind(await loader.create({ cols: 10, rows: 3, events: {} }))).toBe("failed");
     exists = true;
     made(await loader.create({ cols: 10, rows: 3, events: {} })).dispose();
     expect(reads).toBe(2);

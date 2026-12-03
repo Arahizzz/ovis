@@ -1,34 +1,39 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { act, createElement } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
-
 import type { PairedDevice } from "../../shared/protocol.ts";
-import * as Api from "../lib/api.ts";
+import type { AccountList, AccountListView } from "../lib/account/accountList.ts";
 import * as Leave from "../lib/account/leave.ts";
+import { setPageAccountList } from "../lib/account/pageList.ts";
 import * as Service from "../lib/account/service.ts";
 import * as Store from "../lib/account/store.ts";
-import { SettingsProvider } from "../lib/settings.ts";
-import type { AccountList, AccountListView } from "../lib/account/accountList.ts";
-import { setPageAccountList } from "../lib/account/pageList.ts";
+import * as Api from "../lib/api.ts";
+import { openPage, type Page } from "../lib/page.fixture.ts";
 import * as Relay from "../lib/relay.ts";
+import { SettingsProvider } from "../lib/settings.ts";
 import * as UseRelay from "../lib/useRelay.ts";
 
 const MY_KEY = "my-key";
+const LIST = "5c".repeat(32);
 const NOW = Date.now();
 const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
 const device = (id: string, extra: Partial<PairedDevice> = {}): PairedDevice => ({ id, label: id, role: "drive", created_at: "", last_seen_at: "", current: false, ...extra });
+const listPc = (n: string, label: string, how: "added" | "carried" = "added", allows = how === "added") =>
+  ({ endpoint: n.repeat(64), server_id: n.repeat(32), how, allows, name: { label, os: null }, seq: 1, by: null, new_at: null });
+const unconfirmedPc = (ageMinutes: number, listing_id?: string) =>
+  ({ server_id: "c".repeat(32), label: "Stranger", public_key: null, relay: null, added_at: ago(ageMinutes), last_seen_at: null, unconfirmed: true, ...(listing_id ? { listing_id } : {}) }) as Service.DirectoryPc;
 
 let devices: PairedDevice[] = [];
 let pcs: Service.DirectoryPc[] = [];
-/** PCL-1: the PCs a sign-in code listed and no one added, which only an app's own sign-in (`own`) is given */
 let waiting: Service.DirectoryPc[] = [];
 let own = true;
 const calls: string[] = [];
 let deleteFails = false;
-/** PCR-1: the service wants a fresh sign-in for a removal, which only the sign-in again below ("fresh") has */
 let refuseStale = false;
 let readsFail = false;
 let deviceReads = 0;
+let posted: { server_id: string; endpoint?: string; key?: string }[] | Error = [];
+let postsReading: () => void = () => {};
+let inShell = false;
 const SESSION = { account: "acct", provider: "github", service: "https://account.example", sign_in_id: "s", access_token: "a", refresh_token: "r", expires_at: NOW + 3_600_000 };
 
 await mock.module("../lib/api.ts", () => ({ ...Api, fetchDevices: async () => { deviceReads++; if (readsFail) throw new Error("503 from the PC"); return devices; } }));
@@ -39,35 +44,63 @@ class FakeService {
   async ownSignIn() { return own; }
   async listUnconfirmedPcs() { return waiting; }
   async session() { return { account: "acct" }; }
-  forSignIn(signIn: { sign_in_id?: string }) { return { deletePc: async (id: string, listing?: string) => {
-    if (deleteFails) throw new Error("502 from the service");
-    if (refuseStale && signIn.sign_in_id !== "fresh") throw new Service.AccountServiceError(403, "reauth_required", "Sign in again first");
-    calls.push(`remove ${id}${listing === undefined ? "" : ` listing ${listing}`}`);
-  } }; }
+  forSignIn(signIn: { sign_in_id?: string }) {
+    return {
+      deletePc: async (id: string, listing?: string) => {
+        if (deleteFails) throw new Error("502 from the service");
+        if (refuseStale && signIn.sign_in_id !== "fresh") throw new Service.AccountServiceError(403, "reauth_required", "Sign in again first");
+        calls.push(`remove ${id}${listing === undefined ? "" : ` listing ${listing}`}`);
+      },
+    };
+  }
 }
 await mock.module("../lib/account/service.ts", () => ({ ...Service, AccountService: FakeService }));
-// a PC that leaves by an entry of the account's list: what the page asks of the list, and whether it forgot a pairing for it
 await mock.module("../lib/account/listRemove.ts", () => ({ removeListPc: async (_list: unknown, endpoint: string, options: { expect?: { account: string; list: string; key?: string } }) => { calls.push(`list-remove ${endpoint} for ${options.expect?.account} ${options.expect?.list}${options.expect?.key === undefined ? "" : ` ${options.expect.key}`}`); return { removed: true }; } }));
-// the PCs that posted their keys for the list, as the page reads them, and the number dialog it opens for one
-let posted: { server_id: string; endpoint?: string; key?: string }[] | Error = [];
-/** runs while the posts are read, before they come back */
-let postsReading: () => void = () => {};
 const ListAdd = await import("../lib/account/listAdd.ts");
 await mock.module("../lib/account/listAdd.ts", () => ({ ...ListAdd, postedPcs: async () => { postsReading(); if (posted instanceof Error) throw posted; return posted; } }));
 await mock.module("./AddPcByNumber.tsx", () => ({ AddPcByNumber: (props: { post: { server_id: string }; name: string; account: string; keys?: boolean; onAdded: () => void }) =>
   createElement("div", { "data-testid": "add-pc-number", "data-post": props.post.server_id, "data-name": props.name, "data-account": props.account, "data-keys": props.keys === true ? "yes" : "no", onClick: props.onAdded }) }));
-let inShell = false;
 await mock.module("../lib/useRelay.ts", () => ({ ...UseRelay, inRelayShell: () => inShell }));
 await mock.module("../lib/relay.ts", () => ({ ...Relay, loadRelayShell: async () => ({ forgetSavedPc: async (id: string) => { calls.push(`forget pairing ${id}`); } }) }));
+
 const { AccountManageLists } = await import("./AccountManage.tsx");
 const { HostedAccountGroup } = await import("./AccountHead.tsx");
 const { RelayShell } = await import("./RelayShell.tsx");
 const { keepShellAccount } = await import("../lib/account/hostedSignIn.ts");
 
 const textOf = (node: Element): string => node.textContent ?? "";
+type ShellAccount = NonNullable<Parameters<typeof keepShellAccount>[0]>;
+const setShellAccount = (overrides: Partial<ShellAccount> = {}) => keepShellAccount({
+  signOut() {}, signOutEverywhere: async () => null, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null, ...overrides,
+});
+
+function mockAccountList(opts: {
+  pcs?: AccountListView["pcs"];
+  devices?: AccountListView["devices"];
+  head?: number;
+  state?: () => unknown;
+  canWrite?: () => boolean;
+} = {}) {
+  let view: AccountListView = {
+    account: "acct", reached: true,
+    status: { at: "following", list: LIST, standing: "in", head: opts.head ?? 2, read_at: 1, trouble: null },
+    devices: opts.devices ?? [], pcs: opts.pcs ?? [],
+  };
+  const heard: (() => void)[] = [];
+  const defaultState = { signers: {}, devices: {}, pcs: {}, invites: {} };
+  setPageAccountList({
+    view: () => view,
+    subscribe: (listener: () => void) => { heard.push(listener); return () => {}; },
+    writer: () => (opts.canWrite ? opts.canWrite() : true) ? { account: "acct", list: LIST, keys: { key: "member-key" }, state: opts.state ? opts.state() : defaultState } : null,
+  } as unknown as AccountList);
+  return {
+    view: () => view,
+    set: (next: AccountListView) => { view = next; },
+    notify: () => act(async () => { for (const tell of heard) tell(); }),
+  };
+}
 
 describe("Manage account's devices and PCs", () => {
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let warn: typeof console.warn;
 
@@ -81,6 +114,9 @@ describe("Manage account's devices and PCs", () => {
     deviceReads = 0;
     waiting = [];
     own = true;
+    posted = [];
+    postsReading = () => {};
+    inShell = false;
     devices = [
       device("me", { current: true, account: "acct", account_key: MY_KEY, connection: { route: "relay", rtt_ms: 9 } as PairedDevice["connection"] }),
       device("Lost phone", { account: "acct", account_key: "phone-key" }),
@@ -92,10 +128,7 @@ describe("Manage account's devices and PCs", () => {
       { server_id: "b".repeat(32), label: "Dead box", public_key: null, relay: null, added_at: ago(60), last_seen_at: ago(30) },
     ] as Service.DirectoryPc[];
     page = openPage("https://pc.example/");
-    for (const key of ["HTMLElement", "Event"] as const) {
-      descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-      Object.defineProperty(globalThis, key, { configurable: true, value: page.window[key] });
-    }
+    page.mirrorGlobals(["HTMLElement", "Event"]);
     Object.defineProperty(page.window, "requestAnimationFrame", { configurable: true, value: () => 1 });
     page.window.cancelAnimationFrame = () => {};
     page.window.innerWidth = 1440;
@@ -103,16 +136,15 @@ describe("Manage account's devices and PCs", () => {
   });
 
   afterEach(async () => {
+    setPageAccountList(null);
+    keepShellAccount(null);
+    inShell = false;
+    posted = [];
+    postsReading = () => {};
     await page.close();
     console.warn = warn;
-    for (const [key, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    descriptors.clear();
   });
 
-  // The account sheet and confirmation are portals into the page body.
   const body = () => document.body;
   const mount = async (props: { watching?: boolean; onLeave?: () => Promise<void> } = {}): Promise<HTMLElement> => {
     await page.render(createElement(SettingsProvider, { children: createElement(AccountManageLists, { account: "acct", watching: props.watching ?? false, ...(props.onLeave ? { onLeave: props.onLeave } : {}) }) }));
@@ -125,60 +157,55 @@ describe("Manage account's devices and PCs", () => {
   };
   const rows = (root: HTMLElement, list: string) => [...one(root, `[data-testid="${list}"]`).querySelectorAll("li")].map(textOf);
   const action = (root: HTMLElement, name: string) => one(root, `button[data-action="${name}"]`);
+  const clickAction = (root: HTMLElement, name: string) => act(async () => { action(root, name).click(); });
   const dialog = (root: HTMLElement) => one(root, '[role="alertdialog"]');
-  const press = (root: HTMLElement, label: string) => {
+  const pressConfirm = (root: HTMLElement, label: string) => act(async () => {
     const button = [...dialog(root).querySelectorAll("button")].find((node) => textOf(node) === label);
     if (!button) throw new Error(`Missing confirmation button: ${label}`);
     button.click();
-  };
+  });
+  const sheets = (root: HTMLElement) => [...root.querySelectorAll('div[data-testid="manage-account"]')];
 
   it("lists the account's other devices on this PC, one line each, and disconnects one after a single confirm", async () => {
     const root = await mount();
     expect(rows(root, "account-devices")).toEqual(["OfflineLost phoneDisconnect"]);
-    await act(async () => { action(root, "disconnect-device").click(); });
+    await clickAction(root, "disconnect-device");
     expect(textOf(dialog(root))).toContain("Disconnect Lost phone?");
     expect(calls).toEqual([]);
-    await act(async () => { press(root, "Disconnect"); });
+    await pressConfirm(root, "Disconnect");
     expect(calls).toEqual(["disconnect phone-key"]);
     expect([...root.querySelectorAll('[role="alertdialog"]')]).toHaveLength(0);
   });
 
   it("lists a PC a sign-in code listed and no one added, whose card may be closed, and removes that listing after one confirm, forgetting no pairing", async () => {
     inShell = true;
-    waiting = [{ server_id: "c".repeat(32), label: "Stranger", public_key: null, relay: null, added_at: ago(60 * 24), last_seen_at: null, unconfirmed: true, listing_id: "l1" }] as Service.DirectoryPc[];
-    try {
-      const root = await mount();
-      expect(rows(root, "account-pcs")).toEqual(["OnlineDesk", "OfflineDead boxRemove", "Stranger · Not added: listed with a sign-in codeRemove"]);
-      await act(async () => { one(one(root, "[data-unconfirmed-pc-row]"), "button").click(); });
-      expect(textOf(dialog(root))).toContain("Stranger was listed in your account with a sign-in code and never added.");
-      await act(async () => { await press(root, "Remove"); });
-      expect(calls).toEqual([`remove ${"c".repeat(32)} listing l1`]);
-    } finally { inShell = false; }
+    waiting = [unconfirmedPc(60 * 24, "l1")];
+    const root = await mount();
+    expect(rows(root, "account-pcs")).toEqual(["OnlineDesk", "OfflineDead boxRemove", "Stranger · Not added: listed with a sign-in codeRemove"]);
+    await act(async () => { one(one(root, "[data-unconfirmed-pc-row]"), "button").click(); });
+    expect(textOf(dialog(root))).toContain("Stranger was listed in your account with a sign-in code and never added.");
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([`remove ${"c".repeat(32)} listing l1`]);
   });
 
   it("removes the listing it was asked for by the account service alone, even once the account's list holds that PC (another device added it meanwhile)", async () => {
-    const LIST = "5c".repeat(32);
-    const view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 2, read_at: 1, trouble: null }, devices: [],
-      pcs: [{ endpoint: "c".repeat(64), server_id: "c".repeat(32), how: "added", allows: true, name: { label: "Stranger", os: null }, seq: 1, by: null, new_at: null }] } as unknown as AccountListView;
-    waiting = [{ server_id: "c".repeat(32), label: "Stranger", public_key: null, relay: null, added_at: ago(60), last_seen_at: null, unconfirmed: true, listing_id: "l1" }] as Service.DirectoryPc[];
+    waiting = [unconfirmedPc(60, "l1")];
     const root = await mount();
     await act(async () => { one(one(root, "[data-unconfirmed-pc-row]"), "button").click(); });
-    setPageAccountList({ view: () => view, subscribe: () => () => {}, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state: { signers: {}, devices: {}, pcs: {}, invites: {} } }) } as unknown as AccountList);
-    try {
-      await act(async () => { await press(root, "Remove"); });
-      expect(calls).toEqual([`remove ${"c".repeat(32)} listing l1`]);
-    } finally { setPageAccountList(null); }
+    mockAccountList({ pcs: [listPc("c", "Stranger")] });
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([`remove ${"c".repeat(32)} listing l1`]);
   });
 
   it("offers no Remove for a waiting PC the account service names no listing of, which only a removal of the whole PC could end", async () => {
-    waiting = [{ server_id: "c".repeat(32), label: "Stranger", public_key: null, relay: null, added_at: ago(60), last_seen_at: null, unconfirmed: true }] as Service.DirectoryPc[];
+    waiting = [unconfirmedPc(60)];
     const root = await mount();
     expect(rows(root, "account-pcs").at(-1)).toBe("Stranger · Not added: listed with a sign-in code");
   });
 
   it("lists no unconfirmed PC for a device code's sign-in, which removes none", async () => {
     own = false;
-    waiting = [{ server_id: "c".repeat(32), label: "Stranger", public_key: null, relay: null, added_at: ago(5), last_seen_at: null, unconfirmed: true }] as Service.DirectoryPc[];
+    waiting = [unconfirmedPc(5)];
     const root = await mount();
     expect(rows(root, "account-pcs")).toEqual(["OnlineDesk", "OfflineDead boxRemove"]);
   });
@@ -186,207 +213,147 @@ describe("Manage account's devices and PCs", () => {
   it("offers Remove on an offline PC whatever its age, never on one heard from lately, and removes it after one confirm", async () => {
     const root = await mount();
     expect(rows(root, "account-pcs")).toEqual(["OnlineDesk", "OfflineDead boxRemove"]);
-    await act(async () => { action(root, "remove-pc").click(); });
+    await clickAction(root, "remove-pc");
     expect(textOf(dialog(root))).toContain("Remove Dead box from your account?");
-    await act(async () => { press(root, "Remove"); });
+    await pressConfirm(root, "Remove");
     expect(calls).toEqual([`remove ${"b".repeat(32)}`]);
   });
 
   it("on an account with a list, removes a PC by an entry of the list and keeps this device's own pairing with it; a PC with no way to it is removable, and the rows follow the list", async () => {
-    const LIST = "5c".repeat(32);
-    const listed = (n: string, label: string) => ({ endpoint: n.repeat(64), server_id: n.repeat(32), how: "added" as const, allows: true, name: { label, os: null }, seq: 1, by: null, new_at: null });
-    let view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 2, read_at: 1, trouble: null }, devices: [], pcs: [listed("c", "Laptop"), listed("a", "Desk")] };
-    const heard: (() => void)[] = [];
-    setPageAccountList({ view: () => view, subscribe: (listener: () => void) => { heard.push(listener); return () => {}; }, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state: { signers: {}, devices: {}, pcs: {}, invites: {} } }) } as unknown as AccountList);
+    const list = mockAccountList({ pcs: [listPc("c", "Laptop"), listPc("a", "Desk")] });
     inShell = true;
-    try {
-      // the directory routes Desk (heard from lately) and names Dead box alone; the list holds Laptop with no route
-      pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }, pcs[1]!] as Service.DirectoryPc[];
-      const root = await mount();
-      // this device may write the list, and Dead box posted no keys for it: it was not added from itself yet, or runs an
-      // Ovis from before lists. Desk runs, and the list holds it: it is removable all the same (it comes back only anew)
-      expect(rows(root, "account-pcs")).toEqual(["OfflineLaptopRemove", "OnlineDeskRemove", "OfflineDead box · Not in your account's list yet · Add it from that PC (ovis add, or Add this PC to my account there); update an Ovis older than 0.5.10 firstRemove"]);
-      const removes = () => [...root.querySelectorAll<HTMLButtonElement>('button[data-action="remove-pc"]')];
-      await act(async () => { removes()[0]!.click(); });
-      expect(textOf(dialog(root))).toContain("Remove Laptop from your account?");
-      await act(async () => { press(root, "Remove"); });
-      // signed into the list, for the account, the list and the member key the row came from, and no pairing of this device's was forgotten
-      expect(calls).toEqual([`list-remove ${"c".repeat(64)} for acct ${LIST} member-key`]);
-      // another device put Desk out: the rows are drawn again from the list, with no reload
-      view = { ...view, pcs: [] };
-      await act(async () => { for (const tell of heard) tell(); });
-      expect(rows(root, "account-pcs").some((row) => row.includes("Laptop"))).toBe(false);
-      // a PC the account service alone names leaves by the account service; on a device that goes by a list, no
-      // pairing made with a PC itself is forgotten for it either
-      calls.length = 0;
-      await act(async () => { removes().at(-1)!.click(); });
-      await act(async () => { press(root, "Remove"); });
-      expect(calls).toEqual([`remove ${"b".repeat(32)}`]);
-    } finally { setPageAccountList(null); inShell = false; }
+    pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }, pcs[1]!] as Service.DirectoryPc[];
+    const root = await mount();
+    expect(rows(root, "account-pcs")).toEqual(["OfflineLaptopRemove", "OnlineDeskRemove", "OfflineDead box · Not in your account's list yet · Add it from that PC (ovis add, or Add this PC to my account there); update an Ovis older than 0.5.10 firstRemove"]);
+    const removes = () => [...root.querySelectorAll<HTMLButtonElement>('button[data-action="remove-pc"]')];
+    await act(async () => { removes()[0]!.click(); });
+    expect(textOf(dialog(root))).toContain("Remove Laptop from your account?");
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([`list-remove ${"c".repeat(64)} for acct ${LIST} member-key`]);
+    list.set({ ...list.view(), pcs: [] });
+    await list.notify();
+    expect(rows(root, "account-pcs").some((row) => row.includes("Laptop"))).toBe(false);
+    calls.length = 0;
+    await act(async () => { removes().at(-1)!.click(); });
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([`remove ${"b".repeat(32)}`]);
   });
 
   it("offers Remove for a running PC the account's list holds, through the same confirm, which says it comes back only as a new PC", async () => {
-    const LIST = "5c".repeat(32);
-    const view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 2, read_at: 1, trouble: null }, devices: [],
-      pcs: [{ endpoint: "a".repeat(64), server_id: "a".repeat(32), how: "added", allows: true, name: { label: "Desk", os: null }, seq: 1, by: null, new_at: null }] };
-    setPageAccountList({ view: () => view, subscribe: () => () => {}, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state: { signers: {}, devices: {}, pcs: {}, invites: {} } }) } as unknown as AccountList);
-    try {
-      // Desk was heard from a minute ago: on an account with no list it would list itself again, and no Remove is offered
-      pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }] as Service.DirectoryPc[];
-      const root = await mount();
-      expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove"]);
-      await act(async () => { action(root, "remove-pc").click(); });
-      expect(textOf(dialog(root))).toContain("Remove Desk from your account?");
-      expect(textOf(dialog(root))).toContain("Desk leaves your account's list on every device, and your account's devices no longer open it; a device paired with Desk itself still does. It comes back to your account only as a new PC, added again on Desk.");
-      await act(async () => { press(root, "Remove"); });
-      expect(calls).toEqual([`list-remove ${"a".repeat(64)} for acct ${LIST} member-key`]);
-    } finally { setPageAccountList(null); }
+    mockAccountList({ pcs: [listPc("a", "Desk")] });
+    pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }] as Service.DirectoryPc[];
+    const root = await mount();
+    expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove"]);
+    await clickAction(root, "remove-pc");
+    expect(textOf(dialog(root))).toContain("Remove Desk from your account?");
+    expect(textOf(dialog(root))).toContain("Desk leaves your account's list on every device, and your account's devices no longer open it; a device paired with Desk itself still does. It comes back to your account only as a new PC, added again on Desk.");
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([`list-remove ${"a".repeat(64)} for acct ${LIST} member-key`]);
   });
 
   it("a row drawn as the list's never leaves through the account service: with the list no longer followed at the press, nothing is removed, and it says why", async () => {
-    const LIST = "5c".repeat(32);
-    let view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 2, read_at: 1, trouble: null }, devices: [],
-      pcs: [{ endpoint: "a".repeat(64), server_id: "a".repeat(32), how: "added", allows: true, name: { label: "Desk", os: null }, seq: 1, by: null, new_at: null }] };
-    setPageAccountList({ view: () => view, subscribe: () => () => {}, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state: { signers: {}, devices: {}, pcs: {}, invites: {} } }) } as unknown as AccountList);
-    try {
-      pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }] as Service.DirectoryPc[];
-      const root = await mount();
-      expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove"]);
-      // the list stops being followed here before the press (its saved copy turned out damaged), and the row is not drawn again yet
-      view = { ...view, status: { at: "damaged", why: "sum" } };
-      await act(async () => { action(root, "remove-pc").click(); });
-      await act(async () => { press(root, "Remove"); });
-      expect(calls).toEqual([]);
-      expect(textOf(one(dialog(root), '[role="alert"]'))).toBe("This device cannot use your account's list right now, so the PC was not removed. Try again in a moment.");
-    } finally { setPageAccountList(null); }
+    const list = mockAccountList({ pcs: [listPc("a", "Desk")] });
+    pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }] as Service.DirectoryPc[];
+    const root = await mount();
+    expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove"]);
+    list.set({ ...list.view(), status: { at: "damaged", why: "sum" } });
+    await clickAction(root, "remove-pc");
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([]);
+    expect(textOf(one(dialog(root), '[role="alert"]'))).toBe("This device cannot use your account's list right now, so the PC was not removed. Try again in a moment.");
   });
 
   it("the question keeps the list row it was asked for: a PC another member put out meanwhile is not removed through the account service, and no pairing is forgotten", async () => {
-    const LIST = "5c".repeat(32);
-    const listed = (n: string, label: string) => ({ endpoint: n.repeat(64), server_id: n.repeat(32), how: "added" as const, allows: true, name: { label, os: null }, seq: 1, by: null, new_at: null });
-    let view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 2, read_at: 1, trouble: null }, devices: [], pcs: [listed("c", "Laptop")] };
-    const heard: (() => void)[] = [];
-    setPageAccountList({ view: () => view, subscribe: (listener: () => void) => { heard.push(listener); return () => {}; }, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state: { signers: {}, devices: {}, pcs: {}, invites: {} } }) } as unknown as AccountList);
+    const list = mockAccountList({ pcs: [listPc("c", "Laptop")] });
     inShell = true;
-    try {
-      // the directory still names Laptop, as it does for a while after the list put it out
-      pcs = [{ ...pcs[1]!, server_id: "c".repeat(32), label: "Laptop", public_key: "c".repeat(64) }] as Service.DirectoryPc[];
-      const root = await mount();
-      await act(async () => { [...root.querySelectorAll<HTMLButtonElement>('button[data-action="remove-pc"]')][0]!.click(); });
-      expect(textOf(dialog(root))).toContain("Remove Laptop from your account?");
-      // while the question is up, another member's removal of Laptop reaches this page
-      view = { ...view, pcs: [] };
-      await act(async () => { for (const tell of heard) tell(); });
-      await act(async () => { press(root, "Remove"); });
-      // the removal is the one that was asked for: of that relay key, in that list, which finds it done
-      expect(calls).toEqual([`list-remove ${"c".repeat(64)} for acct ${LIST} member-key`]);
-    } finally { setPageAccountList(null); inShell = false; }
+    pcs = [{ ...pcs[1]!, server_id: "c".repeat(32), label: "Laptop", public_key: "c".repeat(64) }] as Service.DirectoryPc[];
+    const root = await mount();
+    await act(async () => { [...root.querySelectorAll<HTMLButtonElement>('button[data-action="remove-pc"]')][0]!.click(); });
+    expect(textOf(dialog(root))).toContain("Remove Laptop from your account?");
+    list.set({ ...list.view(), pcs: [] });
+    await list.notify();
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([`list-remove ${"c".repeat(64)} for acct ${LIST} member-key`]);
   });
 
   it("on a row the list does not hold yet, offers Add for a PC that posted its keys for the list and says to update one that did not", async () => {
-    const LIST = "5c".repeat(32);
-    const view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 2, read_at: 1, trouble: null }, devices: [],
-      pcs: [{ endpoint: "a".repeat(64), server_id: "a".repeat(32), how: "added", allows: true, name: { label: "Desk", os: null }, seq: 1, by: null, new_at: null }] };
     let writes = true;
-    setPageAccountList({ view: () => view, subscribe: () => () => {}, writer: () => (writes ? { account: "acct", list: LIST, keys: { key: "member-key" }, state: { signers: {}, devices: {}, pcs: {}, invites: {} } } : null) } as unknown as AccountList);
-    try {
-      pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }, pcs[1]!,
-        { server_id: "d".repeat(32), label: "Old box", public_key: null, relay: null, added_at: ago(60), last_seen_at: ago(1) }] as Service.DirectoryPc[];
-      // Dead box posted for the list; Old box runs a build from before lists
-      posted = [{ server_id: "b".repeat(32) }];
-      const root = await mount();
-      expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove", "OfflineDead box · Not in your account's list yetAddRemove", "OnlineOld box · Not in your account's list yet · Add it from that PC (ovis add, or Add this PC to my account there); update an Ovis older than 0.5.10 first"]);
-      await act(async () => { action(root, "add-pc").click(); });
-      const number = one(root, '[data-testid="add-pc-number"]');
-      expect([number.getAttribute("data-post"), number.getAttribute("data-name"), number.getAttribute("data-account")]).toEqual(["b".repeat(32), "Dead box", "acct"]);
-      await act(async () => { number.click(); });
-      expect([...root.querySelectorAll('[data-testid="add-pc-number"]')]).toEqual([]);
-      // a watching device adds nothing, and is told nothing it could do about it
+    mockAccountList({ pcs: [listPc("a", "Desk")], canWrite: () => writes });
+    pcs = [{ ...pcs[0]!, public_key: "a".repeat(64), relay: "wss://relay.example" }, pcs[1]!,
+      { server_id: "d".repeat(32), label: "Old box", public_key: null, relay: null, added_at: ago(60), last_seen_at: ago(1) }] as Service.DirectoryPc[];
+    posted = [{ server_id: "b".repeat(32) }];
+    const root = await mount();
+    expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove", "OfflineDead box · Not in your account's list yetAddRemove", "OnlineOld box · Not in your account's list yet · Add it from that PC (ovis add, or Add this PC to my account there); update an Ovis older than 0.5.10 first"]);
+    await clickAction(root, "add-pc");
+    const number = one(root, '[data-testid="add-pc-number"]');
+    expect([number.getAttribute("data-post"), number.getAttribute("data-name"), number.getAttribute("data-account")]).toEqual(["b".repeat(32), "Dead box", "acct"]);
+    await act(async () => { number.click(); });
+    expect([...root.querySelectorAll('[data-testid="add-pc-number"]')]).toEqual([]);
+    await page.render(null);
+    expect(rows(await mount({ watching: true }), "account-pcs")).toEqual(["OnlineDesk", "OfflineDead box · Not in your account's list yet", "OnlineOld box · Not in your account's list yet"]);
+    for (const unread of [() => { posted = new Error("503 from the service"); }, () => { posted = []; writes = false; }]) {
+      unread();
       await page.render(null);
-      const watching = await mount({ watching: true });
-      expect(rows(watching, "account-pcs")).toEqual(["OnlineDesk", "OfflineDead box · Not in your account's list yet", "OnlineOld box · Not in your account's list yet"]);
-      // where the posts could not be read, or this device may not write the list, neither is said
-      for (const unread of [() => { posted = new Error("503 from the service"); }, () => { posted = []; writes = false; }]) {
-        unread();
-        await page.render(null);
-        expect(rows(await mount(), "account-pcs")).toEqual(["OnlineDeskRemove", "OfflineDead box · Not in your account's list yetRemove", "OnlineOld box · Not in your account's list yet"]);
-      }
-    } finally { setPageAccountList(null); posted = []; }
+      expect(rows(await mount(), "account-pcs")).toEqual(["OnlineDeskRemove", "OfflineDead box · Not in your account's list yetRemove", "OnlineOld box · Not in your account's list yet"]);
+    }
   });
 
   it("on a row of a PC the move carried in with no key of its own, says so, offers Add for its keys once it posted, and leaves to its signer the PC only that device can finish", async () => {
-    const LIST = "5c".repeat(32);
-    const pc = (n: string, label: string, how: "added" | "carried", allows: boolean) => ({ endpoint: n.repeat(64), server_id: n.repeat(32), how, allows, name: { label, os: null }, seq: 1, by: null, new_at: null });
-    const view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 4, read_at: 1, trouble: null },
-      devices: [{ key: "tablet-key", name: { label: "Tablet", os: null } } as unknown as AccountListView["devices"][number]],
-      pcs: [pc("a", "Desk", "added", true), pc("e", "Mover", "carried", false), pc("f", "Held", "added", true)] };
     const state = {
       level: 1, list: LIST, footing: { seq: 4, hash: "h".repeat(43) }, needs: 1, behind: null,
       signers: { "f-key": { power: "full", seq: 3, by: "tablet-key", ended: null, as: "pc" } }, devices: {}, invites: {},
       pcs: { ["e".repeat(64)]: { how: "carried", key: null, enc: null, seq: 1, invite: null, removed: null }, ["f".repeat(64)]: { how: "added", key: "f-key", enc: "f-enc", seq: 3, invite: null, removed: null } },
     };
-    setPageAccountList({ view: () => view, subscribe: () => () => {}, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state }) } as unknown as AccountList);
-    try {
-      pcs = ["a", "e", "f"].map((n, index) => ({ server_id: n.repeat(32), label: ["Desk", "Mover", "Held"][index], public_key: n.repeat(64), relay: "wss://relay.example", added_at: ago(60 * 24 * 300), last_seen_at: ago(1) })) as Service.DirectoryPc[];
-      // nothing posted yet: the PC is to run ovis add itself
-      posted = [];
-      expect(rows(await mount(), "account-pcs")).toEqual(["OnlineDeskRemove", "OnlineMover · No key of its own in your account's list yet · Run ovis add on that PC to give it one, and compare the number with this deviceRemove", "OnlineHeldRemove"]);
-      // ovis add runs on both: Mover is given its keys from here; Held's keys were signed by the tablet, which alone finishes it
-      posted = [{ server_id: "e".repeat(32), endpoint: "e".repeat(64), key: "e-key" }, { server_id: "f".repeat(32), endpoint: "f".repeat(64), key: "f-key" }];
-      await page.render(null);
-      const root = await mount();
-      expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove", "OnlineMover · No key of its own in your account's list yetAddRemove", "OnlineHeld · Only Tablet can finish giving it its keys: compare the number on TabletRemove"]);
-      await act(async () => { action(root, "add-pc").click(); });
-      const number = one(root, '[data-testid="add-pc-number"]');
-      expect([number.getAttribute("data-post"), number.getAttribute("data-name"), number.getAttribute("data-keys")]).toEqual(["e".repeat(32), "Mover", "yes"]);
-    } finally { setPageAccountList(null); posted = []; }
+    mockAccountList({
+      head: 4, state: () => state,
+      devices: [{ key: "tablet-key", name: { label: "Tablet", os: null } } as unknown as AccountListView["devices"][number]],
+      pcs: [listPc("a", "Desk"), listPc("e", "Mover", "carried", false), listPc("f", "Held")],
+    });
+    pcs = ["a", "e", "f"].map((n, index) => ({ server_id: n.repeat(32), label: ["Desk", "Mover", "Held"][index], public_key: n.repeat(64), relay: "wss://relay.example", added_at: ago(60 * 24 * 300), last_seen_at: ago(1) })) as Service.DirectoryPc[];
+    expect(rows(await mount(), "account-pcs")).toEqual(["OnlineDeskRemove", "OnlineMover · No key of its own in your account's list yet · Run ovis add on that PC to give it one, and compare the number with this deviceRemove", "OnlineHeldRemove"]);
+    posted = [{ server_id: "e".repeat(32), endpoint: "e".repeat(64), key: "e-key" }, { server_id: "f".repeat(32), endpoint: "f".repeat(64), key: "f-key" }];
+    await page.render(null);
+    const root = await mount();
+    expect(rows(root, "account-pcs")).toEqual(["OnlineDeskRemove", "OnlineMover · No key of its own in your account's list yetAddRemove", "OnlineHeld · Only Tablet can finish giving it its keys: compare the number on TabletRemove"]);
+    await clickAction(root, "add-pc");
+    const number = one(root, '[data-testid="add-pc-number"]');
+    expect([number.getAttribute("data-post"), number.getAttribute("data-name"), number.getAttribute("data-keys")]).toEqual(["e".repeat(32), "Mover", "yes"]);
   });
 
   it("classifies the posts by the list as it stands once they are read: a PC another member put out meanwhile is offered no Add", async () => {
-    const LIST = "5c".repeat(32);
-    const view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 4, read_at: 1, trouble: null }, devices: [],
-      pcs: [{ endpoint: "e".repeat(64), server_id: "e".repeat(32), how: "carried", allows: false, name: { label: "Mover", os: null }, seq: 1, by: null, new_at: null }] };
     const carried = (removed: number | null) => ({ level: 1, list: LIST, footing: { seq: 4, hash: "h".repeat(43) }, needs: 1, behind: null, signers: {}, devices: {}, invites: {},
       pcs: { ["e".repeat(64)]: { how: "carried", key: null, enc: null, seq: 1, invite: null, removed } } });
     let state = carried(null);
-    setPageAccountList({ view: () => view, subscribe: () => () => {}, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state }) } as unknown as AccountList);
-    try {
-      pcs = [{ server_id: "e".repeat(32), label: "Mover", public_key: "e".repeat(64), relay: "wss://relay.example", added_at: ago(60), last_seen_at: ago(1) }] as Service.DirectoryPc[];
-      posted = [{ server_id: "e".repeat(32), endpoint: "e".repeat(64), key: "e-key" }];
-      postsReading = () => { state = carried(6); };
-      const root = await mount();
-      expect([...root.querySelectorAll('button[data-action="add-pc"]')]).toEqual([]);
-    } finally { setPageAccountList(null); posted = []; postsReading = () => {}; }
+    mockAccountList({ head: 4, pcs: [listPc("e", "Mover", "carried", false)], state: () => state });
+    pcs = [{ server_id: "e".repeat(32), label: "Mover", public_key: "e".repeat(64), relay: "wss://relay.example", added_at: ago(60), last_seen_at: ago(1) }] as Service.DirectoryPc[];
+    posted = [{ server_id: "e".repeat(32), endpoint: "e".repeat(64), key: "e-key" }];
+    postsReading = () => { state = carried(6); };
+    const root = await mount();
+    expect([...root.querySelectorAll('button[data-action="add-pc"]')]).toEqual([]);
   });
 
   it("keeps the confirm up with a retry line when the removal fails", async () => {
     deleteFails = true;
     const root = await mount();
-    await act(async () => { action(root, "remove-pc").click(); });
-    await act(async () => { press(root, "Remove"); });
+    await clickAction(root, "remove-pc");
+    await pressConfirm(root, "Remove");
     expect(textOf(one(dialog(root), '[role="alert"]'))).toBe("Dead box could not be removed. Try again.");
   });
 
-it("PCR-1: a removal that wants a fresh sign-in closes the confirm, and Sign in again removes that PC with the fresh sign-in", async () => {
+  it("PCR-1: a removal that wants a fresh sign-in closes the confirm, and Sign in again removes that PC with the fresh sign-in", async () => {
     refuseStale = true;
     const signInsAgain: string[] = [];
-    keepShellAccount({ signOut() {}, signOutEverywhere: async () => null, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null,
-      freshSignIn: async (from) => { signInsAgain.push(from.account); return { ...SESSION, sign_in_id: "fresh" } as Store.AccountSession; } });
-    try {
-      const root = await mount();
-      await act(async () => { action(root, "remove-pc").click(); });
-      await act(async () => { press(root, "Remove"); });
-      expect([...root.querySelectorAll('[role="alertdialog"]')]).toHaveLength(0);
-      expect(textOf(one(root, `[data-pc-removal="${"b".repeat(32)}"]`))).toContain("Sign in again to remove it: your sign-in is more than ten minutes old.");
-      expect(calls).toEqual([]);
-      const again = [...root.querySelectorAll("button")].find((node) => textOf(node) === "Sign in again")!;
-      await act(async () => { again.click(); });
-      expect(signInsAgain).toEqual(["acct"]);
-      expect(calls).toEqual([`remove ${"b".repeat(32)}`]);
-      expect(root.querySelectorAll('[data-pc-removal]')).toHaveLength(0);
-    } finally {
-      keepShellAccount(null);
-    }
+    setShellAccount({ freshSignIn: async (from) => { signInsAgain.push(from.account); return { ...SESSION, sign_in_id: "fresh" } as Store.AccountSession; } });
+    const root = await mount();
+    await clickAction(root, "remove-pc");
+    await pressConfirm(root, "Remove");
+    expect([...root.querySelectorAll('[role="alertdialog"]')]).toHaveLength(0);
+    expect(textOf(one(root, `[data-pc-removal="${"b".repeat(32)}"]`))).toContain("Sign in again to remove it: your sign-in is more than ten minutes old.");
+    expect(calls).toEqual([]);
+    await act(async () => { [...root.querySelectorAll("button")].find((node) => textOf(node) === "Sign in again")!.click(); });
+    expect(signInsAgain).toEqual(["acct"]);
+    expect(calls).toEqual([`remove ${"b".repeat(32)}`]);
+    expect(root.querySelectorAll("[data-pc-removal]")).toHaveLength(0);
   });
 
   it("says the lists could not be read rather than show an empty account", async () => {
@@ -405,92 +372,76 @@ it("PCR-1: a removal that wants a fresh sign-in closes the confirm, and Sign in 
     let left = 0;
     const root = await mount({ onLeave: async () => { left++; } });
     expect(rows(root, "account-devices")[0]).toBe("This deviceDisconnect");
-    await act(async () => { action(root, "leave-account").click(); });
+    await clickAction(root, "leave-account");
     expect(left).toBe(0);
-    await act(async () => { press(root, "Disconnect"); });
+    await pressConfirm(root, "Disconnect");
     expect(left).toBe(1);
   });
 
   type Leave = (shown?: unknown) => Promise<{ readonly left: boolean; readonly message: string | null }>;
   type Everywhere = (asked?: unknown) => Promise<string | null>;
-  const hosted = (leave: Leave, signOutEverywhere: Everywhere = async () => null) => ({ provider: "github" as const, account: "acct", signOut() {}, leave, deleteAccount: async () => null, signOutEverywhere });
+  const hosted = (leave: Leave = async () => ({ left: true, message: null }), signOutEverywhere: Everywhere = async () => null) =>
+    ({ provider: "github" as const, account: "acct", signOut() {}, leave, deleteAccount: async () => null, signOutEverywhere });
   const group = (signIn: ReturnType<typeof hosted> | null) => createElement(SettingsProvider, { children: createElement(HostedAccountGroup, { signIn }) });
   const openSheet = async (signIn: ReturnType<typeof hosted>): Promise<HTMLElement> => {
     await page.render(group(signIn));
-    await act(async () => { action(body(), "manage-account").click(); });
+    await clickAction(body(), "manage-account");
     return body();
   };
+  const listDevice = (key: string, self: boolean) => ({ key, self, power: "full" as const, role: "drive" as const, until: null, carried: false, name: { label: key, os: null } });
 
   it("names the account by the start of its ID, as ovis status does, for ovis add --account", async () => {
-    const root = await openSheet({ ...hosted(async () => ({ left: true, message: null })), account: "acct_0123456789abcdef" });
+    const root = await openSheet({ ...hosted(), account: "acct_0123456789abcdef" });
     expect(textOf(one(root, 'div[data-account-id="true"]'))).toBe("Account IDacct_0123456");
   });
 
   it("signs every device out from Manage account after one short confirm that says PCs stay", async () => {
     let asked = 0;
-    const root = await openSheet(hosted(async () => ({ left: true, message: null }), async () => { asked++; return null; }));
+    const root = await openSheet(hosted(undefined, async () => { asked++; return null; }));
     expect(textOf(action(root, "sign-out-everywhere"))).toBe("Sign out every device");
-    await act(async () => { action(root, "sign-out-everywhere").click(); });
+    await clickAction(root, "sign-out-everywhere");
     expect(asked).toBe(0);
     expect(textOf(one(root, '[data-testid="sign-out-everywhere-says"]'))).toBe("Every browser and app is signed out of the account. Devices paired with a PC can still open it, so cut off a lost device with Disconnect.");
     expect(action(root, "sign-out-everywhere").getAttribute("data-confirm")).toBe("sign-out-everywhere");
-    await act(async () => { action(root, "sign-out-everywhere").click(); });
+    await clickAction(root, "sign-out-everywhere");
     expect(asked).toBe(1);
   });
 
-  /** A page list that shows this device in the account's list beside `others`, with what the sheet's rows read of it. */
-  const listShowing = (others: readonly string[]) => {
-    const LIST = "5c".repeat(32);
-    const device = (key: string, self: boolean) => ({ key, self, power: "full" as const, role: "drive" as const, until: null, carried: false, name: { label: key, os: null } });
-    let view: AccountListView = { account: "acct", reached: true, status: { at: "following", list: LIST, standing: "in", head: 2, read_at: 1, trouble: null }, devices: [device("member-key", true), ...others.map((key) => device(key, false))], pcs: [] };
-    const heard: (() => void)[] = [];
-    setPageAccountList({ view: () => view, subscribe: (listener: () => void) => { heard.push(listener); return () => {}; }, writer: () => ({ account: "acct", list: LIST, keys: { key: "member-key" }, state: { signers: {}, devices: {}, pcs: {}, invites: {} } }) } as unknown as AccountList);
-    return { LIST, device, heard, set: (next: AccountListView) => { view = next; }, view: () => view };
-  };
-
   it("H1: Sign out every device passes the devices its question named and the list it was asked in, not what the list shows at the press", async () => {
-    const shown = listShowing(["Tablet"]);
-    try {
-      let asked: unknown = null;
-      const root = await openSheet(hosted(async () => ({ left: true, message: null }), async (question?: unknown) => { asked = question; return null; }));
-      await act(async () => { action(root, "sign-out-everywhere").click(); });
-      // a device comes in after the question was drawn
-      shown.set({ ...shown.view(), devices: [...shown.view().devices, shown.device("Newcomer", false)] });
-      await act(async () => { for (const tell of shown.heard) tell(); });
-      await act(async () => { action(root, "sign-out-everywhere").click(); });
-      expect(asked).toEqual({ confirmed: ["Tablet"], shown: { account: "acct", scope: { account: "acct", list: shown.LIST, member: "member-key" } } });
-    } finally { setPageAccountList(null); }
+    const shown = mockAccountList({ devices: [listDevice("member-key", true), listDevice("Tablet", false)] });
+    let asked: unknown = null;
+    const root = await openSheet(hosted(undefined, async (question?: unknown) => { asked = question; return null; }));
+    await clickAction(root, "sign-out-everywhere");
+    shown.set({ ...shown.view(), devices: [...shown.view().devices, listDevice("Newcomer", false)] });
+    await shown.notify();
+    await clickAction(root, "sign-out-everywhere");
+    expect(asked).toEqual({ confirmed: ["Tablet"], shown: { account: "acct", scope: { account: "acct", list: LIST, member: "member-key" } } });
   });
 
   it("H1: Disconnect passes the account, the list and the member key its question was drawn for", async () => {
-    const shown = listShowing(["Tablet"]);
-    try {
-      let asked: unknown = null;
-      const root = await openSheet(hosted(async (question?: unknown) => { asked = question; return { left: true, message: null }; }));
-      await act(async () => { action(root, "leave-account").click(); });
-      await act(async () => { press(root, "Disconnect"); });
-      expect(asked).toEqual({ account: "acct", scope: { account: "acct", list: shown.LIST, member: "member-key" } });
-    } finally { setPageAccountList(null); }
+    mockAccountList({ devices: [listDevice("member-key", true), listDevice("Tablet", false)] });
+    let asked: unknown = null;
+    const root = await openSheet(hosted(async (question?: unknown) => { asked = question; return { left: true, message: null }; }));
+    await clickAction(root, "leave-account");
+    await pressConfirm(root, "Disconnect");
+    expect(asked).toEqual({ account: "acct", scope: { account: "acct", list: LIST, member: "member-key" } });
   });
 
   it("keeps the sheet up with the reason when every device could not be signed out", async () => {
-    const root = await openSheet(hosted(async () => ({ left: true, message: null }), async () => "Could not sign out every device. Try again."));
-    await act(async () => { action(root, "sign-out-everywhere").click(); });
-    await act(async () => { action(root, "sign-out-everywhere").click(); });
+    const root = await openSheet(hosted(undefined, async () => "Could not sign out every device. Try again."));
+    await clickAction(root, "sign-out-everywhere");
+    await clickAction(root, "sign-out-everywhere");
     expect(sheets(root)).toHaveLength(1);
     expect([...root.querySelectorAll('[role="alert"]')].map(textOf)).toContain("Could not sign out every device. Try again.");
     expect(textOf(action(root, "sign-out-everywhere"))).toBe("Sign out every device");
   });
 
   const leaveFromSheet = async (leave: Leave): Promise<HTMLElement> => {
-    await page.render(group(hosted(leave)));
-    const root = body();
-    await act(async () => { action(root, "manage-account").click(); });
-    await act(async () => { action(root, "leave-account").click(); });
-    await act(async () => { press(root, "Disconnect"); });
+    const root = await openSheet(hosted(leave));
+    await clickAction(root, "leave-account");
+    await pressConfirm(root, "Disconnect");
     return root;
   };
-  const sheets = (root: HTMLElement) => [...root.querySelectorAll('div[data-testid="manage-account"]')];
 
   it("keeps the sheet and its confirm up with the error when this device could not leave the account", async () => {
     const root = await leaveFromSheet(async () => ({ left: false, message: "This device could not leave the account. Try again." }));
@@ -499,13 +450,8 @@ it("PCR-1: a removal that wants a fresh sign-in closes the confirm, and Sign in 
   });
 
   it("names the PCs that kept this device in the sheet after a partial leave whose sign-in went before its outcome came", async () => {
-    // as leave.ts does: the stored sign-in is cleared (the hook reads null) while the leave still names the PCs
     const outcome = Promise.withResolvers<{ left: boolean; message: string | null }>();
-    await page.render(group(hosted(() => outcome.promise)));
-    const root = body();
-    await act(async () => { action(root, "manage-account").click(); });
-    await act(async () => { action(root, "leave-account").click(); });
-    await act(async () => { press(root, "Disconnect"); });
+    const root = await leaveFromSheet(() => outcome.promise);
     await page.render(group(null));
     expect(sheets(root)).toHaveLength(1);
     await act(async () => { outcome.resolve({ left: true, message: "These PCs still have it, so revoke it on them: Desk" }); });
@@ -517,47 +463,37 @@ it("PCR-1: a removal that wants a fresh sign-in closes the confirm, and Sign in 
   const startScreen = async (): Promise<HTMLElement> => {
     const none = () => {};
     await page.render(createElement(SettingsProvider, { children: createElement(RelayShell, {
-        state: { kind: "list", devices: [], account: { kind: "signed-in", provider: "github", error: null, pcs: [] } },
-        scoped: false, iosTab: false, onSignIn: none, onPair: none, onRetry: none, onCancel: none, onBack: none, onForget: none, onUpdate: none, onMatch: none, onCodeStart: none, onCodeSubmit: none, onCodeMatch: none,
-      }) }));
+      state: { kind: "list", devices: [], account: { kind: "signed-in", provider: "github", error: null, pcs: [] } },
+      scoped: false, iosTab: false, onSignIn: none, onPair: none, onRetry: none, onCancel: none, onBack: none, onForget: none, onUpdate: none, onMatch: none, onCodeStart: none, onCodeSubmit: none, onCodeMatch: none,
+    }) }));
     return body();
   };
   const menuItem = (root: HTMLElement, id: string) => one(root, `button[data-item="${id}"]`);
 
   it("keeps the signed-in start screen's account in its ⋮ menu: who is signed in, Manage account and Sign out, and no link under the tabs", async () => {
     let signedOut = 0;
-    keepShellAccount({ signOut: () => { signedOut += 1; }, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null, signOutEverywhere: async () => null });
-    try {
-      const root = await startScreen();
-      expect([...root.querySelectorAll('button[data-action="manage-account"]')]).toHaveLength(0);
-      await act(async () => { action(root, "account-menu").click(); });
-      const menu = one(root, '[role="menu"]');
-      expect(textOf(menu)).toContain("Signed in with GitHub");
-      expect([...menu.querySelectorAll("button")].map((node) => node.getAttribute("data-item"))).toEqual(["manage-account", "sign-out"]);
-      await act(async () => { menuItem(root, "sign-out").click(); });
-      expect(signedOut).toBe(1);
-    } finally {
-      keepShellAccount(null);
-    }
+    setShellAccount({ signOut: () => { signedOut += 1; } });
+    const root = await startScreen();
+    expect([...root.querySelectorAll('button[data-action="manage-account"]')]).toHaveLength(0);
+    await clickAction(root, "account-menu");
+    const menu = one(root, '[role="menu"]');
+    expect(textOf(menu)).toContain("Signed in with GitHub");
+    expect([...menu.querySelectorAll("button")].map((node) => node.getAttribute("data-item"))).toEqual(["manage-account", "sign-out"]);
+    await act(async () => { menuItem(root, "sign-out").click(); });
+    expect(signedOut).toBe(1);
   });
 
   it("opens Manage account from the signed-in start screen with no PC open, and removes an offline PC through the account service", async () => {
-    const none = () => {};
-    keepShellAccount({ signOut: none, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null, signOutEverywhere: async () => null });
-    try {
-      const root = await startScreen();
-      await act(async () => { action(root, "account-menu").click(); });
-      await act(async () => { menuItem(root, "manage-account").click(); });
-      // no PC answers here: the sheet asks none for its devices, and offers this device's own row
-      expect(deviceReads).toBe(0);
-      expect(rows(root, "account-devices")).toEqual(["This deviceDisconnect"]);
-      expect(rows(root, "account-pcs")).toEqual(["OnlineDesk", "OfflineDead boxRemove"]);
-      await act(async () => { action(root, "remove-pc").click(); });
-      await act(async () => { press(root, "Remove"); });
-      expect(calls).toEqual([`remove ${"b".repeat(32)}`]);
-    } finally {
-      keepShellAccount(null);
-    }
+    setShellAccount();
+    const root = await startScreen();
+    await clickAction(root, "account-menu");
+    await act(async () => { menuItem(root, "manage-account").click(); });
+    expect(deviceReads).toBe(0);
+    expect(rows(root, "account-devices")).toEqual(["This deviceDisconnect"]);
+    expect(rows(root, "account-pcs")).toEqual(["OnlineDesk", "OfflineDead boxRemove"]);
+    await clickAction(root, "remove-pc");
+    await pressConfirm(root, "Remove");
+    expect(calls).toEqual([`remove ${"b".repeat(32)}`]);
   });
 
   it("closes the sheet once this device left everywhere", async () => {

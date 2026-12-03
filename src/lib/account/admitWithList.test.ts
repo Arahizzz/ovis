@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { entryFromText, entryHash } from "../../../shared/account-list-entry.ts";
 import { signListEntry } from "../../../shared/account-list.ts";
 import { readAccountRecord } from "../../../shared/account-records.ts";
 import { listWorld, type WorldDevice } from "./accountList.test-helpers.ts";
@@ -221,13 +222,26 @@ describe("an approval on a card, from the press to what is left to say", () => {
     const order: string[] = [];
     /** for each card: whether the list placed the device before the approval stopped */
     const placed: boolean[] = [];
-    const approve = (pc: ReturnType<typeof pcX>, followsList: boolean, told: { list?: true; confirmed?: true } = {}, list: typeof member.list | null = member.list, others: readonly string[] = []) => approveForAccount({
+    const approve = (pc: ReturnType<typeof pcX>, followsList: boolean, told: { list?: true; confirmed?: true } = {}, list: typeof member.list | null = member.list, others: readonly string[] = [], onDecide?: () => void) => approveForAccount({
       request: { ...request, ...told }, digits: "222222", through: X, service: member.service, account: w.account, key: member.store.key(), list,
       pc: { fetch: async (path, init) => { order.push(path); return pc.fetch(path, init); }, followsList },
-      decide: async (decision) => { order.push(decision); }, paired: async () => [], directory: async () => [X, ...others], wait: passes(w), now: () => w.clock.now,
+      decide: async (decision) => { order.push(decision); onDecide?.(); }, paired: async () => [], directory: async () => [X, ...others], wait: passes(w), now: () => w.clock.now,
       onStalled: (stalled) => { said.push(stalled === null ? null : stalled.why); if (stalled !== null) { retries.push(stalled.retry); ways.push(stalled.pairedAtPc); placed.push(stalled.placed); } },
     });
     return { w, member, X, key, order, said, ways, placed, retries, approve };
+  }
+
+  /** The page's copy of the list, as another tab may swap it to a second full member key of the same list. */
+  async function twoKeys(w: ReturnType<typeof listWorld>, member: WorldDevice) {
+    let current = member.list;
+    const page = new Proxy({} as AccountList, { get: (_target, name) => { const value = Reflect.get(current, name) as unknown; return typeof value === "function" ? value.bind(current) : value; } });
+    const other = await w.device({ label: "Laptop" });
+    await other.list.sync();
+    const laptop = (await other.keys()).key;
+    const allowed = await allowDevice(member.list, { key: laptop, label: "Laptop", os: null }, { wait: noWait });
+    if (!allowed.allowed) throw new Error(`The laptop was not let in: ${allowed.why}`);
+    await other.list.adopt(allowed.offer);
+    return { page, laptop, swap: () => { current = other.list; }, set: (next: AccountList) => { current = next; } };
   }
 
   /** A PC that lets devices in by the list, as an approval meets it: it takes the page, and keeps no row a member added. */
@@ -338,22 +352,13 @@ describe("an approval on a card, from the press to what is left to say", () => {
 
   it.each([true, false])("on a PC that lets devices in by the list (%p) and on any other, a Try again after this device's account key was replaced by another member key ends as changed, and signs nothing", async (pinned) => {
     const { w, member, key, said, retries, approve } = await rang();
-    // the page's copy of the list, as another tab may change it under the card: by this device's key, then by another
-    let current = member.list;
-    const page = new Proxy({} as AccountList, { get: (_target, name) => { const value = Reflect.get(current, name) as unknown; return typeof value === "function" ? value.bind(current) : value; } });
+    const { page, laptop, swap } = await twoKeys(w, member);
     // the first try reads no claims: nothing is signed, and a card offers Try again
     member.wire.answer = (request) => request.method === "GET" && new URL(request.url).pathname.endsWith("/claims") ? Response.json({ error: { code: "unavailable", message: "x" } }, { status: 503 }) : null;
     await (pinned ? approve(pinnedPc(w), true, { list: true, confirmed: true }, page) : approve(pcX(), false, {}, page));
     expect(said).toEqual(["unreached"]);
     member.wire.answer = null;
-    // meanwhile another tab put another key on this device, one the list holds as a full member as well
-    const other = await w.device({ label: "Laptop" });
-    await other.list.sync();
-    const laptop = (await other.keys()).key;
-    const allowed = await allowDevice(member.list, { key: laptop, label: "Laptop", os: null }, { wait: noWait });
-    if (!allowed.allowed) throw new Error(`The laptop was not let in: ${allowed.why}`);
-    await other.list.adopt(allowed.offer);
-    current = other.list;
+    swap();
     expect(page.writer()?.keys.key).toBe(laptop);
     const entries = w.held().entries.length;
     await retries[0]!();
@@ -391,49 +396,35 @@ describe("an approval on a card, from the press to what is left to say", () => {
 
   it("on such a PC, says the device was placed in the list where only the add for the other PCs stopped, for a member key replaced meanwhile", async () => {
     const { w, member, key, said, placed, approve } = await rang();
-    let current = member.list;
-    const page = new Proxy({} as AccountList, { get: (_target, name) => { const value = Reflect.get(current, name) as unknown; return typeof value === "function" ? value.bind(current) : value; } });
-    const other = await w.device({ label: "Laptop" });
-    await other.list.sync();
-    const allowed = await allowDevice(member.list, { key: (await other.keys()).key, label: "Laptop", os: null }, { wait: noWait });
-    if (!allowed.allowed) throw new Error(`The laptop was not let in: ${allowed.why}`);
-    await other.list.adopt(allowed.offer);
+    const { page, swap } = await twoKeys(w, member);
     // the entry is placed under this device's key; while the PC takes the page, another tab puts the laptop's key here
     const list = w.held();
-    const pc = pcX({ head: () => Response.json({ list: list.id, place: { seq: 0, hash: list.id } }), page: () => { current = other.list; return Response.json({ verdict: "caught_up", list: list.id, place: w.held().head }); } });
+    const pc = pcX({ head: () => Response.json({ list: list.id, place: { seq: 0, hash: list.id } }), page: () => { swap(); return Response.json({ verdict: "caught_up", list: list.id, place: w.held().head }); } });
     await approve(pc, true, { list: true, confirmed: true }, page);
     expect([w.held().state.signers[key] !== undefined, said, placed]).toEqual([true, [null, "changed"], [true]]);
   });
 
   it("does not take the way from before lists on a Try again of an approval that began with a list", async () => {
-    const { member, said, order, retries, approve } = await rang();
-    let current = member.list;
-    const page = new Proxy({} as AccountList, { get: (_target, name) => { const value = Reflect.get(current, name) as unknown; return typeof value === "function" ? value.bind(current) : value; } });
+    const { w, member, said, order, retries, approve } = await rang();
+    const { page, set } = await twoKeys(w, member);
     member.wire.answer = (request) => request.method === "GET" && new URL(request.url).pathname.endsWith("/claims") ? Response.json({ error: { code: "unavailable", message: "x" } }, { status: 503 }) : null;
     await approve(pcX(), false, {}, page);
     expect(said).toEqual(["unreached"]);
     member.wire.answer = null;
     // the page's copy of the list is gone meanwhile: a device that holds none of this account's
-    current = (await listWorld("acct_none").device()).list;
+    set((await listWorld("acct_none").device()).list);
     await retries[0]!();
     expect([said, order.filter((path) => path === "/api/account/records")]).toEqual([["unreached", "changed"], []]);
   });
 
   it("binds an approval to the member key of its first read where its caller keeps no scope", async () => {
     const { w, member, key } = await rang();
-    let current = member.list;
-    const page = new Proxy({} as AccountList, { get: (_target, name) => { const value = Reflect.get(current, name) as unknown; return typeof value === "function" ? value.bind(current) : value; } });
-    const other = await w.device({ label: "Laptop" });
-    await other.list.sync();
-    const laptop = (await other.keys()).key;
-    const allowed = await allowDevice(member.list, { key: laptop, label: "Laptop", os: null }, { wait: noWait });
-    if (!allowed.allowed) throw new Error(`The laptop was not let in: ${allowed.why}`);
-    await other.list.adopt(allowed.offer);
+    const { page, swap } = await twoKeys(w, member);
     let asked = 0;
     const pc = pcX({ introduce: async () => {
       asked += 1;
       if (asked > 1) return new Response(null, { status: 204 });
-      current = other.list;
+      swap();
       return Response.json({ error: { code: "introduction_unknown_key", message: "x" } }, { status: 404 });
     } });
     const session = (await member.store.get("session"))!;
@@ -441,6 +432,83 @@ describe("an approval on a card, from the press to what is left to say", () => {
       fetch: pc.fetch, service: member.service, key: await member.store.key(), account: session.account, joining: { key, label: "Tablet", os: "android" }, through: THROUGH, paired: [], directory: [], wait: passes(w), now: () => w.clock.now,
     }).catch((error: unknown) => error);
     expect([refused instanceof ListAllowError ? refused.why : refused, w.held().state.signers[key]]).toEqual(["changed", undefined]);
+  });
+
+  it("on a PC that follows no list, signs nothing under another member key taken while waiting for the PC's row (F3)", async () => {
+    const { w, member, key, said, approve } = await rang();
+    const { page, laptop, swap } = await twoKeys(w, member);
+    let asked = 0;
+    const pc = pcX({ introduce: async () => {
+      asked += 1;
+      if (asked > 1) return new Response(null, { status: 204 });
+      swap();
+      return Response.json({ error: { code: "introduction_unknown_key", message: "x" } }, { status: 404 });
+    } });
+    await approve(pc, false, {}, page);
+    const row = w.held().state.signers[key];
+    expect({ by: row === undefined ? null : row.by === laptop ? "laptop" : "own", said }).toEqual({ by: null, said: ["changed"] });
+  });
+
+  it("names the new device's place in the introduction on a PC that follows the list too (F4)", async () => {
+    const { w, key, approve } = await rang();
+    const pc = pinnedPc(w);
+    await approve(pc, true, { list: true, confirmed: true });
+    const row = w.held().state.signers[key];
+    expect(row).toBeDefined();
+    const introduced = pc.sent.filter((each) => each.path === "/api/account/introduce").map((each) => each.body.list ?? null);
+    expect(introduced).toEqual([{ id: w.held().id, seq: row!.seq, hash: entryHash(entryFromText(w.held().entries[row!.seq]!).body) }]);
+  });
+
+  it("G6: approves nothing and signs nothing before the PC says the new device confirmed", async () => {
+    const { w, key, order, approve } = await rang();
+    const entries = w.held().entries.length;
+    expect(await approve(pinnedPc(w), true, { list: true }).catch((error: unknown) => error)).toBeInstanceOf(NotConfirmedError);
+    expect([order, w.held().entries.length, w.held().state.signers[key]]).toEqual([[], entries, undefined]);
+  });
+
+  it("G7: after the confirm: the approval, then the entry signed and handed to the PC; where the list then fails, the card never says added to the PC", async () => {
+    const { w, key, order, said, approve } = await rang();
+    await approve(pinnedPc(w), true, { list: true, confirmed: true });
+    expect([order.slice(0, 2), said, w.held().state.signers[key] !== undefined]).toEqual([["approve", "/api/account/list/head"], [null], true]);
+    const again = await rang();
+    again.member.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries") ? Response.json({ error: { code: "list_stopped", message: "x" } }, { status: 503 }) : null;
+    await again.approve(pinnedPc(again.w), true, { list: true, confirmed: true });
+    expect([again.order[0], again.said, again.ways]).toEqual(["approve", ["stopped"], [false]]);
+  });
+
+  it("G10: a key replaced between the check and the first write: nothing is signed, under either key", async () => {
+    const { w, member, key, said, approve } = await rang();
+    const { page, swap } = await twoKeys(w, member);
+    await approve(pinnedPc(w), true, { list: true, confirmed: true }, page, [], swap);
+    expect([w.held().state.signers[key], said]).toEqual([undefined, ["changed"]]);
+  });
+
+  it("G11: a key replaced while the entry was handed over: no introduction and no add follow", async () => {
+    const { w, member, key, said, approve } = await rang();
+    const { page, swap } = await twoKeys(w, member);
+    const pc = pinnedPc(w, { page: async () => { swap(); } });
+    await approve(pc, true, { list: true, confirmed: true }, page);
+    expect(w.held().state.signers[key]).toBeDefined();
+    expect([pc.paths().filter((path) => path === "/api/account/introduce" || path === "/api/account/records"), said]).toEqual([[], [null, "changed"]]);
+  });
+
+  it("G12: a page whose list writes with another key than the account key the add would be signed with signs no add", async () => {
+    const { w, member, said, approve } = await rang();
+    const { page, swap } = await twoKeys(w, member);
+    swap();
+    const pc = pinnedPc(w);
+    await approve(pc, true, { list: true, confirmed: true }, page);
+    expect([pc.paths().filter((path) => path === "/api/account/records"), said.at(-1)]).toEqual([[], "changed"]);
+  });
+
+  it("G13: a page whose list follows another account approves nothing on a PC that follows the list", async () => {
+    const { w, key, order, approve } = await rang();
+    const elsewhere = listWorld("acct_other");
+    const theirs = await elsewhere.device({ label: "Phone" });
+    await theirs.list.sync();
+    expect(theirs.list.writer()).not.toBeNull();
+    const error = await approve(pinnedPc(w), true, { list: true, confirmed: true }, theirs.list).then(() => null, (reason: unknown) => reason);
+    expect([error instanceof ListAllowError ? error.why : error, order, w.held().state.signers[key]]).toEqual(["changed", [], undefined]);
   });
 
   it("on any other PC: the approval first, then the entry once the PC holds the device's row, and a card where the list did not take it", async () => {

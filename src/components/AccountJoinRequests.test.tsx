@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act, createElement } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
 import { FakeAccountService, WEB_REDIRECT } from "../../shared/account-service-fake.ts";
 import { generateKeyPair } from "../../shared/relay-e2ee.ts";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
+import type { AccountList } from "../lib/account/accountList.ts";
 import { keepShellAccount } from "../lib/account/hostedSignIn.ts";
 import { ACCOUNT_SIGN_OUT_EVENT, AccountService } from "../lib/account/service.ts";
 import { beginSignIn, finishSignIn, signInReturn } from "../lib/account/signin.ts";
 import { memoryAccountStore, memoryLock, type AccountStore } from "../lib/account/store.ts";
-import type { AccountList } from "../lib/account/accountList.ts";
+import { openPage, type Page } from "../lib/page.fixture.ts";
 import type { RelayDevice } from "../lib/relay/device.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 
@@ -23,7 +23,6 @@ const mac = generateKeyPair().publicKey;
 const DESK = deriveServerId(desk);
 const MAC = deriveServerId(mac);
 
-const globals = new Map<string, PropertyDescriptor | undefined>();
 let page: Page;
 let now = Date.now();
 let fake: FakeAccountService;
@@ -34,12 +33,13 @@ let opened: string[] = [];
 /** what this phone knows of the account's signed list (AccountJoinRequests `listOf`): null, none (the default) */
 let lists: ListAdds = null;
 
-const buttons = (): string[] => [...page.window.document.body.querySelectorAll("button")].map((node) => node.textContent.trim());
+const bodyButtons = () => [...page.window.document.body.querySelectorAll("button")];
+const buttons = (): string[] => bodyButtons().map((node) => node.textContent.trim());
+const dialogs = () => [...page.window.document.body.querySelectorAll('[data-testid="add-pc-number"]')];
 const settle = async (): Promise<void> => { for (let i = 0; i < 20; i++) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
-const text = (): string => [...document.body.querySelectorAll("div")]
-  .filter((node) => node !== page.container).map((node) => node.textContent).join(" ");
+const text = (): string => [...document.body.querySelectorAll("div")].filter((node) => node !== page.container).map((node) => node.textContent).join(" ");
 const press = async (label: string): Promise<void> => {
-  const found = [...page.window.document.body.querySelectorAll("button")].filter((node) => node.textContent.trim() === label);
+  const found = bodyButtons().filter((node) => node.textContent.trim() === label);
   if (found.length !== 1) throw new Error(`${found.length} buttons say ${label}`);
   await act(async () => { found[0]!.click(); });
   await settle();
@@ -54,9 +54,8 @@ async function signIn(): Promise<void> {
 
 /** a PC lists itself in the account from its own Settings with an own sign-in: Add this PC to my account */
 async function listedByItsOwner(key: Uint8Array, label: string): Promise<void> {
-  const token = fake.issueToken(ACCOUNT);
   const response = await fake.fetch(`${ORIGIN}/v1/pcs/${deriveServerId(key)}`, {
-    method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    method: "PUT", headers: { authorization: `Bearer ${fake.issueToken(ACCOUNT)}`, "content-type": "application/json" },
     body: JSON.stringify({ label, public_key: Buffer.from(key).toString("hex"), relay: "wss://relay.ovis.sh" }),
   });
   expect(response.ok).toBe(true);
@@ -64,16 +63,23 @@ async function listedByItsOwner(key: Uint8Array, label: string): Promise<void> {
 
 async function mount(): Promise<void> {
   await page.render(null);
-  await page.render(createElement(SettingsProvider, { children: createElement(AccountJoinRequests, { service, devices: async () => paired, now: () => now, open: (serverId: string) => { opened.push(serverId); }, listOf: async () => lists }) }));
+  await page.render(createElement(SettingsProvider, {
+    children: createElement(AccountJoinRequests, {
+      service, devices: async () => paired, now: () => now,
+      open: (serverId: string) => { opened.push(serverId); }, listOf: async () => lists,
+    }),
+  }));
   await settle();
 }
 
+const mountMac = async (): Promise<void> => { await listedByItsOwner(mac, "hasang-MacBookPro"); await mount(); };
+const nonReadRequests = () => fake.requests.filter((line) => !line.startsWith("GET ") && !line.startsWith("POST /v1/token"));
+const listedIds = () => fake.pcs(ACCOUNT).map((pc) => pc.server_id);
+const ageSignIn = async () => { now -= 11 * MINUTE; await signIn(); now += 11 * MINUTE; };
+
 beforeEach(async () => {
   page = openPage("https://app.ovis.sh/");
-  for (const [name, value] of Object.entries({ Event: page.window.Event, CustomEvent: page.window.CustomEvent, HTMLElement: page.window.HTMLElement, localStorage: page.window.localStorage, sessionStorage: page.window.sessionStorage })) {
-    globals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-    Object.defineProperty(globalThis, name, { value, configurable: true });
-  }
+  page.mirrorGlobals(["Event", "CustomEvent", "HTMLElement", "localStorage", "sessionStorage"]);
   now = Date.now();
   fake = new FakeAccountService(() => now);
   fake.opensAll = true;
@@ -90,12 +96,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  keepShellAccount(null);
   await page.close();
-  for (const [name, descriptor] of globals) {
-    if (descriptor === undefined) Reflect.deleteProperty(globalThis, name);
-    else Object.defineProperty(globalThis, name, descriptor);
-  }
-  globals.clear();
 });
 
 describe("a PC that asks to join the account, on a signed-in phone", () => {
@@ -105,24 +107,20 @@ describe("a PC that asks to join the account, on a signed-in phone", () => {
     const postOf = (key: Uint8Array) => ({ list: "f".repeat(64), endpoint: Buffer.from(key).toString("hex"), server_id: deriveServerId(key), key: "member-key", enc: "enc-key", card: "card", for: { kind: "add" as const } });
 
     it("Allow on a PC that posted its keys for the list asks for the number, and never opens the PC's own page", async () => {
-      await listedByItsOwner(mac, "hasang-MacBookPro");
       lists = { account: ACCOUNT, list, posts: [postOf(mac)] };
-      await mount();
+      await mountMac();
       expect(text()).toContain("\"hasang-MacBookPro\" asks to join your account");
       await press("Allow");
       expect(opened).toEqual([]);
-      const dialog = [...page.window.document.body.querySelectorAll('[data-testid="add-pc-number"]')];
-      expect(dialog.map((node) => node.getAttribute("data-pc-id"))).toEqual([MAC]);
+      expect(dialogs().map((node) => node.getAttribute("data-pc-id"))).toEqual([MAC]);
       // nothing is written to the account by the press: the number, confirmed at the PC, is what adds it
-      expect(fake.requests.filter((line) => !line.startsWith("GET ") && !line.startsWith("POST /v1/token"))).toEqual([`PUT /v1/pcs/${DESK}`, `PUT /v1/pcs/${MAC}`]);
+      expect(nonReadRequests()).toEqual([`PUT /v1/pcs/${DESK}`, `PUT /v1/pcs/${MAC}`]);
     });
 
     it("drops the number dialog an Allow opened once another account is signed in to here", async () => {
-      await listedByItsOwner(mac, "hasang-MacBookPro");
       lists = { account: ACCOUNT, list, posts: [postOf(mac)] };
-      await mount();
+      await mountMac();
       await press("Allow");
-      const dialogs = () => [...page.window.document.body.querySelectorAll('[data-testid="add-pc-number"]')];
       expect(dialogs()).toHaveLength(1);
       // another tab signs in to another account, which keeps a list of its own with the same PC's post
       const other = "acct_other";
@@ -135,73 +133,60 @@ describe("a PC that asks to join the account, on a signed-in phone", () => {
     });
 
     it("shows no card for a PC that posted nothing for the list: no way into the directory's admission alone", async () => {
-      await listedByItsOwner(mac, "hasang-MacBookPro");
       lists = { account: ACCOUNT, list, posts: [] };
-      await mount();
+      await mountMac();
       expect(text()).not.toContain("hasang-MacBookPro");
       expect(buttons()).toEqual([]);
     });
   });
 
   it("is shown by the name it gave itself, quoted, with Allow and Decline", async () => {
-    await listedByItsOwner(mac, "hasang-MacBookPro");
-    await mount();
+    await mountMac();
     expect(text()).toContain("\"hasang-MacBookPro\" asks to join your account");
     expect(buttons()).toEqual(["Allow", "Decline"]);
   });
 
   it("opens that PC's own page on Allow, where its join takes the number the PC's screen shows", async () => {
-    await listedByItsOwner(mac, "hasang-MacBookPro");
-    await mount();
+    await mountMac();
     await press("Allow");
     expect(opened).toEqual([MAC]);
     // nothing is written to the account by the press itself: the join on the PC's page is the approval
-    expect(fake.requests.filter((line) => !line.startsWith("GET ") && !line.startsWith("POST /v1/token"))).toEqual([`PUT /v1/pcs/${DESK}`, `PUT /v1/pcs/${MAC}`]);
+    expect(nonReadRequests()).toEqual([`PUT /v1/pcs/${DESK}`, `PUT /v1/pcs/${MAC}`]);
   });
 
   it("denies that request on Decline: removed from the account for every device, the PC not added, and a new request shows again", async () => {
-    await listedByItsOwner(mac, "hasang-MacBookPro");
-    await mount();
+    await mountMac();
     await press("Decline");
     expect(fake.requests).toContain(`DELETE /v1/pcs/${MAC}`);
-    expect(fake.pcs(ACCOUNT).map((pc) => pc.server_id)).toEqual([DESK]);
+    expect(listedIds()).toEqual([DESK]);
     expect(opened).toEqual([]);
     expect(buttons()).toEqual([]);
     // the PC asks again: a new listing from its own Settings
-    await listedByItsOwner(mac, "hasang-MacBookPro");
-    await mount();
+    await mountMac();
     expect(buttons()).toEqual(["Allow", "Decline"]);
   });
 
   it("PCR-1: Decline from a sign-in older than ten minutes declines nothing and says to sign in again", async () => {
-    now -= 11 * MINUTE;
-    await signIn();
-    now += 11 * MINUTE;
-    await listedByItsOwner(mac, "hasang-MacBookPro");
-    await mount();
+    await ageSignIn();
+    await mountMac();
     await press("Decline");
     expect(text()).toContain("Sign in again to remove it: your sign-in is more than ten minutes old.");
-    expect(fake.pcs(ACCOUNT).map((pc) => pc.server_id)).toEqual([DESK, MAC]);
+    expect(listedIds()).toEqual([DESK, MAC]);
     expect(buttons()).toEqual(["Allow", "Decline"]);
   });
 
   it("PCR-1: Sign in again after a refused Decline signs in fresh in place and declines that request", async () => {
-    now -= 11 * MINUTE;
-    await signIn();
-    now += 11 * MINUTE;
-    await listedByItsOwner(mac, "hasang-MacBookPro");
-    keepShellAccount({ signOut() {}, signOutEverywhere: async () => null, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null,
-      freshSignIn: async () => { await signIn(); return (await store.get("session")) ?? null; } });
-    try {
-      await mount();
-      await press("Decline");
-      await press("Sign in again");
-      expect(fake.requests.filter((line) => line === `DELETE /v1/pcs/${MAC}`)).toHaveLength(2);
-      expect(fake.pcs(ACCOUNT).map((pc) => pc.server_id)).toEqual([DESK]);
-      expect(buttons()).toEqual([]);
-    } finally {
-      keepShellAccount(null);
-    }
+    await ageSignIn();
+    keepShellAccount({
+      signOut() {}, signOutEverywhere: async () => null, leave: async () => ({ left: true, message: null }), deleteAccount: async () => null,
+      freshSignIn: async () => { await signIn(); return (await store.get("session")) ?? null; },
+    });
+    await mountMac();
+    await press("Decline");
+    await press("Sign in again");
+    expect(fake.requests.filter((line) => line === `DELETE /v1/pcs/${MAC}`)).toHaveLength(2);
+    expect(listedIds()).toEqual([DESK]);
+    expect(buttons()).toEqual([]);
   });
 
   it("account#67: Decline names the listing it showed; one let in meanwhile is not removed, and the card shows the account as it is now", async () => {
@@ -223,7 +208,7 @@ describe("a PC that asks to join the account, on a signed-in phone", () => {
     await press("Decline");
     expect(declines).toEqual([`${ORIGIN}/v1/pcs/${MAC}?listing_id=${shown}`]);
     // the service's 409 listing_changed removed nothing and is no failure to show: the PCs are read again instead
-    expect(fake.pcs(ACCOUNT).map((pc) => pc.server_id)).toEqual([DESK, MAC]);
+    expect(listedIds()).toEqual([DESK, MAC]);
     expect(fake.requests.lastIndexOf("GET /v1/pcs")).toBeGreaterThan(fake.requests.indexOf(`DELETE /v1/pcs/${MAC}`));
     expect(text()).not.toContain("The request could not be declined.");
     expect(buttons()).toEqual([]);
