@@ -231,3 +231,30 @@ test("a PC that follows no list is asked nothing over the session, and neither i
   expect((await session.fetch("/api/health")).ok).toBe(true);
   expect(sent).toEqual(["/api/health"]);
 }, 40_000);
+
+test("a loose entry the service shows the PC above the place the device removed at keeps no removal from it (R1)", async () => {
+  const { made, services, account, member, laptop, serverId, pull, signIn, session, sent } = await rig();
+  const list = services.accountList!;
+  const held = list.status().head!;
+  const before = await signIn(laptop.keys.privateKey, laptop.key);
+  expect(before.followsList).toBe(true);
+  before.close();
+  // the service withholds what follows `held` from the PC, and shows it one entry of a key that is no member (loose)
+  const stranger = await listMember();
+  const loose = await account.sign({ kind: "remove", ends: laptop.key }, stranger, held);
+  made.account.tamperList(account.id, { reader: { server_id: serverId }, withholdAfter: held.seq, inject: [loose] });
+  await pull();
+  expect(list.status().head).toEqual(held);
+  const stop = keepListGossip(session, { list: () => member, pc: serverId });
+  closes.push(stop);
+  await until(() => sent.length >= 1);
+  const removed = await writeToList(member, async (writer) => ({ request: await signedOn(writer, [{ kind: "remove", ends: laptop.key }]) }), noWait);
+  expect(removed.written).toBe(true);
+  await pull();
+  const was = sent.length;
+  await until(() => sent.length > was).catch(() => undefined);
+  await until(() => (list.status().head?.seq ?? 0) > held.seq);
+  await pull();
+  await expect(signIn(laptop.keys.privateKey, laptop.key)).rejects.toThrow();
+  expect(list.status().head).toEqual(member.gossip()!.place);
+}, 40_000);

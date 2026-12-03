@@ -4,22 +4,31 @@ import { ApiError, CONVERSATION_ANSWER_MAX_BYTES, CONVERSATION_ANSWERS_BYTES, CO
 import { ConversationRefresh } from "./conversationRefresh.ts";
 import { withChatReadDeadline } from "./chatReadDeadline.ts";
 import { forgetWaitingSends, settleWaitingSends, waitingBaseline, waitingKey } from "./sentWaiting.ts";
+import { stubGlobals } from "./test-helpers.ts";
 import type { ConversationResponse } from "../../shared/protocol.ts";
 
-const realFetch = globalThis.fetch;
-const globals = globalThis as unknown as { window?: unknown };
-const realWindow = globals.window;
+let restoreGlobals: (() => void) | undefined;
 let restoreClock: (() => void) | undefined;
+beforeEach(() => { restoreGlobals = stubGlobals({ fetch: globalThis.fetch, window: (globalThis as { window?: unknown }).window }); });
 afterEach(() => {
-  globalThis.fetch = realFetch;
-  globals.window = realWindow;
+  restoreGlobals?.();
+  restoreGlobals = undefined;
   restoreClock?.();
   restoreClock = undefined;
   observePaneSessions([{ id: "local", snapshot: { panes: [] } }], paneSessionEvents());
 });
 
-function named(machine: string, sessions: Record<string, string | null>): void {
-  observePaneSessions([{ id: machine, snapshot: { panes: Object.entries(sessions).map(([pane_id, value]) => ({ pane_id, agent: "claude", agent_session: value === null ? null : { agent: "claude", kind: "id", source: "herdr:claude", value } })) } }], paneSessionEvents());
+const convJson = (over: Record<string, unknown> = {}, etag?: string): Response => Response.json(
+  { source: "claude-transcript", cursor: null, turns: [], ...over },
+  etag === undefined ? undefined : { headers: { etag } },
+);
+const setFetch = (fn: (url: string, init?: RequestInit) => Promise<Response> | Response): void => {
+  globalThis.fetch = (async (url: string, init?: RequestInit) => fn(url, init)) as unknown as typeof fetch;
+};
+const mockPerfNow = (fn: () => number): void => { const clock = spyOn(performance, "now").mockImplementation(fn); restoreClock = () => { clock.mockRestore(); }; };
+
+function named(machine: string, sessions: Record<string, string | null>, agent = "claude", readAfter = paneSessionEvents()): void {
+  observePaneSessions([{ id: machine, snapshot: { panes: Object.entries(sessions).map(([pane_id, value]) => ({ pane_id, agent, agent_session: value === null ? null : { agent, kind: "id", source: `herdr:${agent}`, value } })) } }], readAfter);
 }
 
 describe("conversation polling", () => {
@@ -272,8 +281,7 @@ describe("conversation read started by a press", () => {
   it("is not taken by another page, PC or page size, nor once its press is old", async () => {
     const sent = answering();
     let now = 0;
-    const clock = spyOn(performance, "now").mockImplementation(() => now);
-    restoreClock = () => { clock.mockRestore(); };
+    mockPerfNow(() => now);
     prefetchPaneConversation("press:p4", "local", 10);
     await fetchPaneConversation("press:p4", "local", { prompts: 25 });
     await fetchPaneConversation("press:p4", "pc-a", { prompts: 10 });
@@ -287,29 +295,20 @@ describe("conversation read started by a press", () => {
   it("is taken only while the roster names the session it was read for: a pane on another one asks the server", async () => {
     const sent: string[] = [];
     const histories = new Map<string, string>([["press:same", "session-a"], ["press:switched", "session-a"]]);
-    globalThis.fetch = (async (url: string) => {
+    setFetch((url) => {
       const pane = new URL(url, "http://fixture").searchParams.get("pane_id")!;
       sent.push(pane);
       const history = histories.get(pane)!;
-      return Response.json({ source: "claude-transcript", history_id: history, cursor: null, turns: [] }, { headers: { etag: `"${history}"` } });
-    }) as typeof fetch;
-    const roster = (switched: string) => observePaneSessions([{ id: "local", snapshot: { panes: [
-      { pane_id: "press:same", agent: "claude", agent_session: { agent: "claude", kind: "id", source: "herdr:claude", value: "a" } },
-      { pane_id: "press:switched", agent: "claude", agent_session: { agent: "claude", kind: "id", source: "herdr:claude", value: switched } },
-    ] } }]);
+      return convJson({ history_id: history }, `"${history}"`);
+    });
+    const roster = (switched: string) => named("local", { "press:same": "a", "press:switched": switched });
     roster("a");
-    for (const pane of histories.keys()) {
-      prefetchPaneConversation(pane, "local", 10);
-      await heldPast(pane);
-    }
+    for (const pane of histories.keys()) { prefetchPaneConversation(pane, "local", 10); await heldPast(pane); }
     histories.set("press:switched", "session-b");
     roster("b");
-    const same = await mount("press:same");
-    expect(same.read.history_id).toBe("session-a");
+    expect((await mount("press:same")).read.history_id).toBe("session-a");
     const switched = await mount("press:switched");
-    expect(switched.drawn).toBeUndefined();
-    expect(switched.read.history_id).toBe("session-b");
-    expect(sent).toEqual(["press:same", "press:switched", "press:switched"]);
+    expect([switched.drawn, switched.read.history_id, sent]).toEqual([undefined, "session-b", ["press:same", "press:switched", "press:switched"]]);
   });
 
   it("takes no press read once its PC says its panes changed, before the roster naming them comes", async () => {
@@ -332,72 +331,59 @@ describe("conversation read started by a press", () => {
     const sent: string[] = [];
     let history = "session-a";
     const first = Promise.withResolvers<void>();
-    globalThis.fetch = (async (url: string) => {
+    setFetch(async (url) => {
       sent.push(url);
       const answered = history;
       if (sent.length === 1) await first.promise;
-      return Response.json({ source: "claude-transcript", history_id: answered, cursor: null, turns: [] }, { headers: { etag: `"${answered}"` } });
-    }) as typeof fetch;
-    observePaneSessions([{ id: "gap-pc", snapshot: { panes: [{ pane_id: "press:gap", agent: "claude", agent_session: { agent: "claude", kind: "id", source: "herdr:claude", value: "a" } }] } }]);
+      return convJson({ history_id: answered }, `"${answered}"`);
+    });
+    named("gap-pc", { "press:gap": "a" });
     prefetchPaneConversation("press:gap", "gap-pc", 10);
     history = "session-b";
     paneSessionsMoving("gap-pc");
     first.resolve();
     for (let turn = 0; turn < 50 && sent.length < 2; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
     expect(peekPaneConversation("press:gap", "gap-pc", 10)?.history_id).not.toBe("session-a");
-    const mounted = await fetchPaneConversation("press:gap", "gap-pc", { prompts: 10, fresh: true });
-    expect(mounted.history_id).toBe("session-b");
+    expect((await fetchPaneConversation("press:gap", "gap-pc", { prompts: 10, fresh: true })).history_id).toBe("session-b");
   });
 
   it("starts no press read for a pane whose session herdr does not report: its chat asks the server on mount", async () => {
     let history = "session-a";
     const sent: string[] = [];
-    globalThis.fetch = (async (url: string) => {
-      sent.push(url);
-      return Response.json({ source: "copilot-transcript", history_id: history, cursor: null, turns: [] }, { headers: { etag: `"${history}"` } });
-    }) as typeof fetch;
+    setFetch((url) => { sent.push(url); return convJson({ source: "copilot-transcript", history_id: history }, `"${history}"`); });
     named("local", { "press:unnamed": null });
     prefetchPaneConversation("press:unnamed", "local", 10);
     for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
     history = "session-b";
     named("local", { "press:unnamed": null });
-    const { read } = await mount("press:unnamed");
-    expect(read.history_id).toBe("session-b");
-    expect(sent).toHaveLength(1);
+    expect([(await mount("press:unnamed")).read.history_id, sent.length]).toEqual(["session-b", 1]);
   });
 
   it("keeps a PC's panes unknown after its event until a roster read after it, not one read before it", async () => {
     let history = "session-a";
-    const sent: string[] = [];
-    globalThis.fetch = (async (url: string) => {
-      sent.push(url);
-      return Response.json({ source: "claude-transcript", history_id: history, cursor: null, turns: [] }, { headers: { etag: `"${history}"` } });
-    }) as typeof fetch;
-    const roster = (value: string, readAfter: number) => observePaneSessions([{ id: "local", snapshot: { panes: [{ pane_id: "press:stale", agent: "claude", agent_session: { agent: "claude", kind: "id", source: "herdr:claude", value } }] } }], readAfter);
-    roster("a", paneSessionEvents());
+    setFetch(() => convJson({ history_id: history }, `"${history}"`));
+    named("local", { "press:stale": "a" });
     prefetchPaneConversation("press:stale", "local", 10);
     await heldPast("press:stale");
     const polled = paneSessionEvents();
     history = "session-b";
     paneSessionsMoving("local");
-    roster("a", polled);
+    named("local", { "press:stale": "a" }, "claude", polled);
     expect(peekPaneConversation("press:stale", "local", 10)).toBeUndefined();
     expect((await mount("press:stale")).read.history_id).toBe("session-b");
-    roster("b", paneSessionEvents());
+    named("local", { "press:stale": "b" });
     const read = await fetchPaneConversation("press:stale", "local", { prompts: 10 });
-    expect(peekPaneConversation("press:stale", "local", 10)).toBe(read);
-    expect(read.history_id).toBe("session-b");
+    expect([peekPaneConversation("press:stale", "local", 10), read.history_id]).toEqual([read, "session-b"]);
   });
 
   it("keeps an old press read that answers last out of the cache a newer read filled", async () => {
     const answers: ((history: string) => void)[] = [];
-    globalThis.fetch = (async (_url: string) => {
+    setFetch(async () => {
       const history = await new Promise<string>((resolve) => { answers.push(resolve); });
-      return Response.json({ source: "claude-transcript", history_id: history, cursor: null, turns: [] }, { headers: { etag: `"${history}"` } });
-    }) as typeof fetch;
+      return convJson({ history_id: history }, `"${history}"`);
+    });
     let now = 0;
-    const clock = spyOn(performance, "now").mockImplementation(() => now);
-    restoreClock = () => { clock.mockRestore(); };
+    mockPerfNow(() => now);
     prefetchPaneConversation("press:late", "local", 10);
     now = PRESS_READ_MS;
     const mounted = fetchPaneConversation("press:late", "local", { prompts: 10, fresh: true });
@@ -413,18 +399,13 @@ describe("conversation read started by a press", () => {
 describe("conversation peek", () => {
   it("hands back the newest page last answered, without asking the server", async () => {
     let asked = 0;
-    globalThis.fetch = (async (_url: string) => {
-      asked += 1;
-      return new Response(JSON.stringify({ source: "claude-transcript", turns: [], cursor: null }), { status: 200, headers: { etag: "\"p\"" } });
-    }) as typeof fetch;
+    setFetch(() => { asked += 1; return convJson({}, '"p"'); });
     const answer = await fetchPaneConversation("peek:p1");
-    expect(peekPaneConversation("peek:p1")).toBe(answer);
-    expect(peekPaneConversation("peek:p1", "local")).toBe(answer);
-    expect(asked).toBe(1);
+    expect([peekPaneConversation("peek:p1"), peekPaneConversation("peek:p1", "local"), asked]).toEqual([answer, answer, 1]);
   });
 
   it("has nothing for a pane never read, or read on another PC", async () => {
-    globalThis.fetch = (async (_url: string) => new Response(JSON.stringify({ source: "claude-transcript", turns: [], cursor: null }), { status: 200, headers: { etag: "\"q\"" } })) as typeof fetch;
+    setFetch(() => convJson({}, '"q"'));
     expect(peekPaneConversation("peek:never")).toBeUndefined();
     await fetchPaneConversation("peek:p2", "pc-a");
     expect(peekPaneConversation("peek:p2", "pc-a")).toBeDefined();
@@ -433,11 +414,10 @@ describe("conversation peek", () => {
 
   it("hands back the newest turns a held read brought, not the page from before the chat held its start", async () => {
     let turns = 2;
-    globalThis.fetch = (async (url: string) => {
+    setFetch((url) => {
       const from = new URL(url, "http://fixture").searchParams.get("from");
-      const body = { source: "claude-transcript", history_id: "h", cursor: from ?? "h:0", turns: Array.from({ length: turns }, (_, index) => ({ role: "user", ts: null, parts: [{ kind: "text", text: `turn ${index}` }] })) };
-      return Response.json(body, { headers: { etag: `"${from}-${turns}"` } });
-    }) as typeof fetch;
+      return convJson({ history_id: "h", cursor: from ?? "h:0", turns: Array.from({ length: turns }, (_, index) => ({ role: "user", ts: null, parts: [{ kind: "text", text: `turn ${index}` }] })) }, `"${from}-${turns}"`);
+    });
     await fetchPaneConversation("peek:held", "local", { prompts: 10 });
     turns = 6;
     const held = await fetchPaneConversation("peek:held", "local", { from: "h:2", history_id: "h", prompts: 10 });
@@ -446,77 +426,63 @@ describe("conversation peek", () => {
 
   it("keeps a held page that answers after a newer newest-page read out of the page a chat opened again draws", async () => {
     const held = Promise.withResolvers<void>();
-    globalThis.fetch = (async (url: string) => {
+    setFetch(async (url) => {
       const from = new URL(url, "http://fixture").searchParams.get("from");
-      if (from === null) return Response.json({ source: "claude-transcript", history_id: "session-b", cursor: null, turns: [] }, { headers: { etag: '"session-b"' } });
+      if (from === null) return convJson({ history_id: "session-b" }, '"session-b"');
       await held.promise;
-      return Response.json({ source: "claude-transcript", history_id: "session-a", cursor: from, turns: [] }, { headers: { etag: '"session-a-held"' } });
-    }) as typeof fetch;
+      return convJson({ history_id: "session-a", cursor: from }, '"session-a-held"');
+    });
     const late = fetchPaneConversation("peek:late-held", "local", { from: "session-a:40", history_id: "session-a", prompts: 10 });
     const plain = await fetchPaneConversation("peek:late-held", "local", { prompts: 10 });
     held.resolve();
-    expect((await late).history_id).toBe("session-a");
-    expect(peekPaneConversation("peek:late-held", "local", 10)).toBe(plain);
+    expect([(await late).history_id, peekPaneConversation("peek:late-held", "local", 10)]).toEqual(["session-a", plain]);
   });
 
   it.each([{ from: "session-a:40" }, {}])("reads a page sent while the pane left its session again, and keeps none of the old one: %o", async (page) => {
     const pane = `peek:left-${Object.keys(page).length}`;
-    let session = "a";
+    let session = "a", reads = 0;
     const first = Promise.withResolvers<void>();
-    let reads = 0;
-    globalThis.fetch = (async (_url: string) => {
+    setFetch(async () => {
       const history = `session-${session}`;
       if (++reads === 1) await first.promise;
-      return Response.json({ source: "claude-transcript", history_id: history, cursor: `${history}:40`, turns: [] }, { headers: { etag: `"${history}"` } });
-    }) as typeof fetch;
-    const roster = (value: string) => observePaneSessions([{ id: "local", snapshot: { panes: [{ pane_id: pane, agent: "codex", agent_session: { agent: "codex", kind: "id", source: "herdr:codex", value } }] } }]);
-    roster("a");
+      return convJson({ history_id: history, cursor: `${history}:40` }, `"${history}"`);
+    });
+    named("local", { [pane]: "a" }, "codex");
     const read = fetchPaneConversation(pane, "local", { ...page, prompts: 10 });
     session = "b";
-    roster("b");
+    named("local", { [pane]: "b" }, "codex");
     first.resolve();
     const answer = await read;
-    expect(answer.history_id).toBe("session-b");
-    expect(reads).toBe(2);
-    expect(peekPaneConversation(pane, "local", 10)).toBe(answer);
+    expect([answer.history_id, reads, peekPaneConversation(pane, "local", 10)]).toEqual(["session-b", 2, answer]);
   });
 
   it("reads again for the session a pane moved to, also when a newer read overtook this one", async () => {
     const pane = "peek:overtaken";
-    let history = "session-a";
+    let history = "session-a", reads = 0;
     const first = Promise.withResolvers<void>();
-    let reads = 0;
-    globalThis.fetch = (async (_url: string) => {
+    setFetch(async () => {
       const answered = history;
       if (++reads === 1) await first.promise;
-      return Response.json({ source: "claude-transcript", history_id: answered, cursor: null, turns: [] }, { headers: { etag: `"${answered}"` } });
-    }) as typeof fetch;
-    const roster = (value: string) => observePaneSessions([{ id: "local", snapshot: { panes: [{ pane_id: pane, agent: "codex", agent_session: { agent: "codex", kind: "id", source: "herdr:codex", value } }] } }]);
-    roster("a");
+      return convJson({ history_id: answered }, `"${answered}"`);
+    });
+    named("local", { [pane]: "a" }, "codex");
     const older = fetchPaneConversation(pane, "local", { prompts: 10 });
     history = "session-b";
-    roster("b");
+    named("local", { [pane]: "b" }, "codex");
     const newer = await fetchPaneConversation(pane, "local", { prompts: 10 });
     first.resolve();
-    expect(newer.history_id).toBe("session-b");
-    expect((await older).history_id).toBe("session-b");
-    expect(peekPaneConversation(pane, "local", 10)?.history_id).toBe("session-b");
+    expect([newer.history_id, (await older).history_id, peekPaneConversation(pane, "local", 10)?.history_id]).toEqual(["session-b", "session-b", "session-b"]);
   });
 
   it("reads again once for a session a pane moved to, however often its PC says its panes changed meanwhile", async () => {
     let reads = 0;
-    globalThis.fetch = (async (_url: string) => {
-      reads += 1;
-      paneSessionsMoving("busy-pc");
-      return Response.json({ source: "claude-transcript", history_id: "h", cursor: null, turns: [] }, { headers: { etag: '"h"' } });
-    }) as typeof fetch;
+    setFetch(() => { reads += 1; paneSessionsMoving("busy-pc"); return convJson({ history_id: "h" }, '"h"'); });
     await fetchPaneConversation("peek:busy", "busy-pc", { prompts: 10 });
-    expect(reads).toBe(2);
-    expect(peekPaneConversation("peek:busy", "busy-pc", 10)).toBeUndefined();
+    expect([reads, peekPaneConversation("peek:busy", "busy-pc", 10)]).toEqual([2, undefined]);
   });
 
   it("draws no page a replaced herdr's pane of the same ID read, nor one of a pane the roster stopped listing", async () => {
-    globalThis.fetch = (async (_url: string) => Response.json({ source: "claude-transcript", history_id: "h", cursor: null, turns: [] }, { headers: { etag: '"h"' } })) as typeof fetch;
+    setFetch(() => convJson({ history_id: "h" }, '"h"'));
     const roster = (lifetime: string, panes: string[]) => observePaneSessions([{ id: "local", snapshot: { herdr_lifetime: lifetime, panes: panes.map((pane_id) => ({ pane_id, agent: "claude", agent_session: null })) } }]);
     roster("one", ["peek:reused", "peek:gone"]);
     await fetchPaneConversation("peek:reused", "local", { prompts: 10 });
@@ -530,17 +496,16 @@ describe("conversation peek", () => {
 
   it("keeps the pages of the session a pane moved to when a read of the one it left is rejected", async () => {
     const held = Promise.withResolvers<void>();
-    globalThis.fetch = (async (url: string) => {
+    setFetch(async (url) => {
       if (new URL(url, "http://fixture").searchParams.has("from")) {
         await held.promise;
         return Response.json({ error: { code: "history_changed", message: "reload" } }, { status: 409 });
       }
-      return Response.json({ source: "claude-transcript", history_id: "session-b", cursor: null, turns: [] }, { headers: { etag: '"session-b"' } });
-    }) as typeof fetch;
-    const roster = (value: string) => observePaneSessions([{ id: "local", snapshot: { panes: [{ pane_id: "peek:stale-409", agent: "claude", agent_session: { agent: "claude", kind: "id", source: "herdr:claude", value } }] } }]);
-    roster("a");
+      return convJson({ history_id: "session-b" }, '"session-b"');
+    });
+    named("local", { "peek:stale-409": "a" });
     const rejected = fetchPaneConversation("peek:stale-409", "local", { from: "session-a:40", history_id: "session-a", prompts: 10 });
-    roster("b");
+    named("local", { "peek:stale-409": "b" });
     const plain = await fetchPaneConversation("peek:stale-409", "local", { prompts: 10 });
     held.resolve();
     await expect(rejected).rejects.toBeInstanceOf(ApiError);
@@ -548,7 +513,7 @@ describe("conversation peek", () => {
   });
 
   it("never hands back an older page", async () => {
-    globalThis.fetch = (async (_url: string) => new Response(JSON.stringify({ source: "claude-transcript", turns: [], cursor: "c:1" }), { status: 200, headers: { etag: "\"r\"" } })) as typeof fetch;
+    setFetch(() => convJson({ cursor: "c:1" }, '"r"'));
     await fetchPaneConversation("peek:p3", "local", { before: "c:5" });
     expect(peekPaneConversation("peek:p3")).toBeUndefined();
   });
@@ -590,9 +555,8 @@ function refreshClock(): { advance(ms: number): void; pending(): number } {
   let now = 0;
   let next = 1;
   const timers = new Map<number, { at: number; callback: () => void }>();
-  const clock = spyOn(performance, "now").mockImplementation(() => now);
-  restoreClock = () => { clock.mockRestore(); };
-  globals.window = {
+  mockPerfNow(() => now);
+  (globalThis as { window?: unknown }).window = {
     setTimeout(callback: () => void, delay: number): number {
       const id = next++;
       timers.set(id, { at: now + delay, callback });
@@ -603,10 +567,7 @@ function refreshClock(): { advance(ms: number): void; pending(): number } {
   return {
     advance(ms: number): void {
       now += ms;
-      for (const [id, timer] of [...timers]) if (timer.at <= now) {
-        timers.delete(id);
-        timer.callback();
-      }
+      for (const [id, timer] of [...timers]) if (timer.at <= now) { timers.delete(id); timer.callback(); }
     },
     pending(): number { return timers.size; },
   };

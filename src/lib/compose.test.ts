@@ -1,39 +1,40 @@
 import { describe, expect, it } from "bun:test";
-
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { skillSyntax } from "../../shared/skill-syntax.ts";
-import { AGENT_INPUT_DRAFT_MESSAGE, CLAUDE_FOLDED_DRAFT_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE } from "../../shared/submit-outcome.ts";
-import { agentDisplayLabel, claudeMainAtRest, composerDelivery, composerMessage, composerSendShown, composerPayload, composerModelDraw, composerStatusCompact, composerStatusHint, composerStatusWord, COMPOSER_STATUS_COMPACT_BELOW, contextLeftPercent, formatTokens, imageMention, insertLeadingMention, insertNote, MAX_COMPOSER_CHARS, QUEUE_READY_STATUS, rankSlashCommands, submitNote, submitNotTyped, submitRefusal, sameMessage, pendingActionUncertain, draftSendNote, endsWithTurn, stoppedTurn } from "./compose.ts";
-import { briefDescription, COMMAND_GROUPS, commandGroup, commandsForTrigger, namesHiddenCommand, sendsBarePick, slashCommandReplacement, terminalCommand, typedTerminalCommand } from "./compose.ts";
+import { AGENT_INPUT_DRAFT_MESSAGE, CLAUDE_FOLDED_DRAFT_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE, NO_AGENT_MESSAGE, PASTED_NOT_SENT_MESSAGE } from "../../shared/submit-outcome.ts";
+import { agentDisplayLabel, briefDescription, claudeMainAtRest, COMMAND_GROUPS, commandGroup, commandsForTrigger, composerDelivery, composerMessage, composerModelDraw, composerPayload, composerSendShown, composerStatusCompact, composerStatusHint, composerStatusWord, COMPOSER_STATUS_COMPACT_BELOW, contextLeftPercent, draftSendNote, endsWithTurn, formatTokens, imageMention, insertLeadingMention, insertNote, MAX_COMPOSER_CHARS, namesHiddenCommand, pendingActionUncertain, QUEUE_READY_STATUS, rankSlashCommands, sameMessage, sendsBarePick, slashCommandReplacement, stoppedTurn, submitNote, submitNotTyped, submitRefusal, terminalCommand, typedTerminalCommand } from "./compose.ts";
 import type { ConversationTurn, SlashCommand } from "../../shared/protocol.ts";
 import { activeTrigger, applyCompletion, type ActiveTrigger } from "./mentions.ts";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { paneCommands } from "../../server/commands.ts";
-import { NO_AGENT_MESSAGE, PASTED_NOT_SENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { setCurrentLanguage, translate } from "./i18n.ts";
+import { withTempDir } from "./test-helpers.ts";
 
 describe("menu rows", () => {
   it("keeps a description's first sentence, without its full stop", () => {
-    expect(briefDescription("Drives a real browser through omowright. Use for any interactive browser task; not for a plain search.")).toBe("Drives a real browser through omowright");
-    expect(briefDescription("Explains any senpi tip in depth, including Tip: lines in the TUI. Use when the user asks about a tip.")).toBe("Explains any senpi tip in depth, including Tip: lines in the TUI");
-    expect(briefDescription("Set thinking level")).toBe("Set thinking level");
-    expect(briefDescription("Show changelog entries.")).toBe("Show changelog entries");
-    expect(briefDescription("Fetch docs, e.g. for react. Then stop.")).toBe("Fetch docs, e.g. for react");
-    expect(briefDescription("Upgrade to v1.2 now")).toBe("Upgrade to v1.2 now");
-    expect(briefDescription("Loading...")).toBe("Loading...");
-    expect(briefDescription("\uC2A4\uD0AC\uC744 \uCC3E\uB294\uB2E4. \uADF8\uB9AC\uACE0 \uC124\uCE58\uD55C\uB2E4.")).toBe("\uC2A4\uD0AC\uC744 \uCC3E\uB294\uB2E4");
-    expect(briefDescription("\u30B9\u30AD\u30EB\u3092\u63A2\u3059\u3002\u6B21\u306B\u5165\u308C\u308B\u3002")).toBe("\u30B9\u30AD\u30EB\u3092\u63A2\u3059");
+    for (const [input, expected] of [
+      ["Drives a real browser through omowright. Use for any interactive browser task; not for a plain search.", "Drives a real browser through omowright"],
+      ["Explains any senpi tip in depth, including Tip: lines in the TUI. Use when the user asks about a tip.", "Explains any senpi tip in depth, including Tip: lines in the TUI"],
+      ["Set thinking level", "Set thinking level"],
+      ["Show changelog entries.", "Show changelog entries"],
+      ["Fetch docs, e.g. for react. Then stop.", "Fetch docs, e.g. for react"],
+      ["Upgrade to v1.2 now", "Upgrade to v1.2 now"],
+      ["Loading...", "Loading..."],
+      ["\uC2A4\uD0AC\uC744 \uCC3E\uB294\uB2E4. \uADF8\uB9AC\uACE0 \uC124\uCE58\uD55C\uB2E4.", "\uC2A4\uD0AC\uC744 \uCC3E\uB294\uB2E4"],
+      ["\u30B9\u30AD\u30EB\u3092\u63A2\u3059\u3002\u6B21\u306B\u5165\u308C\u308B\u3002", "\u30B9\u30AD\u30EB\u3092\u63A2\u3059"],
+    ] as const) expect(briefDescription(input)).toBe(expected);
   });
 
   it("groups a skill by where it comes from, and anything else by its source", () => {
-    expect(commandGroup({ name: "skill:mine", description: "", source: "skill", origin: "user" })).toBe("skill-user");
-    expect(commandGroup({ name: "deploy", description: "", source: "skill", origin: "project" })).toBe("skill-project");
-    expect(commandGroup({ name: "skill:mass-ulw", description: "", source: "skill", origin: "bundled" })).toBe("skill-bundled");
-    expect(commandGroup({ name: "hud:setup", description: "", source: "skill", origin: "plugin" })).toBe("skill-plugin");
-    expect(commandGroup({ name: "review", description: "", source: "skill" })).toBe("skill");
-    expect(commandGroup({ name: "model", description: "", source: "builtin" })).toBe("builtin");
-    expect(commandGroup({ name: "hud:configure", description: "", source: "plugin" })).toBe("plugin");
+    for (const [cmd, group] of [
+      [{ name: "skill:mine", description: "", source: "skill", origin: "user" }, "skill-user"],
+      [{ name: "deploy", description: "", source: "skill", origin: "project" }, "skill-project"],
+      [{ name: "skill:mass-ulw", description: "", source: "skill", origin: "bundled" }, "skill-bundled"],
+      [{ name: "hud:setup", description: "", source: "skill", origin: "plugin" }, "skill-plugin"],
+      [{ name: "review", description: "", source: "skill" }, "skill"],
+      [{ name: "model", description: "", source: "builtin" }, "builtin"],
+      [{ name: "hud:configure", description: "", source: "plugin" }, "plugin"],
+    ] as [SlashCommand, ReturnType<typeof commandGroup>][]) expect(commandGroup(cmd)).toBe(group);
   });
 });
 
@@ -43,6 +44,7 @@ describe("omo command completion", () => {
   const commands = [builtin, skill];
   const slash: ActiveTrigger = { kind: "slash", query: "", start: 0, end: 1 };
   const dollar: ActiveTrigger = { ...slash, prefix: "$" };
+  const syntaxOptions = (agent: string) => ({ skills: skillSyntax(agent).skillTriggers.includes("$"), namespaced: skillSyntax(agent).namespaced });
 
   it("offers only skills for dollar triggers at the start or inside a message", () => {
     expect(commandsForTrigger(commands, "omo", dollar)).toEqual([skill]);
@@ -55,30 +57,23 @@ describe("omo command completion", () => {
   });
 
   it("matches skills by a bare name or a namespaced prefix", () => {
-    for (const query of ["mas", "skill:mas"]) {
-      expect(rankSlashCommands(commandsForTrigger(commands, "omo", dollar), query, {}, true)).toEqual([skill]);
-    }
+    for (const query of ["mas", "skill:mas"]) expect(rankSlashCommands(commandsForTrigger(commands, "omo", dollar), query, {}, true)).toEqual([skill]);
   });
 
   it("inserts omo slash and dollar skills with their namespace and trailing space", () => {
     for (const text of ["/skill:mas", "$skill:mas", "use $skill:mas"]) {
       const trigger = activeTrigger(text, text.length, { skills: true, namespaced: true });
       if (trigger === null) throw new Error("Expected omo skill trigger");
-      const replacement = slashCommandReplacement(skill, "omo", trigger);
-      const completed = applyCompletion(text, trigger, replacement);
       const expected = text.replace("skill:mas", "skill:mass-ulw ");
-      expect(completed).toEqual({ text: expected, caret: expected.length });
+      expect(applyCompletion(text, trigger, slashCommandReplacement(skill, "omo", trigger))).toEqual({ text: expected, caret: expected.length });
     }
     expect(slashCommandReplacement(builtin, "omo", slash)).toBe("/model ");
   });
 
   it("sends a picked OpenCode built-in that takes no argument bare, and every other pick with its space (#3813)", () => {
     const row = (name: string, source: SlashCommand["source"] = "builtin"): SlashCommand => ({ name, description: "", source });
-    expect(sendsBarePick(row("new"), "opencode")).toBeTrue();
-    expect(sendsBarePick(row("compact"), "opencode")).toBeTrue();
-    // OpenCode's own menu only types these, with their space, for Enter to send
-    for (const name of ["rename", "cd", "btw"]) expect(sendsBarePick(row(name), "opencode")).toBeFalse();
-    for (const name of ["init", "review", "hello"]) expect(sendsBarePick(row(name), "opencode")).toBeFalse();
+    for (const name of ["new", "compact"]) expect(sendsBarePick(row(name), "opencode")).toBeTrue();
+    for (const name of ["rename", "cd", "btw", "init", "review", "hello"]) expect(sendsBarePick(row(name), "opencode")).toBeFalse();
     for (const source of ["user", "project", "plugin", "skill"] as const) expect(sendsBarePick(row("hello", source), "opencode")).toBeFalse();
     expect(sendsBarePick({ ...row("customize-opencode", "skill"), trigger: "@" }, "opencode")).toBeFalse();
     for (const agent of ["claude", "codex", "omo", "pi", null]) expect(sendsBarePick(row("new"), agent)).toBeFalse();
@@ -97,39 +92,32 @@ describe("omo command completion", () => {
     expect(commandsForTrigger(commands, "pi", slash)).toEqual(commands);
     expect(commandsForTrigger(commands, "pi", inline)).toEqual([]);
     expect(activeTrigger("$", 1)).toBeNull();
-    expect(slashCommandReplacement(claudeSkill, "claude", inline)).toBe("/delegate ");
-    expect(slashCommandReplacement(codexSkill, "codex", inline)).toBe("$delegate ");
-    expect(slashCommandReplacement(skill, "pi", slash)).toBe("/skill:mass-ulw ");
+    expect([slashCommandReplacement(claudeSkill, "claude", inline), slashCommandReplacement(codexSkill, "codex", inline), slashCommandReplacement(skill, "pi", slash)])
+      .toEqual(["/delegate ", "$delegate ", "/skill:mass-ulw "]);
   });
 
   it("keeps a Claude, Codex or pi menu open past the colon of a namespaced name", () => {
-    const options = (agent: string) => ({ skills: skillSyntax(agent).skillTriggers.includes("$"), namespaced: skillSyntax(agent).namespaced });
-    expect(activeTrigger("/plugin:bra", 11, options("claude"))).toEqual({ kind: "slash", query: "plugin:bra", start: 0, end: 11 });
-    expect(activeTrigger("/prompts:rev", 12, options("codex"))).toEqual({ kind: "slash", query: "prompts:rev", start: 0, end: 12 });
-    expect(activeTrigger("/skill:pd", 9, options("pi"))).toEqual({ kind: "slash", query: "skill:pd", start: 0, end: 9 });
-    expect(activeTrigger("x $", 3, options("pi"))).toBeNull();
-    expect(applyCompletion("/skill:pd", activeTrigger("/skill:pd", 9, options("pi"))!, slashCommandReplacement(skill, "pi", slash))).toEqual({ text: "/skill:mass-ulw ", caret: 16 });
+    for (const [text, agent] of [["/plugin:bra", "claude"], ["/prompts:rev", "codex"], ["/skill:pd", "pi"]] as const) {
+      expect(activeTrigger(text, text.length, syntaxOptions(agent))).toEqual({ kind: "slash", query: text.slice(1), start: 0, end: text.length });
+    }
+    expect(activeTrigger("x $", 3, syntaxOptions("pi"))).toBeNull();
+    expect(applyCompletion("/skill:pd", activeTrigger("/skill:pd", 9, syntaxOptions("pi"))!, slashCommandReplacement(skill, "pi", slash))).toEqual({ text: "/skill:mass-ulw ", caret: 16 });
   });
 
   it("keeps Command Code mode completion open after a colon", () => {
-    const syntax = skillSyntax("cmd");
-    const options = { skills: syntax.skillTriggers.includes("$"), namespaced: syntax.namespaced };
-    for (const text of ["/mode:", "/mode:pl"]) {
-      expect(activeTrigger(text, text.length, options)).toEqual({ kind: "slash", query: text.slice(1), start: 0, end: text.length });
-    }
+    const options = syntaxOptions("cmd");
+    for (const text of ["/mode:", "/mode:pl"]) expect(activeTrigger(text, text.length, options)).toEqual({ kind: "slash", query: text.slice(1), start: 0, end: text.length });
   });
 
   it("offers omp inline /skill: but not /model or dollar triggers", () => {
-    const syntax = skillSyntax("omp");
-    const options = { skills: syntax.skillTriggers.includes("$"), namespaced: syntax.namespaced };
-    const text = "please /skill:mas";
-    const trigger = activeTrigger(text, text.length, options);
-    if (trigger === null) throw new Error("Expected omp skill trigger");
-    expect(rankSlashCommands(commandsForTrigger(commands, "omp", trigger), trigger.query, {}, true)).toEqual([skill]);
-    const model = "please /model";
-    const modelTrigger = activeTrigger(model, model.length, options);
-    if (modelTrigger === null) throw new Error("Expected slash trigger");
-    expect(rankSlashCommands(commandsForTrigger(commands, "omp", modelTrigger), modelTrigger.query, {}, true)).toEqual([]);
+    const options = syntaxOptions("omp");
+    const rank = (text: string) => {
+      const trigger = activeTrigger(text, text.length, options);
+      if (trigger === null) throw new Error("Expected trigger");
+      return rankSlashCommands(commandsForTrigger(commands, "omp", trigger), trigger.query, {}, true);
+    };
+    expect(rank("please /skill:mas")).toEqual([skill]);
+    expect(rank("please /model")).toEqual([]);
     expect(activeTrigger("x $", 3, options)).toBeNull();
   });
 });
@@ -137,9 +125,6 @@ describe("omo command completion", () => {
 describe("composerMessage and submitNote", () => {
   it("keeps the message as written for agent.prompt: inner newlines stay, the composer's own trailing ones go", () => {
     expect(composerMessage("line one\r\nline two\n\n")).toBe("line one\nline two");
-    // line breaks that do not end the message are read in one pass, by the rule the server reads them with
-    // (withoutTrailingBreaks): as a pattern they cost their count squared, a third of a second for the 20,000 the
-    // composer takes
     expect(composerMessage(`${"\n".repeat(60_000)}a\n\n`).length).toBe(60_001);
   });
 
@@ -150,49 +135,44 @@ describe("composerMessage and submitNote", () => {
   });
 
   it("says why a message did not go, and never claims a lost one was sent", () => {
-    expect(submitNote("agent_blocked", "x")).toBe("Not sent: the agent is waiting for an answer in the terminal. Answer it first.");
-    expect(submitNote("read_only", "x")).toBe("Not sent: this view only watches the pane.");
+    for (const [code, detail, expected] of [
+      ["agent_blocked", "x", "Not sent: the agent is waiting for an answer in the terminal. Answer it first."],
+      ["read_only", "x", "Not sent: this view only watches the pane."],
+      ["pane_not_found", "pane w1:p9 not found", "Not sent: pane w1:p9 not found"],
+      ["agent_not_ready", NO_AGENT_MESSAGE, "Not sent: no agent is running in this pane. Your message stayed here."],
+      ["agent_not_ready", "The agent's current input state is not known", "Not sent: The agent's current input state is not known"],
+      ["pasted_not_sent", PASTED_NOT_SENT_MESSAGE, "Not sent: the message is in the terminal's input line. Clear it there, or press Enter there to send it."],
+    ] as const) expect(submitNote(code, detail)).toBe(expected);
     expect(submitNote("submit_timeout", "x")).toMatch(/^Not sent: .*nothing was typed/);
     expect(submitNote("disconnected", "x")).toMatch(/^Not confirmed: .*Check the terminal/);
-    expect(submitNote("pane_not_found", "pane w1:p9 not found")).toBe("Not sent: pane w1:p9 not found");
-    expect(submitNote("agent_not_ready", NO_AGENT_MESSAGE)).toBe("Not sent: no agent is running in this pane. Your message stayed here.");
-    expect(submitNote("agent_not_ready", "The agent's current input state is not known")).toBe("Not sent: The agent's current input state is not known");
-    expect(submitNote("pasted_not_sent", PASTED_NOT_SENT_MESSAGE)).toBe("Not sent: the message is in the terminal's input line. Clear it there, or press Enter there to send it.");
     expect(submitNotTyped("pasted_not_sent")).toBe(false);
   });
 
   it("knows a refusal that typed nothing from a message that may have reached the pane", () => {
-    expect(["submit_timeout", "agent_blocked", "read_only"].map(submitNotTyped)).toEqual([true, true, true]);
-    expect(["disconnected", "timeout", "submit_failed"].map(submitNotTyped)).toEqual([false, false, false]);
-    expect(["pending_input_unsupported", "invalid_delivery", "invalid_submit_text", "agent_not_ready", "pending_limit"].map(submitNotTyped)).toEqual([true, true, true, true, true]);
-    expect(["pane_not_found", "retired_submit_id"].map(submitNotTyped)).toEqual([true, true]);
-    expect(submitNotTyped("input_draft")).toBe(true);
-    expect(submitNotTyped("held_input")).toBe(true);
-    expect(submitNotTyped("not_transmitted")).toBe(true);
-    expect(submitNote("not_transmitted", "the connection dropped before this message was sent")).toBe("Not sent: the connection dropped before this message left. Send it again.");
-    expect(submitNotTyped("capabilities_unknown")).toBe(true);
-    expect(submitNote("capabilities_unknown", "this PC has not said yet what it supports; nothing was sent")).toBe("Not sent: this PC has not said yet what it supports. Send it again.");
+    for (const code of ["submit_timeout", "agent_blocked", "read_only", "pending_input_unsupported", "invalid_delivery", "invalid_submit_text", "agent_not_ready", "pending_limit", "pane_not_found", "retired_submit_id", "input_draft", "held_input", "not_transmitted", "capabilities_unknown", "pending_hold_unsupported", "first_message_launch_ended"]) {
+      expect(submitNotTyped(code)).toBe(true);
+    }
+    for (const code of ["disconnected", "timeout", "submit_failed", "submit_changed", "pending_uncertain", "submit_partial"]) {
+      expect(submitNotTyped(code)).toBe(false);
+    }
+    for (const [code, detail, expected] of [
+      ["not_transmitted", "the connection dropped before this message was sent", "Not sent: the connection dropped before this message left. Send it again."],
+      ["capabilities_unknown", "this PC has not said yet what it supports; nothing was sent", "Not sent: this PC has not said yet what it supports. Send it again."],
+      ["held_input", "x", "Not sent: send or discard the held input first."],
+      ["pending_input_unsupported", "x", "Update this PC to send messages in the next turn. Your draft stayed here."],
+      ["pending_hold_unsupported", "x", "Update this PC to hold messages. Your draft stayed here."],
+      ["typed_while_waiting", "x", "Not sent: something was typed in the terminal while omp was starting. Check its input line there, then send this message."],
+    ] as const) expect(submitNote(code, detail)).toBe(expected);
     expect(insertNote("invalid_insert_text", "the text holds a control character")).toBe("Not inserted: the line holds a control character. Remove it, then insert again.");
     expect(insertNote("capabilities_unknown", "this PC has not said yet what it supports; nothing was sent")).toBe("Not inserted: this PC has not said yet what it supports. Insert it again.");
-    expect(pendingActionUncertain("not_transmitted", "held")).toBe(false);
-    expect(pendingActionUncertain("not_transmitted", "queued")).toBe(true);
-    expect(pendingActionUncertain("pending_not_found", "held")).toBe(true);
-    expect(pendingActionUncertain("agent_blocked", "queued")).toBe(false);
-    expect(pendingActionUncertain("disconnected", "held")).toBe(true);
-    expect(submitNote("held_input", "x")).toBe("Not sent: send or discard the held input first.");
-    expect(submitNote("pending_input_unsupported", "x")).toBe("Update this PC to send messages in the next turn. Your draft stayed here.");
-    expect(submitNotTyped("pending_hold_unsupported")).toBe(true);
-    expect(submitNote("pending_hold_unsupported", "x")).toBe("Update this PC to hold messages. Your draft stayed here.");
-    expect(submitNotTyped("first_message_launch_ended")).toBe(true);
+    for (const [code, state, uncertain] of [
+      ["not_transmitted", "held", false], ["not_transmitted", "queued", true], ["pending_not_found", "held", true], ["agent_blocked", "queued", false], ["disconnected", "held", true],
+    ] as const) expect(pendingActionUncertain(code, state)).toBe(uncertain);
     const ended = "The agent started for this message has ended; review the message before sending it";
     const changed = "The pane's terminal or agent session changed; review the message before sending it again";
     expect(submitNote("first_message_launch_ended", ended)).not.toContain(ended);
     expect(submitNote("pending_target_changed", changed)).not.toContain(changed);
     expect(submitNote("first_message_launch_ended", "x")).not.toBe(submitNote("pending_target_changed", "x"));
-    expect(submitNote("typed_while_waiting", "x")).toBe("Not sent: something was typed in the terminal while omp was starting. Check its input line there, then send this message.");
-    expect(submitNotTyped("submit_changed")).toBe(false);
-    expect(submitNotTyped("pending_uncertain")).toBe(false);
-    expect(submitNotTyped("submit_partial")).toBe(false);
   });
 
   it("offers to clear a terminal draft only when the server named one", () => {
@@ -217,10 +197,8 @@ describe("composerMessage and submitNote", () => {
   });
 
   it("offers to send anyway only when the server showed the box and named no draft", () => {
-    // a refusal over another agent's box keeps its note where herdr labels the pane Claude Code (an OmO with its SDK child)
     expect(submitNote("input_draft", AGENT_INPUT_DRAFT_MESSAGE, "claude")).toBe(submitNote("input_draft", "x", "gjc"));
     expect(submitNote("input_draft", "x", "claude")).not.toBe(submitNote("input_draft", "x", "gjc"));
-    // Claude Code's box holding a folded paste has a note of its own, saying why nothing can be sent over it
     expect(submitNote("input_draft", CLAUDE_FOLDED_DRAFT_MESSAGE, "claude")).not.toBe(submitNote("input_draft", "x", "claude"));
     expect(submitRefusal("input_draft", "x", undefined, "! ls")).toEqual({ note: "Not sent: Claude Code's input box in the terminal may not be empty. It shows “! ls”.", anyway: true });
     expect(submitRefusal("input_draft", "x", undefined, "")).toBe(submitNote("input_draft", "x"));
@@ -253,64 +231,44 @@ describe("a stopped send's turn", () => {
 
   it("taken while the copy was in the box, still names it after a read that answers no copy", () => {
     const taken = stoppedTurn(page, words);
-    expect(stoppedTurn(page, null)).toBeNull();
-    expect(endsWithTurn(page, taken)).toBe(true);
+    expect([stoppedTurn(page, null), endsWithTurn(page, taken)]).toEqual([null, true]);
   });
 });
 
 describe("OpenCode agent-change refusal", () => {
+  const withLang = (language: "en" | "ko" | "ja" | "zh", fn: () => void) => {
+    setCurrentLanguage(language);
+    try { fn(); } finally { setCurrentLanguage("en"); }
+  };
+
   it.each(["en", "ko", "ja", "zh"] as const)("localizes the refusal fields in %s", (language) => {
     const fields = { from: 'Build "custom"', to: "Plan \\ next" };
     const message = `Tab switched OpenCode's agent from ${JSON.stringify(fields.from)} to ${JSON.stringify(fields.to)}. Nothing more was typed.`;
-    setCurrentLanguage(language);
-    try {
+    withLang(language, () => {
       expect(submitNote("submit_changed", message)).toBe(translate(language, "Tab switched OpenCode's agent from {from} to {to}. Nothing more was typed. Check the terminal before sending again.", fields));
-    } finally {
-      setCurrentLanguage("en");
-    }
+    });
   });
 
   it.each(["en", "ko", "ja", "zh"] as const)("localizes the another-skill refusal in %s", (language) => {
     const message = "OpenCode attached another skill. Your chat text stayed here. Check the terminal before sending again.";
-    setCurrentLanguage(language);
-    try {
+    withLang(language, () => {
       expect(submitNote("submit_changed", message)).toBe(translate(language, message));
       expect(submitNote("submit_changed", message)).not.toContain("Not sent");
-    } finally {
-      setCurrentLanguage("en");
-    }
+    });
   });
 });
 
 describe("composerPayload", () => {
-  it("bracketed mode wraps the text as one paste, without the submit", () => {
-    expect(composerPayload("hello", true)).toBe("\u001b[200~hello\u001b[201~");
-  });
-
-  it("bracketed mode keeps inner newlines literal to the TUI input box", () => {
-    expect(composerPayload("line one\nline two", true)).toBe("\u001b[200~line one\rline two\u001b[201~");
-  });
-
-  it("normalizes CRLF and lone CR to the pty newline CR", () => {
-    expect(composerPayload("a\r\nb\rc", true)).toBe("\u001b[200~a\rb\rc\u001b[201~");
-  });
-
-  it("drops trailing newlines: the submit CR belongs to the composer, not the text", () => {
-    expect(composerPayload("cmd\n\n", true)).toBe("\u001b[200~cmd\u001b[201~");
-    expect(composerPayload("cmd\n\n", false)).toBe("cmd");
-  });
-
-  it("plain mode uses classic paste semantics: every newline submits its own line", () => {
-    expect(composerPayload("git status\ngit diff", false)).toBe("git status\rgit diff");
-  });
-
-  it("plain mode sends a single line; the submit CR goes on its own", () => {
-    expect(composerPayload("git status", false)).toBe("git status");
-  });
-
-  it("empty text types nothing; its submit still goes on its own", () => {
-    expect(composerPayload("", true)).toBe("\u001b[200~\u001b[201~");
-    expect(composerPayload("", false)).toBe("");
+  it.each<[string, [string, boolean, string][]]>([
+    ["bracketed mode wraps the text as one paste, without the submit", [["hello", true, "\u001b[200~hello\u001b[201~"]]],
+    ["bracketed mode keeps inner newlines literal to the TUI input box", [["line one\nline two", true, "\u001b[200~line one\rline two\u001b[201~"]]],
+    ["normalizes CRLF and lone CR to the pty newline CR", [["a\r\nb\rc", true, "\u001b[200~a\rb\rc\u001b[201~"]]],
+    ["drops trailing newlines: the submit CR belongs to the composer, not the text", [["cmd\n\n", true, "\u001b[200~cmd\u001b[201~"], ["cmd\n\n", false, "cmd"]]],
+    ["plain mode uses classic paste semantics: every newline submits its own line", [["git status\ngit diff", false, "git status\rgit diff"]]],
+    ["plain mode sends a single line; the submit CR goes on its own", [["git status", false, "git status"]]],
+    ["empty text types nothing; its submit still goes on its own", [["", true, "\u001b[200~\u001b[201~"], ["", false, ""]]],
+  ])("%s", (_name, cases) => {
+    for (const [text, bracketed, expected] of cases) expect(composerPayload(text, bracketed)).toBe(expected);
   });
 
   it("drops whole paste markers from the message, so its text and its paste agree and neither ends early", () => {
@@ -336,15 +294,12 @@ describe("composerPayload", () => {
 
 describe("imageMention", () => {
   it("references the stored file as an editable @path with a trailing space", () => {
-    expect(imageMention("/tmp/proj/.ovis/paste-1.png")).toBe(
-      "@/tmp/proj/.ovis/paste-1.png ",
-    );
+    expect(imageMention("/tmp/proj/.ovis/paste-1.png")).toBe("@/tmp/proj/.ovis/paste-1.png ");
   });
 });
 
 describe("insertLeadingMention", () => {
-  const first = imageMention("/tmp/1.png");
-  const second = imageMention("/tmp/2.png");
+  const first = imageMention("/tmp/1.png"), second = imageMention("/tmp/2.png");
 
   it("puts an attachment's mention at the start, whatever is being typed further on", () => {
     expect(insertLeadingMention("", first, [])).toEqual({ text: "@/tmp/1.png ", at: 0, length: 12 });
@@ -363,47 +318,33 @@ describe("insertLeadingMention", () => {
   });
 
   it("goes in whole or not at all: a cut path would name a file that does not exist", () => {
-    const full = "x".repeat(MAX_COMPOSER_CHARS - 2);
+    const full = "x".repeat(MAX_COMPOSER_CHARS - 2), room = "x".repeat(MAX_COMPOSER_CHARS - first.length), command = `/review${"x".repeat(MAX_COMPOSER_CHARS - 7 - first.length)}`;
     expect(insertLeadingMention(full, first, [])).toEqual({ text: full, at: 0, length: 0, missing: 10 });
-    const room = "x".repeat(MAX_COMPOSER_CHARS - first.length);
     expect(insertLeadingMention(room, first, [])).toEqual({ text: `${first}${room}`, at: 0, length: first.length });
-    const command = `/review${"x".repeat(MAX_COMPOSER_CHARS - 7 - first.length)}`;
     expect(insertLeadingMention(command, first, [])).toEqual({ text: command, at: command.length, length: 0, missing: 1 });
   });
 });
 
 describe("composer presentation helpers", () => {
   it("holds queued messages while the agent needs an approval or answer", () => {
-    expect(QUEUE_READY_STATUS.blocked).not.toBe(true);
-    expect(QUEUE_READY_STATUS.working).not.toBe(true);
-    expect(QUEUE_READY_STATUS.unknown).not.toBe(true);
-    expect(QUEUE_READY_STATUS.done).toBe(true);
-    expect(QUEUE_READY_STATUS.idle).toBe(true);
+    expect([QUEUE_READY_STATUS.blocked, QUEUE_READY_STATUS.working, QUEUE_READY_STATUS.unknown].every((v) => v !== true)).toBe(true);
+    expect([QUEUE_READY_STATUS.done, QUEUE_READY_STATUS.idle]).toEqual([true, true]);
   });
+
   it("maps agent states to compact status words", () => {
-    expect(composerStatusWord("idle")).toBe("READY");
-    expect(composerStatusWord("working")).toBe("RUN");
-    expect(composerStatusWord("blocked")).toBe("INPUT");
-    expect(composerStatusWord("done")).toBe("DONE");
-    expect(composerStatusWord("waiting")).toBe("BG");
-    expect(composerStatusWord("paused")).toBe("READY");
+    expect((["idle", "working", "blocked", "done", "waiting", "paused"] as const).map(composerStatusWord)).toEqual(["READY", "RUN", "INPUT", "DONE", "BG", "READY"]);
   });
 
   it("makes the status row compact by the card's width, not the window's", () => {
-    expect(composerStatusCompact(374)).toBe(true);
-    expect(composerStatusCompact(588)).toBe(true);
-    expect(composerStatusCompact(COMPOSER_STATUS_COMPACT_BELOW - 1)).toBe(true);
-    expect(composerStatusCompact(COMPOSER_STATUS_COMPACT_BELOW)).toBe(false);
-    expect(composerStatusCompact(672)).toBe(false);
-    expect(composerStatusCompact(820)).toBe(false);
-    expect(composerStatusCompact(0)).toBe(false);
+    expect([374, 588, COMPOSER_STATUS_COMPACT_BELOW - 1, COMPOSER_STATUS_COMPACT_BELOW, 672, 820, 0].map(composerStatusCompact))
+      .toEqual([true, true, true, false, false, false, false]);
   });
 
   it("uses one Stop or Send control and queues all agents' working-turn messages", () => {
-    expect(composerSendShown({ working: true, text: "" })).toBe(false);
-    expect(composerSendShown({ working: true, text: " \n" })).toBe(false);
-    expect(composerSendShown({ working: true, text: "check the tests" })).toBe(true);
-    expect(composerSendShown({ working: false, text: "" })).toBe(true);
+    expect([
+      composerSendShown({ working: true, text: "" }), composerSendShown({ working: true, text: " \n" }),
+      composerSendShown({ working: true, text: "check the tests" }), composerSendShown({ working: false, text: "" }),
+    ]).toEqual([false, false, true, true]);
     for (const agent of ["codex", "claude", "pi", "omo"]) {
       expect(composerDelivery(agent, "working")).toBe("queue");
       for (const state of ["idle", "blocked", "done", "unknown"] as const) expect(composerDelivery(agent, state)).toBe("immediate");
@@ -418,35 +359,39 @@ describe("composer presentation helpers", () => {
   });
 
   it("says the reconnecting sentence in the status content only once there is a draft", () => {
-    expect(composerStatusHint({ uploading: false, connected: false, text: "" })).toBe(null);
-    expect(composerStatusHint({ uploading: false, connected: false, text: " " })).toBe("offline");
-    expect(composerStatusHint({ uploading: false, connected: false, text: "draft" })).toBe("offline");
-    expect(composerStatusHint({ uploading: false, connected: true, text: "draft" })).toBe(null);
-    expect(composerStatusHint({ uploading: true, connected: true, text: "" })).toBe("uploading");
-    expect(composerStatusHint({ uploading: true, connected: false, text: "" })).toBe("uploading");
-    expect(composerStatusHint({ uploading: true, connected: false, text: "draft" })).toBe("offline");
+    for (const [args, expected] of [
+      [{ uploading: false, connected: false, text: "" }, null],
+      [{ uploading: false, connected: false, text: " " }, "offline"],
+      [{ uploading: false, connected: false, text: "draft" }, "offline"],
+      [{ uploading: false, connected: true, text: "draft" }, null],
+      [{ uploading: true, connected: true, text: "" }, "uploading"],
+      [{ uploading: true, connected: false, text: "" }, "uploading"],
+      [{ uploading: true, connected: false, text: "draft" }, "offline"],
+    ] as const) expect(composerStatusHint(args)).toBe(expected);
   });
 
   it("counts the characters left only near the limit, and puts a path with no room first", () => {
     const near = "x".repeat(MAX_COMPOSER_CHARS - 200);
-    expect(composerStatusHint({ uploading: false, connected: true, text: "x".repeat(MAX_COMPOSER_CHARS - 201) })).toBe(null);
-    expect(composerStatusHint({ uploading: false, connected: true, text: near })).toBe("near-limit");
-    expect(composerStatusHint({ uploading: true, connected: true, text: near })).toBe("uploading");
-    expect(composerStatusHint({ uploading: true, connected: true, text: near, noRoom: true })).toBe("no-room");
-    expect(composerStatusHint({ uploading: false, connected: false, text: near, noRoom: true })).toBe("offline");
+    for (const [args, expected] of [
+      [{ uploading: false, connected: true, text: "x".repeat(MAX_COMPOSER_CHARS - 201) }, null],
+      [{ uploading: false, connected: true, text: near }, "near-limit"],
+      [{ uploading: true, connected: true, text: near }, "uploading"],
+      [{ uploading: true, connected: true, text: near, noRoom: true }, "no-room"],
+      [{ uploading: false, connected: false, text: near, noRoom: true }, "offline"],
+    ] as const) expect(composerStatusHint(args)).toBe(expected);
   });
 
   it("removes the effort word before shortening the model", () => {
-    expect(composerModelDraw({ modelClipped: false, effortClipped: false })).toBe("full");
-    expect(composerModelDraw({ modelClipped: false, effortClipped: true })).toBe("no-effort");
-    expect(composerModelDraw({ modelClipped: true, effortClipped: true })).toBe("no-effort");
-    expect(composerModelDraw({ modelClipped: true, effortClipped: false })).toBe("no-effort");
+    expect([
+      composerModelDraw({ modelClipped: false, effortClipped: false }),
+      composerModelDraw({ modelClipped: false, effortClipped: true }),
+      composerModelDraw({ modelClipped: true, effortClipped: true }),
+      composerModelDraw({ modelClipped: true, effortClipped: false }),
+    ]).toEqual(["full", "no-effort", "no-effort", "no-effort"]);
   });
 
   it("turns machine agent ids into labels", () => {
-    expect(agentDisplayLabel("claude")).toBe("Claude");
-    expect(agentDisplayLabel("open_code")).toBe("Open Code");
-    expect(agentDisplayLabel(null)).toBe("Shell");
+    expect(["claude", "open_code", null].map(agentDisplayLabel)).toEqual(["Claude", "Open Code", "Shell"]);
   });
 
   it("filters slash commands by prefix and ranks frequent selections first", () => {
@@ -455,32 +400,19 @@ describe("composer presentation helpers", () => {
       { name: "start", description: "Start work", source: "project" as const },
       { name: "stop", description: "Stop work", source: "user" as const },
     ];
-    expect(rankSlashCommands(commands, "st", { stop: 4, status: 2 })).toEqual([
-      commands[2]!,
-      commands[0]!,
-      commands[1]!,
-    ]);
+    expect(rankSlashCommands(commands, "st", { stop: 4, status: 2 })).toEqual([commands[2]!, commands[0]!, commands[1]!]);
   });
 
   it("also finds a command by a word of its name, a substring, its letters in order or its description", () => {
     const named = (name: string, description = "") => ({ name, description, source: "plugin" as const });
-    const commands = [
-      named("superpowers:brainstorming"),
-      named("review", "Look over a diff"),
-      named("code-review"),
-      named("reviewer-notes"),
-      named("my-brainstorm-helper"),
-      named("unrelated", "Something else"),
-    ];
-    const find = (query: string) => rankSlashCommands(commands, query, {}).map((command) => command.name);
-    expect(find("brain")).toEqual(["my-brainstorm-helper", "superpowers:brainstorming"]);
-    expect(find("review")).toEqual(["review", "reviewer-notes", "code-review"]);
-    expect(find("ainst")).toEqual(["my-brainstorm-helper", "superpowers:brainstorming"]);
-    expect(find("spbr")).toEqual(["superpowers:brainstorming"]);
-    expect(find("diff")).toEqual(["review"]);
-    expect(find("zzz")).toEqual([]);
+    const commands = [named("superpowers:brainstorming"), named("review", "Look over a diff"), named("code-review"), named("reviewer-notes"), named("my-brainstorm-helper"), named("unrelated", "Something else")];
+    const find = (q: string) => rankSlashCommands(commands, q, {}).map((c) => c.name);
+    expect([find("brain"), find("review"), find("ainst"), find("spbr"), find("diff"), find("zzz")]).toEqual([
+      ["my-brainstorm-helper", "superpowers:brainstorming"], ["review", "reviewer-notes", "code-review"],
+      ["my-brainstorm-helper", "superpowers:brainstorming"], ["superpowers:brainstorming"], ["review"], [],
+    ]);
     expect(find("")).toHaveLength(commands.length);
-    expect(rankSlashCommands(commands, "review", { "code-review": 9 }).map((command) => command.name)[0]).toBe("review");
+    expect(rankSlashCommands(commands, "review", { "code-review": 9 })[0]?.name).toBe("review");
   });
 
   it("keeps every match tier ahead of weaker alphabetical or frequently used results", () => {
@@ -491,16 +423,13 @@ describe("composer presentation helpers", () => {
       { name: "z-view-notes", description: "", source: "plugin" as const },
       { name: "view", description: "", source: "plugin" as const },
     ];
-    expect(rankSlashCommands(commands, "VIEW", { "a-description": 99 }).map(({ name }) => name))
-      .toEqual(["view", "z-view-notes", "a-preview", "b-v-i-e-w", "a-description"]);
+    expect(rankSlashCommands(commands, "VIEW", { "a-description": 99 }).map(({ name }) => name)).toEqual(["view", "z-view-notes", "a-preview", "b-v-i-e-w", "a-description"]);
     expect(rankSlashCommands([{ name: "review", description: "diff", source: "builtin" }], "d", {})).toEqual([]);
   });
 
   it("keeps compound queries at word boundaries and applies usage within that tier", () => {
-    const commands = ["a-mypdf-tools", "z:pdf-tools", "b:pdf-tools"]
-      .map((name) => ({ name, description: "", source: "plugin" as const }));
-    expect(rankSlashCommands(commands, "pdf-t", { "z:pdf-tools": 2 }).map(({ name }) => name))
-      .toEqual(["z:pdf-tools", "b:pdf-tools", "a-mypdf-tools"]);
+    const commands = ["a-mypdf-tools", "z:pdf-tools", "b:pdf-tools"].map((name) => ({ name, description: "", source: "plugin" as const }));
+    expect(rankSlashCommands(commands, "pdf-t", { "z:pdf-tools": 2 }).map(({ name }) => name)).toEqual(["z:pdf-tools", "b:pdf-tools", "a-mypdf-tools"]);
   });
 
   it("matches subsequences containing letters outside the basic multilingual plane", () => {
@@ -509,24 +438,19 @@ describe("composer presentation helpers", () => {
   });
 
   it("limits inline matching to name prefixes and segments after hyphens or colons", () => {
-    const commands = ["deploy", "tools:deploy", "safe-deploy", "redeploy", "tools_deploy", "tools.deploy"]
-      .map((name) => ({ name, description: "deployment", source: "skill" as const }));
+    const commands = ["deploy", "tools:deploy", "safe-deploy", "redeploy", "tools_deploy", "tools.deploy"].map((name) => ({ name, description: "deployment", source: "skill" as const }));
     expect(rankSlashCommands(commands, "DEP", {}, true).map(({ name }) => name)).toEqual(["deploy", "safe-deploy", "tools:deploy"]);
-    expect(rankSlashCommands(commands, "dply", {}, true)).toEqual([]);
-    expect(rankSlashCommands(commands, "deployment", {}, true)).toEqual([]);
+    expect([rankSlashCommands(commands, "dply", {}, true), rankSlashCommands(commands, "deployment", {}, true)]).toEqual([[], []]);
     expect(rankSlashCommands(commands, "", {}, true)).toHaveLength(6);
     const template = { name: "template-creator", description: "Create a reusable template", source: "skill" as const };
-    expect(rankSlashCommands([template], "tmp", {})).toEqual([template]);
-    expect(rankSlashCommands([template], "creator", {}, true)).toEqual([template]);
+    expect([rankSlashCommands([template], "tmp", {}), rankSlashCommands([template], "creator", {}, true)]).toEqual([[template], [template]]);
   });
 });
 
 describe("context left", () => {
   it("reads tokens and what is left the short way", () => {
     expect([950, 67_723, 435_404, 1_000_000, 1_250_000].map(formatTokens)).toEqual(["950", "68k", "435k", "1M", "1.3M"]);
-    expect(contextLeftPercent({ used: 67_723, window: 258_400 })).toBe(74);
-    expect(contextLeftPercent({ used: 300_000, window: 258_400 })).toBe(0);
-    expect(contextLeftPercent({ used: 67_723, window: null })).toBeNull();
+    expect([contextLeftPercent({ used: 67_723, window: 258_400 }), contextLeftPercent({ used: 300_000, window: 258_400 }), contextLeftPercent({ used: 67_723, window: null })]).toEqual([74, 0, null]);
   });
 });
 
@@ -542,121 +466,84 @@ describe("terminal commands", () => {
   const slash: ActiveTrigger = { kind: "slash", query: "", start: 0, end: 1 };
 
   it("groups a row with terminal visibility, or a bare terminal form, apart from its source", () => {
-    expect(terminalCommand(config)).toBe(true);
-    expect(terminalCommand(tree)).toBe(true);
-    expect([model, resume, plain, skill].map(terminalCommand)).toEqual([false, false, false, false]);
-    expect(commandGroup(config)).toBe("terminal");
-    expect(commandGroup(tree)).toBe("terminal");
-    expect(commandGroup(resume)).toBe("builtin");
-    expect(commandGroup(skill)).toBe("skill-project");
-    expect(COMMAND_GROUPS[COMMAND_GROUPS.length - 1]).toBe("terminal");
+    expect([config, tree, model, resume, plain, skill].map(terminalCommand)).toEqual([true, true, false, false, false, false]);
+    expect([config, tree, resume, skill].map(commandGroup)).toEqual(["terminal", "terminal", "builtin", "skill-project"]);
+    expect(COMMAND_GROUPS.at(-1)).toBe("terminal");
   });
 
   it("never lists an agent-hidden row, and lists terminal rows at a bare slash", () => {
-    const listed = commandsForTrigger(commands, "claude", slash).map((command) => command.name);
-    expect(listed).toEqual(["config", "tree", "model", "resume", "compact", "deploy"]);
+    expect(commandsForTrigger(commands, "claude", slash).map((c) => c.name)).toEqual(["config", "tree", "model", "resume", "compact", "deploy"]);
     expect(terminalCommand(heapdump)).toBe(false);
     expect(commandsForTrigger([plain, skill], "claude", slash)).toEqual([plain, skill]);
   });
 
   it("finds the terminal command a message types, in the form it was typed", () => {
-    expect(typedTerminalCommand(commands, "/config")).toBe(config);
-    expect(typedTerminalCommand(commands, "  /CONFIG  ")).toBe(config);
-    expect(typedTerminalCommand(commands, "/tree")).toBe(tree);
-    expect(typedTerminalCommand(commands, "/tree w13:p2")).toBe(tree);
-    expect(typedTerminalCommand(commands, "/model")).toBeNull();
-    expect(typedTerminalCommand(commands, "/model sonnet")).toBeNull();
-    expect(typedTerminalCommand(commands, "/resume")).toBeNull();
-    expect(typedTerminalCommand(commands, "/resume list")).toBe(resume);
-    expect(typedTerminalCommand(commands, "/resume LIST\nplease")).toBe(resume);
+    for (const [text, expected] of [
+      ["/config", config], ["  /CONFIG  ", config], ["/tree", tree], ["/tree w13:p2", tree],
+      ["/model", null], ["/model sonnet", null], ["/resume", null], ["/resume list", resume], ["/resume LIST\nplease", resume],
+    ] as const) expect(typedTerminalCommand(commands, text)).toBe(expected);
   });
 
   it("sends a hand-typed agent-hidden command, prose and look-alikes like any text", () => {
-    expect(typedTerminalCommand(commands, "/heapdump")).toBeNull();
-    expect(typedTerminalCommand(commands, "/compact")).toBeNull();
-    expect(typedTerminalCommand(commands, "/configure")).toBeNull();
-    expect(typedTerminalCommand(commands, "use /config to change it")).toBeNull();
-    expect(typedTerminalCommand(commands, "config")).toBeNull();
-    expect(typedTerminalCommand(commands, "//config")).toBeNull();
-    expect(typedTerminalCommand(commands, "")).toBeNull();
-    // a row typed with another trigger is another row: Codex's $skill is never /skill
+    for (const text of ["/heapdump", "/compact", "/configure", "use /config to change it", "config", "//config", ""]) {
+      expect(typedTerminalCommand(commands, text)).toBeNull();
+    }
     expect(typedTerminalCommand([{ ...config, trigger: "$" }], "/config")).toBeNull();
     expect(typedTerminalCommand([{ ...config, trigger: "$" }], "$config")).toEqual({ ...config, trigger: "$" });
     expect(typedTerminalCommand([plain, skill], "/compact")).toBeNull();
   });
-
 });
 
 describe("the menu over a catalog the server built", () => {
-  function codexRows(): SlashCommand[] {
-    const home = mkdtempSync(join(tmpdir(), "compose-catalog-"));
-    try {
-      mkdirSync(join(home, ".codex", "skills", "deploy"), { recursive: true });
-      writeFileSync(join(home, ".codex", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Ship it\n---\n");
-      return JSON.parse(JSON.stringify(paneCommands("codex", null, home))) as SlashCommand[];
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  }
+  const codexRows = (): SlashCommand[] => withTempDir("compose-catalog-", (home) => {
+    mkdirSync(join(home, ".codex", "skills", "deploy"), { recursive: true });
+    writeFileSync(join(home, ".codex", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Ship it\n---\n");
+    return JSON.parse(JSON.stringify(paneCommands("codex", null, home))) as SlashCommand[];
+  });
   const slash: ActiveTrigger = { kind: "slash", query: "", start: 0, end: 1 };
 
   it("keeps terminal handoffs and drawable controls but hides unsupported ordinary live controls", () => {
-    const rows = codexRows();
-    const listed = commandsForTrigger(rows, "codex", slash);
-    const names = new Set(listed.map((row) => row.name));
-    const terminal = new Set(listed.filter((row) => commandGroup(row) === "terminal").map((row) => row.name));
+    const rows = codexRows(), listed = commandsForTrigger(rows, "codex", slash);
+    const names = new Set(listed.map((r) => r.name)), terminal = new Set(listed.filter((r) => commandGroup(r) === "terminal").map((r) => r.name));
     for (const name of ["config", "resume", "permissions", "setup-default-sandbox", "mcp", "status", "review"]) expect(terminal.has(name)).toBeTrue();
     for (const name of ["model", "compact", "init"]) expect(names.has(name) && !terminal.has(name)).toBeTrue();
-    expect(names.has("plan")).toBeFalse();
-    expect(typedTerminalCommand(rows, "/plan")).toBeNull();
-    expect(typedTerminalCommand(rows, "/permissions")?.name).toBe("permissions");
+    expect([names.has("plan"), typedTerminalCommand(rows, "/plan"), typedTerminalCommand(rows, "/permissions")?.name]).toEqual([false, null, "permissions"]);
     for (const name of ["apps", "debug-config", "debug-m-drop", "debug-m-update"]) {
-      expect(rows.some((row) => row.name === name && row.visibility === "agent-hidden")).toBeTrue();
+      expect(rows.some((r) => r.name === name && r.visibility === "agent-hidden")).toBeTrue();
       expect(names.has(name)).toBeFalse();
     }
-    expect(commandsForTrigger(rows, "codex", { ...slash, prefix: "$" }).map((row) => [row.name, commandGroup(row)])).toEqual([["deploy", "skill-user"]]);
+    expect(commandsForTrigger(rows, "codex", { ...slash, prefix: "$" }).map((r) => [r.name, commandGroup(r)])).toEqual([["deploy", "skill-user"]]);
   });
 
   it("offers no other command for a hidden control typed whole, so Enter sends it as typed", () => {
     const rows = codexRows();
     expect(commandsForTrigger(rows, "codex", { ...slash, query: "plan", end: 5 })).toEqual([]);
-    expect(namesHiddenCommand(rows, "plan", "/")).toBeTrue();
-    expect(commandsForTrigger(rows, "codex", { ...slash, query: "pla", end: 4 }).some((row) => row.name === "plan")).toBeFalse();
-    expect(namesHiddenCommand(rows, "pla", "/")).toBeFalse();
+    expect([namesHiddenCommand(rows, "plan", "/"), commandsForTrigger(rows, "codex", { ...slash, query: "pla", end: 4 }).some((r) => r.name === "plan"), namesHiddenCommand(rows, "pla", "/")]).toEqual([true, false, false]);
     const skill: SlashCommand = { name: "plan-review", description: "", source: "skill", trigger: "$" };
-    // inline, `use /plan` still offers the skill: only a leading command typed whole is sent as typed
-    expect(commandsForTrigger([...rows, skill], "codex", { kind: "slash", query: "plan", start: 4, end: 9 }).some((row) => row.name === "plan-review")).toBeTrue();
+    expect(commandsForTrigger([...rows, skill], "codex", { kind: "slash", query: "plan", start: 4, end: 9 }).some((r) => r.name === "plan-review")).toBeTrue();
   });
 
   it("lists Claude's terminal screens apart and leaves out what Claude's own menu hides", () => {
-    const home = mkdtempSync(join(tmpdir(), "compose-catalog-"));
-    let rows: SlashCommand[];
-    try { rows = JSON.parse(JSON.stringify(paneCommands("claude", null, home))) as SlashCommand[]; }
-    finally { rmSync(home, { recursive: true, force: true }); }
+    const rows = withTempDir("compose-catalog-", (home) => JSON.parse(JSON.stringify(paneCommands("claude", null, home))) as SlashCommand[]);
     const listed = commandsForTrigger(rows, "claude", slash);
-    const names = new Set(listed.map((row) => row.name));
-    const terminal = new Set(listed.filter((row) => commandGroup(row) === "terminal").map((row) => row.name));
+    const names = new Set(listed.map((r) => r.name)), terminal = new Set(listed.filter((r) => commandGroup(r) === "terminal").map((r) => r.name));
     for (const name of ["config", "resume", "permissions"]) expect(terminal.has(name)).toBeTrue();
     expect(names.has("compact") && !terminal.has("compact")).toBeTrue();
     for (const name of ["agents", "heapdump", "setup-bedrock"]) {
-      expect(rows.some((row) => row.name === name && row.visibility === "agent-hidden")).toBeTrue();
+      expect(rows.some((r) => r.name === name && r.visibility === "agent-hidden")).toBeTrue();
       expect(names.has(name)).toBeFalse();
     }
-    expect(typedTerminalCommand(rows, "/config")?.name).toBe("config");
-    expect(typedTerminalCommand(rows, "/heapdump")).toBeNull();
+    expect([typedTerminalCommand(rows, "/config")?.name, typedTerminalCommand(rows, "/heapdump")]).toEqual(["config", null]);
   });
 
   it("offers the terminal for what the catalog says needs it, and sends the rest as typed", () => {
     const rows = codexRows();
-    expect(typedTerminalCommand(rows, "/config")?.name).toBe("config");
-    expect(typedTerminalCommand(rows, "/review")?.name).toBe("review");
-    expect(typedTerminalCommand(rows, "/review the auth change")).toBeNull();
-    expect(typedTerminalCommand(rows, "/apps")).toBeNull();
-    expect(typedTerminalCommand(rows, "/compact")).toBeNull();
+    expect(["/config", "/review", "/review the auth change", "/apps", "/compact"].map((t) => typedTerminalCommand(rows, t)?.name ?? null))
+      .toEqual(["config", "review", null, null, null]);
   });
 });
 
 describe("claudeMainAtRest", () => {
-  // the real shape of a Claude screen whose main turn ended while two subagents ran: herdr's claude
-  // manifest still says working (a braille title spinner, plus background_agents_working)
   const restingWithSubagents = [
     "  Waiting for 2 background agents to finish",
     "  ◯ impl-mismatch2-sonnet      Resume store-mismatch build        24m 28s · ↓ 132.6k tokens",
@@ -668,21 +555,19 @@ describe("claudeMainAtRest", () => {
   ];
 
   it("accepts a message when the row is at rest, whatever herdr reports", () => {
-    expect(composerDelivery("claude", "working")).toBe("queue");
-    expect(claudeMainAtRest("ready", restingWithSubagents)).toBe(true);
+    expect([composerDelivery("claude", "working"), claudeMainAtRest("ready", restingWithSubagents)]).toEqual(["queue", true]);
   });
 
   it("holds the message while a turn says how to interrupt it", () => {
-    expect(claudeMainAtRest("ready", ["  ✻ Forming… (3m 35s · ↓ 4.8k tokens) · esc to interrupt", ...restingWithSubagents])).toBe(false);
-    expect(claudeMainAtRest("ready", ["  ● Forming… (3m 35s · ↓ 4.8k tokens · thought for 1s)", ...restingWithSubagents])).toBe(false);
-    expect(claudeMainAtRest("ready", ["  enter to confirm · esc to cancel", ...restingWithSubagents])).toBe(false);
+    for (const header of [
+      "  ✻ Forming… (3m 35s · ↓ 4.8k tokens) · esc to interrupt",
+      "  ● Forming… (3m 35s · ↓ 4.8k tokens · thought for 1s)",
+      "  enter to confirm · esc to cancel",
+    ]) expect(claudeMainAtRest("ready", [header, ...restingWithSubagents])).toBe(false);
   });
 
   it("holds the message while the row holds a draft", () => {
-    expect(claudeMainAtRest("draft", restingWithSubagents)).toBe(false);
-    expect(claudeMainAtRest("gone", restingWithSubagents)).toBe(false);
-    expect(claudeMainAtRest("unknown", restingWithSubagents)).toBe(false);
-    expect(claudeMainAtRest(null, restingWithSubagents)).toBe(false);
+    for (const state of ["draft", "gone", "unknown", null] as const) expect(claudeMainAtRest(state, restingWithSubagents)).toBe(false);
   });
 
   it("does not read a row it cannot see as at rest", () => {
@@ -697,11 +582,7 @@ it("takes a word naming a command the menu hides for a command, never for one no
     { name: "apps", description: "Apps", source: "builtin", visibility: "agent-hidden" },
     { name: "help", description: "Show help", source: "builtin" },
   ];
-  expect(namesHiddenCommand(commands, "heapdump")).toBe(true);
-  expect(namesHiddenCommand(commands, "Heap")).toBe(true);
-  expect(namesHiddenCommand(commands, "apps", "/")).toBe(true);
-  expect(namesHiddenCommand(commands, "apps", "$")).toBe(false);
-  expect(namesHiddenCommand(commands, "help")).toBe(false);
-  expect(namesHiddenCommand(commands, "deploy")).toBe(false);
-  expect(namesHiddenCommand(commands, "")).toBe(false);
+  for (const [name, prefix, expected] of [
+    ["heapdump", undefined, true], ["Heap", undefined, true], ["apps", "/", true], ["apps", "$", false], ["help", undefined, false], ["deploy", undefined, false], ["", undefined, false],
+  ] as [string, "/" | "$" | undefined, boolean][]) expect(namesHiddenCommand(commands, name, prefix)).toBe(expected);
 });

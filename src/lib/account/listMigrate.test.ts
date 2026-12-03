@@ -1,20 +1,71 @@
 import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
 import { heldNaming, heldVouches, MIGRATION_ANSWER_SECONDS, standsFor, type KnownPc, type PcAnswer, type PcHow } from "../../../shared/account-list-migrate.ts";
 import { listView, readKind } from "../../../shared/account-list.ts";
 import { entryFromText, readBody } from "../../../shared/account-list-entry.ts";
 import { readSave, writeSave } from "../../../shared/account-list-follower.ts";
-import { askingPc, listWorld, postPcKeys } from "./accountList.test-helpers.ts";
-import { inUse, moved, movingWorld } from "./listMigrate.test-helpers.ts";
+import type { RemoveRecord } from "../../../shared/account-records.ts";
+import { ListMoveNotice } from "../../components/ListMoveNotice.tsx";
+import { withPage } from "../page.fixture.ts";
+import { SettingsProvider } from "../settings.ts";
+import { withLanguages } from "../test-helpers.ts";
+import type { AccountList, AccountListView } from "./accountList.ts";
+import { askingPc, listWorld, postPcKeys, type WorldDevice } from "./accountList.test-helpers.ts";
+import { rememberDevice } from "./join.ts";
 import { keysForCarriedPc } from "./listCarriedPc.ts";
 import { leaveList, removeOthers } from "./listLeave.ts";
+import { joinedRecord, listDoubt, MOVE_AGAIN_SECONDS, ownRemovals, pcAgrees, readBirth, readJoined, readNotice, type MoveNoticeView } from "./listMigrate.ts";
+import { inUse, moved, movingWorld } from "./listMigrate.test-helpers.ts";
 import type { ListStore } from "./listStore.ts";
 import { AccountServiceError } from "./service.ts";
 import { newKey } from "./store.ts";
 import { keepUnsent, postKept } from "./unsentBlocks.ts";
-import { joinedRecord, listDoubt, MOVE_AGAIN_SECONDS, pcAgrees, readBirth, readJoined, readNotice } from "./listMigrate.ts";
 
 const DAY = 86400;
 const OLD = { wall: 30 * DAY, ran: 30 * DAY };
+
+const isBirthPost = (request: Request): boolean => request.method === "POST" && new URL(request.url).pathname === "/v2/lists";
+const isEntriesPost = (request: Request): boolean => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries");
+
+const entriesBusy = (code: "list_rebuilding" | "unavailable" = "list_rebuilding") => (request: Request): Response | null =>
+  isEntriesPost(request)
+    ? Response.json({ error: { code, message: "x" } }, { status: 503, ...(code === "list_rebuilding" ? { headers: { "retry-after": "1" } } : {}) })
+    : null;
+
+const dropBirth = (once = false) => {
+  let dropped = false;
+  return (request: Request): Response | null => {
+    if ((once && dropped) || !isBirthPost(request)) return null;
+    dropped = true;
+    throw new TypeError("the request never arrived");
+  };
+};
+
+const fakeBlock = (account: string, signer: string, target: string, idChar: string) =>
+  ({ v: 1, kind: "block", id: idChar.repeat(64), account, target, target_no: 2, signer, signer_no: 1, signed_at: "2026-11-25T00:00:00Z", nonce: "n", signature: "s" }) as never;
+
+/** The account service's directory (GET /v1/pcs) as `device` reads it leaves out these relay keys: a breached service's lie. */
+function hideFromDirectory(device: WorldDevice, world: ReturnType<typeof listWorld>, endpoints: readonly string[]): void {
+  device.wire.answer = async (request) => {
+    if (request.method !== "GET" || new URL(request.url).pathname !== "/v1/pcs") return null;
+    const real = await world.fake.fetch(request);
+    const body = await real.json() as { pcs: { public_key: string | null }[] };
+    return Response.json({ ...body, pcs: body.pcs.filter((pc) => pc.public_key === null || !endpoints.includes(pc.public_key)) });
+  };
+}
+
+/** The laptop joins three days after its first try, going by the one PC that answered; the other was silent then. */
+async function joinedOnOnePc() {
+  const moving = movingWorld();
+  const setting = await inUse(moving, { silent: true });
+  setting.phone.record(setting.phone.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
+  await setting.phone.device.list.sync();
+  setting.laptop.record(setting.laptop.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
+  const joined = await setting.laptop.device.list.sync();
+  expect(joined.status).toMatchObject({ at: "following", standing: "in", asks: [setting.silent!.endpoint] });
+  return { ...setting, joined, silent: setting.silent! };
+}
+
 describe("an account that is on no migrate switch, or has no list, behaves as before", () => {
   test("off the migrate switch: no birth, no read of the device list, and the device starts nothing", async () => {
     const moving = movingWorld();
@@ -34,6 +85,36 @@ describe("an account that is on no migrate switch, or has no list, behaves as be
     const view = await phone.device.list.sync();
     expect(view.status).toEqual({ at: "off" });
     expect(phone.device.sent.map((one) => one.route)).toEqual(["GET /v2/lists/mine"]);
+  });
+
+  test("off the migrate switch, a device that is not in the account's list asks its log once, for entries 0 and 1", async () => {
+    const world = listWorld();
+    world.fake.listMigrateAccounts = "";
+    const phone = await world.device({ label: "Phone" });
+    expect((await phone.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+    world.clock.now += 11 * 60_000;
+    const laptop = await world.device({ label: "Laptop", genesis: "never" });
+    const limits: (string | null)[] = [];
+    laptop.wire.answer = (request) => {
+      const url = new URL(request.url);
+      if (request.method === "GET" && url.pathname.endsWith("/log")) limits.push(url.searchParams.get("limit"));
+      return null;
+    };
+    expect((await laptop.list.sync()).status).toMatchObject({ at: "not_in", why: "not_mine" });
+    // entry 1's kind is the only word on whether a move carried this device in: one read of two entries, then no more
+    expect(limits).toEqual(["2"]);
+  });
+
+  test("a device not in an ordinary list (off the migrate switch) reads its log no further than the first page", async () => {
+    const world = listWorld();
+    world.fake.listMigrateAccounts = "";
+    const phone = await world.device({ label: "Phone" });
+    expect((await phone.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+    world.clock.now += 11 * 60_000;
+    const laptop = await world.device({ label: "Laptop", genesis: "never" });
+    expect((await laptop.list.sync()).status).toMatchObject({ at: "not_in", why: "not_mine" });
+    expect(laptop.sent.filter((one) => one.route.endsWith("/log"))).toHaveLength(1);
+    expect(laptop.sent.some((one) => one.route === "GET /v1/devices")).toBe(false);
   });
 });
 
@@ -70,14 +151,18 @@ describe("the first device moves the account onto its list", () => {
     expect(again.status).toMatchObject({ at: "following", standing: "in", list: world.held().id });
   });
 
+  test("a lost answer alone: the kept birth is followed, never given up, and then cleared", async () => {
+    const { phone, world } = await inUse();
+    world.fake.tamperAccount(world.account, { withholdAnswer: true });
+    await phone.device.list.sync();
+    world.fake.untamperAccount(world.account);
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in", list: world.held().id });
+    expect(readBirth(await phone.device.lists.get("birth" as never, world.account))).toBeNull();
+  });
+
   test("a request that never arrived: the very request it kept is sent again, never a second one", async () => {
     const { phone, world, birthsSent } = await inUse();
-    let dropped = false;
-    phone.device.wire.answer = (request) => {
-      if (dropped || request.method !== "POST" || new URL(request.url).pathname !== "/v2/lists") return null;
-      dropped = true;
-      throw new TypeError("the request never arrived");
-    };
+    phone.device.wire.answer = dropBirth(true);
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
     phone.device.wire.answer = null;
     const again = await phone.device.list.sync();
@@ -131,9 +216,9 @@ describe("the first device moves the account onto its list", () => {
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "refused" } });
     expect(birthsSent(phone.device)).toHaveLength(1);
     world.clock.now += 60_000;
-    const moved = await phone.device.list.sync();
+    const movedView = await phone.device.list.sync();
     expect(birthsSent(phone.device)).toHaveLength(2);
-    expect(moved.status).toMatchObject({ at: "following", standing: "in" });
+    expect(movedView.status).toMatchObject({ at: "following", standing: "in" });
     expect(listView(world.held().state).devices.some((row) => row.key === laptop.signIn)).toBe(false);
   });
 
@@ -158,6 +243,122 @@ describe("the first device moves the account onto its list", () => {
     phone.answers.set(world.account, pc.endpoint, { account: world.account, pinned: null, admits: [{ key: phone.signIn, ...OLD }, { key: laptop.signIn, ...OLD }], removed: [laptop.signIn] });
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
     expect(listView(world.held().state).devices.some((row) => row.key === laptop.signIn)).toBe(false);
+  });
+
+  test("a key the account service lists that no PC lets in is never carried (a key it made up)", async () => {
+    const { phone, world, carriedSent } = await inUse();
+    const madeUp = (await askingPc()).key;
+    world.fake.registerSessionKey(world.fake.issueToken(world.account), madeUp, "Tablet");
+    await phone.device.list.sync();
+    expect(carriedSent(phone.device)).not.toContain(madeUp);
+  });
+
+  test("an answer a PC gives for another account makes it no witness and no carried endpoint", async () => {
+    const moving = movingWorld();
+    const { phone, laptop, pc, world, carriedSent, other, at } = await inUse(moving, { more: 1 });
+    phone.record({ [pc.endpoint]: { since: at, last: at, how: "paired" }, [other.endpoint]: { since: at, last: at, how: "paired" } });
+    phone.answers.set(world.account, other.endpoint, { account: "acct_someone_else", pinned: null, admits: [{ key: phone.signIn, ...OLD }, { key: laptop.signIn, ...OLD }], removed: [] });
+    await phone.device.list.sync();
+    expect(carriedSent(phone.device)).toContain(laptop.signIn);
+    expect(listView(world.held().state).pcs.map((row) => row.endpoint)).toEqual([pc.endpoint]);
+  });
+});
+
+describe("R-F: ownRemovals and keys this device blocked or removed itself", () => {
+  test("a Not me's block the account service confirmed is still never carried", async () => {
+    const { phone, laptop, world, carriedSent } = await inUse(movingWorld(), { ownRemovals: true });
+    const block = fakeBlock(world.account, phone.signIn, laptop.signIn, "b");
+    expect(await keepUnsent(phone.device.store, phone.device.session, [block])).toBe(true);
+    expect(await ownRemovals(phone.device.store, world.account)).toContain(laptop.signIn);
+    expect(await postKept(phone.device.store, phone.device.session, [block], async () => {})).toBe("sent");
+    const view = await phone.device.list.sync();
+    expect(view.status).toMatchObject({ at: "following", standing: "in" });
+    expect(carriedSent(phone.device)).not.toContain(laptop.signIn);
+    expect(listView(world.held().state).devices.some((row) => row.key === laptop.signIn)).toBe(false);
+  });
+
+  test("ownRemovals still names a key this device blocked once the service confirmed the block", async () => {
+    const { phone, laptop, world } = await inUse(movingWorld(), { ownRemovals: true });
+    const block = fakeBlock(world.account, phone.signIn, laptop.signIn, "c");
+    await keepUnsent(phone.device.store, phone.device.session, [block]);
+    await postKept(phone.device.store, phone.device.session, [block], async () => {});
+    expect(await ownRemovals(phone.device.store, world.account)).toContain(laptop.signIn);
+  });
+
+  test("a block the account service refused for good holds no move: the birth goes at once, without the blocked key", async () => {
+    const { phone, laptop, world, carriedSent, birthsSent } = await inUse(movingWorld(), { ownRemovals: true });
+    const block = fakeBlock(world.account, phone.signIn, laptop.signIn, "a");
+    await keepUnsent(phone.device.store, phone.device.session, [block]);
+    expect(await postKept(phone.device.store, phone.device.session, [block], async () => { throw new AccountServiceError(403, "unknown_target", "x"); })).toBe("refused");
+    expect(Object.values(await phone.device.store.get("unsent_blocks") ?? {}).map((entry) => entry.refused)).toEqual([true]);
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in", list: world.held().id });
+    expect(birthsSent(phone.device)).toHaveLength(1);
+    expect(carriedSent(phone.device)).not.toContain(laptop.signIn);
+  });
+
+  test("an unsent block is never carried", async () => {
+    const { phone, laptop, world, carriedSent } = await inUse(movingWorld(), { ownRemovals: true });
+    const block = fakeBlock(world.account, phone.signIn, laptop.signIn, "d");
+    await keepUnsent(phone.device.store, phone.device.session, [block]);
+    await phone.device.list.sync();
+    expect(carriedSent(phone.device)).not.toContain(laptop.signIn);
+  });
+
+  test("a `remove` this device signed itself (removeFromAccount keeps it in `devices`) is among its own removals", async () => {
+    const { phone, world } = await inUse(movingWorld(), { ownRemovals: true });
+    const key = (await askingPc()).key;
+    const remove: RemoveRecord = { v: 1, kind: "remove", account: world.account, key, issued_at: "2026-11-25T00:00:00.000Z", id: "r1", signer: phone.member, signature: "s" } as RemoveRecord;
+    await rememberDevice(phone.device.store, remove);
+    expect(await ownRemovals(phone.device.store, world.account)).toContain(key);
+  });
+});
+
+describe("the account service's word takes no PC of the device's own record out of the witnesses", () => {
+  test.each([
+    ["with the directory hiding that PC", true],
+    ["with the directory honest", false],
+  ] as const)("a PC this device paired with, which answered that it does not let a key in, keeps the laptop out (%s)", async (_label, hide) => {
+    const moving = movingWorld();
+    const { phone, laptop, pc, world, at, carriedSent, other } = await inUse(moving, { more: 1 });
+    phone.record({ [pc.endpoint]: { since: at, last: at, how: "paired" }, [other.endpoint]: { since: at, last: at, how: "paired" } });
+    phone.answers.set(world.account, other.endpoint, moving.answer([{ key: phone.signIn }]));
+    if (hide) hideFromDirectory(phone.device, world, [other.endpoint]);
+    const view = await phone.device.list.sync();
+    if (!hide) expect(view.status).toMatchObject({ at: "following", standing: "in" });
+    expect(carriedSent(phone.device)).not.toContain(laptop.signIn);
+  });
+
+  test("a `403 not_carried` naming a PC's entry takes that PC out of the next plan's witnesses, not only out of its run", async () => {
+    const moving = movingWorld();
+    const { phone, laptop, pc, world, at, carriedSent, other } = await inUse(moving, { more: 1 });
+    phone.record({ [pc.endpoint]: { since: at, last: at, how: "paired" }, [other.endpoint]: { since: at, last: at, how: "paired" } });
+    phone.answers.set(world.account, other.endpoint, moving.answer([{ key: phone.signIn }]));
+    let refusedAt: number | null = null;
+    phone.device.wire.answer = async (request) => {
+      if (!isBirthPost(request) || refusedAt !== null) return null;
+      const body = await request.json() as { entries: string[] };
+      const idx = body.entries.findIndex((text) => { const kind = readKind(readBody(entryFromText(text).body)); return kind?.kind === "carried" && "endpoint" in kind && kind.endpoint === other.endpoint; });
+      refusedAt = idx + 1;
+      return Response.json({ error: { code: "not_carried", message: "x", index: refusedAt }, now: 0 }, { status: 403 });
+    };
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "refused" } });
+    expect(refusedAt).not.toBeNull();
+    expect(carriedSent(phone.device)).not.toContain(laptop.signIn);
+    world.clock.now += MOVE_AGAIN_SECONDS * 1000;
+    phone.device.wire.answer = null;
+    await phone.device.list.sync();
+    expect(moving.birthsSent(phone.device)).toHaveLength(2);
+    expect(carriedSent(phone.device)).not.toContain(laptop.signIn);
+  });
+
+  test("a PC this device paired with that is silent holds the start back, even where the directory does not list it", async () => {
+    const moving = movingWorld();
+    const { phone, pc, at, birthsSent } = await inUse(moving);
+    const silent = await askingPc();
+    phone.record({ [pc.endpoint]: { since: at, last: at, how: "paired" }, [silent.endpoint]: { since: at, last: at, how: "paired" } });
+    const view = await phone.device.list.sync();
+    expect(view.status).toMatchObject({ at: "none", why: "moving", move: { why: "pcs_silent" } });
+    expect(birthsSent(phone.device)).toEqual([]);
   });
 });
 
@@ -239,6 +440,14 @@ describe("a device that was carried in", () => {
     expect(view.status).toMatchObject({ at: "not_in", why: "not_mine", refused: { why: "other_list", pcs: [pc.endpoint] } });
   });
 
+  test("a carried device's refusal of its list clears when the PC that said no agrees", async () => {
+    const { laptop, phone, pc, world, answer } = await moved();
+    laptop.answers.set(world.account, pc.endpoint, { account: world.account, pinned: "ab".repeat(32), admits: [], removed: [] });
+    expect((await laptop.device.list.sync()).status).toMatchObject({ at: "not_in", why: "not_mine", refused: { why: "other_list" } });
+    laptop.answers.set(world.account, pc.endpoint, answer([{ key: phone.signIn }]));
+    expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+  });
+
   test("a PC it knows has not answered: it waits, and goes by those that did three days after its first try", async () => {
     const moving = movingWorld();
     const setting = await inUse(moving, { silent: true });
@@ -251,6 +460,34 @@ describe("a device that was carried in", () => {
     setting.laptop.record(setting.laptop.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
     expect((await setting.laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
     expect(setting.laptop.kept()?.tried).toBeUndefined();
+  });
+
+  test("a carried device's hand-over whose answer was lost is sent again as it is, once per head", async () => {
+    const { laptop, world } = await moved();
+    let lost = false;
+    laptop.device.wire.answer = (request) => {
+      if (lost || !isEntriesPost(request)) return null;
+      lost = true;
+      throw new TypeError("the request never arrived");
+    };
+    await laptop.device.list.sync();
+    laptop.device.wire.answer = null;
+    await laptop.device.list.sync();
+    const sent = laptop.device.sent.filter((one) => one.route === `POST /v2/lists/${world.held().id}/entries`);
+    expect(sent.length).toBeGreaterThanOrEqual(2);
+    expect(sent[1]!.body).toEqual(sent[0]!.body);
+  });
+
+  test("a hand-over refused for good is not signed again on the same head within the hour", async () => {
+    const { laptop, world } = await moved();
+    laptop.device.wire.answer = (request) => isEntriesPost(request)
+      ? Response.json({ error: { code: "not_claimed", message: "x" }, now: 0 }, { status: 403 }) : null;
+    await laptop.device.list.sync();
+    const route = `POST /v2/lists/${world.held().id}/entries`;
+    expect(laptop.device.sent.filter((one) => one.route === route)).toHaveLength(1);
+    world.clock.now += 60_000;
+    await laptop.device.list.sync();
+    expect(laptop.device.sent.filter((one) => one.route === route)).toHaveLength(1);
   });
 });
 
@@ -319,7 +556,6 @@ describe("the one-time notice of the move", () => {
     await laptop.device.list.sync();
     await laptop.device.list.sync();
     await phone.device.list.sync({ read: true });
-    // a carried device's name is sealed only where the account service names it (GET /v1/devices carries no label yet)
     // the name the birth sealed for it stays its name after its hand-over (astra-migapp, others)
     expect((await phone.device.list.notice!(world.account))?.devices).toEqual([{ key: laptop.member, name: { label: "Laptop", os: null } }]);
     const theirs = await laptop.device.list.notice!(world.account);
@@ -328,14 +564,59 @@ describe("the one-time notice of the move", () => {
     expect(await phone.device.list.notice!(world.account)).toBeNull();
     expect(await laptop.device.list.notice!(world.account)).not.toBeNull();
   });
+
+  test("before its hand-over is placed, a carried device's notice does not offer the device itself", async () => {
+    const { laptop, world } = await moved();
+    laptop.device.wire.answer = entriesBusy();
+    const view = await laptop.device.list.sync();
+    expect(view.status).toMatchObject({ at: "following", standing: "in" });
+    const notice = await laptop.device.list.notice!(world.account);
+    expect(notice).not.toBeNull();
+    expect(notice!.devices.map((row) => row.key)).not.toContain(laptop.signIn);
+  });
+
+  test("the round that joins and places the hand-over shows a notice without the device itself", async () => {
+    const { laptop, world } = await moved();
+    expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+    const notice = await laptop.device.list.notice!(world.account);
+    expect(notice).not.toBeNull();
+    expect(notice!.devices.map((row) => row.key)).not.toContain(laptop.signIn);
+  });
+
+  test("after the next read the notice names nobody of this device's own", async () => {
+    const { laptop, world } = await moved();
+    await laptop.device.list.sync();
+    await laptop.device.list.sync({ read: true });
+    const notice = await laptop.device.list.notice!(world.account);
+    expect(notice!.devices.map((row) => row.key)).not.toContain(laptop.signIn);
+    expect(notice!.devices.map((row) => row.key)).not.toContain(laptop.member);
+  });
+
+  test("on a device the move carried in, the device that made the list can be answered Not me (R-G)", async () => {
+    const LIST = "5c".repeat(32);
+    const following: AccountListView = { account: "acct_moved", reached: true, status: { at: "following", list: LIST, standing: "in", head: 5, read_at: 1, trouble: null }, devices: [], pcs: [] };
+    const notice: MoveNoticeView = { list: LIST, first: { self: false, key: "G", name: { label: "Phone", os: null } }, devices: [], pcs: [], removed: [] };
+    const list = ({ view: () => following, subscribe: () => () => {}, notice: async () => notice, noticeSeen: async () => {} }) as unknown as AccountList;
+    const asked: [string, string][] = [];
+    await withPage("https://app.ovis.sh/", async (page) => {
+      await withLanguages(["en"], async () => {
+        await page.render(createElement(SettingsProvider, null, createElement(ListMoveNotice, { list, notMeDevice: (key: string, name: string) => { asked.push([key, name]); } })));
+        await act(async () => { for (let turn = 0; turn < 5; turn += 1) await Promise.resolve(); });
+        expect(page.window.document.body.textContent).toContain("Phone made your account's list.");
+        const notMe = [...page.window.document.body.querySelectorAll("button")].filter((button) => button.textContent === "Not me");
+        expect(notMe).toHaveLength(1);
+        await act(async () => { notMe[0]?.click(); });
+        expect(asked).toEqual([["G", "Phone"]]);
+      });
+    });
+  });
 });
 
 describe("a carried device before its hand-over is placed", () => {
   test("is in its list by its sign-in key: that is the row of its own (R-E), whatever key it goes on with later", async () => {
-    const { laptop, world } = await moved();
+    const { laptop } = await moved();
     // the hand-over does not get through yet: the account service is busy
-    laptop.device.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")
-      ? Response.json({ error: { code: "list_rebuilding", message: "x" } }, { status: 503, headers: { "retry-after": "1" } }) : null;
+    laptop.device.wire.answer = entriesBusy();
     const view = await laptop.device.list.sync();
     expect(view.status).toMatchObject({ at: "following", standing: "in" });
     expect(view.devices.filter((row) => row.self).map((row) => row.key)).toEqual([laptop.signIn]);
@@ -344,32 +625,26 @@ describe("a carried device before its hand-over is placed", () => {
     await laptop.device.list.sync();
     const after = await laptop.device.list.sync({ read: true });
     expect(after.devices.filter((row) => row.self).map((row) => row.key)).toEqual([laptop.member]);
-    void world;
   });
 });
 
 describe("a device that followed a list its PCs turn out not to know (V4-6)", () => {
-  /** The laptop joins three days after its first try, going by the one PC that answered; the other was silent then. */
-  async function joinedOnOnePc() {
-    const moving = movingWorld();
-    const setting = await inUse(moving, { silent: true });
-    setting.phone.record(setting.phone.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
-    await setting.phone.device.list.sync();
-    setting.laptop.record(setting.laptop.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
-    const joined = await setting.laptop.device.list.sync();
-    expect(joined.status).toMatchObject({ at: "following", standing: "in" });
-    return { ...setting, joined };
-  }
-
   test("it goes on asking the PC that was silent when it joined", async () => {
     const { joined, silent } = await joinedOnOnePc();
-    expect(joined.status).toMatchObject({ at: "following", asks: [silent!.endpoint] });
+    expect(joined.status).toMatchObject({ at: "following", asks: [silent.endpoint] });
     expect(joined.status).not.toHaveProperty("doubt");
+  });
+
+  test("the late PC that let the key that started the list in for a minute is asked again, as joinVerdict waits on it", async () => {
+    const { laptop, phone, silent, world, answer } = await joinedOnOnePc();
+    laptop.answers.set(world.account, silent.endpoint, answer([{ key: phone.signIn, wall: 60, ran: 60 }]));
+    const view = await laptop.device.list.sync();
+    expect(view.status).toMatchObject({ at: "following", asks: [silent.endpoint] });
   });
 
   test("that PC lets in the key that started the list: nothing is wrong, and it is asked no more", async () => {
     const { laptop, phone, silent, world, answer } = await joinedOnOnePc();
-    laptop.answers.set(world.account, silent!.endpoint, answer([{ key: phone.signIn }]));
+    laptop.answers.set(world.account, silent.endpoint, answer([{ key: phone.signIn }]));
     const view = await laptop.device.list.sync();
     expect(view.status).toMatchObject({ at: "following", standing: "in", trouble: null });
     expect(view.status).not.toHaveProperty("doubt");
@@ -378,14 +653,14 @@ describe("a device that followed a list its PCs turn out not to know (V4-6)", ()
 
   test("that PC never let the key that started the list in: the device says so, names the list to no PC, and its reset leads to an Allow", async () => {
     const { laptop, silent, pc, world, answer } = await joinedOnOnePc();
-    laptop.answers.set(world.account, silent!.endpoint, answer([]));
+    laptop.answers.set(world.account, silent.endpoint, answer([]));
     const view = await laptop.device.list.sync();
-    expect(view.status).toMatchObject({ at: "following", standing: "in", doubt: { why: "first_signer_unknown", pcs: [silent!.endpoint] } });
+    expect(view.status).toMatchObject({ at: "following", standing: "in", doubt: { why: "first_signer_unknown", pcs: [silent.endpoint] } });
     expect(await laptop.device.list.naming!({ account: world.account, session: laptop.signIn, endpoint: pc.endpoint, signIn: laptop.signIn })).toBeNull();
     // the person resets this device's copy: it follows that list no more, says why, and asks to be let in as a new device does
     await laptop.device.list.forget(world.account);
     const reset = await laptop.device.list.sync();
-    expect(reset.status).toMatchObject({ at: "not_in", why: "not_mine", refused: { why: "first_signer_unknown", pcs: [silent!.endpoint] } });
+    expect(reset.status).toMatchObject({ at: "not_in", why: "not_mine", refused: { why: "first_signer_unknown", pcs: [silent.endpoint] } });
   });
 
   test("a PC it knows follows another list of the account: the device says which", async () => {
@@ -404,8 +679,7 @@ describe("a device that followed a list its PCs turn out not to know (V4-6)", ()
     laptop.record(laptop.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
     // the join's hand-over gets no answer: it is kept, to be sent again
     const handOvers = () => laptop.device.sent.filter((one) => one.route === `POST /v2/lists/${world.held().id}/entries`).length;
-    laptop.device.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")
-      ? Response.json({ error: { code: "unavailable", message: "x" } }, { status: 503 }) : null;
+    laptop.device.wire.answer = entriesBusy("unavailable");
     expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
     laptop.device.wire.answer = null;
     const tried = handOvers();
@@ -441,7 +715,7 @@ describe("one birth per account on a device, whatever happens to its answer (ast
   test("3: an answer that is not the exact success keeps the birth and drops nothing: the device follows the list it made", async () => {
     const { phone, world, birthsSent } = await inUse();
     phone.device.wire.answer = async (request) => {
-      if (request.method !== "POST" || new URL(request.url).pathname !== "/v2/lists") return null;
+      if (!isBirthPost(request)) return null;
       const placed = await world.fake.fetch(request);
       return new Response(await placed.text(), { status: 200, headers: { "content-type": "application/json" } });
     };
@@ -455,7 +729,7 @@ describe("one birth per account on a device, whatever happens to its answer (ast
 
   test("3: a list_exists that names no list is no answer either", async () => {
     const { phone, world } = await inUse();
-    phone.device.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname === "/v2/lists"
+    phone.device.wire.answer = (request) => isBirthPost(request)
       ? Response.json({ error: { code: "list_exists", message: "x" } }, { status: 409 }) : null;
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
     expect(readBirth(await phone.device.lists.get("birth", world.account))).not.toBeNull();
@@ -471,7 +745,7 @@ describe("one birth per account on a device, whatever happens to its answer (ast
     ];
     for (const answer of answers) {
       const { phone, world, birthsSent } = await inUse();
-      phone.device.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname === "/v2/lists" ? answer() : null;
+      phone.device.wire.answer = (request) => isBirthPost(request) ? answer() : null;
       expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
       expect(readBirth(await phone.device.lists.get("birth", world.account))).not.toBeNull();
       expect(await phone.device.lists.get("dropped", world.account)).toBeUndefined();
@@ -481,6 +755,25 @@ describe("one birth per account on a device, whatever happens to its answer (ast
     }
   });
 
+  test("a birth that was placed, then shown as no list and answered `403 frozen` once, is still followed once the service answers again", async () => {
+    const { phone, world } = await inUse();
+    world.fake.tamperAccount(world.account, { withholdAnswer: true });
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
+    world.fake.untamperAccount(world.account);
+    const placed = world.held().id;
+    phone.device.wire.answer = (request) => {
+      const path = new URL(request.url).pathname;
+      if (request.method === "GET" && path === "/v2/lists/mine") return Response.json({ list: null, migrate: true, now: 0 });
+      if (request.method === "POST" && path === "/v2/lists") return Response.json({ error: { code: "frozen", message: "x" }, now: 0 }, { status: 403 });
+      return null;
+    };
+    await phone.device.list.sync();
+    phone.device.wire.answer = null;
+    world.clock.now += MOVE_AGAIN_SECONDS * 1000;
+    const after = await phone.device.list.sync();
+    expect(after.status).toMatchObject({ at: "following", standing: "in", list: placed });
+  });
+
   test("a device whose storage may be cleared signs no new birth, and says why; a birth it kept already is still sent (#4652)", async () => {
     let lasts = false;
     const { phone, world, birthsSent } = await inUse(undefined, { durable: () => lasts });
@@ -488,10 +781,7 @@ describe("one birth per account on a device, whatever happens to its answer (ast
     expect(birthsSent(phone.device)).toEqual([]);
     // signed and kept while its storage lasted, the request lost; then the storage may be cleared
     lasts = true;
-    phone.device.wire.answer = (request) => {
-      if (request.method === "POST" && new URL(request.url).pathname === "/v2/lists") throw new TypeError("the request never arrived");
-      return null;
-    };
+    phone.device.wire.answer = dropBirth();
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
     phone.device.wire.answer = null;
     lasts = false;
@@ -501,15 +791,12 @@ describe("one birth per account on a device, whatever happens to its answer (ast
 
   test("a kept birth that carries a key this device has since blocked waits for the service's answer to the block, then goes as it is (#4652)", async () => {
     const { phone, laptop, world, birthsSent } = await inUse();
-    phone.device.wire.answer = (request) => {
-      if (request.method === "POST" && new URL(request.url).pathname === "/v2/lists") throw new TypeError("the request never arrived");
-      return null;
-    };
+    phone.device.wire.answer = dropBirth();
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
     phone.device.wire.answer = null;
     const first = birthsSent(phone.device).map((sent) => JSON.stringify(sent.body));
     // Not me on the laptop: its block is kept before it goes to the account service, which has not answered yet
-    const block = { v: 1, kind: "block", id: "e".repeat(64), account: world.account, target: laptop.signIn, target_no: 2, signer: phone.signIn, signer_no: 1, signed_at: "2026-11-25T00:00:00Z", nonce: "n", signature: "s" } as never;
+    const block = fakeBlock(world.account, phone.signIn, laptop.signIn, "e");
     expect(await keepUnsent(phone.device.store, phone.device.session, [block])).toBe(true);
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
     expect(birthsSent(phone.device).map((sent) => JSON.stringify(sent.body))).toEqual(first);
@@ -521,12 +808,7 @@ describe("one birth per account on a device, whatever happens to its answer (ast
 
   test("4: with the migrate switch withdrawn, a kept birth is kept as it is and not sent", async () => {
     const { phone, world, birthsSent } = await inUse();
-    let dropped = false;
-    phone.device.wire.answer = (request) => {
-      if (dropped || request.method !== "POST" || new URL(request.url).pathname !== "/v2/lists") return null;
-      dropped = true;
-      throw new TypeError("the request never arrived");
-    };
+    phone.device.wire.answer = dropBirth(true);
     await phone.device.list.sync();
     const kept = readBirth(await phone.device.lists.get("birth", world.account));
     expect(kept).not.toBeNull();
@@ -588,7 +870,6 @@ describe("one birth per account on a device, whatever happens to its answer (ast
       async set(record, account, value) {
         if (refusedAt !== null) throw new Error("the page went");
         await lists.set(record, account, value);
-        // a refusal kept in a record of its own, before the birth is let go
         if ((record as string) === "move" && value !== undefined) refusedAt = Date.now();
       },
       async swap(record, account, expected, value) {
@@ -615,12 +896,100 @@ describe("one birth per account on a device, whatever happens to its answer (ast
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "refused", wait: MOVE_AGAIN_SECONDS } });
     expect(birthsSent(phone.device)).toHaveLength(1);
   });
+
+  test("a device whose own birth never arrived, and which then joins the list another device placed, keeps no birth to send", async () => {
+    const { phone, laptop, world } = await inUse();
+    laptop.device.wire.answer = dropBirth();
+    expect((await laptop.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
+    laptop.device.wire.answer = null;
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+    expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in", list: world.held().id });
+    expect(readBirth(await laptop.device.lists.get("birth" as never, world.account))).toBeNull();
+  });
+
+  test("two devices start at once; the one whose birth comes second is told the other's list, drops its own and joins that one", async () => {
+    const { phone, laptop, world, birthsSent } = await inUse();
+    let raced = false;
+    laptop.device.wire.answer = async (request) => {
+      if (raced || !isBirthPost(request)) return null;
+      raced = true;
+      expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+      return null;
+    };
+    await laptop.device.list.sync();
+    expect(birthsSent(laptop.device)).toHaveLength(1);
+    expect(readBirth(await laptop.device.lists.get("birth" as never, world.account))).toBeNull();
+    expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in", list: world.held().id });
+  });
+
+  test("a final refusal that is no `403 not_carried` leaves out nobody, whatever `index` it names", async () => {
+    const { phone, laptop, world, carriedSent } = await inUse();
+    let refused = false;
+    phone.device.wire.answer = (request) => {
+      if (refused || !isBirthPost(request)) return null;
+      refused = true;
+      return Response.json({ error: { code: "entry_refused", message: "x", reason: "birth_shape", index: 1 }, now: 0 }, { status: 400 });
+    };
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "refused" } });
+    world.clock.now += MOVE_AGAIN_SECONDS * 1000;
+    phone.device.wire.answer = null;
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+    expect(carriedSent(phone.device).filter((key) => key === laptop.signIn)).toHaveLength(2);
+  });
+
+  test("a `429` keeps the birth, which is sent again as it is", async () => {
+    const { phone, birthsSent } = await inUse();
+    let limited = false;
+    phone.device.wire.answer = (request) => {
+      if (limited || !isBirthPost(request)) return null;
+      limited = true;
+      return Response.json({ error: { code: "rate_limited", message: "x" }, now: 0 }, { status: 429, headers: { "retry-after": "1" } });
+    };
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
+    phone.device.wire.answer = null;
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
+    const sent = birthsSent(phone.device);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.body).toEqual(sent[0]!.body);
+  });
+
+  test("a kept birth sent again after the service did not name its list yet gets `409 list_exists` naming itself, and is followed", async () => {
+    const { phone, world } = await inUse();
+    world.fake.tamperAccount(world.account, { withholdAnswer: true });
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
+    world.fake.untamperAccount(world.account);
+    const placed = world.held().id;
+    let early = true;
+    phone.device.wire.answer = (request) => {
+      if (!early || request.method !== "GET" || new URL(request.url).pathname !== "/v2/lists/mine") return null;
+      early = false;
+      return Response.json({ list: null, migrate: true, now: 0 });
+    };
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "following", standing: "in", list: placed });
+  });
+
+  test("a `403 not_carried` at index 0 (this device's own sign-in key) starts nothing more with that sign-in", async () => {
+    const { phone, world, birthsSent } = await inUse();
+    phone.device.wire.answer = (request) => isBirthPost(request)
+      ? Response.json({ error: { code: "not_carried", message: "x", index: 0 }, now: 0 }, { status: 403 }) : null;
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "refused" } });
+    phone.device.wire.answer = null;
+    world.clock.now += MOVE_AGAIN_SECONDS * 1000;
+    expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "self_unlisted" } });
+    expect(birthsSent(phone.device)).toHaveLength(1);
+  });
+
+  test("a sign-in key kept for an earlier sign-in of the account signs no birth", async () => {
+    const { phone, birthsSent } = await inUse();
+    const kept = (await phone.device.store.get("signin_key"))!;
+    await phone.device.store.set("signin_key", { ...kept, sign_in_id: "an-earlier-sign-in" });
+    const view = await phone.device.list.sync();
+    expect(view.status).toMatchObject({ at: "none", why: "moving", move: { why: "self_unlisted" } });
+    expect(birthsSent(phone.device)).toEqual([]);
+  });
 });
 
 describe("a carried device's hand-over across a sign-in or a key that changed (astra-migapp 2)", () => {
-  const busy = (request: Request): Response | null => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")
-    ? Response.json({ error: { code: "list_rebuilding", message: "x" } }, { status: 503, headers: { "retry-after": "1" } }) : null;
-
   test("a sign-in that changes after the hand-over was placed and before it was read keeps the copy: the next read shows the device in by its account key", async () => {
     const { laptop, world } = await moved();
     await laptop.device.list.sync();
@@ -634,7 +1003,7 @@ describe("a carried device's hand-over across a sign-in or a key that changed (a
 
   test("a hand-over kept for one account key is not sent for another: it ends, and the key the device holds now is the one handed to", async () => {
     const { laptop, world } = await moved();
-    laptop.device.wire.answer = busy;
+    laptop.device.wire.answer = entriesBusy();
     await laptop.device.list.sync();
     // the device's account key changes while that hand-over waits (its sign-in key stays)
     const kept = (await laptop.device.store.get("signin_key"))!;
@@ -657,13 +1026,10 @@ describe("a carried device whose copy holds a fork alarm (#4652)", () => {
   test("signs and sends no hand-over while the alarm stands", async () => {
     const { laptop, world } = await moved();
     const handOvers = () => laptop.device.sent.filter((one) => one.route === `POST /v2/lists/${world.held().id}/entries`).length;
-    // the join's hand-over gets no answer: it is kept, to be sent again at the next round
-    laptop.device.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")
-      ? Response.json({ error: { code: "unavailable", message: "x" } }, { status: 503 }) : null;
+    laptop.device.wire.answer = entriesBusy("unavailable");
     expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
     laptop.device.wire.answer = null;
     const tried = handOvers();
-    // the copy holds the alarm another history a member signed leaves (read by a page of its own, as after a reload)
     const saved = await readSave(await laptop.device.lists.get("copy", world.account) as string);
     if (!saved.read || saved.copy.state === null) throw new Error("the laptop saved no copy");
     const alarm = { code: "fork" as const, source: "service" as const, seq: saved.copy.state.footing.seq, by: saved.copy.me.key, at: Math.floor(world.clock.now / 1000), devices: [], pcs: [] };
@@ -691,8 +1057,7 @@ describe("the planner hears every witness it heard (astra-migapp 5)", () => {
 describe("naming by the key the list holds now (astra-migapp 8)", () => {
   test("a carried device whose hand-over is not placed yet names its list by its sign-in key", async () => {
     const { laptop, pc, world } = await moved();
-    laptop.device.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")
-      ? Response.json({ error: { code: "list_rebuilding", message: "x" } }, { status: 503, headers: { "retry-after": "1" } }) : null;
+    laptop.device.wire.answer = entriesBusy();
     expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", standing: "in" });
     const said = await laptop.device.list.naming!({ account: world.account, session: laptop.signIn, endpoint: pc.endpoint, signIn: laptop.signIn });
     expect(said).not.toBeNull();
@@ -716,14 +1081,11 @@ describe("the guards of a carried device's check, its asks and its sign-in", () 
     const { phone, world, answer } = await moved();
     const { state } = world.held();
     const other = "ab".repeat(32);
-    // an answer for another account, and one of a PC this device's own record does not vouch for, say nothing
     expect(listDoubt(state, [known(1, answer([], { account: "acct_else", pinned: other }))], [])).toBeNull();
     expect(listDoubt(state, [known(1, answer([], { pinned: other }), "none", 60)], [])).toBeNull();
     expect(listDoubt(state, [known(1, answer([], { pinned: other }))], [])).toEqual({ why: "other_list", pcs: [E(1)] });
-    // a PC that agreed is no doubt for letting no key of the starter in now
     expect(listDoubt(state, [known(2, answer([]))], [E(2)])).toBeNull();
     expect(listDoubt(state, [known(2, answer([]))], [])).toEqual({ why: "first_signer_unknown", pcs: [E(2)] });
-    // the member key the starter handed its place on to is the starter too
     expect(listDoubt(state, [known(3, answer([{ key: phone.member }]))], [])).toBeNull();
     expect(listDoubt(state, [known(3, answer([{ key: phone.member }], { removed: [phone.member] }))], [])).toEqual({ why: "first_signer_removed", pcs: [E(3)] });
   });
@@ -743,26 +1105,14 @@ describe("the guards of a carried device's check, its asks and its sign-in", () 
   });
 
   test("a carried device asks the PCs that have not agreed for three days after its join, and remembers the ones that did (A24, A25)", async () => {
-    const moving = movingWorld();
-    const setting = await inUse(moving, { silent: true });
-    const { laptop, phone, world } = setting;
-    const silent = setting.silent!;
-    phone.record(phone.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
-    await phone.device.list.sync();
-    laptop.record(laptop.kept()!.pcs, moving.seconds() - MIGRATION_ANSWER_SECONDS);
-    expect((await laptop.device.list.sync()).status).toMatchObject({ at: "following", asks: [silent.endpoint] });
+    const { laptop, phone, silent, world, answer } = await joinedOnOnePc();
     // it agrees once; what it says later of the starter (it lets no key of it in) is no doubt from a PC that agreed
-    laptop.answers.set(world.account, silent.endpoint, moving.answer([{ key: phone.signIn }]));
+    laptop.answers.set(world.account, silent.endpoint, answer([{ key: phone.signIn }]));
     expect((await laptop.device.list.sync()).status).not.toHaveProperty("asks");
-    laptop.answers.set(world.account, silent.endpoint, moving.answer([]));
+    laptop.answers.set(world.account, silent.endpoint, answer([]));
     expect((await laptop.device.list.sync()).status).not.toHaveProperty("doubt");
-    // another device, joined the same way, whose PC stays silent: asked for three days, then no more (the join is
-    // moved back rather than the clock, which the account service's sign-in would not outlive)
-    const late = await inUse(movingWorld(), { silent: true });
-    late.phone.record(late.phone.kept()!.pcs, late.seconds() - MIGRATION_ANSWER_SECONDS);
-    await late.phone.device.list.sync();
-    late.laptop.record(late.laptop.kept()!.pcs, late.seconds() - MIGRATION_ANSWER_SECONDS);
-    expect((await late.laptop.device.list.sync()).status).toMatchObject({ asks: [late.silent!.endpoint] });
+    // another device, joined the same way, whose PC stays silent: asked for three days, then no more
+    const late = await joinedOnOnePc();
     const joined = readJoined(await late.laptop.device.lists.get("joined" as never, late.world.account))!;
     await late.laptop.device.lists.set("joined" as never, late.world.account, joinedRecord({ ...joined, at: joined.at - MIGRATION_ANSWER_SECONDS - 60 }));
     expect((await late.laptop.device.list.sync()).status).not.toHaveProperty("asks");
@@ -811,16 +1161,11 @@ describe("a key this device blocked after its birth was signed, carried in all t
     const setting = await inUse();
     const { phone, laptop, world } = setting;
     if (given.stored === true) world.fake.tamperAccount(world.account, { withholdAnswer: true });
-    else {
-      phone.device.wire.answer = (request) => {
-        if (request.method === "POST" && new URL(request.url).pathname === "/v2/lists") throw new TypeError("the request never arrived");
-        return null;
-      };
-    }
+    else phone.device.wire.answer = dropBirth();
     expect((await phone.device.list.sync()).status).toMatchObject({ at: "none", why: "moving", move: { why: "sending" } });
     phone.device.wire.answer = null;
     world.fake.untamperAccount(world.account);
-    const block = { v: 1, kind: "block", id: "f".repeat(64), account: world.account, target: laptop.signIn, target_no: 2, signer: phone.signIn, signer_no: 1, signed_at: "2026-11-25T00:00:00Z", nonce: "n", signature: "s" } as never;
+    const block = fakeBlock(world.account, phone.signIn, laptop.signIn, "f");
     expect(await keepUnsent(phone.device.store, phone.device.session, [block])).toBe(true);
     return { ...setting, block };
   }
@@ -829,7 +1174,6 @@ describe("a key this device blocked after its birth was signed, carried in all t
 
   test("the block refused for good: the birth goes as it is, and the device's first entry in the list removes the laptop", async () => {
     const { phone, laptop, world, block, birthsSent } = await blockedAfterTheBirth();
-    // the account service refuses the block for good: it never freezes the laptop's sign-in
     await postKept(phone.device.store, phone.device.session, [block], async () => { throw new AccountServiceError(403, "signer_not_older", "x"); });
     const view = await phone.device.list.sync();
     expect(new Set(birthsSent(phone.device).map((sent) => JSON.stringify(sent.body))).size).toBe(1);
@@ -843,13 +1187,11 @@ describe("a key this device blocked after its birth was signed, carried in all t
 
   test("the service placed the birth it was never sent again: the device follows it, and its first entry there removes the laptop", async () => {
     const { phone, laptop, world, birthsSent } = await blockedAfterTheBirth({ stored: true });
-    // the block has no answer yet: the kept birth is held, but the service placed the first request all the same
     const view = await phone.device.list.sync();
     expect(birthsSent(phone.device)).toHaveLength(1);
     expect(view.status).toMatchObject({ at: "following", standing: "in", list: world.held().id });
     const born = (birthsSent(phone.device)[0]!.body!.entries as string[]).length + 1;
     expect(after(world.held().entries, born)[0]).toMatchObject({ signer: phone.member, kind: { kind: "remove", ends: laptop.signIn } });
-    // the notice says the laptop was removed, and offers no Not me on it
     const notice = await phone.device.list.notice!(world.account);
     expect(notice?.devices.map((row) => row.key)).not.toContain(laptop.signIn);
     expect(notice?.removed).toEqual([{ key: laptop.signIn, name: { label: "Laptop", os: null } }]);
@@ -858,18 +1200,14 @@ describe("a key this device blocked after its birth was signed, carried in all t
   test("until the removal is placed, the device signs nothing else in the list", async () => {
     const { phone, world, block } = await blockedAfterTheBirth();
     await postKept(phone.device.store, phone.device.session, [block], async () => { throw new AccountServiceError(403, "signer_not_older", "x"); });
-    // the removal's request gets no answer
-    phone.device.wire.answer = (request) => request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")
-      ? Response.json({ error: { code: "unavailable", message: "x" } }, { status: 503 }) : null;
+    phone.device.wire.answer = entriesBusy("unavailable");
     await phone.device.list.sync();
     expect(phone.device.list.writer()).toBeNull();
     phone.device.wire.answer = null;
     await phone.device.list.sync();
     expect(phone.device.list.writer()).not.toBeNull();
     const removals = phone.device.sent.filter((one) => one.route === `POST /v2/lists/${world.held().id}/entries`).map((one) => JSON.stringify(one.body));
-    // kept and sent again as it is
     expect(removals.length).toBeGreaterThanOrEqual(2);
     expect(new Set(removals).size).toBe(1);
   });
 });
-

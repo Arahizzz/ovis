@@ -1,10 +1,16 @@
 import { describe, expect, it } from "bun:test";
+import { act, createElement } from "react";
 import { kindBody, lapsedRemovals, LIST_LEVEL, listView, replayList, signCard, signListEntry, type ListState } from "../../../shared/account-list.ts";
 import { entryFromText, entryToText, readBody, signEntry } from "../../../shared/account-list-entry.ts";
+import { ListDevices, RemoveDialog, showsListDevices } from "../../components/ListDevices.tsx";
+import { withPage, type Page } from "../page.fixture.ts";
+import { SettingsProvider } from "../settings.ts";
+import { withProperties } from "../test-helpers.ts";
 import type { AccountListView, ListWriter } from "./accountList.ts";
 import { askingPc, listWorld, postPcKeys, type WorldDevice } from "./accountList.test-helpers.ts";
 import { allowDevice, type AllowOutcome } from "./listAllow.ts";
 import { deviceListKeys, type DeviceListKeys } from "./listKeys.ts";
+import { listNewcomers } from "./listNotices.ts";
 import { WRITE_RESENDS } from "./listWrite.ts";
 import {
   cameInThrough, carriedPcs, removalRequest, removeFromList, removeOtherDevices, removeSelf, scopeOf, tidyList,
@@ -28,6 +34,21 @@ const kinds = (texts: readonly string[]): string[] => texts.map((text) => readBo
 const ends = (text: string): unknown => readBody(entryFromText(text).body).ends;
 const noWait = { wait: async () => {} };
 const REMOVED: RemoveOutcome = { removed: true };
+const isIn = (w: World, key: string): boolean => listView(w.held().state).devices.some((row) => row.key === key && row.ended === null);
+
+/** `from` hands its place in the list to a new key of its own (a `device` entry with `rotates`, signed by its key). */
+async function handOver(w: World, from: WorldDevice, label = "Dana's tablet"): Promise<WorldDevice> {
+  const heir = await w.device({ label });
+  await heir.list.sync();
+  const next = (await heir.keys()).key;
+  const claim = (await from.service.listClaims(w.held().id)).find((each) => each.key === next);
+  if (claim === undefined) throw new Error("the new key was not claimed");
+  const old = await from.keys();
+  const rotation = await signListEntry(w.held().state, { kind: "device", key: claim.key, power: "full", role: "drive", until: null, enc: claim.enc, card: claim.card, sealed: null, rotates: true },
+    { key: old.key, privateKey: old.signs }, Math.floor(w.clock.now / 1000));
+  await from.service.placeEntries(w.held().id, [rotation.text], []);
+  return heir;
+}
 
 /** A device of the world let into the list by `by`, which then follows it. */
 async function letIn(w: World, by: WorldDevice, label: string): Promise<WorldDevice> {
@@ -512,24 +533,10 @@ describe("the clean-up ends what the kinds layer's lapsedRemovals names", () => 
 });
 
 describe("what the second Codex read of P13 found about Remove", () => {
-  /** `device` hands its place to a new key of its own (one that claimed its place first), with one entry that adds that key and ends its own. */
-  async function handOver(w: World, device: WorldDevice): Promise<string> {
-    const old = await device.keys();
-    const next = await w.device({ label: "Dana's tablet" });
-    await next.list.sync();
-    const key = (await next.keys()).key;
-    const list = w.held().id;
-    const claim = (await device.service.listClaims(list)).find((each) => each.key === key)!;
-    const rotation = await signListEntry(w.held().state, { kind: "device", key: claim.key, power: "full", role: "drive", until: null, enc: claim.enc, card: claim.card, sealed: null, rotates: true },
-      { key: old.key, privateKey: old.signs }, Math.floor(w.clock.now / 1000));
-    await device.service.placeEntries(list, [rotation.text], []);
-    return key;
-  }
-
   it("M5: a device that handed its place to a new key while the question was open is not reported removed: the removal names its heir and signs nothing", async () => {
     const { w, first, second } = await twoDevices();
     const asked = (await second.keys()).key;
-    const heir = await handOver(w, second);
+    const heir = (await (await handOver(w, second)).keys()).key;
     const before = w.held().entries.length;
     expect(await removeFromList(first.list, { keys: [asked], pcs: [] }, noWait)).toMatchObject({ removed: false, why: "handed", heirs: { [asked]: heir } });
     expect(w.held().entries).toHaveLength(before);
@@ -666,17 +673,173 @@ describe("what CodeRabbit read in #4637", () => {
     // the tablet let this phone in; the phone let a laptop in, then handed its place to a new key of its own
     const phone = await letIn(w, tablet, "Dana's phone");
     const laptop = await letIn(w, phone, "Laptop");
-    const heir = await w.device({ label: "Dana's phone" });
-    await heir.list.sync();
-    const next = (await heir.keys()).key;
-    const claim = (await phone.service.listClaims(w.held().id)).find((each) => each.key === next)!;
-    const old = await phone.keys();
-    const rotation = await signListEntry(w.held().state, { kind: "device", key: claim.key, power: "full", role: "drive", until: null, enc: claim.enc, card: claim.card, sealed: null, rotates: true },
-      { key: old.key, privateKey: old.signs }, Math.floor(w.clock.now / 1000));
-    await phone.service.placeEntries(w.held().id, [rotation.text], []);
+    const next = (await (await handOver(w, phone, "Dana's phone")).keys()).key;
     // the phone, by its new key, asks what came in through the tablet: not what it let in itself under its first key
     const arrivals = cameInThrough(w.held().state, (await tablet.keys()).key, next).map((arrival) => arrival.kind === "pc" ? arrival.endpoint : arrival.key);
     expect(arrivals).not.toContain((await laptop.keys()).key);
+  });
+});
+
+describe("P13 review: scopes, operations, handovers and RemoveDialog", () => {
+  it("G2: a Remove whose question was drawn for another member key of the same account and list signs nothing", async () => {
+    const { w, first: phone, second: tablet } = await twoDevices();
+    const gone = (await tablet.keys()).key;
+    const writer = phone.list.writer()!;
+    const before = w.held().entries.length;
+    const shown = { account: writer.account, list: writer.list, member: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEanotherkeythequestionwasdrawnfor" };
+    expect(await removeFromList(phone.list, { keys: [gone], pcs: [] }, { ...noWait, scope: shown })).toMatchObject({ removed: false, why: "changed" });
+    expect([w.held().entries.length, isIn(w, gone)]).toEqual([before, true]);
+  });
+
+  it("F-L1: a write whose shown scope no longer matches sends nothing, not the request kept for the same operation", async () => {
+    const { w, first: phone, second: tablet } = await twoDevices();
+    const gone = (await tablet.keys()).key;
+    let away = false;
+    phone.wire.answer = (request) => {
+      if (request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")) away = true;
+      return away ? Promise.reject(new TypeError("offline")) : null;
+    };
+    expect(await removeFromList(phone.list, { keys: [gone], pcs: [] }, { ...noWait, operation: `remove:${gone}` })).toMatchObject({ removed: false, why: "unknown" });
+    phone.wire.answer = null;
+    expect(isIn(w, gone)).toBe(true);
+    const writer = phone.list.writer()!;
+    const shown = { account: writer.account, list: writer.list, member: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEanotherkeythequestionwasdrawnfor" };
+    expect(await removeFromList(phone.list, { keys: [gone], pcs: [] }, { ...noWait, operation: `remove:${gone}`, scope: shown })).toMatchObject({ removed: false, why: "changed" });
+    expect(isIn(w, gone)).toBe(true);
+  });
+
+  it("F-M1: Remove with nothing ticked does not place what an earlier press of Remove on the same device ticked", async () => {
+    const { w, first: phone, second: lost } = await twoDevices();
+    const laptop = await letIn(w, lost, "Laptop");
+    const [d, e] = [(await lost.keys()).key, (await laptop.keys()).key];
+    let away = false;
+    phone.wire.answer = (request) => {
+      if (request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")) away = true;
+      return away ? Promise.reject(new TypeError("offline")) : null;
+    };
+    expect(await removeFromList(phone.list, { keys: [d, e], pcs: [] }, { ...noWait, operation: `remove:${d}` })).toMatchObject({ removed: false, why: "unknown" });
+    phone.wire.answer = null;
+    expect([isIn(w, d), isIn(w, e)]).toEqual([true, true]);
+    await removeFromList(phone.list, { keys: [d], pcs: [] }, { ...noWait, operation: `remove:${d}` });
+    expect(isIn(w, e)).toBe(true);
+  });
+
+  it("F-M3: a device that hands its place to a new key raises no new-device notice", async () => {
+    const { w, first: phone, second: tablet } = await twoDevices();
+    const self = (await phone.keys()).key;
+    await phone.list.sync();
+    const seen = { list: w.held().id, member: self, floor: phone.list.writer()!.state.footing.seq, closed: [] as string[] };
+    const heir = await handOver(w, tablet, "Dana's tablet");
+    await phone.list.sync();
+    const state = phone.list.writer()!.state;
+    const next = (await heir.keys()).key;
+    expect(listView(state).devices.some((row) => row.key === next && row.ended === null)).toBe(true);
+    expect(listNewcomers(state, self, seen)).toEqual([]);
+  });
+
+  it("F-M4: what came in through a device includes what it let in under the key it handed on", async () => {
+    const { w, first: phone, second: lost } = await twoDevices();
+    const thief = await letIn(w, lost, "Thief's laptop");
+    const heir = await handOver(w, lost, "Lost phone");
+    await phone.list.sync();
+    const writer = phone.list.writer()!;
+    const arrivals = cameInThrough(writer.state, (await heir.keys()).key, writer.keys.key);
+    expect(arrivals.map((arrival) => arrival.kind === "pc" ? arrival.endpoint : arrival.key)).toContain((await thief.keys()).key);
+  });
+
+  /** Runs a ListDevices/RemoveDialog test inside a configured happy-dom page. */
+  async function withDialogPage(run: (ctx: { page: Page; confirm: () => Promise<void>; said: () => string | null }) => Promise<void>): Promise<void> {
+    await withProperties(console, { warn: () => {} }, () => withPage("https://app.example/", async (page) => {
+      Object.defineProperties(page.window.navigator, {
+        languages: { configurable: true, value: ["en"] },
+        userAgent: { configurable: true, value: "Test" },
+        maxTouchPoints: { configurable: true, value: 0 },
+      });
+      Object.defineProperties(page.window, { innerWidth: { configurable: true, value: 1440 }, innerHeight: { configurable: true, value: 900 } });
+      page.mirrorGlobals(["Event", "HTMLElement"]);
+      page.stubGlobals({ matchMedia: page.window.matchMedia.bind(page.window) });
+      const dialogs = () => [...page.window.document.body.querySelectorAll('[role="alertdialog"]')];
+      const only = <T>(nodes: readonly T[], label: string): T => {
+        const [node] = nodes;
+        if (nodes.length !== 1 || !node) throw new Error(`Expected one ${label}, found ${nodes.length}`);
+        return node;
+      };
+      const waitFor = async (done: () => boolean): Promise<void> => {
+        const deadline = Date.now() + 10_000;
+        while (!done()) {
+          if (Date.now() > deadline) throw new Error("what the press started did not end");
+          await Bun.sleep(25);
+          await act(async () => {});
+        }
+      };
+      const confirm = async (): Promise<void> => {
+        const dialog = only(dialogs(), "removal dialog");
+        const button = only([...dialog.querySelectorAll("button")].filter((node) => node.textContent === "Remove"), "Remove button");
+        await act(async () => { button.click(); });
+        await waitFor(() => { const [open] = dialogs(); return !open || open.querySelector('[role="alert"]') !== null; });
+      };
+      const said = (): string | null => {
+        const [open] = dialogs();
+        return open ? only([...open.querySelectorAll('[role="alert"]')], "removal alert").textContent : null;
+      };
+      await run({ page, confirm, said });
+    }));
+  }
+
+  it("G16: Remove acts for the member key its question was drawn for: a page that writes by another key now removes nothing", async () => {
+    await withDialogPage(async ({ page, confirm, said }) => {
+      const { w, first: phone, second: tablet } = await twoDevices();
+      const view = await phone.list.sync();
+      const drawn = { ...view, devices: view.devices.map((row) => (row.self ? { ...row, key: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEthekeythequestionwasdrawnfor" } : row)) };
+      await page.render(createElement(SettingsProvider, { children: createElement(ListDevices, { list: phone.list, view: drawn }) }));
+      await act(async () => { page.one<HTMLButtonElement>('button[data-action="remove-device"]').click(); });
+      await confirm();
+      expect(said()).toBe("Your sign-in changed while this was asked. Nothing was removed.");
+      expect(isIn(w, (await tablet.keys()).key)).toBe(true);
+    });
+  });
+
+  it("G17: Remove after a Not me whose outcome is not known waits for that change: it does not place what Not me ticked", async () => {
+    await withDialogPage(async ({ page, confirm, said }) => {
+      const { w, first: phone, second: stranger } = await twoDevices();
+      const added = await letIn(w, stranger, "Stranger's laptop");
+      const view = await phone.list.sync();
+      const key = (await stranger.keys()).key;
+      const dialog = (ticked: boolean) => createElement(SettingsProvider, { children: createElement(RemoveDialog, { list: phone.list, view, removing: key, name: "Stranger's phone", ticked, onClose: () => {}, onRemoved: () => {} }) });
+      let away = false;
+      phone.wire.answer = (request) => {
+        if (request.method === "POST" && new URL(request.url).pathname.endsWith("/entries")) away = true;
+        return away ? Promise.reject(new TypeError("offline")) : null;
+      };
+      await page.render(dialog(true));
+      await confirm();
+      expect(said()).toBe("Whether Stranger's phone was removed is not known yet. Look at the list again in a moment.");
+      await page.render(null);
+      phone.wire.answer = null;
+      await page.render(dialog(false));
+      await confirm();
+      expect(said()).toBe("An earlier change is still waiting: try it again or cancel it first.");
+      expect([isIn(w, key), isIn(w, (await added.keys()).key)]).toEqual([true, true]);
+    });
+  });
+
+  it("F-M2: removes the device on the press after a second handover, instead of asking again for the same old key forever", async () => {
+    await withDialogPage(async ({ page, confirm, said }) => {
+      const { w, first: phone, second: tablet } = await twoDevices();
+      const view = await phone.list.sync();
+      if (!showsListDevices(view, phone.session.account)) throw new Error("the device does not show the list");
+      await page.render(createElement(SettingsProvider, { children: createElement(ListDevices, { list: phone.list, view }) }));
+      await act(async () => { page.one<HTMLButtonElement>('button[data-action="remove-device"]').click(); });
+      const firstHeir = await handOver(w, tablet, "Stolen tablet");
+      await confirm();
+      expect(said()).toBe("Dana's tablet moved to a new key since you asked. Nothing was removed: press Remove again to remove it.");
+      const secondHeir = await handOver(w, firstHeir, "Stolen tablet");
+      await confirm();
+      expect(said()).toBe("Dana's tablet moved to a new key since you asked. Nothing was removed: press Remove again to remove it.");
+      await confirm();
+      expect(said()).toBeNull();
+      expect(isIn(w, (await secondHeir.keys()).key)).toBe(false);
+    });
   });
 });
 

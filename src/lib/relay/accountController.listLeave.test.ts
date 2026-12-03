@@ -9,6 +9,7 @@ import { removeFromList, scopeOf } from "../account/listRemoveDevice.ts";
 import { memoryListLock } from "../account/listStore.ts";
 import { newKey, type AccountSession } from "../account/store.ts";
 import { signInReturn } from "../account/signin.ts";
+import { withGlobals } from "../test-helpers.ts";
 import { createAccountController } from "./accountController.ts";
 import type { ShellDeviceStore } from "./device.ts";
 import { createShellTestPage } from "./shell.test.tsx";
@@ -62,7 +63,7 @@ describe("the hosted shell and a device's place in its account's signed list", (
       const { pathname } = new URL(request.url);
       asked.push(`${request.method} ${pathname}`);
       if (pathname === "/v1/pcs") return directoryEnded ? Response.json({ error: { code: "unauthorized", message: "Signed out" } }, { status: 401 }) : Response.json({ pcs: [] });
-      if (pathname === "/v1/signout/all") return new Response(null, { status: 204 });
+      if (pathname === "/v1/signout" || pathname === "/v1/signout/all") return new Response(null, { status: 204 });
       return Response.json({ error: { code: "not_found", message: "No such route" } }, { status: 404 });
     },
     renderApp: () => ({ render() {}, unmount() {} }),
@@ -439,9 +440,6 @@ describe("the hosted shell and a device's place in its account's signed list", (
   };
 
   describe("C07: in the phone app, sign out every device signs in again in place and reads the list again before it signs out", () => {
-    const savedFetch = globalThis.fetch;
-    afterEach(() => { Reflect.deleteProperty(globalThis, "Capacitor"); globalThis.fetch = savedFetch; });
-
     it("a device let in while the sign-in again was out is asked about, and nobody is signed out", async () => {
       const { w, first, second } = await twoDevices();
       const pc = await addListPc(w, first, "Desk");
@@ -452,16 +450,19 @@ describe("the hosted shell and a device's place in its account's signed list", (
       await shell.refresh(true);
       await first.list.sync();
       const named = [(await second.keys()).key];
-      // the app's own sign-in sheet; while it is up, the PC lets the kitchen tablet in
-      Object.defineProperty(globalThis, "Capacitor", { configurable: true, value: { isNativePlatform: () => true, getPlatform: () => "ios", PluginHeaders: [{ name: "OvisAuth" }], nativePromise: async () => ({ idToken: "apple-id-token" }) } });
-      globalThis.fetch = Object.assign(async () => {
-        await admitByPc(w, pc, kitchen);
-        return Response.json({ access_token: w.fake.issueToken(w.account), refresh_token: "refresh-again", expires_in: 3600, account: w.account, provider: "apple" });
-      }, { preconnect: savedFetch.preconnect });
-      asked = [];
-      const said = await shell.signOutEverywhere(undefined, { confirmed: named, shown: { account: w.account, scope: scopeOf(first.list.view()) } });
-      expect(said).toBe("Unnamed device came into your account since you asked. Nobody was signed out: ask again.");
-      expect(asked.filter((call) => call === "POST /v1/signout/all")).toHaveLength(1);
+      const savedFetch = globalThis.fetch;
+      await withGlobals({
+        Capacitor: { isNativePlatform: () => true, getPlatform: () => "ios", PluginHeaders: [{ name: "OvisAuth" }], nativePromise: async () => ({ idToken: "apple-id-token" }) },
+        fetch: Object.assign(async () => {
+          await admitByPc(w, pc, kitchen);
+          return Response.json({ access_token: w.fake.issueToken(w.account), refresh_token: "refresh-again", expires_in: 3600, account: w.account, provider: "apple" });
+        }, { preconnect: savedFetch.preconnect }),
+      }, async () => {
+        asked = [];
+        const said = await shell.signOutEverywhere(undefined, { confirmed: named, shown: { account: w.account, scope: scopeOf(first.list.view()) } });
+        expect(said).toBe("Unnamed device came into your account since you asked. Nobody was signed out: ask again.");
+        expect(asked.filter((call) => call === "POST /v1/signout/all")).toHaveLength(1);
+      });
     });
   });
 
@@ -581,5 +582,40 @@ describe("the hosted shell and a device's place in its account's signed list", (
     expect(said).toBe("Kitchen tablet came into your account since you asked. Nobody was signed out: ask again.");
     expect(kinds(w.held().entries)).toEqual(["genesis", "device", "device"]);
     expect(asked).not.toContain("POST /v1/signout/all");
+  });
+
+  it("G13: Sign out drawn for an account with no list ends nothing where another account's sign-in is stored now", async () => {
+    const w = listWorld("acct_owner", Date.now());
+    w.fake.listAccounts = "";
+    const device = await w.device({ label: "Dana's laptop" });
+    const shell = shellOf(device);
+    await shell.refresh(true);
+    shell.signOut({ account: "acct_shown_before", scope: null });
+    await until(() => shell.state?.kind === "signed-in");
+    expect(await device.store.get("session")).toEqual(device.session);
+  });
+
+  it("G14: Disconnect drawn for an account with no list leaves nothing where another account's sign-in is stored now", async () => {
+    const w = listWorld("acct_owner", Date.now());
+    w.fake.listAccounts = "";
+    const device = await w.device({ label: "Dana's laptop" });
+    const shell = shellOf(device);
+    await shell.refresh(true);
+    expect(await shell.leave({ account: "acct_shown_before", scope: null })).toEqual({ left: false, message: "Your sign-in changed while this was asked. Nothing was removed." });
+    expect(await device.store.get("session")).toEqual(device.session);
+  });
+
+  it("G15: Sign out drawn for another member key of the same list ends nothing: not the sign-in, not the membership", async () => {
+    const w = listWorld("acct_owner", Date.now());
+    const device = await w.device({ label: "Dana's laptop" });
+    await device.list.sync();
+    const shell = shellOf(device);
+    await shell.refresh(true);
+    const writer = device.list.writer()!;
+    const before = w.held().entries.length;
+    shell.signOut({ account: w.account, scope: { account: w.account, list: writer.list, member: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEanotherkeythequestionwasdrawnfor" } });
+    await until(() => shell.state?.kind === "signed-in");
+    expect(await device.store.get("session")).toEqual(device.session);
+    expect(w.held().entries).toHaveLength(before);
   });
 });

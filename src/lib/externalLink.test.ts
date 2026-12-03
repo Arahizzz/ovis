@@ -2,18 +2,12 @@ import { describe, expect, it } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createWebLinkOpener, ExternalLink, isWebLink, openExternal, reserveTab } from "./externalLink.ts";
+import { withGlobals } from "./test-helpers.ts";
 
 /** Runs `run` with `window.open` answering `answer`, and gives back each call's arguments. */
 function withWindowOpen(answer: (url: string) => unknown, run: () => void): unknown[][] {
   const calls: unknown[][] = [];
-  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
-  Object.defineProperty(globalThis, "window", { configurable: true, value: { open: (...args: unknown[]) => { calls.push(args); return answer(args[0] as string); } } });
-  try {
-    run();
-  } finally {
-    if (original) Object.defineProperty(globalThis, "window", original);
-    else Reflect.deleteProperty(globalThis, "window");
-  }
+  withGlobals({ window: { open: (...args: unknown[]) => { calls.push(args); return answer(args[0] as string); } } }, run);
   return calls;
 }
 
@@ -43,22 +37,12 @@ describe("the desktop app's browser for links", () => {
   function inDesktopApp(run: () => void): { bridged: string[]; tabs: unknown[][] } {
     const bridged: string[] = [];
     const tabs: unknown[][] = [];
-    const originals = { window: Object.getOwnPropertyDescriptor(globalThis, "window"), document: Object.getOwnPropertyDescriptor(globalThis, "document"), location: Object.getOwnPropertyDescriptor(globalThis, "location") };
     const ovisBrowsers = { list: async () => null, choose: async () => {}, open: (url: string) => { bridged.push(url); } };
-    Object.defineProperty(globalThis, "window", { configurable: true, value: { ovisBrowsers, open: (...args: unknown[]) => { tabs.push(args); return null; } } });
-    Object.defineProperty(globalThis, "location", { configurable: true, value: { origin: "http://127.0.0.1:7317" } });
-    Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => {
-      const link = { href: "", target: "", rel: "", click: () => tabs.push([link.href, link.target, link.rel]) };
-      return link;
-    } } });
-    try {
-      run();
-    } finally {
-      for (const name of ["window", "document", "location"] as const) {
-        if (originals[name]) Object.defineProperty(globalThis, name, originals[name]);
-        else Reflect.deleteProperty(globalThis, name);
-      }
-    }
+    withGlobals({
+      window: { ovisBrowsers, open: (...args: unknown[]) => { tabs.push(args); return null; } },
+      location: { origin: "http://127.0.0.1:7317" },
+      document: { createElement: () => { const link = { href: "", target: "", rel: "", click: () => tabs.push([link.href, link.target, link.rel]) }; return link; } },
+    }, run);
     return { bridged, tabs };
   }
 
@@ -113,19 +97,11 @@ describe("openWebLink", () => {
     const clicked: Record<string, string>[] = [];
     const opened: { closed: boolean; location: { href: string }; focus: () => void; focused: number }[] = [];
     let blocked = false;
-    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
-    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-    Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => {
-      const link = { href: "", target: "", rel: "", click: () => clicked.push({ href: link.href, target: link.target, rel: link.rel }) };
-      return link;
-    } } });
-    Object.defineProperty(globalThis, "window", { configurable: true, value: { open: (uri: string) => {
-      if (blocked) return null;
-      const tab = { closed: false, location: { href: uri }, focused: 0, focus() { this.focused++; } };
-      opened.push(tab);
-      return tab;
-    } } });
-    try {
+    withGlobals({
+      document: { createElement: () => { const link = { href: "", target: "", rel: "", click: () => clicked.push({ href: link.href, target: link.target, rel: link.rel }) }; return link; } },
+      window: { open: (uri: string) => { if (blocked) return null; const tab = { closed: false, location: { href: uri }, focused: 0, focus() { this.focused++; } }; opened.push(tab); return tab; } },
+      Capacitor: undefined,
+    }, () => {
       const open = createWebLinkOpener();
       open("https://one.example", false);
       open("https://two.example", true);
@@ -157,13 +133,7 @@ describe("openWebLink", () => {
       createWebLinkOpener()("https://app.example", true);
       expect(opened).toHaveLength(3);
       expect(clicked.at(-1)).toEqual({ href: "https://app.example", target: "_blank", rel: "noopener noreferrer" });
-    } finally {
-      Reflect.deleteProperty(globalThis, "Capacitor");
-      if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
-      else Reflect.deleteProperty(globalThis, "document");
-      if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
-      else Reflect.deleteProperty(globalThis, "window");
-    }
+    });
   });
 
   it.each([
@@ -173,23 +143,15 @@ describe("openWebLink", () => {
   ])("opens a terminal or chat link with tab reuse on in the %s Home Screen app", (_, userAgent, handOff) => {
     const clicked: string[] = [];
     const opened: string[] = [];
-    const saved = ["document", "window", "navigator", "location"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
-    const values: Record<string, unknown> = {
+    withGlobals({
       document: { createElement: () => { const link = { href: "", target: "", rel: "", click: () => clicked.push(link.href) }; return link; } },
       window: { open: (uri: string) => { opened.push(uri); return null; } },
       navigator: { userAgent, maxTouchPoints: 5, standalone: true },
       location: { origin: "https://ovis.example.com" },
-    };
-    for (const [key] of saved) Object.defineProperty(globalThis, key, { configurable: true, value: values[key] });
-    try {
+    }, () => {
       openExternal("https://gitlab.com/issues/7", "link", true);
       openExternal("https://ovis.example.com/x", "link");
-    } finally {
-      for (const [key, descriptor] of saved) {
-        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-        else Reflect.deleteProperty(globalThis, key);
-      }
-    }
+    });
     expect({ clicked, opened }).toEqual(handOff
       ? { clicked: ["x-safari-https://gitlab.com/issues/7", "https://ovis.example.com/x"], opened: [] }
       : { clicked: ["https://gitlab.com/issues/7", "https://ovis.example.com/x"], opened: ["https://gitlab.com/issues/7"] });

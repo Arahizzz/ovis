@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { act, createElement, Fragment, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import { stubProperties, withLanguages } from "../lib/test-helpers.ts";
 
 import { SettingsProvider } from "../lib/settings.ts";
 import { inputWas, placeSentence, sentenceHoles, sentenceRoom, SettingsBare, SettingsRow, Stepper, Toggle, typedStep, useRowSentence } from "./SettingsControls.tsx";
@@ -177,7 +178,6 @@ describe("where a row's sentence goes (#3275)", () => {
 });
 
 describe("a row's sentence, as its hook keeps it (#3275)", () => {
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   const rows = new Map<string, ReturnType<typeof useRowSentence>>();
   const row = (name = "a") => rows.get(name)!;
@@ -226,23 +226,14 @@ describe("a row's sentence, as its hook keeps it (#3275)", () => {
   beforeEach(() => {
     page = openPage();
     jest.useFakeTimers();
-    Object.defineProperty(page.window, "setTimeout", { configurable: true, value: setTimeout });
-    Object.defineProperty(page.window, "clearTimeout", { configurable: true, value: clearTimeout });
-    for (const [name, value] of Object.entries({ HTMLElement: page.window.HTMLElement, HTMLInputElement: page.window.HTMLInputElement, HTMLTextAreaElement: page.window.HTMLTextAreaElement })) {
-      descriptors.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-      Object.defineProperty(globalThis, name, { configurable: true, value });
-    }
+    stubProperties(page.window, { setTimeout, clearTimeout });
+    page.mirrorGlobals(["HTMLElement", "HTMLInputElement", "HTMLTextAreaElement"]);
   });
 
   afterEach(async () => {
     jest.useRealTimers();
     await page.close();
     rows.clear();
-    for (const [name, was] of descriptors) {
-      if (was) Object.defineProperty(globalThis, name, was);
-      else Reflect.deleteProperty(globalThis, name);
-    }
-    descriptors.clear();
   });
 
   it("shows on a focus the keyboard moved, not on one the app gives back after Escape or Enter, nor on a pointer's", async () => {
@@ -352,17 +343,9 @@ describe("a row's sentence, as its hook keeps it (#3275)", () => {
 });
 
 describe("a row's sentence describes its control (#3275)", () => {
-  const render = (bare: boolean, control: ReactNode = createElement(Toggle, { label: "Collapse work", checked: false, onChange: () => {} })): string => {
-    const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
-    Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
-    try {
-      return renderToStaticMarkup(createElement(SettingsProvider, null, createElement(SettingsBare.Provider, { value: bare },
-        createElement(SettingsRow, { label: "Collapse work", description: "Starts folded.", children: control }))));
-    } finally {
-      if (saved) Object.defineProperty(navigator, "languages", saved);
-      else Reflect.deleteProperty(navigator, "languages");
-    }
-  };
+  const render = (bare: boolean, control: ReactNode = createElement(Toggle, { label: "Collapse work", checked: false, onChange: () => {} })): string =>
+    withLanguages(["en"], () => renderToStaticMarkup(createElement(SettingsProvider, null, createElement(SettingsBare.Provider, { value: bare },
+      createElement(SettingsRow, { label: "Collapse work", description: "Starts folded.", children: control })))));
 
   it.each([["a page without sentences", true, "visually-hidden"], ["a page with sentences", false, "settings-description"]] as const)("on %s", (_page, bare, shownAs) => {
     const html = render(bare);

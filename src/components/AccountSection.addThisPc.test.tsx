@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { act, createElement, type ReactNode } from "react";
+import { act, createElement, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 
@@ -30,11 +30,17 @@ const offerOf = (key: string, name: string): string => encodeOffer({ v: 1, serve
 const otherKey = exportPublicKey(generateKeyPair().publicKey);
 const OTHER_SERVER = deriveServerId(importPublicKey(otherKey));
 const RELIST_MS = 9 * 60_000;
+const ADD = "Add this PC to my account";
+const ADD_OFF = "Add this PC to my account (relay off)";
+const STOP = "Stop waiting";
+const KEEP = "Keep waiting";
+const WAIT = "On another device of your account, choose Add on desk.";
+const ADDING = "Signed in. Adding this PC to your account…";
+const LIST_FAIL = "This PC could not be listed in your account. Try again.";
 const kept = (ago: number, listed = ago, over: Record<string, unknown> = {}): string => JSON.stringify({ name: "desk", until: at - ago + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at - listed, ...over });
 
 describe("AddThisPc", () => {
   let page: Page;
-  let locationDescriptor: PropertyDescriptor | undefined;
   const surfaces = new Map<HTMLDivElement, ReactNode>();
   let nextSurface: number;
   /**
@@ -130,8 +136,7 @@ describe("AddThisPc", () => {
     tab = page.window.sessionStorage;
     hidden = false;
     Object.defineProperty(page.window.document, "hidden", { configurable: true, get: () => hidden });
-    locationDescriptor = Object.getOwnPropertyDescriptor(globalThis, "location");
-    Object.defineProperty(globalThis, "location", { configurable: true, value: page.window.location });
+    page.mirrorGlobals(["location"]);
     const answer = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const url = new URL(String(input instanceof Request ? input.url : input), "http://localhost");
       if (url.hostname === "127.0.0.1" && url.port !== "") return loopbackFetch(input, init);
@@ -205,8 +210,6 @@ describe("AddThisPc", () => {
     await page.close();
     setTransport(nativeTransport);
     for (const undo of restore) undo();
-    if (locationDescriptor) Object.defineProperty(globalThis, "location", locationDescriptor);
-    else Reflect.deleteProperty(globalThis, "location");
   });
 
   const unbound = (): AccountService => service();
@@ -228,10 +231,10 @@ describe("AddThisPc", () => {
     await renderSurfaces();
     surface.remove();
   }
-  const mount = (signedInAs: string | null = null, adds = true): Promise<HTMLDivElement> => {
+  const mount = (signedInAs: string | null = null, adds = true, extra: Partial<ComponentProps<typeof AddThisPc>> = {}): Promise<HTMLDivElement> => {
     let fresh = signedInAs === null ? null : { account: signedInAs, adds };
     const signedInHere = (): { account: string; adds: boolean } | null => { const taken = fresh; fresh = null; return taken; };
-    return draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere, opensAll: () => onePress.opensAll }) }));
+    return draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere, opensAll: () => onePress.opensAll, ...extra }) }));
   };
   const words = (surface: HTMLDivElement): string => [...surface.querySelectorAll("p")].map((node) => node.textContent ?? "").join("\n");
   /** A button as these tests name it: the relay-off offer reads like the plain one, and is told apart by its mark. */
@@ -244,12 +247,24 @@ describe("AddThisPc", () => {
     await settle();
   };
   const buttons = (surface: HTMLDivElement): string[] => [...surface.querySelectorAll("button")].map(named);
-  const links = (): number => asked.filter((request) => request.path === "/api/relay/link").length;
+  const paths = (): string[] => asked.map((request) => request.path);
+  const countPath = (path: string): number => asked.filter((request) => request.path === path).length;
+  const links = (): number => countPath("/api/relay/link");
+  const closes = (): number => countPath("/api/relay/link/close");
+  const passes = (): number => countPath("/api/account/relay-account");
+  const windowPaths = (): string[] => asked.filter(({ path }) => path === "/api/relay/link" || path === "/api/relay/link/close").map(({ path }) => path);
+  const marker = (): Record<string, unknown> | null => { const raw = tab.getItem(MARKER); return raw === null ? null : JSON.parse(raw) as Record<string, unknown>; };
+  const setHostPage = (id: string): void => { page.stubGlobals({ location: { pathname: `/s/${id}/`, origin: "http://localhost" } }); };
+  const blockStorage = (): void => { Object.defineProperty(window, "sessionStorage", { configurable: true, get() { throw new Error("blocked"); } }); };
   const show = async (value: boolean): Promise<void> => { hidden = value; await act(async () => { page.window.document.dispatchEvent(new page.window.Event("visibilitychange")); }); };
-  const waitingFrom = async (): Promise<HTMLDivElement> => {
-    const renderer = await mount();
-    await press(renderer, "Add this PC to my account");
+  const waitingFrom = async (extra: Partial<ComponentProps<typeof AddThisPc>> = {}): Promise<HTMLDivElement> => {
+    const renderer = await mount(null, true, extra);
+    await press(renderer, ADD);
     return renderer;
+  };
+  const withRelay = async (run: (relay: Awaited<ReturnType<typeof realRelay>>) => Promise<void>): Promise<void> => {
+    const relay = await realRelay();
+    try { await run(relay); } finally { await relay.close(); }
   };
 
   async function realRelay() {
@@ -274,22 +289,21 @@ describe("AddThisPc", () => {
 
   test("after the press it says what to do on any signed-in device, and keeps the wait for a reload", async () => {
     const renderer = await waitingFrom();
-    expect(words(renderer)).toContain("On another device of your account, choose Add on desk.");
-    expect(words(renderer)).toContain("On another device of your account, choose Add on desk.");
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(words(renderer)).toContain(WAIT);
+    expect(buttons(renderer)).toEqual([STOP]);
     expect(directory).toEqual(["putPc"]);
-    expect(JSON.parse(tab.getItem(MARKER)!)).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
+    expect(marker()).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
   });
 
   test("one press: when the account service admits this PC, the press adds it with no digits and no wait", async () => {
     onePress.admits = true;
     const renderer = await waitingFrom();
     expect(words(renderer)).toContain("Added");
-    expect(words(renderer)).not.toContain("On another device of your account, choose Add on desk.");
+    expect(words(renderer)).not.toContain(WAIT);
     expect([directory, admitted]).toEqual([["putPc"], [ACCOUNT]]);
-    expect(asked.map((request) => request.path)).toContain("/api/account/one-press");
+    expect(paths()).toContain("/api/account/one-press");
     // the window the listing opened is closed again, and no wait is kept for a reload
-    expect(asked.map((request) => request.path)).toContain("/api/relay/link/close");
+    expect(paths()).toContain("/api/relay/link/close");
     expect(tab.getItem(MARKER)).toBeNull();
     await advance(REOPEN_MS);
     expect(links()).toBe(1);
@@ -300,40 +314,49 @@ describe("AddThisPc", () => {
     const release = hold("press");
     const renderer = await mount(ACCOUNT);
     await advance(ADDING_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     // a newer press waits with digits: its wait is kept, its window open
     onePress.admits = false;
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     expect(tab.getItem(MARKER)).not.toBeNull();
-    const closes = asked.filter((request) => request.path === "/api/relay/link/close").length;
+    const closedBefore = closes();
     onePress.pcStatus = 200;
     release();
     await settle();
     expect(tab.getItem(MARKER)).not.toBeNull();
-    expect(asked.filter((request) => request.path === "/api/relay/link/close").length).toBe(closes);
-    expect(words(renderer)).toContain("On another device of your account, choose Add on desk.");
+    expect(closes()).toBe(closedBefore);
+    expect(words(renderer)).toContain(WAIT);
   });
 
   test("PADD-5: a one-press success tells its owner once, so the account's list is read again", async () => {
     onePress.admits = true;
-
     let told = 0;
-    const renderer = await draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere: () => null, onListed: () => { told++; }, opensAll: () => onePress.opensAll }) }));
-    await press(renderer, "Add this PC to my account");
+    const renderer = await waitingFrom({ onListed: () => { told++; } });
     expect(words(renderer)).toContain("Added");
     expect(told).toBe(1);
   });
 
-  test("one press refused by the account service (no two-step sign-in, a stale sign-in, the daily cap) keeps today's digit wait, and the PC is never asked", async () => {
+  test.each([
+    ["one press refused by the account service (no two-step sign-in, a stale sign-in, the daily cap) keeps today's digit wait, and the PC is never asked",
+      () => {}, [ACCOUNT], false],
+    ["a PC whose step-2 switch is off is never tried in one press: the account service is not asked, and the digit wait comes",
+      () => { onePress.admits = true; onePress.opensAll = false; }, [], false],
+    ["a PC without the one-press route (an older Ovis, or the step-2 switch off) keeps today's digit wait",
+      () => { onePress.admits = true; onePress.pcStatus = 404; }, [ACCOUNT], true],
+  ] as const)("%s", async (_name, setup, expectAdmitted, callsPc) => {
+    setup();
     const renderer = await waitingFrom();
-    expect([directory, admitted]).toEqual([["putPc"], [ACCOUNT]]);
-    expect(asked.map((request) => request.path)).not.toContain("/api/account/one-press");
-    expect(words(renderer)).toContain("On another device of your account, choose Add on desk.");
+    expect([directory, admitted]).toEqual([["putPc"], [...expectAdmitted]]);
+    expect(paths().includes("/api/account/one-press")).toBe(callsPc);
+    expect(words(renderer)).toContain(WAIT);
+    expect(buttons(renderer)).toEqual([STOP]);
   });
 
   describe("sign in again from the wait", () => {
-    const WAIT = "On another device of your account, choose Add on desk.";
     const OFFER = "Sign in again now to add it right away.";
+    const NO_TWO_STEP = "This sign-in has no two-step sign-in.";
+    const OTHER_WAYS = "Add this PC from another device of your account and approve the number it shows here, or scan this PC's QR code with your phone.";
+    const TURN_ON = "To add it in one press, turn on two-step sign-in with your sign-in provider and sign in again.";
     /**
      * this page's own sign-in again, as these tests make it: `comes` says what the fresh sign-in comes to (a two-step
      * one or a plain one stored in the old one's place, another account's stored nowhere, a failure, no end yet, a
@@ -367,16 +390,11 @@ describe("AddThisPc", () => {
         }
       }
     };
-    const waitingWithOffer = async (): Promise<HTMLDivElement> => {
-
-      const renderer = await draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere: () => null, opensAll: () => onePress.opensAll, signInAgain }) }));
-      await press(renderer, "Add this PC to my account");
-      return renderer;
-    };
+    const waitingWithOffer = (): Promise<HTMLDivElement> => waitingFrom({ signInAgain });
     beforeEach(() => { comes = "two-step"; calls = []; installs = 0; });
     const pressedOnce = (renderer: HTMLDivElement): void => {
       expect(admitted).toEqual([ACCOUNT]);
-      expect(asked.map((request) => request.path)).not.toContain("/api/account/one-press");
+      expect(paths()).not.toContain("/api/account/one-press");
       expect(words(renderer)).not.toContain("Added");
     };
 
@@ -384,9 +402,9 @@ describe("AddThisPc", () => {
       comes = "held";
       const renderer = await waitingWithOffer();
       const other = await mount();
-      expect(buttons(other)).toEqual(["Stop waiting"]);
+      expect(buttons(other)).toEqual([STOP]);
       await press(renderer, "Sign in again");
-      await press(other, "Stop waiting");
+      await press(other, STOP);
       act(() => { release(); });
       await settle();
       expect(installs).toBe(0);
@@ -396,13 +414,12 @@ describe("AddThisPc", () => {
     test("Stop waiting in another copy before Sign in again is pressed here: no sign-in starts, nothing is stored or pressed", async () => {
       const renderer = await waitingWithOffer();
       const other = await mount();
-      await press(other, "Stop waiting");
+      await press(other, STOP);
       // this copy has not polled since: it still shows the offer, and the press finds the wait gone
       await press(renderer, "Sign in again");
       await settle();
       expect(installs).toBe(0);
       pressedOnce(renderer);
-      expect(words(renderer)).not.toContain("Added");
       expect(buttons(renderer)).not.toContain("Sign in again");
     });
 
@@ -416,7 +433,7 @@ describe("AddThisPc", () => {
       expect(installs).toBe(0);
       // the screen is gone: what reached the service and the PC says it all (only the first, refused press)
       expect(admitted).toEqual([ACCOUNT]);
-      expect(asked.map((request) => request.path)).not.toContain("/api/account/one-press");
+      expect(paths()).not.toContain("/api/account/one-press");
     });
 
     test("another sign-in of the account stored after the fresh one: the retry presses with no sign-in but the fresh one", async () => {
@@ -437,16 +454,14 @@ describe("AddThisPc", () => {
       await settle();
       expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
       pressedOnce(renderer);
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
+      expect(buttons(renderer)).toEqual([STOP]);
     });
 
     test("a listing refused for an old sign-in with no key offers Sign in again here, then lists and adds with the fresh one", async () => {
       putRefusal = new AccountServiceError(403, "session_not_fresh", "Sign in again on this device first");
-
-      const renderer = await draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere: () => null, opensAll: () => onePress.opensAll, signInAgain }) }));
-      await press(renderer, "Add this PC to my account");
+      const renderer = await waitingWithOffer();
       expect(words(renderer)).toContain("Sign in again to add it: your sign-in is more than ten minutes old.");
-      expect(words(renderer)).not.toContain("This PC could not be listed in your account. Try again.");
+      expect(words(renderer)).not.toContain(LIST_FAIL);
       expect(buttons(renderer)).toEqual(["Sign in again"]);
       expect(admitted).toEqual([]);
       // the fresh sign-in lists the PC, and its one press adds it
@@ -462,9 +477,7 @@ describe("AddThisPc", () => {
     test("a Sign in again for a refused listing that does not finish says so and offers it again", async () => {
       putRefusal = new AccountServiceError(403, "session_not_fresh", "Sign in again on this device first");
       comes = "fail";
-
-      const renderer = await draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere: () => null, opensAll: () => onePress.opensAll, signInAgain }) }));
-      await press(renderer, "Add this PC to my account");
+      const renderer = await waitingWithOffer();
       await press(renderer, "Sign in again");
       expect(words(renderer)).toContain("The sign-in did not finish. Try again.");
       expect(buttons(renderer)).toEqual(["Sign in again"]);
@@ -475,7 +488,7 @@ describe("AddThisPc", () => {
       const renderer = await waitingWithOffer();
       expect(words(renderer)).toContain(WAIT);
       expect(words(renderer)).toContain(OFFER);
-      expect(buttons(renderer)).toEqual(["Sign in again", "Stop waiting"]);
+      expect(buttons(renderer)).toEqual(["Sign in again", STOP]);
       expect(calls).toEqual([]);
     });
 
@@ -484,14 +497,10 @@ describe("AddThisPc", () => {
       await press(renderer, "Sign in again");
       expect(calls.map((call) => call.account)).toEqual([ACCOUNT]);
       expect(admitted).toEqual([ACCOUNT, ACCOUNT]);
-      expect(asked.map((request) => request.path)).toContain("/api/account/one-press");
+      expect(paths()).toContain("/api/account/one-press");
       expect(words(renderer)).toContain("Added");
       expect(tab.getItem(MARKER)).toBeNull();
     });
-
-    const NO_TWO_STEP = "This sign-in has no two-step sign-in.";
-    const OTHER_WAYS = "Add this PC from another device of your account and approve the number it shows here, or scan this PC's QR code with your phone.";
-    const TURN_ON = "To add it in one press, turn on two-step sign-in with your sign-in provider and sign in again.";
 
     test("a sign-in without two-step is told so and what works, and is offered no sign-in again", async () => {
       onePress.refusal = "two_step_required";
@@ -500,7 +509,7 @@ describe("AddThisPc", () => {
       expect(words(renderer)).toContain(WAIT);
       expect(words(renderer)).toContain(`${NO_TWO_STEP} ${OTHER_WAYS} ${TURN_ON}`);
       expect(words(renderer)).not.toContain(OFFER);
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
+      expect(buttons(renderer)).toEqual([STOP]);
       expect(calls).toEqual([]);
     });
 
@@ -516,27 +525,21 @@ describe("AddThisPc", () => {
       expect(words(renderer)).toContain(WAIT);
       expect(words(renderer)).toContain(said);
       expect(words(renderer)).not.toContain(OFFER);
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
+      expect(buttons(renderer)).toEqual([STOP]);
     });
 
-    test("another account's sign-in adds nothing: the plain wait goes on", async () => {
-      comes = "other";
+    test.each([
+      ["another account's sign-in adds nothing: the plain wait goes on", "other", null],
+      ["a failed sign-in adds nothing: the plain wait goes on, and the failure is said", "fail", "The sign-in did not finish. Try again."],
+    ] as const)("%s", async (_name, outcome, extraWords) => {
+      comes = outcome;
       const renderer = await waitingWithOffer();
       await press(renderer, "Sign in again");
       expect(admitted).toEqual([ACCOUNT]);
       expect(words(renderer)).toContain(WAIT);
-      expect(words(renderer)).not.toContain(OFFER);
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    });
-
-    test("a failed sign-in adds nothing: the plain wait goes on, and the failure is said", async () => {
-      comes = "fail";
-      const failed = await waitingWithOffer();
-      await press(failed, "Sign in again");
-      expect(admitted).toEqual([ACCOUNT]);
-      expect(words(failed)).toContain(WAIT);
-      expect(words(failed)).toContain("The sign-in did not finish. Try again.");
-      expect(buttons(failed)).toEqual(["Stop waiting"]);
+      if (extraWords === null) expect(words(renderer)).not.toContain(OFFER);
+      else expect(words(renderer)).toContain(extraWords);
+      expect(buttons(renderer)).toEqual([STOP]);
     });
 
     test("Stop waiting still stops, also while the sign-in again is under way, which then adds nothing", async () => {
@@ -544,39 +547,20 @@ describe("AddThisPc", () => {
       const renderer = await waitingWithOffer();
       await press(renderer, "Sign in again");
       expect(words(renderer)).toContain("Finish signing in in your browser.");
-      expect(buttons(renderer)).toEqual(["Cancel", "Stop waiting"]);
-      await press(renderer, "Stop waiting");
+      expect(buttons(renderer)).toEqual(["Cancel", STOP]);
+      await press(renderer, STOP);
       expect(calls[0]!.signal.aborted).toBe(true);
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+      expect(buttons(renderer)).toEqual([ADD]);
       expect(tab.getItem(MARKER)).toBeNull();
       expect(admitted).toEqual([ACCOUNT]);
     });
   });
 
-  test("a PC whose step-2 switch is off is never tried in one press: the account service is not asked, and the digit wait comes", async () => {
-    onePress.admits = true;
-    onePress.opensAll = false;
-    const renderer = await waitingFrom();
-    expect(admitted).toEqual([]);
-    expect(asked.map((request) => request.path)).not.toContain("/api/account/one-press");
-    expect(words(renderer)).toContain("On another device of your account, choose Add on desk.");
-  });
-
-  test("a PC without the one-press route (an older Ovis, or the step-2 switch off) keeps today's digit wait", async () => {
-    onePress.admits = true;
-    onePress.pcStatus = 404;
-    const renderer = await waitingFrom();
-    expect(words(renderer)).toContain("On another device of your account, choose Add on desk.");
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-  });
-
   test("tells its owner once when the press listed the PC, so the account's list is read again", async () => {
-
     const told: string[][] = [];
-    const onListed = (): void => { told.push([...directory]); };
-    const renderer = await draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere: () => null, onListed }) }));
+    const renderer = await mount(null, true, { onListed: () => { told.push([...directory]); }, opensAll: undefined });
     expect(told).toEqual([]);
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     expect(told).toEqual([["putPc"]]);
     await advance(REOPEN_MS);
     expect(told).toHaveLength(1);
@@ -595,11 +579,11 @@ describe("AddThisPc", () => {
     expect(directory).toEqual(["putPc"]);
     // (and the screen read once, before its offer, what this browser may do on the PC, then before every reopen which PC answers;
     // the one listing asked the PC for its own proof, then, named the account once more, whether it adds itself by the account's list)
-    expect(new Set(asked.map((request) => request.path))).toEqual(new Set(["/api/account/status", "/api/health", "/api/relay/link", "/api/account/pc-proof", "/api/account/relay-account", "/api/account/list/add"]));
-    expect(asked.filter((request) => request.path === "/api/account/pc-proof").length).toBe(1);
-    expect(asked.filter((request) => request.path === "/api/health").length).toBe(5);
-    expect(asked.filter((request) => request.path === "/api/account/relay-account").length).toBe(2);
-    expect(asked.filter((request) => request.path === "/api/account/list/add").length).toBe(1);
+    expect(new Set(paths())).toEqual(new Set(["/api/account/status", "/api/health", "/api/relay/link", "/api/account/pc-proof", "/api/account/relay-account", "/api/account/list/add"]));
+    expect(countPath("/api/account/pc-proof")).toBe(1);
+    expect(countPath("/api/health")).toBe(5);
+    expect(passes()).toBe(2);
+    expect(countPath("/api/account/list/add")).toBe(1);
   });
 
   test("goes on reopening after a refused attempt, as while Ovis restarts", async () => {
@@ -609,7 +593,7 @@ describe("AddThisPc", () => {
     pc.linkError = null;
     await advance(REOPEN_MS);
     expect(links()).toBe(3);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
   });
 
   test("reopens nothing while the page is hidden, and at once when it shows again", async () => {
@@ -630,79 +614,63 @@ describe("AddThisPc", () => {
     const release = hold("listPcs");
     await advance(RELIST_MS);
     expect(links()).toBe(2);
-
     pc.account = ACCOUNT;
     release();
     await settle();
-
     expect(directory).toEqual(["putPc"]);
     expect(words(renderer)).toContain("Added");
     expect(buttons(renderer)).toEqual([]);
     expect(tab.getItem(MARKER)).toBeNull();
-    expect(asked.filter(({ path }) => path === "/api/relay/link" || path === "/api/relay/link/close").map(({ path }) => path))
-      .toEqual(["/api/relay/link", "/api/relay/link", "/api/relay/link/close"]);
+    expect(windowPaths()).toEqual(["/api/relay/link", "/api/relay/link", "/api/relay/link/close"]);
   });
 
   test("an Add press closes the window it opened if the PC binds during the directory read", async () => {
     const renderer = await mount();
     const release = hold("listPcs");
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     expect(links()).toBe(1);
-
     pc.account = ACCOUNT;
     release();
     await settle();
-
     expect(words(renderer)).toContain("Added");
     expect(directory).toEqual([]);
     expect(tab.getItem(MARKER)).toBeNull();
-    expect(asked.filter(({ path }) => path === "/api/relay/link" || path === "/api/relay/link/close").map(({ path }) => path))
-      .toEqual(["/api/relay/link", "/api/relay/link/close"]);
+    expect(windowPaths()).toEqual(["/api/relay/link", "/api/relay/link/close"]);
   });
 
-  test("a retry that finds membership leaves an independently opened codeless window open", async () => {
-    const relay = await realRelay();
-    try {
-      const renderer = await mount();
-      const release = hold("listPcs");
-      await press(renderer, "Add this PC to my account");
-      expect(relay.approvals.windowOpen()).toBe(true);
+  test("a retry that finds membership leaves an independently opened codeless window open", () => withRelay(async (relay) => {
+    const renderer = await mount();
+    const release = hold("listPcs");
+    await press(renderer, ADD);
+    expect(relay.approvals.windowOpen()).toBe(true);
+    pc.account = ACCOUNT;
+    expect((await relay.copyLink()).status).toBe(200);
+    release();
+    await settle();
+    expect(words(renderer)).toContain("Added");
+    expect(relay.approvals.windowOpen()).toBe(true);
+  }));
 
-      pc.account = ACCOUNT;
-      expect((await relay.copyLink()).status).toBe(200);
-      release();
-      await settle();
-
-      expect(words(renderer)).toContain("Added");
-      expect(relay.approvals.windowOpen()).toBe(true);
-    } finally { await relay.close(); }
-  });
-
-  test("a periodic relist finding membership closes its window even when session storage is blocked", async () => {
-    const relay = await realRelay();
-    try {
-      Object.defineProperty(window, "sessionStorage", { configurable: true, get() { throw new Error("blocked"); } });
-      const renderer = await waitingFrom();
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
-      await show(true);
-      const release = hold("listPcs");
-      await advance(RELIST_MS);
-      expect(links()).toBe(2);
-      expect(relay.approvals.windowOpen()).toBe(true);
-
-      pc.account = ACCOUNT;
-      release();
-      await settle();
-
-      expect(words(renderer)).toContain("Added");
-      expect(relay.approvals.windowOpen()).toBe(false);
-    } finally { await relay.close(); }
-  });
+  test("a periodic relist finding membership closes its window even when session storage is blocked", () => withRelay(async (relay) => {
+    blockStorage();
+    const renderer = await waitingFrom();
+    expect(buttons(renderer)).toEqual([STOP]);
+    await show(true);
+    const release = hold("listPcs");
+    await advance(RELIST_MS);
+    expect(links()).toBe(2);
+    expect(relay.approvals.windowOpen()).toBe(true);
+    pc.account = ACCOUNT;
+    release();
+    await settle();
+    expect(words(renderer)).toContain("Added");
+    expect(relay.approvals.windowOpen()).toBe(false);
+  }));
 
   test("says by itself that the PC is in the account once a device added it, and then asks nothing more", async () => {
     const renderer = await waitingFrom();
     await advance(ADDED_POLL_MS);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     pc.account = ACCOUNT;
     await advance(ADDED_POLL_MS);
     expect(words(renderer)).toContain("Added");
@@ -732,7 +700,7 @@ describe("AddThisPc", () => {
     for (const stale of [kept(WAITING_MS + 1), kept(-60_000), "{", JSON.stringify({ name: 3, until: "soon" }), JSON.stringify({ name: "desk", until: at + 10 * 60_000 })]) {
       tab.setItem(MARKER, stale);
       const renderer = await mount();
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+      expect(buttons(renderer)).toEqual([ADD]);
       expect(tab.getItem(MARKER)).toBeNull();
     }
     expect(links()).toBe(0);
@@ -752,7 +720,7 @@ describe("AddThisPc", () => {
       signedIn = now;
       tab.setItem(MARKER, kept(60_000));
       const renderer = await mount();
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+      expect(buttons(renderer)).toEqual([ADD]);
       expect(tab.getItem(MARKER)).toBeNull();
       await advance(RELIST_MS + REOPEN_MS);
     }
@@ -761,24 +729,27 @@ describe("AddThisPc", () => {
   });
 
   test("a wait kept for another PC of the hosted app is not taken up on this one's page", async () => {
-    Object.defineProperty(globalThis, "location", { configurable: true, writable: true, value: { pathname: `/s/${OTHER_SERVER}/`, origin: "http://localhost" } });
+    setHostPage(OTHER_SERVER);
     tab.setItem(MARKER, kept(60_000));
     const renderer = await mount();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(tab.getItem(MARKER)).toBeNull();
     await advance(RELIST_MS + REOPEN_MS);
     expect(links()).toBe(0);
     expect(directory).toEqual([]);
-
     tab.setItem(MARKER, kept(60_000));
     pc.account = ACCOUNT;
     expect((await mount()).childNodes).toHaveLength(0);
   });
 
-  test("a wait kept for this PC of the hosted app goes on, on its own page", async () => {
-    Object.defineProperty(globalThis, "location", { configurable: true, writable: true, value: { pathname: `/s/${SERVER}/`, origin: "http://localhost" } });
+  test.each([
+    ["a wait kept for this PC of the hosted app goes on, on its own page", undefined],
+    ["on the hosted app's page for the PC, which names it, a PC that does not say which PC it is still gets its window", null],
+  ] as const)("%s", async (_name, healthId) => {
+    setHostPage(SERVER);
     tab.setItem(MARKER, kept(60_000));
-    expect(buttons(await mount())).toEqual(["Stop waiting"]);
+    pc.healthId = healthId;
+    expect(buttons(await mount())).toEqual([STOP]);
     expect(links()).toBe(1);
   });
 
@@ -786,7 +757,7 @@ describe("AddThisPc", () => {
     tab.setItem(MARKER, kept(60_000));
     pc.offer = offerOf(otherKey, "laptop");
     const renderer = await mount();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(tab.getItem(MARKER)).toBeNull();
     // which PC answers was read from its health, which opens nothing
     expect(links()).toBe(0);
@@ -800,15 +771,14 @@ describe("AddThisPc", () => {
     pc.offer = offerOf(otherKey, "laptop");
     pc.healthId = SERVER;
     const renderer = await mount();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(tab.getItem(MARKER)).toBeNull();
     expect(links()).toBe(1);
     expect(directory).toEqual([]);
     // that request opened a window on the other PC, where no screen waits: closed again, after it was opened
-    const windows = asked.filter((request) => request.path === "/api/relay/link" || request.path === "/api/relay/link/close").map((request) => request.path);
-    expect(windows).toEqual(["/api/relay/link", "/api/relay/link/close"]);
+    expect(windowPaths()).toEqual(["/api/relay/link", "/api/relay/link/close"]);
     await advance(RELIST_MS + REOPEN_MS);
-    expect(asked.filter((request) => request.path === "/api/relay/link" || request.path === "/api/relay/link/close")).toHaveLength(2);
+    expect(windowPaths()).toHaveLength(2);
   });
 
   test("a reloaded tab whose address now answers for another PC, already in the account, does not say the PC that waited was added", async () => {
@@ -836,23 +806,15 @@ describe("AddThisPc", () => {
     tab.setItem(MARKER, kept(60_000));
     pc.healthId = null;
     const renderer = await mount();
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     await advance(REOPEN_MS);
     expect(links()).toBe(0);
     pc.account = ACCOUNT;
     await advance(ADDED_POLL_MS);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     pc.healthId = undefined;
     await advance(ADDED_POLL_MS);
     expect(words(renderer)).toContain("Added");
-  });
-
-  test("on the hosted app's page for the PC, which names it, a PC that does not say which PC it is still gets its window", async () => {
-    Object.defineProperty(globalThis, "location", { configurable: true, writable: true, value: { pathname: `/s/${SERVER}/`, origin: "http://localhost" } });
-    tab.setItem(MARKER, kept(60_000));
-    pc.healthId = null;
-    expect(buttons(await mount())).toEqual(["Stop waiting"]);
-    expect(links()).toBe(1);
   });
 
   test("a PC that joined another account than the one waited under does not say it is in yours", async () => {
@@ -862,7 +824,6 @@ describe("AddThisPc", () => {
     expect(renderer.childNodes).toHaveLength(0);
     expect(tab.getItem(MARKER)).toBeNull();
     expect(jest.getTimerCount()).toBe(0);
-
     tab.setItem(MARKER, kept(60_000));
     expect((await mount()).childNodes).toHaveLength(0);
     expect(tab.getItem(MARKER)).toBeNull();
@@ -872,7 +833,7 @@ describe("AddThisPc", () => {
     const renderer = await waitingFrom();
     signedIn = "acct_someone_else";
     await advance(RELIST_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(directory).toEqual(["putPc"]);
     expect(tab.getItem(MARKER)).toBeNull();
   });
@@ -885,7 +846,7 @@ describe("AddThisPc", () => {
     expect(directory).toEqual([]);
     await advance(1);
     expect(directory).toEqual(["putPc"]);
-    expect(JSON.parse(tab.getItem(MARKER)!).listedAt).toBe(at + 60_000);
+    expect(marker()!.listedAt).toBe(at + 60_000);
     await advance(RELIST_MS - 1);
     expect(directory).toEqual(["putPc"]);
     await advance(1);
@@ -897,7 +858,7 @@ describe("AddThisPc", () => {
     await mount();
     await advance(0);
     expect(directory).toEqual(["putPc"]);
-    expect(JSON.parse(tab.getItem(MARKER)!).listedAt).toBe(Date.now());
+    expect(marker()!.listedAt).toBe(Date.now());
   });
 
   test("a listing that failed is tried again with the next reopen, not nine minutes later", async () => {
@@ -920,7 +881,7 @@ describe("AddThisPc", () => {
     expect(renderer.childNodes).toHaveLength(0);
     pc.statusDown = false;
     await advance(ADDED_POLL_MS);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     expect(links()).toBe(1);
   });
 
@@ -931,9 +892,12 @@ describe("AddThisPc", () => {
     expect(renderer.childNodes).toHaveLength(0);
   });
 
-  test("a PC already in the signed-in account shows Added without opening or listing", async () => {
+  test.each([
+    ["a PC already in the signed-in account shows Added without opening or listing", null],
+    ["a sign-in that just finished on a PC already in that account shows Added and lists nothing", ACCOUNT],
+  ] as const)("%s", async (_name, signedInAs) => {
     pc.account = ACCOUNT;
-    const renderer = await mount();
+    const renderer = await mount(signedInAs);
     expect(words(renderer)).toContain("Added");
     expect(buttons(renderer)).toEqual([]);
     expect(links()).toBe(0);
@@ -943,26 +907,24 @@ describe("AddThisPc", () => {
   test.each(["acct_other", null])("a bound PC shows no add status when signed in as %s", async (account) => {
     pc.account = ACCOUNT;
     signedIn = account;
-    const renderer = await mount();
-    expect(renderer.childNodes).toHaveLength(0);
+    expect((await mount()).childNodes).toHaveLength(0);
   });
 
   test("stops after 30 minutes, and Keep waiting starts another 30", async () => {
     const renderer = await waitingFrom();
     await advance(WAITING_MS - 1);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     await advance(1);
     expect(words(renderer)).toBe("This PC stopped waiting after 30 minutes.");
-    expect(buttons(renderer)).toEqual(["Keep waiting"]);
+    expect(buttons(renderer)).toEqual([KEEP]);
     expect(tab.getItem(MARKER)).toBeNull();
     expect(jest.getTimerCount()).toBe(0);
     const stopped = asked.length;
     await advance(WAITING_MS);
     expect(asked.length).toBe(stopped);
-
-    await press(renderer, "Keep waiting");
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    expect(JSON.parse(tab.getItem(MARKER)!)).toEqual({ name: "desk", until: Date.now() + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: Date.now() });
+    await press(renderer, KEEP);
+    expect(buttons(renderer)).toEqual([STOP]);
+    expect(marker()).toEqual({ name: "desk", until: Date.now() + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: Date.now() });
     const opened = links();
     await advance(REOPEN_MS);
     expect(links()).toBe(opened + 1);
@@ -976,16 +938,16 @@ describe("AddThisPc", () => {
     await show(false);
     await settle();
     expect(links()).toBe(opened);
-    expect(buttons(renderer)).toEqual(["Keep waiting"]);
+    expect(buttons(renderer)).toEqual([KEEP]);
   });
 
   test("Stop waiting returns to the offer, forgets the wait, closes the window on the PC and reopens nothing more", async () => {
     const renderer = await waitingFrom();
-    await press(renderer, "Stop waiting");
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    await press(renderer, STOP);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(tab.getItem(MARKER)).toBeNull();
     expect(jest.getTimerCount()).toBe(0);
-    expect(asked.filter((request) => request.path === "/api/relay/link/close").length).toBe(1);
+    expect(closes()).toBe(1);
     expect(asked.at(-1)!.path).toBe("/api/relay/link/close");
     const stopped = asked.length;
     await advance(REOPEN_MS * 2);
@@ -996,8 +958,8 @@ describe("AddThisPc", () => {
     pc.closeMissing = true;
     const renderer = await waitingFrom();
     const warned = (console.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls.length;
-    await press(renderer, "Stop waiting");
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    await press(renderer, STOP);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(words(renderer)).not.toContain("Try again");
     expect((console.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls.length).toBe(warned);
     expect(jest.getTimerCount()).toBe(0);
@@ -1006,34 +968,34 @@ describe("AddThisPc", () => {
   test("Stop waiting in one of two copies closes the window once: the copy that only follows closes nothing", async () => {
     const settings = await waitingFrom();
     const welcome = await mount();
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
-    await press(settings, "Stop waiting");
+    expect(buttons(welcome)).toEqual([STOP]);
+    await press(settings, STOP);
     await advance(REOPEN_MS);
-    expect(buttons(welcome)).toEqual(["Add this PC to my account"]);
-    expect(asked.filter((request) => request.path === "/api/relay/link/close").length).toBe(1);
+    expect(buttons(welcome)).toEqual([ADD]);
+    expect(closes()).toBe(1);
   });
 
   test("a wait that ran out by itself closes nothing: only Stop waiting does", async () => {
     const renderer = await waitingFrom();
     await advance(WAITING_MS);
-    expect(buttons(renderer)).toEqual(["Keep waiting"]);
-    expect(asked.some((request) => request.path === "/api/relay/link/close")).toBe(false);
+    expect(buttons(renderer)).toEqual([KEEP]);
+    expect(closes()).toBe(0);
   });
 
   test("a sign-in that just finished here lists the PC once and waits, with no press", async () => {
     const renderer = await mount(ACCOUNT);
-    expect(words(renderer).split("\n")[0]).toBe("On another device of your account, choose Add on desk.");
+    expect(words(renderer).split("\n")[0]).toBe(WAIT);
     expect(words(renderer)).toContain("choose Add on desk.");
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     expect(directory).toEqual(["putPc"]);
     expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
     expect(links()).toBe(1);
-    expect(JSON.parse(tab.getItem(MARKER)!)).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
+    expect(marker()).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
     // the wait is the pressed one's: reopened, approve-here only, and the relay was never asked to start
     await advance(REOPEN_MS);
     expect(links()).toBe(2);
     expect(asked.filter((request) => request.path === "/api/relay/link").every((request) => request.localOnly)).toBe(true);
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
+    expect(paths()).not.toContain("/api/relay/start");
     expect(directory).toEqual(["putPc"]);
   });
 
@@ -1049,7 +1011,7 @@ describe("AddThisPc", () => {
     await advance(RELIST_MS - 4 * REOPEN_MS);
     expect(directory).toEqual(["putPc", "putPc"]);
     await advance(WAITING_MS);
-    expect(buttons(renderer)).toEqual(["Keep waiting"]);
+    expect(buttons(renderer)).toEqual([KEEP]);
     expect(tab.getItem(MARKER)).toBeNull();
     const opened = links();
     await advance(REOPEN_MS * 2);
@@ -1059,24 +1021,24 @@ describe("AddThisPc", () => {
   test("a request another device of the account denied ends the wait: not added, not listed again, and asked anew only by a press", async () => {
     listedNow = [SERVER];
     const renderer = await mount(ACCOUNT);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     await advance(REOPEN_MS);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     // Deny on the phone removed the listing
     listedNow = [];
     await advance(REOPEN_MS);
     expect(words(renderer)).toContain("Another device of your account declined adding this PC.");
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(tab.getItem(MARKER)).toBeNull();
     await advance(RELIST_MS);
     expect(directory).toEqual(["putPc"]);
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     expect(directory).toEqual(["putPc", "putPc"]);
   });
 
   test("a sign-in that was already there lists nothing by itself: the offer and its button", async () => {
     const renderer = await mount();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     await advance(RELIST_MS);
     expect(links()).toBe(0);
     expect(directory).toEqual([]);
@@ -1085,29 +1047,19 @@ describe("AddThisPc", () => {
   test("a sign-in that just finished is taken once: a later mount of the screen offers the button", async () => {
     let fresh: { account: string; adds: boolean } | null = { account: ACCOUNT, adds: true };
     const signedInHere = (): { account: string; adds: boolean } | null => { const taken = fresh; fresh = null; return taken; };
-    for (const expected of [["Stop waiting"], ["Add this PC to my account"]]) {
+    for (const expected of [[STOP], [ADD]]) {
       tab.clear();
-
-      const renderer = await draw(createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere }) }));
+      const renderer = await mount(null, true, { signedInHere, opensAll: undefined });
       expect(buttons(renderer)).toEqual(expected);
       await remove(renderer);
     }
     expect(directory).toEqual(["putPc"]);
   });
 
-  test("a sign-in that just finished on a PC already in that account shows Added and lists nothing", async () => {
-    pc.account = ACCOUNT;
-    const renderer = await mount(ACCOUNT);
-    expect(words(renderer)).toContain("Added");
-    expect(buttons(renderer)).toEqual([]);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
-  });
-
   test("a sign-in replaced by another before the screen read it lists nothing under the other", async () => {
     signedIn = "acct_someone_else";
     const renderer = await mount(ACCOUNT);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(links()).toBe(0);
     expect(directory).toEqual([]);
   });
@@ -1115,13 +1067,13 @@ describe("AddThisPc", () => {
   test("a sign-in that just finished while another copy already waits goes on with that wait, and lists nothing itself", async () => {
     const settings = await waitingFrom();
     const welcome = await mount(ACCOUNT);
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
-    expect(words(welcome)).not.toContain("Signed in. Adding this PC to your account…");
+    expect(buttons(welcome)).toEqual([STOP]);
+    expect(words(welcome)).not.toContain(ADDING);
     expect(directory).toEqual(["putPc"]);
     expect(links()).toBe(2);
-    await press(settings, "Stop waiting");
+    await press(settings, STOP);
     await advance(REOPEN_MS);
-    expect(buttons(welcome)).toEqual(["Add this PC to my account"]);
+    expect(buttons(welcome)).toEqual([ADD]);
     expect(directory).toEqual(["putPc"]);
   });
 
@@ -1132,17 +1084,17 @@ describe("AddThisPc", () => {
     tab.setItem(MARKER, kept(0));
     release();
     await settle();
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
+    expect(buttons(welcome)).toEqual([STOP]);
     expect(links()).toBe(0);
     expect(directory).toEqual([]);
   });
 
   test("the wait a sign-in began is taken up by a copy showing the button, as a pressed one is", async () => {
     const settings = await mount();
-    expect(buttons(settings)).toEqual(["Add this PC to my account"]);
+    expect(buttons(settings)).toEqual([ADD]);
     const welcome = await mount(ACCOUNT);
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
-    expect(buttons(settings)).toEqual(["Stop waiting"]);
+    expect(buttons(welcome)).toEqual([STOP]);
+    expect(buttons(settings)).toEqual([STOP]);
     expect(directory).toEqual(["putPc"]);
     expect(links()).toBe(1);
   });
@@ -1150,38 +1102,34 @@ describe("AddThisPc", () => {
   test("a wait left under another sign-in than the one that just finished is dropped, and the PC listed under the new one", async () => {
     tab.setItem(MARKER, kept(60_000, 60_000, { account: "acct_before" }));
     const renderer = await mount(ACCOUNT);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
-    expect(JSON.parse(tab.getItem(MARKER)!)).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
+    expect(marker()).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
   });
 
   test("with the relay off the sign-in starts nothing: one button turns the relay on and lists", async () => {
     pc.relay = "off";
     const renderer = await mount(ACCOUNT);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
+    expect(buttons(renderer)).toEqual([ADD_OFF]);
     expect(words(renderer)).toBe("");
     expect(words(renderer)).not.toContain("closes the device gate");
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
+    expect(paths()).not.toContain("/api/relay/start");
     expect(directory).toEqual([]);
     expect(tab.getItem(MARKER)).toBeNull();
-
-    await press(renderer, "Add this PC to my account (relay off)");
-    expect(asked.filter((request) => request.path === "/api/relay/start").length).toBe(1);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    await press(renderer, ADD_OFF);
+    expect(countPath("/api/relay/start")).toBe(1);
+    expect(buttons(renderer)).toEqual([STOP]);
     expect(directory).toEqual(["putPc"]);
     expect(asked.filter((request) => request.path === "/api/relay/link").every((request) => request.localOnly)).toBe(true);
-    const paths = asked.map((request) => request.path);
-    expect(paths.indexOf("/api/relay/start")).toBeLessThan(paths.lastIndexOf("/api/relay/link"));
+    expect(paths().indexOf("/api/relay/start")).toBeLessThan(paths().lastIndexOf("/api/relay/link"));
   });
 
   test("the relay-and-add button leaves the relay off when the PC has since bound", async () => {
     pc.relay = "off";
     const renderer = await mount(ACCOUNT, false);
     pc.account = ACCOUNT;
-
-    await press(renderer, "Add this PC to my account (relay off)");
-
-    expect(asked.filter(({ path }) => path === "/api/relay/start")).toEqual([]);
+    await press(renderer, ADD_OFF);
+    expect(countPath("/api/relay/start")).toBe(0);
     expect(words(renderer)).toContain("Added");
     expect(links()).toBe(0);
     expect(directory).toEqual([]);
@@ -1190,29 +1138,28 @@ describe("AddThisPc", () => {
   test("a copy offering the relay button takes up the wait another copy begins", async () => {
     pc.relay = "off";
     const welcome = await mount(ACCOUNT);
-    expect(buttons(welcome)).toEqual(["Add this PC to my account (relay off)"]);
+    expect(buttons(welcome)).toEqual([ADD_OFF]);
     pc.relay = "on";
     const settings = await mount();
-    await press(settings, "Add this PC to my account");
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
+    await press(settings, ADD);
+    expect(buttons(welcome)).toEqual([STOP]);
     expect(directory).toEqual(["putPc"]);
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
+    expect(paths()).not.toContain("/api/relay/start");
   });
 
   test("the relay button says what the relay's switch says of the device gate it closes", async () => {
     pc.relay = "off";
     pc.gate = "open";
-    const renderer = await mount(ACCOUNT);
-    expect(words(renderer)).toContain("Turning on the relay closes the device gate: a new browser then needs a pairing code or the access token.");
+    expect(words(await mount(ACCOUNT))).toContain("Turning on the relay closes the device gate: a new browser then needs a pairing code or the access token.");
   });
 
   test("a relay that may not be turned on says why, and nothing is listed", async () => {
     pc.relay = "off";
     pc.blocked = "serve_only";
     const renderer = await mount(ACCOUNT);
-    await press(renderer, "Add this PC to my account (relay off)");
+    await press(renderer, ADD_OFF);
     expect(words(renderer)).toContain("Blocked: OVIS_TAILSCALE_SERVE_ONLY says tailscale serve is the only way in.");
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
+    expect(buttons(renderer)).toEqual([ADD_OFF]);
     expect(directory).toEqual([]);
     expect(tab.getItem(MARKER)).toBeNull();
   });
@@ -1223,12 +1170,12 @@ describe("AddThisPc", () => {
     const renderer = await mount(ACCOUNT);
     // the PC refuses such a browser its account, so the button is never offered to one: this one came to be in that way since
     pc.via = "open";
-    await press(renderer, "Add this PC to my account (relay off)");
-    const paths = asked.map((request) => request.path);
-    expect(paths.filter((path) => path === "/api/devices/pair").length).toBe(1);
-    expect(paths.indexOf("/api/devices/pair/start")).toBeGreaterThan(-1);
-    expect(paths.indexOf("/api/devices/pair")).toBeLessThan(paths.indexOf("/api/relay/start"));
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    await press(renderer, ADD_OFF);
+    const seen = paths();
+    expect(countPath("/api/devices/pair")).toBe(1);
+    expect(seen.indexOf("/api/devices/pair/start")).toBeGreaterThan(-1);
+    expect(seen.indexOf("/api/devices/pair")).toBeLessThan(seen.indexOf("/api/relay/start"));
+    expect(buttons(renderer)).toEqual([STOP]);
     expect(directory).toEqual(["putPc"]);
   });
 
@@ -1236,51 +1183,44 @@ describe("AddThisPc", () => {
     pc.relay = "off";
     pc.gate = "open";
     const renderer = await mount(ACCOUNT);
-    await press(renderer, "Add this PC to my account (relay off)");
+    await press(renderer, ADD_OFF);
     expect(asked.some((request) => request.path.startsWith("/api/devices"))).toBe(false);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
   });
 
-  test("a browser whose pairing did not stick leaves the relay off, says so, and nothing is listed", async () => {
+  test.each([
+    ["a browser whose pairing did not stick leaves the relay off, says so, and nothing is listed",
+      () => { pc.gate = "open"; pc.cookieSticks = false; }, () => { pc.via = "open"; },
+      "Could not confirm this browser is paired. Check that cookies are enabled, then try again.", 1],
+    ["the relay is not turned on while how this browser is in cannot be read",
+      () => {}, () => { pc.healthDown = true; },
+      "The relay could not be turned on. Try again.", null],
+  ] as const)("%s", async (_name, beforeMount, afterMount, msg, expectedLinks) => {
     pc.relay = "off";
-    pc.gate = "open";
-    pc.cookieSticks = false;
+    beforeMount();
     const renderer = await mount(ACCOUNT);
-    pc.via = "open";
-    await press(renderer, "Add this PC to my account (relay off)");
-    expect(words(renderer)).toContain("Could not confirm this browser is paired. Check that cookies are enabled, then try again.");
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
-    expect(links()).toBe(1);
-    expect(directory).toEqual([]);
+    afterMount();
+    await press(renderer, ADD_OFF);
+    expect(words(renderer)).toContain(msg);
+    expect(paths()).not.toContain("/api/relay/start");
+    expect(buttons(renderer)).toEqual([ADD_OFF]);
+    if (expectedLinks !== null) expect([links(), directory]).toEqual([expectedLinks, []]);
   });
 
-  test("the relay is not turned on while how this browser is in cannot be read", async () => {
+  test.each([
+    ["leaves the relay off", "off"],
+    ["fails", "broken"],
+  ] as const)("a relay start that %s says so, keeps the button and lists nothing", async (_why, start) => {
     pc.relay = "off";
+    pc.start = start;
     const renderer = await mount(ACCOUNT);
-    pc.healthDown = true;
-    await press(renderer, "Add this PC to my account (relay off)");
-    expect(words(renderer)).toContain("The relay could not be turned on. Try again.");
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
+    const opened = links();
+    await press(renderer, ADD_OFF);
+    expect(countPath("/api/relay/start")).toBe(1);
+    expect([...renderer.querySelectorAll('p[role="alert"]')].map((node) => node.textContent)).toEqual(["The relay could not be turned on. Try again."]);
+    expect(buttons(renderer)).toEqual([ADD_OFF]);
+    expect([directory, links(), tab.getItem(MARKER)]).toEqual([[], opened, null]);
   });
-
-  for (const start of ["off", "broken"] as const) {
-    test(`a relay start that ${start === "off" ? "leaves the relay off" : "fails"} says so, keeps the button and lists nothing`, async () => {
-      pc.relay = "off";
-      pc.start = start;
-      const renderer = await mount(ACCOUNT);
-      const opened = links();
-      await press(renderer, "Add this PC to my account (relay off)");
-      expect(asked.filter((request) => request.path === "/api/relay/start").length).toBe(1);
-      const alerts = [...renderer.querySelectorAll('p[role="alert"]')].map((node) => node.textContent);
-      expect(alerts).toEqual(["The relay could not be turned on. Try again."]);
-      expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
-      expect(directory).toEqual([]);
-      expect(links()).toBe(opened);
-      expect(tab.getItem(MARKER)).toBeNull();
-    });
-  }
 
   test("a browser the PC refuses its account (in only through the open device gate) is shown nothing after a sign-in, and asks once", async () => {
     pc.gate = "open";
@@ -1288,88 +1228,69 @@ describe("AddThisPc", () => {
     const renderer = await mount(ACCOUNT);
     expect(renderer.childNodes).toHaveLength(0);
     await advance(SIGNED_IN_RETRY_MS);
-    expect(asked.filter((request) => request.path === "/api/account/status").length).toBe(1);
-    expect(jest.getTimerCount()).toBe(0);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
+    expect(countPath("/api/account/status")).toBe(1);
+    expect([jest.getTimerCount(), links(), directory]).toEqual([0, 0, []]);
   });
 
   test("another sign-in stored while the PC's window was being opened: nothing is listed under it, and the offer", async () => {
     const release = hold("link");
     const renderer = await mount(ACCOUNT);
-    expect(words(renderer)).toBe("Signed in. Adding this PC to your account…");
-    expect(buttons(renderer)).toEqual([]);
+    expect([words(renderer), buttons(renderer)]).toEqual([ADDING, []]);
     signedIn = "acct_someone_else";
     release();
     await settle();
-    expect(puts).toEqual([]);
-    expect(directory).toEqual([]);
-    expect(tab.getItem(MARKER)).toBeNull();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(words(renderer)).not.toContain("Signed in. Adding this PC to your account…");
+    expect([puts, directory, tab.getItem(MARKER), buttons(renderer)]).toEqual([[], [], null, [ADD]]);
+    expect(words(renderer)).not.toContain(ADDING);
     expect(words(renderer)).not.toContain("Try again");
   });
 
   test("the relay button lists only under the sign-in it was offered to: with another stored, the relay is not started and nothing is listed", async () => {
     pc.relay = "off";
     const renderer = await mount(ACCOUNT);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
+    expect(buttons(renderer)).toEqual([ADD_OFF]);
     signedIn = "acct_someone_else";
-    await press(renderer, "Add this PC to my account (relay off)");
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
-    expect(puts).toEqual([]);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    await press(renderer, ADD_OFF);
+    expect(paths()).not.toContain("/api/relay/start");
+    expect([puts, buttons(renderer)]).toEqual([[], [ADD]]);
   });
 
   test("another sign-in stored while the relay was starting: the relay button lists nothing under it", async () => {
     pc.relay = "off";
     const renderer = await mount(ACCOUNT);
     const release = hold("start");
-    await press(renderer, "Add this PC to my account (relay off)");
+    await press(renderer, ADD_OFF);
     signedIn = "acct_someone_else";
     release();
     await settle();
-    expect(asked.filter((request) => request.path === "/api/relay/start").length).toBe(1);
-    expect(puts).toEqual([]);
-    expect(tab.getItem(MARKER)).toBeNull();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect([countPath("/api/relay/start"), puts, tab.getItem(MARKER), buttons(renderer)]).toEqual([1, [], null, [ADD]]);
   });
 
   test("a listing after the sign-in that gets no answer is given up: the button again, and a late answer lists and keeps nothing", async () => {
     const release = hold("listPcs");
     const renderer = await mount(ACCOUNT);
-    expect(words(renderer)).toBe("Signed in. Adding this PC to your account…");
-    expect(buttons(renderer)).toEqual([]);
+    expect([words(renderer), buttons(renderer)]).toEqual([ADDING, []]);
     await advance(ADDING_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(words(renderer)).toContain("This PC could not be listed in your account. Try again.");
+    expect(buttons(renderer)).toEqual([ADD]);
+    expect(words(renderer)).toContain(LIST_FAIL);
     release();
     await settle();
-    expect(puts).toEqual([]);
-    expect(tab.getItem(MARKER)).toBeNull();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    await press(renderer, "Add this PC to my account");
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
+    expect([puts, tab.getItem(MARKER), buttons(renderer)]).toEqual([[], null, [ADD]]);
+    await press(renderer, ADD);
+    expect([buttons(renderer), puts]).toEqual([[STOP], [`${ACCOUNT}/${SERVER}`]]);
   });
 
-  test("a PC that left the account (ovis logout) and gave no proof of its own here says to sign in on the PC", async () => {
-    putRefusal = new AccountServiceError(409, "pc_left", "This PC left the account; sign in on the PC to add it again");
+  test.each([
+    ["a PC that left the account (ovis logout) and gave no proof of its own here says to sign in on the PC",
+      409, "pc_left", "This PC left the account; sign in on the PC to add it again", "Sign in on this PC to add it again"],
+    ["a listing the account service refuses for an old sign-in with no key to prove says to sign in again, not to try again",
+      403, "session_not_fresh", "Sign in again on this device first", "Sign in again to add it: your sign-in is more than ten minutes old."],
+  ] as const)("%s", async (_name, status, code, msg, shown) => {
+    putRefusal = new AccountServiceError(status, code, msg);
     const renderer = await mount(ACCOUNT);
     await settle();
     expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
-    expect(words(renderer)).toContain("Sign in on this PC to add it again");
-    expect(words(renderer)).not.toContain("This PC could not be listed in your account. Try again.");
-    expect(tab.getItem(MARKER)).toBeNull();
-  });
-
-  test("a listing the account service refuses for an old sign-in with no key to prove says to sign in again, not to try again", async () => {
-    putRefusal = new AccountServiceError(403, "session_not_fresh", "Sign in again on this device first");
-    const renderer = await mount(ACCOUNT);
-    await settle();
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
-    expect(words(renderer)).toContain("Sign in again to add it: your sign-in is more than ten minutes old.");
-    expect(words(renderer)).not.toContain("This PC could not be listed in your account. Try again.");
+    expect(words(renderer)).toContain(shown);
+    expect(words(renderer)).not.toContain(LIST_FAIL);
     expect(tab.getItem(MARKER)).toBeNull();
   });
 
@@ -1378,8 +1299,8 @@ describe("AddThisPc", () => {
     const renderer = await mount(ACCOUNT);
     expect(buttons(renderer)).toEqual([]);
     await advance(ADDING_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(words(renderer)).toContain("This PC could not be listed in your account. Try again.");
+    expect(buttons(renderer)).toEqual([ADD]);
+    expect(words(renderer)).toContain(LIST_FAIL);
     expect(directory).toEqual([]);
   });
 
@@ -1387,36 +1308,30 @@ describe("AddThisPc", () => {
     pc.relay = "off";
     const renderer = await mount(ACCOUNT);
     const release = hold("start");
-    await press(renderer, "Add this PC to my account (relay off)");
-    expect(words(renderer)).toBe("Signed in. Adding this PC to your account…");
-    expect(buttons(renderer)).toEqual([]);
+    await press(renderer, ADD_OFF);
+    expect([words(renderer), buttons(renderer)]).toEqual([ADDING, []]);
     await advance(ADDING_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
+    expect(buttons(renderer)).toEqual([ADD_OFF]);
     expect(words(renderer)).toContain("The relay could not be turned on. Try again.");
     const opened = links();
     release();
     await settle();
-    expect(links()).toBe(opened);
-    expect(directory).toEqual([]);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
+    expect([links(), directory, buttons(renderer)]).toEqual([opened, [], [ADD_OFF]]);
   });
 
   test("a sign-in that just finished while the PC's account cannot be read is taken by that mount alone", async () => {
     pc.statusDown = true;
     let fresh: { account: string; adds: boolean } | null = { account: ACCOUNT, adds: true };
     const signedInHere = (): { account: string; adds: boolean } | null => { const taken = fresh; fresh = null; return taken; };
-    const tree = () => createElement(SettingsProvider, { children: createElement(AddThisPc, { service: unbound, signedInHere }) });
-
-    const renderer = await draw(tree());
+    const renderer = await mount(null, true, { signedInHere, opensAll: undefined });
     expect(renderer.childNodes).toHaveLength(0);
     expect(fresh).toBeNull();
     await remove(renderer);
     pc.statusDown = false;
-    const reopened = await draw(tree());
-    expect(buttons(reopened)).toEqual(["Add this PC to my account"]);
+    const reopened = await mount(null, true, { signedInHere, opensAll: undefined });
+    expect(buttons(reopened)).toEqual([ADD]);
     await advance(RELIST_MS);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
+    expect([links(), directory]).toEqual([0, []]);
   });
 
   test("a sign-in that just finished is listed once the PC's account answers again", async () => {
@@ -1427,8 +1342,7 @@ describe("AddThisPc", () => {
     expect(links()).toBe(0);
     pc.statusDown = false;
     await advance(ADDED_POLL_MS);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    expect(directory).toEqual(["putPc"]);
+    expect([buttons(renderer), directory]).toEqual([[STOP], ["putPc"]]);
   });
 
   test("past a minute without an answer the sign-in lists nothing any more: the PC is still asked, and the button comes once it answers", async () => {
@@ -1438,11 +1352,10 @@ describe("AddThisPc", () => {
     expect(renderer.childNodes).toHaveLength(0);
     pc.statusDown = false;
     await advance(REOPEN_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(words(renderer)).not.toContain("Signed in. Adding this PC to your account…");
+    expect(buttons(renderer)).toEqual([ADD]);
+    expect(words(renderer)).not.toContain(ADDING);
     await advance(SIGNED_IN_RETRY_MS);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
+    expect([links(), directory]).toEqual([0, []]);
   });
 
   test("a sign-in that just finished on a PC a device added meanwhile lists nothing and says it is added", async () => {
@@ -1452,57 +1365,48 @@ describe("AddThisPc", () => {
     pc.account = ACCOUNT;
     await advance(ADDED_POLL_MS);
     expect(words(renderer)).toContain("Added");
-    expect(buttons(renderer)).toEqual([]);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
+    expect([buttons(renderer), links(), directory]).toEqual([[], 0, []]);
   });
 
   test("a listing after the sign-in that fails for another reason than the relay keeps the plain offer and its words", async () => {
     pc.linkError = { status: 503, code: "internal" };
     const renderer = await mount(ACCOUNT);
-    expect(words(renderer)).toContain("This PC could not be listed in your account. Try again.");
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
+    expect(words(renderer)).toContain(LIST_FAIL);
+    expect(buttons(renderer)).toEqual([ADD]);
+    expect(paths()).not.toContain("/api/relay/start");
   });
 
   test("words a relay that is off, and keeps the offer", async () => {
     const renderer = await mount();
     pc.linkError = { status: 409, code: "relay_off" };
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     expect(words(renderer)).toContain("Turn on remote access through the Ovis relay above first.");
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([buttons(renderer), tab.getItem(MARKER)]).toEqual([[ADD], null]);
   });
 
   test("Stop waiting in one copy of the screen stops the other copy too: nothing reopened, listed or kept again", async () => {
     const welcome = await waitingFrom();
     const settings = await mount();
-    expect(buttons(settings)).toEqual(["Stop waiting"]);
+    expect(buttons(settings)).toEqual([STOP]);
     await advance(ADDED_POLL_MS);
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
+    expect(buttons(welcome)).toEqual([STOP]);
     expect(tab.getItem(MARKER)).not.toBeNull();
-
-    await press(settings, "Stop waiting");
+    await press(settings, STOP);
     await advance(ADDED_POLL_MS);
-    expect(buttons(welcome)).toEqual(["Add this PC to my account"]);
-    expect(jest.getTimerCount()).toBe(0);
+    expect([buttons(welcome), jest.getTimerCount()]).toEqual([[ADD], 0]);
     const opened = links();
     await advance(RELIST_MS + REOPEN_MS);
-    expect(links()).toBe(opened);
-    expect(directory).toEqual(["putPc"]);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([links(), directory, tab.getItem(MARKER)]).toEqual([opened, ["putPc"], null]);
   });
 
   test("a copy whose wait another copy stopped lists nothing under a hidden page either, and keeps nothing again", async () => {
     tab.setItem(MARKER, kept(8 * 60_000));
     const welcome = await mount();
     const settings = await mount();
-    await press(settings, "Stop waiting");
+    await press(settings, STOP);
     await show(true);
     await advance(RELIST_MS);
-    expect(directory).toEqual([]);
-    expect(tab.getItem(MARKER)).toBeNull();
-    expect(buttons(welcome)).toEqual(["Add this PC to my account"]);
+    expect([directory, tab.getItem(MARKER), buttons(welcome)]).toEqual([[], null, [ADD]]);
   });
 
   test("a copy that waits says the PC was added, not the offer, when the other copy found it first", async () => {
@@ -1521,9 +1425,7 @@ describe("AddThisPc", () => {
       const opened = links();
       signedIn = now;
       await advance(REOPEN_MS);
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(links()).toBe(opened);
-      expect(tab.getItem(MARKER)).toBeNull();
+      expect([buttons(renderer), links(), tab.getItem(MARKER)]).toEqual([[ADD], opened, null]);
       await advance(RELIST_MS);
       expect(links()).toBe(opened);
       await remove(renderer);
@@ -1547,7 +1449,7 @@ describe("AddThisPc", () => {
     await advance(ADDED_POLL_MS);
     pc.account = ACCOUNT;
     await advance(ANSWER_MS);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     await advance(ADDED_POLL_MS);
     expect(words(renderer)).toContain("Added");
   });
@@ -1575,8 +1477,7 @@ describe("AddThisPc", () => {
     expect(words(renderer)).not.toContain("Added");
     const opened = links();
     await advance(RELIST_MS);
-    expect(links()).toBe(opened);
-    expect(directory).toEqual(["putPc"]);
+    expect([links(), directory]).toEqual([opened, ["putPc"]]);
     expect(words(renderer)).not.toContain("Added");
     pc.enrolling = false;
     await advance(ADDED_POLL_MS);
@@ -1602,7 +1503,7 @@ describe("AddThisPc", () => {
     await advance(ADDED_POLL_MS);
     pc.account = null;
     await advance(ADDED_POLL_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
   });
 
   test("a PC added under the account that waited is not called yours once the tab is signed in to another", async () => {
@@ -1614,7 +1515,6 @@ describe("AddThisPc", () => {
     signedIn = null;
     tab.setItem(MARKER, kept(60_000));
     expect((await mount()).childNodes).toHaveLength(0);
-
     pc.account = null;
     signedIn = ACCOUNT;
     const renderer = await waitingFrom();
@@ -1631,31 +1531,26 @@ describe("AddThisPc", () => {
     const renderer = await mount();
     expect(renderer.childNodes).toHaveLength(0);
     await advance(2 * ADDED_POLL_MS);
-    expect(words(renderer)).toBe("This PC stopped waiting after 30 minutes.");
-    expect(buttons(renderer)).toEqual(["Keep waiting"]);
-    expect(tab.getItem(MARKER)).toBeNull();
-    expect(jest.getTimerCount()).toBe(0);
+    expect([words(renderer), buttons(renderer), tab.getItem(MARKER), jest.getTimerCount()]).toEqual(["This PC stopped waiting after 30 minutes.", [KEEP], null, 0]);
   });
 
   test("a press after a device added the PC through the window that outlived the wait lists nothing and says it is added", async () => {
     const renderer = await waitingFrom();
     await advance(WAITING_MS);
-    expect(buttons(renderer)).toEqual(["Keep waiting"]);
+    expect(buttons(renderer)).toEqual([KEEP]);
     pc.account = ACCOUNT;
     const before = directory.length;
-    await press(renderer, "Keep waiting");
+    await press(renderer, KEEP);
     expect(words(renderer)).toContain("Added");
     expect(directory.length).toBe(before);
-
     // the same after Stop waiting, and under another sign-in it is not called yours
     pc.account = null;
     const other = await waitingFrom();
-    await press(other, "Stop waiting");
+    await press(other, STOP);
     pc.account = "acct_someone_else";
     const listed = directory.length;
-    await press(other, "Add this PC to my account");
-    expect(other.childNodes).toHaveLength(0);
-    expect(directory.length).toBe(listed);
+    await press(other, ADD);
+    expect([other.childNodes.length, directory.length]).toEqual([0, listed]);
   });
 
   test("a sign-in that changes while the PC is being listed again is never written to", async () => {
@@ -1668,9 +1563,7 @@ describe("AddThisPc", () => {
     expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
     // the next reopen finds the other sign-in and ends the wait
     await advance(REOPEN_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([buttons(renderer), puts, tab.getItem(MARKER)]).toEqual([[ADD], [`${ACCOUNT}/${SERVER}`], null]);
   });
 
   test("an address that answers for another PC under a hidden page is not listed in its place", async () => {
@@ -1678,36 +1571,30 @@ describe("AddThisPc", () => {
     await show(true);
     pc.offer = offerOf(otherKey, "laptop");
     await advance(RELIST_MS);
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
-    expect(directory).toEqual(["putPc"]);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([puts, directory, buttons(renderer), tab.getItem(MARKER)]).toEqual([[`${ACCOUNT}/${SERVER}`], ["putPc"], [ADD], null]);
   });
 
   test("a second copy that was still reading the sign-in when the first stopped the wait does not take it up", async () => {
     const welcome = await waitingFrom();
     const release = hold("session");
     const settings = await mount();
-    await press(welcome, "Stop waiting");
+    await press(welcome, STOP);
     const opened = links();
     release();
     await settle();
-    expect(buttons(settings)).toEqual(["Add this PC to my account"]);
+    expect(buttons(settings)).toEqual([ADD]);
     await advance(2 * REOPEN_MS);
-    expect(links()).toBe(opened);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([links(), tab.getItem(MARKER)]).toEqual([opened, null]);
   });
 
   test("Stop waiting while the PC is being listed again writes nothing to the directory", async () => {
     const renderer = await waitingFrom();
     const release = hold("listPcs");
     await advance(RELIST_MS);
-    await press(renderer, "Stop waiting");
+    await press(renderer, STOP);
     release();
     await settle();
-    expect(directory).toEqual(["putPc"]);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([directory, buttons(renderer), tab.getItem(MARKER)]).toEqual([["putPc"], [ADD], null]);
   });
 
   test("Stop waiting in the other copy while this one lists the PC again writes nothing either", async () => {
@@ -1716,24 +1603,21 @@ describe("AddThisPc", () => {
     const settings = await mount();
     const release = hold("listPcs");
     await advance(60_000);
-    await press(settings, "Stop waiting");
+    await press(settings, STOP);
     release();
     await settle();
     await advance(ADDED_POLL_MS);
-    expect(directory).toEqual([]);
-    expect(buttons(welcome)).toEqual(["Add this PC to my account"]);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([directory, buttons(welcome), tab.getItem(MARKER)]).toEqual([[], [ADD], null]);
   });
 
   test("a copy showing the button takes up the wait begun in the other copy, and goes on with it when that one closes", async () => {
     const welcome = await mount();
     pc.linkError = { status: 409, code: "relay_off" };
-    await press(welcome, "Add this PC to my account");
+    await press(welcome, ADD);
     pc.linkError = null;
     const settings = await mount();
-    await press(settings, "Add this PC to my account");
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
-    expect(directory).toEqual(["putPc"]);
+    await press(settings, ADD);
+    expect([buttons(welcome), directory]).toEqual([[STOP], ["putPc"]]);
     await remove(settings);
     const opened = links();
     await advance(REOPEN_MS);
@@ -1750,21 +1634,20 @@ describe("AddThisPc", () => {
     const { keepAddPcWaiting, readAddPcWaiting } = await import("../lib/account/addThisPc.ts");
     act(() => { keepAddPcWaiting(readAddPcWaiting()); });
     await settle();
-    expect(buttons(welcome)).toEqual(["Add this PC to my account"]);
+    expect(buttons(welcome)).toEqual([ADD]);
   });
 
   test("a copy whose wait the other copy replaced with a new one goes on with the new one", async () => {
     const welcome = await waitingFrom();
     const settings = await mount();
-    await press(settings, "Stop waiting");
+    await press(settings, STOP);
     await advance(1_000);
-    await press(settings, "Add this PC to my account");
+    await press(settings, ADD);
     await advance(ADDED_POLL_MS);
-    expect(buttons(welcome)).toEqual(["Stop waiting"]);
-    await press(welcome, "Stop waiting");
+    expect(buttons(welcome)).toEqual([STOP]);
+    await press(welcome, STOP);
     await advance(ADDED_POLL_MS);
-    expect(buttons(settings)).toEqual(["Add this PC to my account"]);
-    expect(jest.getTimerCount()).toBe(0);
+    expect([buttons(settings), jest.getTimerCount()]).toEqual([[ADD], 0]);
   });
 
   test("two copies waiting on one wait list the PC again once, not once each", async () => {
@@ -1772,7 +1655,7 @@ describe("AddThisPc", () => {
     const settings = await mount();
     await advance(RELIST_MS);
     expect(directory).toEqual(["putPc", "putPc"]);
-    expect(JSON.parse(tab.getItem(MARKER)!).listedAt).toBe(at + RELIST_MS);
+    expect(marker()!.listedAt).toBe(at + RELIST_MS);
     await advance(RELIST_MS);
     expect(directory).toEqual(["putPc", "putPc", "putPc"]);
     await remove(settings);
@@ -1780,95 +1663,73 @@ describe("AddThisPc", () => {
     expect(directory).toEqual(["putPc", "putPc", "putPc", "putPc"]);
   });
 
-  const closes = (): number => asked.filter((request) => request.path === "/api/relay/link/close").length;
-  const passes = (): number => asked.filter((request) => request.path === "/api/account/relay-account").length;
-
   test("a sign-in whose button did not say it adds the PC lists and opens nothing, though the relay is on: the offer", async () => {
     const renderer = await mount(ACCOUNT, false);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(words(renderer)).not.toContain("Signed in. Adding this PC to your account…");
+    expect(buttons(renderer)).toEqual([ADD]);
+    expect(words(renderer)).not.toContain(ADDING);
     await advance(ADDING_MS);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
-    expect(tab.getItem(MARKER)).toBeNull();
-    await press(renderer, "Add this PC to my account");
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect([links(), directory, tab.getItem(MARKER)]).toEqual([0, [], null]);
+    await press(renderer, ADD);
+    expect(buttons(renderer)).toEqual([STOP]);
   });
 
   test("a sign-in whose button did not say it adds the PC, with the relay off, is offered the one button for both", async () => {
     pc.relay = "off";
     const renderer = await mount(ACCOUNT, false);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account (relay off)"]);
-    expect(links()).toBe(0);
-    expect(asked.some((request) => request.path === "/api/relay/start")).toBe(false);
-    await press(renderer, "Add this PC to my account (relay off)");
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
+    expect([buttons(renderer), links()]).toEqual([[ADD_OFF], 0]);
+    expect(paths()).not.toContain("/api/relay/start");
+    await press(renderer, ADD_OFF);
+    expect([buttons(renderer), puts]).toEqual([[STOP], [`${ACCOUNT}/${SERVER}`]]);
   });
 
   test("a device that only watches this PC is shown nothing: no listing after its sign-in, and no offer", async () => {
     pc.role = "watch";
-    for (const adds of [true, false]) {
-      const renderer = await mount(ACCOUNT, adds);
-      expect(renderer.childNodes).toHaveLength(0);
-    }
-    const later = await mount();
-    expect(later.childNodes).toHaveLength(0);
+    for (const adds of [true, false]) expect((await mount(ACCOUNT, adds)).childNodes).toHaveLength(0);
+    expect((await mount()).childNodes).toHaveLength(0);
     await advance(ADDING_MS);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
+    expect([links(), directory]).toEqual([0, []]);
   });
 
   test("a sign-in is not listed by itself while what this browser may do on the PC cannot be read: the offer", async () => {
     pc.healthDown = true;
     const renderer = await mount(ACCOUNT);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(links()).toBe(0);
-    expect(directory).toEqual([]);
+    expect([buttons(renderer), links(), directory]).toEqual([[ADD], 0, []]);
   });
 
   test("given up with the PC's entry already on its way: the window is closed, the PC is not told the account, and the screen says it may be listed", async () => {
     const release = hold("putPc");
     const renderer = await mount(ACCOUNT);
-    expect(words(renderer)).toBe("Signed in. Adding this PC to your account…");
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
+    expect([words(renderer), puts]).toEqual([ADDING, [`${ACCOUNT}/${SERVER}`]]);
     await advance(ADDING_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect(buttons(renderer)).toEqual([ADD]);
     expect(words(renderer)).toContain("This PC may not have been listed in your account. Try again.");
     expect(words(renderer)).not.toContain("could not be listed");
     expect(closes()).toBe(1);
     release();
     await settle();
-    expect(passes()).toBe(0);
-    expect(closes()).toBe(1);
-    expect(tab.getItem(MARKER)).toBeNull();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect([passes(), closes(), tab.getItem(MARKER), buttons(renderer)]).toEqual([0, 1, null, [ADD]]);
   });
 
   test("given up while the PC's window was still being opened: the window is closed once it does open", async () => {
     const release = hold("link");
     const renderer = await mount(ACCOUNT);
     await advance(ADDING_MS);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(words(renderer)).toContain("This PC could not be listed in your account. Try again.");
+    expect(buttons(renderer)).toEqual([ADD]);
+    expect(words(renderer)).toContain(LIST_FAIL);
     expect(closes()).toBe(0);
     release();
     await settle();
-    expect(closes()).toBe(1);
-    expect(asked.at(-1)!.path).toBe("/api/relay/link/close");
-    expect(directory).toEqual([]);
+    expect([closes(), asked.at(-1)!.path, directory]).toEqual([1, "/api/relay/link/close", []]);
   });
 
   test("a late window of an attempt given up is left open once the person pressed the button since", async () => {
     const release = hold("link");
     const renderer = await mount(ACCOUNT);
     await advance(ADDING_MS);
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     release();
     await settle();
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    expect(closes()).toBe(0);
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
+    expect([buttons(renderer), closes(), puts]).toEqual([[STOP], 0, [`${ACCOUNT}/${SERVER}`]]);
   });
 
   test("a listing refused for another sign-in after the window opened closes that window", async () => {
@@ -1877,50 +1738,41 @@ describe("AddThisPc", () => {
     signedIn = "acct_someone_else";
     release();
     await settle();
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-    expect(closes()).toBe(1);
-    expect(puts).toEqual([]);
+    expect([buttons(renderer), closes(), puts]).toEqual([[ADD], 1, []]);
   });
 
   test("a screen closed while the sign-in lists the PC drops the listing: nothing written or kept, the window closed, and the next screen offers the button", async () => {
     const release = hold("link");
     const renderer = await mount(ACCOUNT);
-    expect(words(renderer)).toBe("Signed in. Adding this PC to your account…");
+    expect(words(renderer)).toBe(ADDING);
     await remove(renderer);
     release();
     await settle();
-    expect(puts).toEqual([]);
-    expect(directory).toEqual([]);
-    expect(tab.getItem(MARKER)).toBeNull();
-    expect(closes()).toBe(1);
-    const next = await mount();
-    expect(buttons(next)).toEqual(["Add this PC to my account"]);
+    expect([puts, directory, tab.getItem(MARKER), closes()]).toEqual([[], [], null, 1]);
+    expect(buttons(await mount())).toEqual([ADD]);
   });
 
   test("a screen closed while the relay button starts the relay lists nothing when the relay answers", async () => {
     pc.relay = "off";
     const renderer = await mount(ACCOUNT);
     const release = hold("start");
-    await press(renderer, "Add this PC to my account (relay off)");
+    await press(renderer, ADD_OFF);
     await remove(renderer);
     const opened = links();
     release();
     await settle();
-    expect(links()).toBe(opened);
-    expect(puts).toEqual([]);
-    expect(tab.getItem(MARKER)).toBeNull();
+    expect([links(), puts, tab.getItem(MARKER)]).toEqual([opened, [], null]);
   });
 
   test("a pressed listing goes on when its screen closes, as before: the wait is kept for the next screen", async () => {
     const release = hold("link");
     const renderer = await mount();
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     await remove(renderer);
     release();
     await settle();
-    expect(puts).toEqual([`${ACCOUNT}/${SERVER}`]);
+    expect([puts, closes()]).toEqual([[`${ACCOUNT}/${SERVER}`], 0]);
     expect(tab.getItem(MARKER)).not.toBeNull();
-    expect(closes()).toBe(0);
   });
 
   test("Stop waiting while a reopen is on its way closes the window that reopen opens late", async () => {
@@ -1928,104 +1780,75 @@ describe("AddThisPc", () => {
     const release = hold("link");
     await advance(REOPEN_MS);
     expect(links()).toBe(2);
-    await press(renderer, "Stop waiting");
+    await press(renderer, STOP);
     expect(closes()).toBe(1);
     // the reopen reaches the PC after the close, and opens a window nobody waits on: closed again
     release();
     await settle();
-    expect(closes()).toBe(2);
-    expect(asked.at(-1)!.path).toBe("/api/relay/link/close");
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    expect([closes(), asked.at(-1)!.path, buttons(renderer)]).toEqual([2, "/api/relay/link/close", [ADD]]);
   });
 
   test("a late reopen after Stop waiting is left open once the person pressed the button again", async () => {
     const renderer = await waitingFrom();
     const release = hold("link");
     await advance(REOPEN_MS);
-    await press(renderer, "Stop waiting");
+    await press(renderer, STOP);
     release();
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, ADD);
     await settle();
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    expect(closes()).toBe(1);
+    expect([buttons(renderer), closes()]).toEqual([[STOP], 1]);
   });
 
-  test("Stop waiting after a listing that got no answer in time closes the window that listing opens late", async () => {
+  test.each([
+    ["Stop waiting after a listing that got no answer in time closes the window that listing opens late", true, false],
+    ["Stop waiting while a listing asks for the window closes the window it opens late, also when the account's directory never answers", false, true],
+  ] as const)("%s", async (_name, waitBeforeStop, hangDir) => {
     const renderer = await waitingFrom();
     await show(true);
     await advance(RELIST_MS - 1);
     const release = hold("link");
     await advance(1);
     expect(links()).toBe(2);
-    await advance(2 * REOPEN_MS);
-    await press(renderer, "Stop waiting");
+    if (waitBeforeStop) await advance(2 * REOPEN_MS);
+    await press(renderer, STOP);
     expect(closes()).toBe(1);
-    // it reaches the PC after the close, and opens a window nobody waits on: closed again
+    if (hangDir) hold("listPcs");
     release();
     await settle();
-    expect(links()).toBe(2);
-    expect(closes()).toBe(2);
-    expect(asked.at(-1)!.path).toBe("/api/relay/link/close");
-    expect(directory).toEqual(["putPc"]);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-  });
-
-  test("Stop waiting while a listing asks for the window closes the window it opens late, also when the account's directory never answers", async () => {
-    const renderer = await waitingFrom();
-    await show(true);
-    await advance(RELIST_MS - 1);
-    const release = hold("link");
-    await advance(1);
-    expect(links()).toBe(2);
-    await press(renderer, "Stop waiting");
-    expect(closes()).toBe(1);
-    // the request reaches the PC after the close and opens a window nobody waits on, and the directory gives no answer
-    hold("listPcs");
-    release();
-    await settle();
-    await advance(2 * REOPEN_MS);
-    expect(links()).toBe(2);
-    expect(closes()).toBe(2);
-    expect(asked.at(-1)!.path).toBe("/api/relay/link/close");
-    expect(directory).toEqual(["putPc"]);
-    expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+    if (hangDir) await advance(2 * REOPEN_MS);
+    expect([links(), closes(), asked.at(-1)!.path, directory, buttons(renderer)]).toEqual([2, 2, "/api/relay/link/close", ["putPc"], [ADD]]);
   });
 
   test("a wait begun right after Stop waiting asks for its window only once that close was answered", async () => {
     const renderer = await waitingFrom();
     const release = hold("close");
-    await press(renderer, "Stop waiting");
+    await press(renderer, STOP);
     expect(closes()).toBe(1);
     // the close is still on its way: a window asked for now could be the one it closes
-    await press(renderer, "Add this PC to my account");
-    expect(links()).toBe(1);
-    expect(directory).toEqual(["putPc"]);
+    await press(renderer, ADD);
+    expect([links(), directory]).toEqual([1, ["putPc"]]);
     release();
     await settle();
-    expect(links()).toBe(2);
+    expect([links(), directory, buttons(renderer), closes()]).toEqual([2, ["putPc", "putPc"], [STOP], 1]);
     expect(asked.at(-1)!.path).not.toBe("/api/relay/link/close");
-    expect(asked.map((request) => request.path).lastIndexOf("/api/relay/link")).toBeGreaterThan(asked.map((request) => request.path).lastIndexOf("/api/relay/link/close"));
-    expect(directory).toEqual(["putPc", "putPc"]);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
-    expect(closes()).toBe(1);
+    expect(paths().lastIndexOf("/api/relay/link")).toBeGreaterThan(paths().lastIndexOf("/api/relay/link/close"));
   });
 
   test("a close that never gets an answer holds the next wait's window for a minute, not for good", async () => {
     const renderer = await waitingFrom();
     pc.hang = "/api/relay/link/close";
-    await press(renderer, "Stop waiting");
-    await press(renderer, "Add this PC to my account");
+    await press(renderer, STOP);
+    await press(renderer, ADD);
     await advance(CLOSE_ANSWER_MS - 1);
     expect(links()).toBe(1);
     await advance(1);
-    expect(links()).toBe(2);
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect([links(), buttons(renderer)]).toEqual([2, [STOP]]);
   });
 
   test("works without a tab storage, only not resumed", async () => {
-    Object.defineProperty(window, "sessionStorage", { configurable: true, get() { throw new Error("blocked"); } });
+    blockStorage();
     const renderer = await waitingFrom();
-    expect(buttons(renderer)).toEqual(["Stop waiting"]);
+    expect(buttons(renderer)).toEqual([STOP]);
     await advance(REOPEN_MS);
     expect(links()).toBe(2);
   });
@@ -2034,7 +1857,6 @@ describe("AddThisPc", () => {
     const RUN = "0123456789abcdef";
     const NEXT = "fedcba9876543210";
     const LIST = "f".repeat(64);
-    const WAIT = "On another device of your account, choose Add on desk.";
     const running = (run = RUN): ListAddState => ({ state: "waiting", run, account: ACCOUNT, list: LIST, until: new Date(at + 10 * 60_000).toISOString() });
     const starts = (): number => byList!.calls.filter(({ what }) => what === "POST /api/account/list/add").length;
     const cancels = (): { what: string; body: Record<string, unknown> | null; named: string | null }[] => byList!.calls.filter(({ what }) => what === "POST /api/account/list/add/cancel");
@@ -2046,35 +1868,31 @@ describe("AddThisPc", () => {
       const renderer = await waitingFrom();
       expect(byList!.calls[0]).toEqual({ what: "POST /api/account/list/add", body: { account: ACCOUNT }, named: ACCOUNT });
       expect(admitted).toEqual([]);
-      expect(asked.map((request) => request.path)).not.toContain("/api/account/one-press");
+      expect(paths()).not.toContain("/api/account/one-press");
       expect(words(renderer)).toContain(WAIT);
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
-      expect(directory).toEqual(["putPc"]);
-      expect(JSON.parse(tab.getItem(MARKER)!)).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at, run: RUN });
+      expect([buttons(renderer), directory]).toEqual([[STOP], ["putPc"]]);
+      expect(marker()).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at, run: RUN });
     });
 
     test("a sign-in that just finished here starts the same add, and presses nothing once", async () => {
       onePress.admits = true;
       const renderer = await mount(ACCOUNT);
-      expect(starts()).toBe(1);
-      expect(admitted).toEqual([]);
+      expect([starts(), admitted]).toEqual([1, []]);
       expect(words(renderer)).toContain(WAIT);
     });
 
     test("Stop waiting gives the PC's add up by its run", async () => {
       const renderer = await waitingFrom();
-      await press(renderer, "Stop waiting");
+      await press(renderer, STOP);
       expect(cancels()).toEqual([{ what: "POST /api/account/list/add/cancel", body: { run: RUN }, named: ACCOUNT }]);
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(tab.getItem(MARKER)).toBeNull();
+      expect([buttons(renderer), tab.getItem(MARKER)]).toEqual([[ADD], null]);
     });
 
     test("a tab reloaded while it waited gives up the run it kept on Stop waiting", async () => {
       tab.setItem(MARKER, kept(60_000, 60_000, { run: RUN }));
       const renderer = await mount();
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
-      expect(starts()).toBe(0);
-      await press(renderer, "Stop waiting");
+      expect([buttons(renderer), starts()]).toEqual([[STOP], 0]);
+      await press(renderer, STOP);
       expect(cancels().map(({ body }) => body)).toEqual([{ run: RUN }]);
     });
 
@@ -2083,10 +1901,8 @@ describe("AddThisPc", () => {
       onePress.admits = true;
       const renderer = await waitingFrom();
       expect(words(renderer)).toContain("Added");
-      expect(admitted).toEqual([ACCOUNT]);
-      const paths = asked.map((request) => request.path);
-      expect(paths.indexOf("/api/account/one-press")).toBeGreaterThan(paths.indexOf("/api/account/list/add"));
-      expect(tab.getItem(MARKER)).toBeNull();
+      expect([admitted, tab.getItem(MARKER)]).toEqual([[ACCOUNT], null]);
+      expect(paths().indexOf("/api/account/one-press")).toBeGreaterThan(paths().indexOf("/api/account/list/add"));
     });
 
     test("no_list with the one press refused: today's digit wait, kept as before with no run", async () => {
@@ -2094,42 +1910,31 @@ describe("AddThisPc", () => {
       const renderer = await waitingFrom();
       expect(words(renderer)).toContain(WAIT);
       expect(admitted).toEqual([ACCOUNT]);
-      expect(JSON.parse(tab.getItem(MARKER)!)).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
+      expect(marker()).toEqual({ name: "desk", until: at + WAITING_MS, serverId: SERVER, account: ACCOUNT, listedAt: at });
       await advance(ADDED_POLL_MS);
-      expect(starts()).toBe(1);
-      expect(byList!.calls.map(({ what }) => what)).toEqual(["POST /api/account/list/add"]);
+      expect([starts(), byList!.calls.map(({ what }) => what)]).toEqual([1, ["POST /api/account/list/add"]]);
     });
 
-    test("503 account_unavailable: says the account service could not be reached and offers the button again, never one press", async () => {
-      byList!.start = { status: 503, code: "account_unavailable" };
+    test.each([
+      ["503 account_unavailable: says the account service could not be reached and offers the button again, never one press",
+        503, "account_unavailable", "The account service could not be reached, so this PC was not added. Try again.", true],
+      ["409 account_mismatch says so in its own words, and nothing is pressed once",
+        409, "account_mismatch", "This PC was set up for another account. Sign in to that one, or add this PC again.", false],
+      ["409 list_removed says the PC comes back only as a new PC",
+        409, "list_removed", "This PC was removed from this Ovis account. It can come back only as a new PC: on the PC, reset its relay identity, then add it again.", false],
+    ] as const)("%s", async (_name, status, code, msg, retries) => {
+      byList!.start = { status, code };
       onePress.admits = true;
       const renderer = await waitingFrom();
-      expect(words(renderer)).toContain("The account service could not be reached, so this PC was not added. Try again.");
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(admitted).toEqual([]);
-      expect(asked.map((request) => request.path)).not.toContain("/api/account/one-press");
-      expect(tab.getItem(MARKER)).toBeNull();
-      byList!.start = running();
-      await press(renderer, "Add this PC to my account");
-      expect(starts()).toBe(2);
-      expect(words(renderer)).toContain(WAIT);
-    });
-
-    test("409 account_mismatch says so in its own words, and nothing is pressed once", async () => {
-      byList!.start = { status: 409, code: "account_mismatch" };
-      onePress.admits = true;
-      const renderer = await waitingFrom();
-      expect(words(renderer)).toContain("This PC was set up for another account. Sign in to that one, or add this PC again.");
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(admitted).toEqual([]);
-    });
-
-    test("409 list_removed says the PC comes back only as a new PC", async () => {
-      byList!.start = { status: 409, code: "list_removed" };
-      const renderer = await waitingFrom();
-      expect(words(renderer)).toContain("This PC was removed from this Ovis account. It can come back only as a new PC: on the PC, reset its relay identity, then add it again.");
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(tab.getItem(MARKER)).toBeNull();
+      expect(words(renderer)).toContain(msg);
+      expect([buttons(renderer), admitted, tab.getItem(MARKER)]).toEqual([[ADD], [], null]);
+      expect(paths()).not.toContain("/api/account/one-press");
+      if (retries) {
+        byList!.start = running();
+        await press(renderer, ADD);
+        expect(starts()).toBe(2);
+        expect(words(renderer)).toContain(WAIT);
+      }
     });
 
     test("409 in_account from a PC that joined the account meanwhile says Added", async () => {
@@ -2142,6 +1947,7 @@ describe("AddThisPc", () => {
 
     describe("a PC in its account that the account's move left with no key of its own in the list", () => {
       const KEYS = "This PC is in your account, but holds no key of its own in your account's list yet: it came in as your account moved, so it cannot let a new device in.";
+      const KEYS_BTN = "Add this PC to my account's list";
       const KEYS_WAIT = "On another device of your account, open Manage account → PCs and choose Add for this PC, then compare the number it shows with the one here.";
       beforeEach(() => { pc.account = ACCOUNT; pc.needsKeys = true; });
 
@@ -2149,11 +1955,11 @@ describe("AddThisPc", () => {
         const renderer = await mount();
         expect(words(renderer)).toContain(KEYS);
         expect(words(renderer)).not.toContain("Added");
-        expect(buttons(renderer)).toEqual(["Add this PC to my account's list"]);
-        await press(renderer, "Add this PC to my account's list");
+        expect(buttons(renderer)).toEqual([KEYS_BTN]);
+        await press(renderer, KEYS_BTN);
         expect(byList!.calls[0]).toEqual({ what: "POST /api/account/list/add", body: { account: ACCOUNT }, named: ACCOUNT });
         expect(words(renderer)).toContain(KEYS_WAIT);
-        expect(buttons(renderer)).toEqual(["Stop waiting"]);
+        expect(buttons(renderer)).toEqual([STOP]);
         // the device whose number was confirmed signs its keys: the PC holds them, and the window says Added
         byList!.now = { state: "added", run: RUN, account: ACCOUNT, list: LIST };
         pc.needsKeys = false;
@@ -2161,61 +1967,57 @@ describe("AddThisPc", () => {
         expect(words(renderer)).toContain("Added");
         // nothing of the old way: no listing in the directory, no pairing window, no one press
         expect([directory, links(), admitted]).toEqual([[], 0, []]);
-        expect(asked.map((request) => request.path)).not.toContain("/api/account/one-press");
+        expect(paths()).not.toContain("/api/account/one-press");
       });
 
       test("a wait for this PC's add that finds it in the account with no key of its own in the list offers its keys, never Added", async () => {
         pc.account = null;
         pc.needsKeys = false;
         const renderer = await waitingFrom();
-        expect(words(renderer)).toContain("On another device of your account, choose Add on desk.");
+        expect(words(renderer)).toContain(WAIT);
         // the PC came into the account by a move of its list meanwhile, with no key of its own there
         pc.account = ACCOUNT;
         pc.needsKeys = true;
         await advance(ADDED_POLL_MS);
         expect(words(renderer)).not.toContain("Added");
         expect(words(renderer)).toContain(KEYS);
-        expect(buttons(renderer)).toEqual(["Add this PC to my account's list"]);
+        expect(buttons(renderer)).toEqual([KEYS_BTN]);
       });
 
       test("a second press while the first start of its add is on its way starts nothing and gives up nothing", async () => {
         let release!: () => void;
-        const held = new Promise<void>((resolve) => { release = resolve; });
-        byList!.started = () => held;
+        const wait = new Promise<void>((resolve) => { release = resolve; });
+        byList!.started = () => wait;
         const renderer = await mount();
-        await press(renderer, "Add this PC to my account's list");
-        await press(renderer, "Add this PC to my account's list");
+        await press(renderer, KEYS_BTN);
+        await press(renderer, KEYS_BTN);
         release();
         await settle();
-        expect(starts()).toBe(1);
-        expect(cancels()).toEqual([]);
+        expect([starts(), cancels(), buttons(renderer)]).toEqual([1, [], [STOP]]);
         expect(words(renderer)).toContain(KEYS_WAIT);
-        expect(buttons(renderer)).toEqual(["Stop waiting"]);
       });
 
       test("never says Added while this PC still says it needs keys, whatever its add answered: the offer stays", async () => {
         const renderer = await mount();
-        await press(renderer, "Add this PC to my account's list");
+        await press(renderer, KEYS_BTN);
         byList!.now = { state: "added", run: RUN, account: ACCOUNT, list: LIST };
         await advance(ADDED_POLL_MS);
         expect(words(renderer)).not.toContain("Added");
         expect(words(renderer)).toContain(KEYS);
-        expect(buttons(renderer)).toEqual(["Add this PC to my account's list"]);
+        expect(buttons(renderer)).toEqual([KEYS_BTN]);
       });
 
       test("Stop waiting gives that add up by its run and offers it again; an add the PC ends says why", async () => {
         const renderer = await mount();
-        await press(renderer, "Add this PC to my account's list");
-        await press(renderer, "Stop waiting");
-        expect(cancels().map(({ body }) => body)).toEqual([{ run: RUN }]);
-        expect(buttons(renderer)).toEqual(["Add this PC to my account's list"]);
+        await press(renderer, KEYS_BTN);
+        await press(renderer, STOP);
+        expect([cancels().map(({ body }) => body), buttons(renderer)]).toEqual([[{ run: RUN }], [KEYS_BTN]]);
         byList!.now = null;
-        await press(renderer, "Add this PC to my account's list");
+        await press(renderer, KEYS_BTN);
         byList!.now = { state: "ended", run: RUN, account: ACCOUNT, why: "cancelled" };
         await advance(ADDED_POLL_MS);
         expect(words(renderer)).toContain("The numbers were not the same, so nothing was added.");
-        expect(buttons(renderer)).toEqual(["Add this PC to my account's list"]);
-        expect(links()).toBe(0);
+        expect([buttons(renderer), links()]).toEqual([[KEYS_BTN], 0]);
       });
 
       test("a PC that holds its keys says Added, and one signed in to another account is offered nothing", async () => {
@@ -2229,21 +2031,18 @@ describe("AddThisPc", () => {
       });
     });
 
-    test("an add the PC ends (the numbers were not the same) ends the wait and says why", async () => {
+    test.each([
+      ["an add the PC ends (the numbers were not the same) ends the wait and says why",
+        "cancelled", "The numbers were not the same, so nothing was added. If the device that adds this PC showed another number, something stood between the two: try once more, and if they differ again, do not add it."],
+      ["three numbers none confirmed end the wait with the card's own sentence",
+        "attempts", "Too many tries for this PC. Start again on the PC in a few minutes."],
+    ] as const)("%s", async (_name, why, msg) => {
       const renderer = await waitingFrom();
-      byList!.now = { state: "ended", run: RUN, account: ACCOUNT, why: "cancelled" };
+      byList!.now = { state: "ended", run: RUN, account: ACCOUNT, why };
       await advance(ADDED_POLL_MS);
       expect(byList!.calls.map(({ what }) => what)).toContain(`GET /api/account/list/add?run=${RUN}`);
-      expect(words(renderer)).toContain("The numbers were not the same, so nothing was added. If the device that adds this PC showed another number, something stood between the two: try once more, and if they differ again, do not add it.");
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(tab.getItem(MARKER)).toBeNull();
-    });
-
-    test("three numbers none confirmed end the wait with the card's own sentence", async () => {
-      const renderer = await waitingFrom();
-      byList!.now = { state: "ended", run: RUN, account: ACCOUNT, why: "attempts" };
-      await advance(ADDED_POLL_MS);
-      expect(words(renderer)).toContain("Too many tries for this PC. Start again on the PC in a few minutes.");
+      expect(words(renderer)).toContain(msg);
+      expect([buttons(renderer), tab.getItem(MARKER)]).toEqual([[ADD], null]);
     });
 
     test("an add whose ten minutes ran out is started again while the wait runs, and Stop waiting gives up the new one", async () => {
@@ -2251,10 +2050,9 @@ describe("AddThisPc", () => {
       byList!.now = { state: "ended", run: RUN, account: ACCOUNT, why: "timeout" };
       byList!.start = running(NEXT);
       await advance(ADDED_POLL_MS);
-      expect(starts()).toBe(2);
+      expect([starts(), marker()!.run]).toEqual([2, NEXT]);
       expect(words(renderer)).toContain(WAIT);
-      expect(JSON.parse(tab.getItem(MARKER)!).run).toBe(NEXT);
-      await press(renderer, "Stop waiting");
+      await press(renderer, STOP);
       expect(cancels().map(({ body }) => body)).toEqual([{ run: NEXT }]);
     });
 
@@ -2266,17 +2064,16 @@ describe("AddThisPc", () => {
       byList!.started = () => new Promise<void>((done) => { release = done; });
       await advance(ADDED_POLL_MS);
       expect(starts()).toBe(2);
-      await press(renderer, "Stop waiting");
+      await press(renderer, STOP);
       release();
       await settle();
-      expect(cancels().map(({ body }) => body)).toEqual([{ run: RUN }, { run: NEXT }]);
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+      expect([cancels().map(({ body }) => body), buttons(renderer)]).toEqual([[{ run: RUN }, { run: NEXT }], [ADD]]);
     });
 
     test("Stop waiting gives up the run the tab keeps for the wait, which another copy may have started again", async () => {
       const renderer = await waitingFrom();
-      tab.setItem(MARKER, JSON.stringify({ ...JSON.parse(tab.getItem(MARKER)!), run: NEXT }));
-      await press(renderer, "Stop waiting");
+      tab.setItem(MARKER, JSON.stringify({ ...marker()!, run: NEXT }));
+      await press(renderer, STOP);
       expect(cancels().map(({ body }) => body)).toEqual([{ run: NEXT }]);
     });
 
@@ -2295,27 +2092,20 @@ describe("AddThisPc", () => {
       byList!.now = { state: "ended", run: RUN, account: ACCOUNT, why: "timeout" };
       byList!.start = running(NEXT);
       await advance(ADDED_POLL_MS);
-      expect(starts()).toBe(1);
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(tab.getItem(MARKER)).toBeNull();
+      expect([starts(), buttons(renderer), tab.getItem(MARKER)]).toEqual([1, [ADD], null]);
     });
 
     test("the old way stays shut while the add by the list runs: the window the listing opened is closed, and the wait opens none", async () => {
       await waitingFrom();
-      const closes = (): number => asked.filter(({ path }) => path === "/api/relay/link/close").length;
-      const paths = (): string[] => asked.map(({ path }) => path);
       // the listing asked for the window (the PC's relay key comes with it), and the press closed it once the PC said its add runs
-      expect(links()).toBe(1);
-      expect(closes()).toBe(1);
+      expect([links(), closes()]).toEqual([1, 1]);
       expect(paths().lastIndexOf("/api/relay/link/close")).toBeGreaterThan(paths().indexOf("/api/account/list/add"));
       // no reopening every 30 seconds while it waits
       await advance(3 * REOPEN_MS);
       expect(links()).toBe(1);
       // the relist keeps the listing in the account, and closes at once the window it had to open for it
       await advance(RELIST_MS - 3 * REOPEN_MS);
-      expect(directory).toEqual(["putPc", "putPc"]);
-      expect(links()).toBe(2);
-      expect(closes()).toBe(2);
+      expect([directory, links(), closes()]).toEqual([["putPc", "putPc"], 2, 2]);
     });
 
     test("a wait begun by the list never opens the old window again where a restart of its add answers no_list: it asks the list again", async () => {
@@ -2329,14 +2119,12 @@ describe("AddThisPc", () => {
       expect(starts()).toBe(2);
       for (let round = 0; round < 3; round++) await advance(REOPEN_MS);
       // no window again, and the add by the list asked for again, a round apart
-      expect(links()).toBe(1);
-      expect(starts()).toBe(5);
-      expect(asked.map(({ path }) => path)).not.toContain("/api/account/one-press");
+      expect([links(), starts()]).toEqual([1, 5]);
+      expect(paths()).not.toContain("/api/account/one-press");
       // once the PC names the list again, the wait follows the new run
       byList!.start = running(NEXT);
       await advance(REOPEN_MS);
-      expect(JSON.parse(tab.getItem(MARKER)!).run).toBe(NEXT);
-      expect(links()).toBe(1);
+      expect([marker()!.run, links()]).toEqual([NEXT, 1]);
     });
 
     test("a wait begun by the list whose add could not be started again ends at its thirty minutes saying so, with no window left open", async () => {
@@ -2346,10 +2134,7 @@ describe("AddThisPc", () => {
       await advance(ADDED_POLL_MS);
       await advance(WAITING_MS);
       expect(words(renderer)).toContain("This PC could not be added by your account's list in time. Try again.");
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
-      expect(tab.getItem(MARKER)).toBeNull();
-      // the relists that kept the listing opened a window each and closed it at once
-      expect(asked.filter(({ path }) => path === "/api/relay/link/close").length).toBe(links());
+      expect([buttons(renderer), tab.getItem(MARKER), closes()]).toEqual([[ADD], null, links()]);
     });
 
     test("the wait shows the PC's number where the person pressed Add this PC, and The numbers match confirms it for its run", async () => {
@@ -2357,7 +2142,7 @@ describe("AddThisPc", () => {
       byList!.now = { state: "number", run: RUN, account: ACCOUNT, list: LIST, digits: "482913", until: new Date(at + 120_000).toISOString() };
       await advance(ADDED_POLL_MS);
       expect(words(renderer)).toContain("This PC is being added to your account. Does the device adding it show 482 913?");
-      expect(buttons(renderer)).toEqual(["The numbers match", "Cancel", "Stop waiting"]);
+      expect(buttons(renderer)).toEqual(["The numbers match", "Cancel", STOP]);
       // the window's own prompt leaves this number to the wait while the wait shows it: one place takes the yes
       expect(listNumberHeld(RUN)).toBe(true);
       await press(renderer, "The numbers match");
@@ -2365,8 +2150,7 @@ describe("AddThisPc", () => {
       // confirmed: the number goes, and the wait goes on until the device's entry adds the PC
       await advance(ADDED_POLL_MS);
       expect(words(renderer)).not.toContain("482 913");
-      expect(buttons(renderer)).toEqual(["Stop waiting"]);
-      expect(listNumberHeld(RUN)).toBe(false);
+      expect([buttons(renderer), listNumberHeld(RUN)]).toEqual([[STOP], false]);
     });
 
     test("Cancel beside the PC's number says the numbers were not the same, and the wait ends", async () => {
@@ -2377,17 +2161,16 @@ describe("AddThisPc", () => {
       expect(cancels().map(({ body }) => body)).toEqual([{ run: RUN }]);
       await advance(ADDED_POLL_MS);
       expect(words(renderer)).toContain("The numbers were not the same, so nothing was added.");
-      expect(buttons(renderer)).toEqual(["Add this PC to my account"]);
+      expect(buttons(renderer)).toEqual([ADD]);
     });
 
     test("a relist keeps the run the tab holds for the wait (another copy started it again), and Stop waiting gives that run up", async () => {
       const renderer = await waitingFrom();
       // another copy of the screen started the add again: the tab holds its new run for the same wait
-      tab.setItem(MARKER, JSON.stringify({ ...JSON.parse(tab.getItem(MARKER)!), run: NEXT }));
+      tab.setItem(MARKER, JSON.stringify({ ...marker()!, run: NEXT }));
       await advance(RELIST_MS);
-      expect(directory).toEqual(["putPc", "putPc"]);
-      expect(JSON.parse(tab.getItem(MARKER)!).run).toBe(NEXT);
-      await press(renderer, "Stop waiting");
+      expect([directory, marker()!.run]).toEqual([["putPc", "putPc"], NEXT]);
+      await press(renderer, STOP);
       expect(cancels().map(({ body }) => body)).toEqual([{ run: NEXT }]);
     });
 

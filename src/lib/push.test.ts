@@ -1,27 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { act, createElement, useLayoutEffect } from "react";
-import { openPage, type Page } from "./page.fixture.ts";
-
-import { DEFAULT_ALERTS } from "../../shared/notify-policy.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ensurePushSubscription, pushSupported, registerPendingPush, removePushSubscription, testDevicePush } from "./push.ts";
+import { act, createElement, useLayoutEffect } from "react";
+import { DEFAULT_ALERTS } from "../../shared/notify-policy.ts";
 import { ApiError } from "./api.ts";
-import { confirmation } from "./pushConfirm.ts";
+import { fakeIndexedDB, type FakeIndexedDB } from "./indexedDB.fake.ts";
 import { notificationState, refreshNotificationState, requestNotificationPermission } from "./notifications.ts";
-import { useNotificationSwitch } from "./useNotifications.ts";
-import { fakeIndexedDB } from "./indexedDB.fake.ts";
-import type { FakeIndexedDB } from "./indexedDB.fake.ts";
+import { openPage, type Page } from "./page.fixture.ts";
+import { ensurePushSubscription, pushSupported, registerPendingPush, removePushSubscription, testDevicePush } from "./push.ts";
+import { confirmation } from "./pushConfirm.ts";
 import { indexedDeviceStore, indexedPendingPush } from "./relay/device.ts";
-
-/**
- * The device-side subscription flow against a stand-in browser whose PushManager, like
- * real Chrome (observed through FCM in .omo/evidence/push-qa/real-fcm.ts), issues a NEW
- * subscription on every subscribe() call and keeps only the latest one.
- */
+import { stubGlobals } from "./test-helpers.ts";
+import { useNotificationSwitch } from "./useNotifications.ts";
 
 const SERVER_KEY = Buffer.from(new Uint8Array(65).fill(4)).toString("base64url");
+const SERVER_KEY_BUF = new Uint8Array(65).fill(4).buffer;
 const OTHER_KEY = new Uint8Array(65).fill(7).buffer;
+const SW_SOURCE = readFileSync(join(import.meta.dir, "..", "..", "public", "sw.js"), "utf8");
 
 interface StandInSubscription {
   endpoint: string;
@@ -36,22 +31,11 @@ let live: StandInSubscription | null;
 let issued: number;
 let registered: string[];
 let retired: Set<string>;
-const saved = {
-  fetch: globalThis.fetch,
-  PushManager: (globalThis as { PushManager?: unknown }).PushManager,
-  Notification: (globalThis as { Notification?: unknown }).Notification,
-};
 
 function standIn(endpoint: string, key: ArrayBuffer): StandInSubscription {
   return {
-    endpoint,
-    options: { applicationServerKey: key },
-    unsubscribed: false,
-    async unsubscribe() {
-      this.unsubscribed = true;
-      if (live === this) live = null;
-      return true;
-    },
+    endpoint, options: { applicationServerKey: key }, unsubscribed: false,
+    async unsubscribe() { this.unsubscribed = true; if (live === this) live = null; return true; },
     toJSON: () => ({ endpoint, keys: { p256dh: "p", auth: "a" } }),
   };
 }
@@ -66,70 +50,53 @@ beforeEach(() => {
     getSubscription: async () => live,
     subscribe: async (options: { applicationServerKey: Uint8Array }) => {
       issued += 1;
-      const key = options.applicationServerKey;
-      live = standIn(`https://push.example/${issued}`, key.buffer.slice(key.byteOffset, key.byteOffset + key.byteLength) as ArrayBuffer);
-      return live;
+      const k = options.applicationServerKey;
+      return (live = standIn(`https://push.example/${issued}`, k.buffer.slice(k.byteOffset, k.byteOffset + k.byteLength) as ArrayBuffer));
     },
   };
-  Object.defineProperty(globalThis.navigator, "serviceWorker", {
-    configurable: true,
-    value: { ready: Promise.resolve({ pushManager }), getRegistration: async () => ({ pushManager }) },
+  Object.defineProperty(globalThis.navigator, "serviceWorker", { configurable: true, value: { ready: Promise.resolve({ pushManager }), getRegistration: async () => ({ pushManager }) } });
+  page.stubGlobals({
+    PushManager: class {},
+    Notification: { permission: "granted" },
+    fetch: (async (url: string, init?: RequestInit) => {
+      if (url === "/api/push") return Response.json({ public_key: SERVER_KEY });
+      if (url === "/api/push/subscribe" && init?.method === "POST") {
+        const endpoint = (JSON.parse(String(init.body)) as { subscription: { endpoint: string } }).subscription.endpoint;
+        if (retired.has(endpoint)) return Response.json({ error: { code: "subscription_gone", message: "retired" } }, { status: 410 });
+        registered.push(endpoint);
+        return new Response(null, { status: 204 });
+      }
+      if (url === "/api/push/subscribe" && init?.method === "DELETE") return new Response(null, { status: 204 });
+      return new Response(null, { status: 404 });
+    }) as typeof fetch,
   });
-  Object.assign(globalThis, { PushManager: class {}, Notification: { permission: "granted" } });
-  globalThis.fetch = (async (url: string, init?: RequestInit) => {
-    if (url === "/api/push") return Response.json({ public_key: SERVER_KEY });
-    if (url === "/api/push/subscribe" && init?.method === "POST") {
-      const endpoint = (JSON.parse(String(init.body)) as { subscription: { endpoint: string } }).subscription.endpoint;
-      if (retired.has(endpoint)) return Response.json({ error: { code: "subscription_gone", message: "retired" } }, { status: 410 });
-      registered.push(endpoint);
-      return new Response(null, { status: 204 });
-    }
-    if (url === "/api/push/subscribe" && init?.method === "DELETE") return new Response(null, { status: 204 });
-    return new Response(null, { status: 404 });
-  }) as typeof fetch;
 });
 
-afterEach(async () => {
-  await page.close();
-  Object.assign(globalThis, { PushManager: saved.PushManager, Notification: saved.Notification, fetch: saved.fetch });
-});
+afterEach(() => page.close());
 
 describe("ensurePushSubscription", () => {
   it("gives overlapping callers one subscription, not two where only the later survives", async () => {
     const [fromClick, fromEffect] = await Promise.all([ensurePushSubscription(), ensurePushSubscription()]);
-    expect(issued).toBe(1);
-    expect(fromClick).toBe(fromEffect);
-    expect(fromClick).toBe(live!.endpoint);
-    expect(registered).toEqual([live!.endpoint]);
+    expect([issued, fromClick, fromEffect, registered]).toEqual([1, live!.endpoint, live!.endpoint, [live!.endpoint]]);
   });
 
   it("reuses the live subscription on a later load and registers it again", async () => {
     const first = await ensurePushSubscription();
     const again = await ensurePushSubscription();
-    expect(issued).toBe(1);
-    expect(again).toBe(first);
-    expect(registered).toEqual([first!, first!]);
+    expect([issued, again, registered]).toEqual([1, first, [first!, first!]]);
   });
 
   it("replaces a subscription made for another server key", async () => {
-    const stale = standIn("https://push.example/stale", OTHER_KEY);
-    live = stale;
-    const endpoint = await ensurePushSubscription();
-    expect(stale.unsubscribed).toBe(true);
-    expect(endpoint).toBe("https://push.example/1");
-    expect(registered).toEqual(["https://push.example/1"]);
+    const stale = (live = standIn("https://push.example/stale", OTHER_KEY));
+    expect([await ensurePushSubscription(), stale.unsubscribed, registered]).toEqual(["https://push.example/1", true, ["https://push.example/1"]]);
   });
 
-  // regression (fails on main): "Turn alerts on again" must not hand the server the retired endpoint again (#1038)
   it("drops a subscription the server says its push service retired and registers a fresh one", async () => {
     const first = await ensurePushSubscription();
     const old = live!;
     retired.add(first!);
     const repaired = await ensurePushSubscription();
-    expect(old.unsubscribed).toBe(true);
-    expect(issued).toBe(2);
-    expect(repaired).toBe("https://push.example/2");
-    expect(registered).toEqual([first!, "https://push.example/2"]);
+    expect([old.unsubscribed, issued, repaired, registered]).toEqual([true, 2, "https://push.example/2", [first!, "https://push.example/2"]]);
   });
 
   it("gives up when the browser still holds the retired endpoint after unsubscribing", async () => {
@@ -143,68 +110,50 @@ describe("ensurePushSubscription", () => {
 
   it("does nothing until notifications are allowed", async () => {
     Object.assign(globalThis, { Notification: { permission: "default" } });
-    expect(await ensurePushSubscription()).toBeNull();
-    expect(issued).toBe(0);
-    expect(registered).toEqual([]);
+    expect([await ensurePushSubscription(), issued, registered]).toEqual([null, 0, []]);
   });
 });
+
+const setFetch = (fn: (url: string, init?: RequestInit) => Promise<Response>) => { globalThis.fetch = fn as unknown as typeof fetch; };
 
 describe("testDevicePush", () => {
   it("tests only this browser's current endpoint without registering it again", async () => {
     live = standIn("https://push.example/existing", OTHER_KEY);
     const calls: Array<[string, RequestInit | undefined]> = [];
-    globalThis.fetch = (async (url: string, init?: RequestInit) => {
-      calls.push([url, init]);
-      return new Response(null, { status: 204 });
-    }) as typeof fetch;
+    setFetch(async (url, init) => { calls.push([url, init]); return new Response(null, { status: 204 }); });
     const tested: string[] = [];
-    expect(await testDevicePush((endpoint) => { tested.push(endpoint); })).toBe("sent");
-    expect(tested).toEqual(["https://push.example/existing"]);
-    expect(calls.length).toBe(1);
-    expect(calls[0]![0]).toBe("/api/push/test");
-    expect(calls[0]![1]?.method).toBe("POST");
-    expect(JSON.parse(String(calls[0]![1]?.body))).toEqual({ endpoint: live.endpoint });
-    expect(issued).toBe(0);
-    expect(registered).toEqual([]);
+    expect(await testDevicePush((e) => { tested.push(e); })).toBe("sent");
+    expect([tested, calls.length, calls[0]![0], calls[0]![1]?.method, JSON.parse(String(calls[0]![1]?.body)), issued, registered])
+      .toEqual([["https://push.example/existing"], 1, "/api/push/test", "POST", { endpoint: live.endpoint }, 0, []]);
   });
 
   it("records what the test came to as the subscription's confirmation, where the PC keeps no delivery record", async () => {
     live = standIn("https://push.example/existing", OTHER_KEY);
-    globalThis.fetch = (async (_url: string) => Response.json({ error: { code: "push_failed", message: "push service 502" } }, { status: 502 })) as typeof fetch;
+    setFetch(async () => Response.json({ error: { code: "push_failed", message: "push service 502" } }, { status: 502 }));
     await expect(testDevicePush()).rejects.toBeInstanceOf(ApiError);
     expect(confirmation("https://push.example/existing")).toBe(false);
-    globalThis.fetch = (async (_url: string) => new Response(null, { status: 204 })) as typeof fetch;
-    expect(await testDevicePush()).toBe("sent");
-    expect(confirmation("https://push.example/existing")).toBe(true);
-    // a watching device's refusal says nothing of delivery
-    globalThis.fetch = (async (_url: string) => Response.json({ error: { code: "read_only", message: "watch" } }, { status: 403 })) as typeof fetch;
+    setFetch(async () => new Response(null, { status: 204 }));
+    expect([await testDevicePush(), confirmation("https://push.example/existing")]).toEqual(["sent", true]);
+    setFetch(async () => Response.json({ error: { code: "read_only", message: "watch" } }, { status: 403 }));
     await expect(testDevicePush()).rejects.toBeInstanceOf(ApiError);
     expect(confirmation("https://push.example/existing")).toBe(true);
   });
 
   it("reports a missing browser subscription without creating a replacement", async () => {
-    expect(await testDevicePush()).toBe("missing");
-    expect(issued).toBe(0);
-    expect(registered).toEqual([]);
+    expect([await testDevicePush(), issued, registered]).toEqual(["missing", 0, []]);
   });
 
   it.each([[404, "subscription_not_found"], [502, "push_failed"]] as const)("preserves the server's %s %s result", async (status, code) => {
     live = standIn("https://push.example/stale", OTHER_KEY);
-    globalThis.fetch = (async (_url: string) => Response.json({ error: { code, message: code } }, { status })) as typeof fetch;
-    try {
-      await testDevicePush();
-      throw new Error("expected the test to fail");
-    } catch (error) {
-      expect(error).toBeInstanceOf(ApiError);
-      expect((error as ApiError).code).toBe(code);
-    }
-    expect(issued).toBe(0);
+    setFetch(async () => Response.json({ error: { code, message: code } }, { status }));
+    const error = await testDevicePush().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect([(error as ApiError).code, issued]).toEqual([code, 0]);
   });
 
   it("does not ask for permission or send a push after permission is revoked", async () => {
     Object.assign(globalThis, { Notification: { permission: "denied" } });
-    expect(await testDevicePush()).toBe("permission");
-    expect(issued).toBe(0);
+    expect([await testDevicePush(), issued]).toEqual(["permission", 0]);
   });
 
   it("handles a browser without push support", async () => {
@@ -213,36 +162,24 @@ describe("testDevicePush", () => {
   });
 });
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((yes) => { resolve = yes; });
-  return { promise, resolve };
-}
-
 it("removes a registration still in flight when the bell is turned off", async () => {
-  const entered = deferred(), release = deferred();
-  const fetch = globalThis.fetch;
-  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
-    if (args[0] === "/api/push") { entered.resolve(); await release.promise; }
-    return fetch(...args);
-  }) as typeof fetch;
+  const [entered, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const base = globalThis.fetch;
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => { if (args[0] === "/api/push") { entered.resolve(); await release.promise; } return base(...args); }) as typeof fetch;
   const enable = ensurePushSubscription();
   await entered.promise;
   const disable = removePushSubscription();
   release.resolve();
   await Promise.all([enable, disable]);
-  expect(registered).toEqual(["https://push.example/1"]);
-  expect(live).toBeNull();
+  expect([registered, live]).toEqual([["https://push.example/1"], null]);
 });
 
 it("still cleans up the browser subscription when registration fails", async () => {
-  const entered = deferred(), release = deferred();
-  const fetch = globalThis.fetch;
+  const [entered, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const base = globalThis.fetch;
   globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
-    if (args[0] === "/api/push/subscribe" && args[1]?.method === "POST") {
-      entered.resolve(); await release.promise; return new Response(null, { status: 503 });
-    }
-    return fetch(...args);
+    if (args[0] === "/api/push/subscribe" && args[1]?.method === "POST") { entered.resolve(); await release.promise; return new Response(null, { status: 503 }); }
+    return base(...args);
   }) as typeof fetch;
   const enable = ensurePushSubscription().catch(() => null);
   await entered.promise;
@@ -250,42 +187,31 @@ it("still cleans up the browser subscription when registration fails", async () 
   const disable = removePushSubscription();
   release.resolve();
   await Promise.all([enable, disable]);
-  expect(subscription.unsubscribed).toBe(true);
-  expect(live).toBeNull();
+  expect([subscription.unsubscribed, live]).toEqual([true, null]);
 });
 
 describe("in the phone app", () => {
-  /** The page has no service worker and no Notification. */
   const KEYS = { p256dh: Buffer.from(new Uint8Array(65).fill(9)).toString("base64url"), auth: Buffer.from(new Uint8Array(16).fill(3)).toString("base64url") };
   let app: { permission: string; answer: string; saved: string | null; made: number; calls: string[]; checkGate: Promise<void> | null };
   let sent: Array<{ url: string; method: string | undefined; body: unknown }>;
   const subscription = (endpoint: string) => ({ endpoint, expirationTime: null, keys: KEYS });
 
   function standInApp(plugins: string[]) {
-    (globalThis as { Capacitor?: unknown }).Capacitor = {
-      isNativePlatform: () => true,
-      PluginHeaders: plugins.map((name) => ({ name })),
-      nativePromise: async (plugin: string, method: string, options: Record<string, unknown>) => {
-        app.calls.push(`${plugin}.${method}`);
-        if (method === "checkPermissions") {
-          const reading = app.permission;
-          if (app.checkGate) await app.checkGate;
-          return { notifications: reading };
-        }
-        if (method === "requestPermissions") {
-          if (app.permission.startsWith("prompt")) app.permission = app.answer;
-          return { notifications: app.permission };
-        }
-        if (method === "subscribe") {
-          expect(options).toEqual({ applicationServerKey: SERVER_KEY });
-          app.saved ??= `https://push.ovis.sh/v1/push/${++app.made}`;
-          return { subscription: subscription(app.saved) };
-        }
-        if (method === "getSubscription") return { subscription: app.saved === null ? null : subscription(app.saved) };
-        if (method === "unsubscribe") app.saved = null;
-        return undefined;
+    page.stubGlobals({
+      Capacitor: {
+        isNativePlatform: () => true,
+        PluginHeaders: plugins.map((name) => ({ name })),
+        nativePromise: async (plugin: string, method: string, options: Record<string, unknown>) => {
+          app.calls.push(`${plugin}.${method}`);
+          if (method === "checkPermissions") { const r = app.permission; if (app.checkGate) await app.checkGate; return { notifications: r }; }
+          if (method === "requestPermissions") { if (app.permission.startsWith("prompt")) app.permission = app.answer; return { notifications: app.permission }; }
+          if (method === "subscribe") { expect(options).toEqual({ applicationServerKey: SERVER_KEY }); app.saved ??= `https://push.ovis.sh/v1/push/${++app.made}`; return { subscription: subscription(app.saved) }; }
+          if (method === "getSubscription") return { subscription: app.saved === null ? null : subscription(app.saved) };
+          if (method === "unsubscribe") app.saved = null;
+          return undefined;
+        },
       },
-    };
+    });
   }
 
   beforeEach(async () => {
@@ -302,35 +228,42 @@ describe("in the phone app", () => {
     await refreshNotificationState();
   });
 
-  afterEach(() => {
-    delete (globalThis as { Capacitor?: unknown }).Capacitor;
-  });
+  function pcRefusesRemoval() {
+    const server = globalThis.fetch;
+    let refusal = Promise.withResolvers<void>();
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (url !== "/api/push/subscribe" || init?.method !== "DELETE") return server(url, init);
+      refusal.resolve();
+      return new Response(null, { status: 503 });
+    }) as typeof fetch;
+    return { nextRefusal: () => (refusal = Promise.withResolvers<void>()).promise, answer: () => { globalThis.fetch = server; } };
+  }
+
+  function SwitchPage({ alertsOn, onEnableLayout }: { alertsOn: boolean; onEnableLayout?: () => void }) {
+    useNotificationSwitch({ updateSettings: () => {}, locked: false, notifications: "granted", setNotifications: () => {}, alerts: DEFAULT_ALERTS, alertsRef: { current: DEFAULT_ALERTS }, alertsOn, setPushOn: () => {} });
+    useLayoutEffect(() => { if (alertsOn) onEnableLayout?.(); }, [alertsOn, onEnableLayout]);
+    return null;
+  }
 
   it("asks the app whether it may notify, as the page has no Notification", async () => {
     for (const [answer, state] of [["granted", "granted"], ["denied", "denied"], ["prompt", "default"], ["prompt-with-rationale", "default"]] as const) {
       app.permission = answer;
-      expect(await refreshNotificationState()).toBe(state);
-      expect(notificationState()).toBe(state);
+      expect([await refreshNotificationState(), notificationState()]).toEqual([state, state]);
     }
-    expect(await requestNotificationPermission()).toBe("granted");
-    expect(notificationState()).toBe("granted");
-    expect(app.calls.filter((call) => call === "OvisPush.requestPermissions")).toHaveLength(1);
+    expect([await requestNotificationPermission(), notificationState(), app.calls.filter((c) => c === "OvisPush.requestPermissions").length]).toEqual(["granted", "granted", 1]);
   });
 
   it("keeps the permission the user just gave when an older check answers after it, and subscribes", async () => {
     app.permission = "prompt";
     await refreshNotificationState();
-    const held = deferred();
+    const held = Promise.withResolvers<void>();
     app.checkGate = held.promise;
     const late = refreshNotificationState();
     app.checkGate = null;
     expect(await requestNotificationPermission()).toBe("granted");
     held.resolve();
-    expect(await late).toBe("granted");
-    expect(notificationState()).toBe("granted");
-    expect(await ensurePushSubscription()).toBe("https://push.ovis.sh/v1/push/1");
-    expect(app.calls).toContain("OvisPush.subscribe");
-    expect(registered).toEqual(["https://push.ovis.sh/v1/push/1"]);
+    expect([await late, notificationState(), await ensurePushSubscription(), app.calls.includes("OvisPush.subscribe"), registered])
+      .toEqual(["granted", "granted", "https://push.ovis.sh/v1/push/1", true, ["https://push.ovis.sh/v1/push/1"]]);
     app.permission = "denied";
     expect(await refreshNotificationState()).toBe("denied");
   });
@@ -338,19 +271,14 @@ describe("in the phone app", () => {
   it("subscribes through the app with the PC's key and hands the PC the app's subscription", async () => {
     expect(pushSupported()).toBe(true);
     const endpoint = await ensurePushSubscription({ input: true, done: "long" });
-    expect(endpoint).toBe("https://push.ovis.sh/v1/push/1");
-    expect(sent).toEqual([{ url: "/api/push/subscribe", method: "POST", body: { subscription: subscription(endpoint!), alerts: { input: true, done: "long" } } }]);
-    expect(await ensurePushSubscription()).toBe(endpoint);
-    expect(app.made).toBe(1);
-    expect(registered).toEqual([endpoint!, endpoint!]);
+    expect([endpoint, sent]).toEqual(["https://push.ovis.sh/v1/push/1", [{ url: "/api/push/subscribe", method: "POST", body: { subscription: subscription(endpoint!), alerts: { input: true, done: "long" } } }]]);
+    expect([await ensurePushSubscription(), app.made, registered]).toEqual([endpoint, 1, [endpoint!, endpoint!]]);
   });
 
   it("does not subscribe until the app may notify", async () => {
     app.permission = "denied";
     await refreshNotificationState();
-    expect(await ensurePushSubscription()).toBeNull();
-    expect(app.calls).not.toContain("OvisPush.subscribe");
-    expect(sent).toEqual([]);
+    expect([await ensurePushSubscription(), app.calls.includes("OvisPush.subscribe"), sent]).toEqual([null, false, []]);
   });
 
   it("has the app make a new relay endpoint when the PC says the kept one is retired", async () => {
@@ -358,171 +286,116 @@ describe("in the phone app", () => {
     retired.add(first!);
     app.calls = [];
     const repaired = await ensurePushSubscription();
-    expect(repaired).toBe("https://push.ovis.sh/v1/push/2");
-    expect(app.calls).toEqual(["OvisPush.subscribe", "OvisPush.unsubscribe", "OvisPush.subscribe"]);
-    expect(registered).toEqual([first!, repaired!]);
+    expect([repaired, app.calls, registered]).toEqual(["https://push.ovis.sh/v1/push/2", ["OvisPush.subscribe", "OvisPush.unsubscribe", "OvisPush.subscribe"], [first!, repaired!]]);
   });
 
   it("has the PC forget the subscription first, then the app, when alerts are turned off", async () => {
     const endpoint = await ensurePushSubscription();
     sent = [];
     await removePushSubscription();
-    expect(sent).toEqual([{ url: "/api/push/subscribe", method: "DELETE", body: { endpoint } }]);
-    expect(app.saved).toBeNull();
+    expect([sent, app.saved]).toEqual([[{ url: "/api/push/subscribe", method: "DELETE", body: { endpoint } }], null]);
     app.calls = [];
     await removePushSubscription();
     expect(app.calls).toEqual(["OvisPush.getSubscription"]);
   });
 
-  function pcRefusesRemoval() {
-    const server = globalThis.fetch;
-    let refusal = deferred();
-    globalThis.fetch = (async (url: string, init?: RequestInit) => {
-      if (url !== "/api/push/subscribe" || init?.method !== "DELETE") return server(url, init);
-      refusal.resolve();
-      return new Response(null, { status: 503 });
-    }) as typeof fetch;
-    return {
-      nextRefusal: () => { refusal = deferred(); return refusal.promise; },
-      answer: () => { globalThis.fetch = server; },
-    };
-  }
-
-  // the relay keeps an endpoint the app forgot live: the phone would get this PC's alerts with alerts
-  // off, and nothing left in the app to remove them by
   it("keeps the app's endpoint when the PC could not forget it, so the next removal still reaches the PC", async () => {
     const endpoint = await ensurePushSubscription();
     sent = [];
     const pc = pcRefusesRemoval();
     await expect(removePushSubscription()).rejects.toBeInstanceOf(ApiError);
-    expect(app.saved).toBe(endpoint);
-    expect(app.calls).not.toContain("OvisPush.unsubscribe");
+    expect([app.saved, app.calls.includes("OvisPush.unsubscribe")]).toEqual([endpoint, false]);
     pc.answer();
     await removePushSubscription();
-    expect(sent).toEqual([{ url: "/api/push/subscribe", method: "DELETE", body: { endpoint } }]);
-    expect(app.saved).toBeNull();
+    expect([sent, app.saved]).toEqual([[{ url: "/api/push/subscribe", method: "DELETE", body: { endpoint } }], null]);
   });
 
-  it("tries a removal the PC did not take again at load and when the app comes back into view", async () => {
-    const endpoint = await ensurePushSubscription();
+  async function mountWithRefusedRemoval(onEnableLayout?: () => void) {
+    const endpoint = (await ensurePushSubscription())!;
     const pc = pcRefusesRemoval();
     await expect(removePushSubscription()).rejects.toBeInstanceOf(ApiError);
-    sent = [];
-    function Page({ alertsOn }: { alertsOn: boolean }) {
-      useNotificationSwitch({ updateSettings: () => {}, locked: false, notifications: "granted", setNotifications: () => {}, alerts: DEFAULT_ALERTS,
-        alertsRef: { current: DEFAULT_ALERTS }, alertsOn, setPushOn: () => {} });
-      return null;
-    }
-    const forgotten = deferred();
-    const capacitor = (globalThis as unknown as { Capacitor: { nativePromise: (plugin: string, method: string, options?: Record<string, unknown>) => Promise<unknown> } }).Capacitor;
-    const native = capacitor.nativePromise;
-    capacitor.nativePromise = async (plugin, method, options) => {
-      const answer = await native(plugin, method, options);
-      if (method === "unsubscribe") forgotten.resolve();
-      return answer;
-    };
     const view = page.window.document;
     Object.defineProperty(view, "visibilityState", { configurable: true, value: "visible" });
     const refusedAtLoad = pc.nextRefusal();
-    await page.render(createElement(Page, { alertsOn: false }));
+    await page.render(createElement(SwitchPage, { alertsOn: false, ...(onEnableLayout ? { onEnableLayout } : {}) }));
     await refusedAtLoad;
+    return { endpoint, pc, view };
+  }
+
+  it("tries a removal the PC did not take again at load and when the app comes back into view", async () => {
+    const forgotten = Promise.withResolvers<void>();
+    const capacitor = (globalThis as unknown as { Capacitor: { nativePromise: (p: string, m: string, o?: Record<string, unknown>) => Promise<unknown> } }).Capacitor;
+    const native = capacitor.nativePromise;
+    capacitor.nativePromise = async (p, m, o) => { const ans = await native(p, m, o); if (m === "unsubscribe") forgotten.resolve(); return ans; };
+    const { endpoint, pc, view } = await mountWithRefusedRemoval();
+    sent = [];
     expect(app.saved).toBe(endpoint);
     pc.answer();
     await act(async () => { view.dispatchEvent(new page.window.Event("visibilitychange")); });
     await forgotten.promise;
-    expect(sent).toEqual([{ url: "/api/push/subscribe", method: "DELETE", body: { endpoint } }]);
-    expect(app.saved).toBeNull();
+    expect([sent, app.saved]).toEqual([[{ url: "/api/push/subscribe", method: "DELETE", body: { endpoint } }], null]);
   });
 
   it("preserves push when visibility changes during the alerts reenable commit", async () => {
-    const endpoint = await ensurePushSubscription();
-    const pc = pcRefusesRemoval();
-    await expect(removePushSubscription()).rejects.toBeInstanceOf(ApiError);
     const view = page.window.document;
-    Object.defineProperty(view, "visibilityState", { configurable: true, value: "visible" });
-    const registeredAgain = deferred();
-    function Page({ alertsOn }: { readonly alertsOn: boolean }) {
-      useNotificationSwitch({ updateSettings: () => {}, locked: false, notifications: "granted",
-        setNotifications: () => {}, alerts: DEFAULT_ALERTS, alertsRef: { current: DEFAULT_ALERTS },
-        alertsOn, setPushOn: () => {} });
-      useLayoutEffect(() => {
-        if (alertsOn) view.dispatchEvent(new page.window.Event("visibilitychange"));
-      }, [alertsOn]);
-      return null;
-    }
-    const refusedAtLoad = pc.nextRefusal();
-    await page.render(createElement(Page, { alertsOn: false }));
-    await refusedAtLoad;
+    const onEnableLayout = () => view.dispatchEvent(new page.window.Event("visibilitychange"));
+    const { endpoint, pc } = await mountWithRefusedRemoval(onEnableLayout);
     pc.answer();
+    const registeredAgain = Promise.withResolvers<void>();
     const server = globalThis.fetch;
-    globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
-      const response = await server(...args);
-      if (args[0] === "/api/push/subscribe" && args[1]?.method === "POST") registeredAgain.resolve();
-      return response;
-    }, { preconnect: server.preconnect });
+    setFetch(async (url, init) => { const res = await server(url, init); if (url === "/api/push/subscribe" && init?.method === "POST") registeredAgain.resolve(); return res; });
     sent = [];
-    await page.render(createElement(Page, { alertsOn: true }));
+    await page.render(createElement(SwitchPage, { alertsOn: true, onEnableLayout }));
     await registeredAgain.promise;
-    expect(sent.filter(({ method }) => method === "DELETE")).toEqual([]);
-    expect(app.saved).toBe(endpoint);
+    expect([sent.filter(({ method }) => method === "DELETE"), app.saved]).toEqual([[], endpoint]);
   });
 
   it("tests the app's kept subscription without making one", async () => {
-    expect(await testDevicePush()).toBe("missing");
-    expect(app.calls).not.toContain("OvisPush.subscribe");
+    expect([await testDevicePush(), app.calls.includes("OvisPush.subscribe")]).toEqual(["missing", false]);
     const endpoint = await ensurePushSubscription();
     sent = [];
-    expect(await testDevicePush()).toBe("sent");
-    expect(sent).toEqual([{ url: "/api/push/test", method: "POST", body: { endpoint } }]);
+    expect([await testDevicePush(), sent]).toEqual(["sent", [{ url: "/api/push/test", method: "POST", body: { endpoint } }]]);
   });
 
-  // an app from before its push plugin: on iOS a call to a missing plugin would never settle
   it("never calls an app that has no push plugin", async () => {
     standInApp(["HerdrShell"]);
     app.calls = [];
-    expect(pushSupported()).toBe(false);
-    expect(notificationState()).toBe("unsupported");
-    expect(await ensurePushSubscription()).toBeNull();
-    expect(await testDevicePush()).toBe("unsupported");
+    expect([pushSupported(), notificationState(), await ensurePushSubscription(), await testDevicePush()]).toEqual([false, "unsupported", null, "unsupported"]);
     await removePushSubscription();
     expect(app.calls).toEqual([]);
   });
 });
 
 it("preserves a rapid on-off-on sequence instead of reusing a subscription being removed", async () => {
-  const enable = ensurePushSubscription();
-  const disable = removePushSubscription();
-  const reenable = ensurePushSubscription();
+  const [enable, disable, reenable] = [ensurePushSubscription(), removePushSubscription(), ensurePushSubscription()];
   await Promise.all([enable, disable, reenable]);
-  expect(issued).toBe(2);
-  expect(await reenable).toBe(live!.endpoint);
-  expect(live!.unsubscribed).toBe(false);
+  expect([issued, await reenable, live!.unsubscribed]).toEqual([2, live!.endpoint, false]);
 });
 
 describe("a subscription the hosted shell's worker kept while no window could tell the PC", () => {
   const SERVER = "0123456789abcdef0123456789abcdef";
   const OTHER = "fedcba9876543210fedcba9876543210";
+  const SCOPE = `https://app.test/s/${SERVER}/`;
   let db: FakeIndexedDB;
   let calls: { method: string; endpoint: string }[];
   let online: boolean;
   let refusal: number | null;
-  const savedIndexedDB = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  let restoreIdb: () => void;
 
-  const subscription = (endpoint: string, key: ArrayBuffer | null = null) => ({
-    endpoint, options: { applicationServerKey: key },
-    toJSON: () => ({ endpoint, expirationTime: null, keys: { p256dh: "p", auth: "a" } }),
+  const sub = (name: string, key: ArrayBuffer | null = null) => ({
+    endpoint: `https://push.example/${name}`, options: { applicationServerKey: key },
+    toJSON: () => ({ endpoint: `https://push.example/${name}`, expirationTime: null, keys: { p256dh: "p", auth: "a" } }),
   });
 
-  async function rotate(scope: string, change: { oldSubscription?: unknown; newSubscription?: unknown }, windows: { url: string; postMessage: (data: unknown) => void }[] = []) {
+  async function rotate(change: { oldSubscription?: unknown; newSubscription?: unknown }, windows: { url: string; postMessage: (data: unknown) => void }[] = []) {
     const listeners = new Map<string, (event: unknown) => void>();
     const workerFetches: string[] = [];
     const self = {
-      registration: { scope, pushManager: { subscribe: async () => subscription("https://push.example/resubscribed") } },
+      registration: { scope: SCOPE, pushManager: { subscribe: async () => sub("resubscribed") } },
       clients: { matchAll: async () => windows },
       addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
     };
-    new Function("self", "indexedDB", "fetch", readFileSync(join(import.meta.dir, "..", "..", "public", "sw.js"), "utf8"))(
-      self, db.factory, async (url: string) => { workerFetches.push(url); return new Response(null, { status: 404 }); });
+    new Function("self", "indexedDB", "fetch", SW_SOURCE)(self, db.factory, async (url: string) => { workerFetches.push(url); return new Response(null, { status: 404 }); });
     let done: Promise<unknown> = Promise.resolve();
     listeners.get("pushsubscriptionchange")!({ ...change, waitUntil: (work: Promise<unknown>) => { done = work; } });
     await done;
@@ -531,7 +404,7 @@ describe("a subscription the hosted shell's worker kept while no window could te
 
   beforeEach(() => {
     db = fakeIndexedDB();
-    Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: db.factory });
+    restoreIdb = stubGlobals({ indexedDB: db.factory });
     calls = [];
     online = true;
     refusal = null;
@@ -548,96 +421,74 @@ describe("a subscription the hosted shell's worker kept while no window could te
     }, { preconnect: server.preconnect });
   });
 
-  afterEach(() => {
-    if (savedIndexedDB) Object.defineProperty(globalThis, "indexedDB", savedIndexedDB);
-    else Reflect.deleteProperty(globalThis, "indexedDB");
-  });
+  afterEach(() => restoreIdb());
 
   it("is stored by the PC's worker, then registered with that PC on the next start exactly once", async () => {
-    const fetched = await rotate(`https://app.test/s/${SERVER}/`, {
-      oldSubscription: subscription("https://push.example/old"), newSubscription: subscription("https://push.example/new"),
-    });
-    expect(fetched).toEqual([]);
-    expect([...db.rows("pending-push").values()]).toEqual([{ server_id: SERVER,
-      subscription: { endpoint: "https://push.example/new", expirationTime: null, keys: { p256dh: "p", auth: "a" } }, old_endpoint: "https://push.example/old" }]);
-    expect(db.version()).toBe(2);
-
-    expect(await registerPendingPush(OTHER, indexedPendingPush)).toBe(false);
-    expect(calls).toEqual([]);
-
-    expect(await registerPendingPush(SERVER, indexedPendingPush)).toBe(true);
-    expect(calls).toEqual([{ method: "POST", endpoint: "https://push.example/new" }, { method: "DELETE", endpoint: "https://push.example/old" }]);
-    expect(db.rows("pending-push").size).toBe(0);
-    expect(await registerPendingPush(SERVER, indexedPendingPush)).toBe(false);
-    expect(calls).toHaveLength(2);
+    const fetched = await rotate({ oldSubscription: sub("old"), newSubscription: sub("new") });
+    expect([fetched, [...db.rows("pending-push").values()], db.version()]).toEqual([
+      [],
+      [{ server_id: SERVER, subscription: { endpoint: "https://push.example/new", expirationTime: null, keys: { p256dh: "p", auth: "a" } }, old_endpoint: "https://push.example/old" }],
+      2,
+    ]);
+    expect([await registerPendingPush(OTHER, indexedPendingPush), calls]).toEqual([false, []]);
+    expect([await registerPendingPush(SERVER, indexedPendingPush), calls, db.rows("pending-push").size])
+      .toEqual([true, [{ method: "POST", endpoint: "https://push.example/new" }, { method: "DELETE", endpoint: "https://push.example/old" }], 0]);
+    expect([await registerPendingPush(SERVER, indexedPendingPush), calls.length]).toEqual([false, 2]);
   });
 
   it("is registered once on a start with alerts allowed, where the app's own load-time registration runs too", async () => {
-    await rotate(`https://app.test/s/${SERVER}/`, {
-      oldSubscription: subscription("https://push.example/old"), newSubscription: subscription("https://push.example/new"),
-    });
-    live = standIn("https://push.example/new", new Uint8Array(65).fill(4).buffer);
-    const recovery = registerPendingPush(SERVER, indexedPendingPush, DEFAULT_ALERTS);
-    const load = ensurePushSubscription(DEFAULT_ALERTS);
-    expect(await recovery).toBe(true);
-    expect(await load).toBe("https://push.example/new");
-    expect(calls.filter(({ method }) => method === "POST")).toEqual([{ method: "POST", endpoint: "https://push.example/new" }]);
-    expect(issued).toBe(0);
+    await rotate({ oldSubscription: sub("old"), newSubscription: sub("new") });
+    live = standIn("https://push.example/new", SERVER_KEY_BUF);
+    const [recovery, load] = [registerPendingPush(SERVER, indexedPendingPush, DEFAULT_ALERTS), ensurePushSubscription(DEFAULT_ALERTS)];
+    expect([await recovery, await load, calls.filter(({ method }) => method === "POST"), issued])
+      .toEqual([true, "https://push.example/new", [{ method: "POST", endpoint: "https://push.example/new" }], 0]);
     await ensurePushSubscription(DEFAULT_ALERTS);
     expect(calls.filter(({ method }) => method === "POST")).toHaveLength(2);
   });
 
   it("still hands the PC alerts chosen otherwise than the recovery sent", async () => {
-    await rotate(`https://app.test/s/${SERVER}/`, { newSubscription: subscription("https://push.example/new") });
-    live = standIn("https://push.example/new", new Uint8Array(65).fill(4).buffer);
-    const recovery = registerPendingPush(SERVER, indexedPendingPush, DEFAULT_ALERTS);
-    const load = ensurePushSubscription({ ...DEFAULT_ALERTS, input: !DEFAULT_ALERTS.input });
-    await Promise.all([recovery, load]);
+    await rotate({ newSubscription: sub("new") });
+    live = standIn("https://push.example/new", SERVER_KEY_BUF);
+    await Promise.all([registerPendingPush(SERVER, indexedPendingPush, DEFAULT_ALERTS), ensurePushSubscription({ ...DEFAULT_ALERTS, input: !DEFAULT_ALERTS.input })]);
     expect(calls.filter(({ method }) => method === "POST")).toHaveLength(2);
   });
 
   it("tells only the PC's own open windows, and still keeps it for a window that is not connected", async () => {
-    const own: unknown[] = [];
-    const other: unknown[] = [];
-    await rotate(`https://app.test/s/${SERVER}/`, { newSubscription: subscription("https://push.example/new") }, [
-      { url: `https://app.test/s/${OTHER}/`, postMessage: (data) => other.push(data) },
-      { url: `https://app.test/s/${SERVER}/?pane=w1%3Ap1`, postMessage: (data) => own.push(data) },
+    const [own, other]: [unknown[], unknown[]] = [[], []];
+    await rotate({ newSubscription: sub("new") }, [
+      { url: `https://app.test/s/${OTHER}/`, postMessage: (d) => other.push(d) },
+      { url: `${SCOPE}?pane=w1%3Ap1`, postMessage: (d) => own.push(d) },
     ]);
-    expect(own).toEqual([{ type: "push-subscription-change" }]);
-    expect(other).toEqual([]);
+    expect([own, other]).toEqual([[{ type: "push-subscription-change" }], []]);
     expect(db.rows("pending-push").get(SERVER)).toMatchObject({ old_endpoint: null });
   });
 
   it("waits through a start that cannot reach the PC, and a second rotation keeps the endpoint the PC knows", async () => {
-    const scope = `https://app.test/s/${SERVER}/`;
-    await rotate(scope, { oldSubscription: subscription("https://push.example/a"), newSubscription: subscription("https://push.example/b") });
+    await rotate({ oldSubscription: sub("a"), newSubscription: sub("b") });
     online = false;
     await expect(registerPendingPush(SERVER, indexedPendingPush)).rejects.toBeInstanceOf(TypeError);
     expect(db.rows("pending-push").size).toBe(1);
-    await rotate(scope, { oldSubscription: subscription("https://push.example/b"), newSubscription: subscription("https://push.example/c") });
+    await rotate({ oldSubscription: sub("b"), newSubscription: sub("c") });
     online = true;
-    expect(await registerPendingPush(SERVER, indexedPendingPush)).toBe(true);
-    expect(calls).toEqual([{ method: "POST", endpoint: "https://push.example/c" }, { method: "DELETE", endpoint: "https://push.example/a" }]);
-    expect(db.rows("pending-push").size).toBe(0);
+    expect([await registerPendingPush(SERVER, indexedPendingPush), calls, db.rows("pending-push").size])
+      .toEqual([true, [{ method: "POST", endpoint: "https://push.example/c" }, { method: "DELETE", endpoint: "https://push.example/a" }], 0]);
   });
 
   it("is dropped once the PC refused it, so no start asks again", async () => {
-    await rotate(`https://app.test/s/${SERVER}/`, { newSubscription: subscription("https://push.example/new") });
+    await rotate({ newSubscription: sub("new") });
     refusal = 400;
     await expect(registerPendingPush(SERVER, indexedPendingPush)).rejects.toBeInstanceOf(ApiError);
     expect(db.rows("pending-push").size).toBe(0);
   });
 
   it("goes with the PC when the phone forgets it (a revoked PC's subscription is never registered)", async () => {
-    await rotate(`https://app.test/s/${SERVER}/`, { newSubscription: subscription("https://push.example/new") });
+    await rotate({ newSubscription: sub("new") });
     await indexedDeviceStore.remove(SERVER);
-    expect(db.rows("pending-push").size).toBe(0);
-    expect(await registerPendingPush(SERVER, indexedPendingPush)).toBe(false);
-    expect(calls).toEqual([]);
+    expect([db.rows("pending-push").size, await registerPendingPush(SERVER, indexedPendingPush), calls]).toEqual([0, false, []]);
   });
 
   it("subscribes again with the old key when the browser gave no new subscription", async () => {
-    await rotate(`https://app.test/s/${SERVER}/`, { oldSubscription: subscription("https://push.example/old", new Uint8Array(65).fill(4).buffer) });
+    await rotate({ oldSubscription: sub("old", SERVER_KEY_BUF) });
     expect(db.rows("pending-push").get(SERVER)).toMatchObject({ subscription: { endpoint: "https://push.example/resubscribed" }, old_endpoint: "https://push.example/old" });
   });
 });
