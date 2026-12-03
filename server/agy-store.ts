@@ -8,6 +8,7 @@ import { paneProcessInfo } from "./herdr/client.ts";
 import { windowsHolders } from "./windows-restart-manager.ts";
 export { windowsHolders, type RestartManagerApi } from "./windows-restart-manager.ts";
 import { agyStartScreenUnused } from "./start-screen.ts";
+import { lruSet, readProcCmdline, readProcStatFields } from "./transcript-store.ts";
 
 export interface AgyStore { root: string; session: string; path: string; pid: number; started: string }
 const LOCK = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.lock$/i;
@@ -116,8 +117,7 @@ const windowsHeld = new Map<number, { path: string; proven: number }>();
 const WINDOWS_HELD_MAX_AGE_MS = 60_000;
 function rememberHeld(pid: number, path: string, proven: number): void {
   windowsNegative.delete(pid);
-  windowsHeld.set(pid, { path, proven });
-  if (windowsHeld.size > 64) windowsHeld.delete(windowsHeld.keys().next().value!);
+  lruSet(windowsHeld, pid, { path, proven }, 64);
 }
 
 export async function windowsHeldPaths(
@@ -165,8 +165,7 @@ export async function windowsHeldPaths(
   if (previous?.scanAt !== scan.at) {
     const base = previous?.listing === scan.candidates ? previous.delay : WINDOWS_SCAN_TTL_MS / 2;
     const delay = Math.min(base * 2, 60_000);
-    windowsNegative.set(pid, { listing: scan.candidates, scanAt: scan.at, delay, next: scan.at + delay });
-    if (windowsNegative.size > 64) windowsNegative.delete(windowsNegative.keys().next().value!);
+    lruSet(windowsNegative, pid, { listing: scan.candidates, scanAt: scan.at, delay, next: scan.at + delay }, 64);
   }
   return scan.complete && !moved ? held : [];
 }
@@ -175,8 +174,7 @@ export async function windowsHeldPaths(
 async function processIdentity(pid: number): Promise<{ started: string } | null> {
   try {
     if (process.platform === "linux") {
-      const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").pop()!.split(" ");
-      const ticks = fields[19];
+      const ticks = readProcStatFields(pid)?.[19];
       if (!ticks || !/^\d+$/.test(ticks)) return null;
       return { started: `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:${ticks}` };
     }
@@ -244,24 +242,31 @@ async function agyPaneProcess(paneId: string): Promise<{ pid: number; argv?: str
   return owners.length === 1 ? owners[0]! : null;
 }
 
+async function bracketedAgyHeld(
+  paneId: string,
+  checkOwner?: (owner: { pid: number; argv?: string[] | null }) => boolean,
+): Promise<{ pid: number; started: string; paths: string[] } | null> {
+  const owner = await agyPaneProcess(paneId);
+  if (!owner || (checkOwner && !checkOwner(owner))) return null;
+  const before = await processIdentity(owner.pid);
+  if (!before) return null;
+  // herdr's first list may predate the process the locks are read from, when the Agy it named exited
+  // and its pid was reused. Ask again before reading them: the locks are then the last evidence
+  // gathered, and that answer and they both lie between two reads of one birth identity.
+  const current = await agyPaneProcess(paneId);
+  if (current?.pid !== owner.pid || (checkOwner && !checkOwner(current))) return null;
+  const paths = await heldPaths(owner.pid);
+  if (paths === null) return null;
+  const after = await processIdentity(owner.pid);
+  return before.started === after?.started ? { pid: owner.pid, started: before.started, paths } : null;
+}
+
 export async function resolveAgyStore(pane: HerdrPane): Promise<AgyStore | null> {
   if (pane.agent !== "agy") return null;
   try {
-    const owner = await agyPaneProcess(pane.pane_id);
-    if (!owner) return null;
-    const { pid } = owner;
-    const before = await processIdentity(pid);
-    if (!before) return null;
-    // herdr's first list may predate the process the locks are read from, when the Agy it named exited
-    // and its pid was reused. Ask again before reading them: the locks are then the last evidence
-    // gathered, and that answer and they both lie between two reads of one birth identity.
-    const current = await agyPaneProcess(pane.pane_id);
-    if (current?.pid !== pid) return null;
-    const paths = await heldPaths(pid);
-    const store = paths ? agyStoreFromLocks(paths) : null;
-    if (!store) return null;
-    const after = await processIdentity(pid);
-    return before.started === after?.started ? { ...store, pid, started: before.started } : null;
+    const held = await bracketedAgyHeld(pane.pane_id);
+    const store = held ? agyStoreFromLocks(held.paths) : null;
+    return store ? { ...store, pid: held!.pid, started: held!.started } : null;
   } catch { return null; }
 }
 
@@ -269,11 +274,8 @@ const AGY_SESSION_FLAGS = new Set(["-c", "--continue", "--conversation", "--remo
 
 function agyProcessArgv(owner: { pid: number; argv?: string[] | null }): string[] | null {
   if (Array.isArray(owner.argv) && owner.argv.length > 0) return owner.argv;
-  if (process.platform !== "linux") return null;
-  try {
-    const argv = readFileSync(`/proc/${owner.pid}/cmdline`, "utf8").split("\0").filter(Boolean);
-    return argv.length > 0 ? argv : null;
-  } catch { return null; }
+  const argv = readProcCmdline(owner.pid)?.filter(Boolean);
+  return argv && argv.length > 0 ? argv : null;
 }
 
 function agyStartedOnNoSession(owner: { pid: number; argv?: string[] | null }): boolean {
@@ -285,19 +287,9 @@ export async function agyFreshSession(pane: HerdrPane, screen: string): Promise<
   // Windows names held locks from a shared, cached scan: an empty answer there proves no absence
   if (process.platform === "win32" || pane.agent !== "agy" || !agyStartScreenUnused(screen)) return null;
   try {
-    const owner = await agyPaneProcess(pane.pane_id);
-    if (!owner || !agyStartedOnNoSession(owner)) return null;
-    const before = await processIdentity(owner.pid);
-    if (!before) return null;
-    // As in resolveAgyStore: the pane must still name this process, asked before its locks are read,
-    // and its arguments are read again here, inside the same birth identity as the locks.
-    const current = await agyPaneProcess(pane.pane_id);
-    if (current?.pid !== owner.pid || !agyStartedOnNoSession(current)) return null;
-    const paths = await heldPaths(owner.pid);
-    if (paths === null) return null;
-    if (paths.some((path) => basename(dirname(path)) === "presence" && LOCK.test(basename(path)))) return null;
-    const after = await processIdentity(owner.pid);
-    return before.started === after?.started ? `unwritten:agy:${pane.pane_id}:${owner.pid}:${before.started}` : null;
+    const held = await bracketedAgyHeld(pane.pane_id, agyStartedOnNoSession);
+    if (!held || held.paths.some((path) => basename(dirname(path)) === "presence" && LOCK.test(basename(path)))) return null;
+    return `unwritten:agy:${pane.pane_id}:${held.pid}:${held.started}`;
   } catch { return null; }
 }
 

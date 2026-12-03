@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { SystemReport } from "../../shared/system.ts";
-import { translate } from "./i18n.ts";
-import { formatBytes, formatPercentValue, formatUptime, fullestDisk, parseSystemReport } from "./systemReport.ts";
+import { formatPercentValue, fullestDisk, parseSystemReport } from "./systemReport.ts";
 
 const good: SystemReport = {
   sampled_at: 1, platform: "linux", uptime_s: 100, cpu_count: 4, cpu_percent: 12.5,
@@ -10,22 +9,6 @@ const good: SystemReport = {
 };
 
 describe("system formatting", () => {
-  it("writes bytes in powers of 1024", () => {
-    expect(formatBytes(0)).toBe("0 B");
-    expect(formatBytes(1536)).toBe("1.5 KB");
-    expect(formatBytes(15 * 1024 ** 2)).toBe("15 MB");
-    expect(formatBytes(2.5 * 1024 ** 4)).toBe("2.5 TB");
-  });
-
-  it("writes uptime in its two largest units, in the UI language", () => {
-    const en = (key: string, vars?: Record<string, string | number>) => translate("en", key, vars);
-    const ko = (key: string, vars?: Record<string, string | number>) => translate("ko", key, vars);
-    expect(formatUptime(59, en)).toBe("0m");
-    expect(formatUptime(3 * 3600 + 5 * 60, en)).toBe("3h 5m");
-    expect(formatUptime(2 * 86400 + 3 * 3600 + 900, en)).toBe("2d 3h");
-    expect(formatUptime(2 * 86400 + 3 * 3600, ko)).toBe("2일 3시간");
-  });
-
   it("shows a missing percent as a dash, not 0%", () => {
     expect(formatPercentValue(null)).toBe("—");
     expect(formatPercentValue(41.6)).toBe("42%");

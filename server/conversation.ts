@@ -538,31 +538,16 @@ function readStreamInto(stream: TranscriptStream, from: number, to: number, into
     try { length += readSync(fd, into, length, high - low, file.offset + (low - file.start)); }
     finally { if (held === undefined) closeSync(fd); }
   }
-  const bytes = into.subarray(0, length);
-  for (const [start, end] of stream.hidden ?? []) {
-    const low = Math.max(start, from) - from;
-    const high = Math.min(end, to, from + bytes.length) - from;
-    for (let index = low; index < high; index += 1) if (bytes[index] !== 0x0a) bytes[index] = 0x20;
-  }
-  return bytes;
+  return hideOffBranch(stream, into.subarray(0, length), from, to);
 }
 
 function readStream(stream: TranscriptStream, from: number, to: number): Buffer {
-  const chunks: Buffer[] = [];
+  let total = 0;
   for (const file of stream.files) {
-    const low = Math.max(from, file.start);
-    const high = Math.min(to, file.start + file.length);
-    if (low >= high) continue;
-    const held = stream.fd ?? (pageFile?.path === file.path ? pageFile.fd : undefined);
-    const fd = held ?? openBound(file.path);
-    try {
-      const buffer = Buffer.alloc(high - low);
-      chunks.push(buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, file.offset + (low - file.start))));
-    } finally {
-      if (held === undefined) closeSync(fd);
-    }
+    const overlap = Math.min(to, file.start + file.length) - Math.max(from, file.start);
+    if (overlap > 0) total += overlap;
   }
-  return hideOffBranch(stream, chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks), from, to);
+  return total === 0 ? Buffer.alloc(0) : readStreamInto(stream, from, to, Buffer.alloc(total));
 }
 
 /**

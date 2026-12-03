@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { MAX_SEEN, MAX_SEEN_BYTES, mergeSeen, seenFinishBody, seenFinishKey, seenPresentationOf, type SeenFinish, type SeenPresentation } from "../shared/seen.ts";
 import { badRequest, jsonResponse } from "./http.ts";
+import { readBoundedStream } from "./remote-json.ts";
 import { damagedCopy, readStateDocument } from "./state-document.ts";
 
 import { persistSeen } from "./seen-persistence.ts";
@@ -206,18 +207,8 @@ export class SeenStore {
 async function readSeenBody(request: Request): Promise<string | null> {
   const announced = Number(request.headers.get("content-length"));
   if (Number.isFinite(announced) && announced > MAX_SEEN_BYTES) return null;
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > MAX_SEEN_BYTES) { await reader.cancel(); return null; }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
+  const bytes = await readBoundedStream(request.body, MAX_SEEN_BYTES);
+  return bytes === null ? null : new TextDecoder().decode(bytes);
 }
 
 /** /api/seen: GET every record, POST one. A watching device's POST is refused before this (index.ts). */

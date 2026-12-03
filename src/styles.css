@@ -3657,25 +3657,6 @@ button {
   overflow-wrap: anywhere;
 }
 
-.error-retry {
-  height: var(--control-h);
-  padding: 0 var(--space-3);
-  background: transparent;
-  border: var(--hairline) solid var(--status-blocked);
-  border-radius: var(--radius-sm);
-  color: var(--danger-text);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-medium);
-  cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-out);
-}
-
-@media (hover: hover) {
-  .error-retry:hover {
-    background: var(--danger-tint);
-  }
-}
-
 @media (pointer: coarse) {
   .icon-button {
     width: var(--touch-target);
@@ -3683,7 +3664,6 @@ button {
   }
 
   .btn,
-  .error-retry,
   .input,
   .select,
   .conversation-search .search-input,
@@ -3983,8 +3963,7 @@ time {
   .sidebar,
   .scrim,
   .icon-button,
-  .btn,
-  .error-retry {
+  .btn {
     transition: none;
   }
 

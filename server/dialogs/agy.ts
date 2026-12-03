@@ -7,6 +7,7 @@ import {
   SELECTED_RE,
   SOLID_RULE_RE,
   cleanLine,
+  dialogReader,
   findLastIndex,
   finishPrompt,
   isDivider,
@@ -14,6 +15,7 @@ import {
   keySteps,
   navigationKeys,
   own,
+  plainLines,
   screenWidth,
   toggleMultiSelectKeys,
   wrapped,
@@ -112,7 +114,7 @@ export function agyWriteInWaits(screen: string): boolean {
  * An answer of 1.5.19's that starts with `>` looks like 1.5.6's mark, so such a field has both readings.
  */
 function agyWriteInEditor(screen: string): { lines: string[]; answerIndex: number; readings: string[][] } | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const shown = lines.map(cleanLine).filter(Boolean);
   if (!shown.slice(-6).some((_, at, tail) => AGY_WRITE_IN_HINT_RE.test(tail.slice(at, at + 3).join(" ")))) return null;
   const hintIndex = findLastIndex(lines, (_, index) => AGY_WRITE_IN_HINT_RE.test(wrapped(lines, index)));
@@ -171,7 +173,7 @@ export function agyCustomEditorMatches(screen: string, expected: ParsedPrompt, c
 }
 
 export function parseAgyQuestion(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const shown = lines.map(cleanLine).filter(Boolean);
   if (!shown.slice(-6).some((_, at, tail) => AGY_ASK_HINT_RE.test(tail.slice(at, at + 3).join(" ")))) return null;
   const hintIndex = findLastIndex(lines, (_, index) => AGY_ASK_HINT_RE.test(wrapped(lines, index)));
@@ -276,7 +278,6 @@ export function parseAgyQuestion(screen: string): ParsedPrompt | null {
     selectedIndex,
     checkedOptionIndices: checked,
     customMenuIndex: choices.length,
-    rejectWithEscapeIndex: null,
     customSteps: (text: string, picked?: number[]) => {
       const normalized = agyTypedWriteIn(text);
       const { keys, cursor } = multi && picked !== undefined
@@ -351,7 +352,7 @@ function findAgyApprovalHeader(lines: string[], hintIndex: number): number {
 }
 
 function readAgyApproval(screen: string): ParsedAgyApproval | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = agyApprovalHintIndex(lines);
   if (hintIndex < 0) return null;
 
@@ -433,7 +434,7 @@ function readAgyApproval(screen: string): ParsedAgyApproval | null {
  * pressing Enter into the approval menu.
  */
 export function agyApprovalWaits(screen: string): boolean {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = agyApprovalHintIndex(lines);
   if (hintIndex < 0) return false;
   return findAgyApprovalHeader(lines, hintIndex) >= 0 || AGY_APPROVAL_COMMAND_HINT_RE.test(wrapped(lines, hintIndex));
@@ -447,7 +448,7 @@ export function agyApprovalWaits(screen: string): boolean {
 export function agyApprovalLeftToTerminal(screen: string): boolean {
   const parsed = readAgyApproval(screen);
   if (parsed !== null) return parsed.truncated;
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = agyApprovalHintIndex(lines);
   if (hintIndex < 0) return false;
   const headerIndex = findAgyApprovalHeader(lines, hintIndex);
@@ -470,9 +471,6 @@ export function parseAgyApproval(screen: string): ParsedPrompt | null {
     responder: "agy-approval",
     menuLabels: parsed.labels,
     selectedIndex: parsed.selectedIndex,
-    checkedOptionIndices: [],
-    customMenuIndex: null,
-    rejectWithEscapeIndex: null,
   });
 }
 
@@ -500,7 +498,7 @@ const AGY_TRUST_HINT_RE = /^↑\/↓\s+Navigate\s*·\s*enter\s+Confirm$/i;
 const AGY_TRUST_QUESTION_RE = /^Do you trust\b/i;
 
 export function parseAgyTrust(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (line) => /^↑\/↓\s+Navigate\b/i.test(cleanLine(line)));
   // the whole hint, on one row or wrapped onto a second, at a space or inside a word
   const [first, second] = [cleanLine(lines[hintIndex] ?? ""), cleanLine(lines[hintIndex + 1] ?? "")];
@@ -528,31 +526,8 @@ export function parseAgyTrust(screen: string): ParsedPrompt | null {
   return folderTrustPrompt("agy", "agy-trust", { folder, note, ...named, selectedIndex });
 }
 
-export const readers: readonly DialogReader[] = [{
-  id: "agy-question",
-  agents: ["agy"],
-  priority: 10,
-  reread: "none",
-  list: "none",
-  parse(screen) {
-    return parseAgyQuestion(screen);
-  },
-}, {
-  id: "agy-approval",
-  agents: ["agy"],
-  priority: 10,
-  reread: "none",
-  list: "none",
-  parse(screen) {
-    return parseAgyApproval(screen);
-  },
-}, {
-  id: "agy-trust",
-  agents: ["agy"],
-  priority: 10,
-  reread: "before-commit",
-  list: "none",
-  parse(screen) {
-    return parseAgyTrust(screen);
-  },
-}];
+export const readers: readonly DialogReader[] = [
+  dialogReader("agy-question", ["agy"], 10, parseAgyQuestion),
+  dialogReader("agy-approval", ["agy"], 10, parseAgyApproval),
+  dialogReader("agy-trust", ["agy"], 10, parseAgyTrust, { reread: "before-commit" }),
+];

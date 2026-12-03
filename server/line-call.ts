@@ -2,6 +2,11 @@ import { connect } from "node:net";
 export class LineClosed extends Error {}
 export class LineTimeout extends Error {}
 
+export function argvOption(argv: readonly string[], name: string): string | null {
+  const at = argv.indexOf(name);
+  return at >= 0 && typeof argv[at + 1] === "string" && argv[at + 1] !== "" ? argv[at + 1]! : null;
+}
+
 /** One request and one reply per connection. No unattended retry: the request may already have run. */
 export function lineCall(socket: string, request: object, timeoutMs: number, maxBytes = 262144 + 1): Promise<unknown> {
   return new Promise((resolve, reject) => {

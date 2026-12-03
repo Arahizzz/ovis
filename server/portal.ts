@@ -31,8 +31,9 @@
  * second exit, or one before it was ever ready, is an error the user acts on.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeJsonAtomic } from "./fs-json.ts";
 import { checkEntry, checkPortalAuth, NO_PORTAL_AUTH, PORTAL_AUTH_PROBLEMS, PORTAL_INVITE_DAYS, PORTAL_OIDC_SECRET_VARIABLE, type PortalAuth, type PortalSignIn } from "../shared/portal.ts";
 import type { DeviceRole, PortalStatus } from "../shared/protocol.ts";
 import { hostName } from "./access.ts";
@@ -930,10 +931,7 @@ export class PortalService {
   }
 
   private save(change: Partial<SavedState>): void {
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const temp = `${this.statePath}.tmp-${process.pid}`;
-    writeFileSync(temp, JSON.stringify({ ...this.saved(), ...change }), { mode: 0o600 });
-    renameSync(temp, this.statePath);
+    writeJsonAtomic(this.statePath, { ...this.saved(), ...change });
   }
 }
 

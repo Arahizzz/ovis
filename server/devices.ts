@@ -1382,12 +1382,8 @@ export class DeviceStore {
     if (denyByAccountOrder && (!order.registered(record.signer, record.account)
       || order.late(record.signer) || pinnedSigner !== record.signer_no || pinnedTarget !== record.target_no
       || pinnedSigner >= pinnedTarget)) return refused("signer_not_older");
-    if (legacyTarget && !denyByAccountOrder) {
-      if (!safety.wait({ record, got, signer_removed: false })) return refused("record_invalid");
-      return refused("unknown_target");
-    }
-    // a target this PC has no row of: the block waits, ends nobody, and is judged when its target is here (P19)
-    if (allTargets.length === 0) {
+    // a legacy target without account order, or a target this PC has no row of: the block waits, ends nobody, and is judged when its target is here (P19)
+    if ((legacyTarget && !denyByAccountOrder) || allTargets.length === 0) {
       if (!safety.wait({ record, got, signer_removed: false })) return refused("record_invalid");
       return refused("unknown_target");
     }
@@ -3226,11 +3222,7 @@ export class DeviceStore {
     const next = this.devices.map((d) => d === device ? updated : d);
     this.save(next);
     this.devices = next;
-    if (updated.role !== device.role) {
-      const listeners = this.revocations.get(id);
-      this.revocations.delete(id);
-      for (const close of listeners ?? []) close();
-    }
+    if (updated.role !== device.role) this.closeAccountSessions(id);
     return { id: updated.id, label: updated.label, role: updated.role, created_at: updated.created_at, last_seen_at: updated.last_seen_at, current: false, ...(updated.relay_public_key === undefined ? {} : { via_relay: true as const }) };
   }
 
@@ -3472,10 +3464,8 @@ export class DeviceStore {
     // a removal of a signer here, by its own key: the blocks it signed go with it (P23 way 3, T73)
     if (gone.length > 0) this.dropBeforeWrite(gone, "pc", "recover", undefined, input.user, { key });
     else {
-      try { this.journalEvent({ kind: "remove", how: "recover", key: key!, no: null, row: null, label: "", by: input.user ?? null, account: null }); } catch (error) {
-        this.denyProblem = `A removal could not be journalled (${error instanceof Error ? error.message : String(error)}): only this PC itself gets in until one is.`;
-        throw error;
-      }
+      try { this.journalEvent({ kind: "remove", how: "recover", key: key!, no: null, row: null, label: "", by: input.user ?? null, account: null }); }
+      catch (error) { this.failRemoval("journalled", error); }
       this.liftOrphanedBlocks(key!);
     }
     return { removed: gone.map((d) => d.id) };
@@ -3494,11 +3484,7 @@ export class DeviceStore {
     // A code the device started or was handed goes with it. Whoever it passed the code to would otherwise pair after
     // it was removed, on a PC in no account with nobody approving (a member's code already needs its member)
     if (gone.some((d) => this.pending?.holders.has(d.id))) this.endPairing(undefined, "revoked");
-    for (const device of gone) {
-      const listeners = this.revocations.get(device.id);
-      this.revocations.delete(device.id);
-      for (const close of listeners ?? []) close();
-    }
+    for (const device of gone) this.closeAccountSessions(device.id);
     for (const device of gone) this.announceRemoval(device, by);
   }
 
@@ -3546,13 +3532,23 @@ export class DeviceStore {
       this.pc?.unwritten(error);
       console.error(`[devices] Revoke all could not clear this PC's account: ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.closeAllSessions();
+    for (const device of gone) this.announceRemoval(device, "pc");
+    if (unbound !== null) throw unbound;
+    return revoked;
+  }
+
+  private closeAllSessions(): void {
     const listeners = [...this.revocations.values()];
     this.revocations.clear();
     for (const closes of listeners) for (const close of closes) close();
     for (const listener of [...this.revokeAllListeners]) listener();
-    for (const device of gone) this.announceRemoval(device, "pc");
-    if (unbound !== null) throw unbound;
-    return revoked;
+  }
+
+  private failRemoval(verb: "journalled" | "written", error: unknown, rows: readonly StoredDevice[] = []): never {
+    for (const device of rows) this.failedRows.add(device.id);
+    this.denyProblem = `A removal could not be ${verb} (${error instanceof Error ? error.message : String(error)}): only this PC itself gets in until one is.`;
+    throw error;
   }
 
   has(id: string): boolean { return this.devices.some((device) => device.id === id) || (this.joinedRows?.row(id) ?? null) !== null; }
@@ -3620,9 +3616,7 @@ export class DeviceStore {
     if (this.failsClosed) this.recheckListedSessions();
     for (const device of rows) {
       if (byRow) this.failedRows.add(device.id);
-      const listeners = this.revocations.get(device.id);
-      this.revocations.delete(device.id);
-      for (const close of listeners ?? []) close();
+      this.closeAccountSessions(device.id);
     }
   }
 
@@ -3643,17 +3637,13 @@ export class DeviceStore {
     }
     try { for (const device of gone) this.journalRemoval(device, by, why, user); } catch (error) {
       // a removal its journal does not hold writes nothing more: its rows stay out by row and the PC closed (P24, P8)
-      for (const device of gone) this.failedRows.add(device.id);
-      this.denyProblem = `A removal could not be journalled (${error instanceof Error ? error.message : String(error)}): only this PC itself gets in until one is.`;
-      throw error;
+      this.failRemoval("journalled", error, gone);
     }
     if (removedSigner !== undefined) this.liftOrphanedBlocks(removedSigner.key, removedSigner.account);
     // the registry write is these rows' own deny when they hold no key (cookie rows): one that fails keeps them out for
     // this run and the PC closed until a write lands (P8, S19); a removal is told once the write is tried (P8 step 5)
     try { this.save(next, gate); } catch (error) {
-      for (const device of gone) this.failedRows.add(device.id);
-      this.denyProblem = `A removal could not be written (${error instanceof Error ? error.message : String(error)}): only this PC itself gets in until one is.`;
-      throw error;
+      this.failRemoval("written", error, gone);
     }
     // the removal is on disk: those rows' own failures end, and only now is it told (P8 step 5)
     for (const device of gone) this.failedRows.delete(device.id);
@@ -3695,10 +3685,7 @@ export class DeviceStore {
     this.gateClosedAt = gate;
     this.voidPending("revoked");
     this.unconfirmedFirstPairs = [];
-    const listeners = [...this.revocations.values()];
-    this.revocations.clear();
-    for (const closes of listeners) for (const close of closes) close();
-    for (const listener of [...this.revokeAllListeners]) listener();
+    this.closeAllSessions();
     // a gate that was open closes here, whatever the writes below do: what the open LAN let in ends (T3)
     if (gateWasOpen) this.tellGateClosed();
     // its intent is on disk: the journal first, then the removals told, then the writes; any that fails leaves the PC

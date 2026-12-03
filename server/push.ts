@@ -57,9 +57,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import webpush from "web-push";
 
 import { paneStorageId } from "../shared/machines.ts";
@@ -86,6 +85,7 @@ import { cleanLine, isDivider, parsedByPublicPrompt } from "./dialogs/shared.ts"
 import { badRequest, jsonResponse, setRequestRoute } from "./http.ts";
 import { isLoopbackHost } from "./access.ts";
 import type { AlertWebhook } from "./alert-webhook.ts";
+import { readJsonOrUndefined, writeJsonAtomic } from "./fs-json.ts";
 import { privateStateRefusal, writePrivateState } from "./private-state.ts";
 
 /** A blocked agent is still blocked when the phone gets signal back; a newer push for the pane replaces it anyway. */
@@ -246,27 +246,7 @@ export { defaultStateDir } from "./update-state.ts";
 function readPrivateJson(path: string): unknown {
   const refused = privateStateRefusal(path);
   if (refused !== null) throw new Error(`${path} is not trusted: ${refused}`);
-  return readJson(path);
-}
-
-function readJson(path: string): unknown {
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
-/**
- * Owner-only, and written whole, but not flushed: only for push-retired.json, which is telemetry.
- * The key pair and the subscriptions go through writePrivateState (private-state.ts).
- */
-function writeJsonPrivate(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, path);
+  return readJsonOrUndefined(path);
 }
 
 function decodedLength(value: unknown): number {
@@ -432,7 +412,7 @@ export function createPushService(options: PushServiceOptions): PushService {
       extraKeys = new Map();
       const path = join(options.stateDir, PUSH_EXTRA_KEYS);
       try {
-        const stored = readJson(path) as { keys?: unknown } | undefined;
+        const stored = readJsonOrUndefined(path) as { keys?: unknown } | undefined;
         for (const entry of Array.isArray(stored?.keys) ? stored.keys as unknown[] : []) {
           const { publicKey, privateKey, endpoints } = (entry ?? {}) as { publicKey?: unknown; privateKey?: unknown; endpoints?: unknown };
           if (typeof publicKey !== "string" || typeof privateKey !== "string" || !Array.isArray(endpoints)) continue;
@@ -522,7 +502,7 @@ export function createPushService(options: PushServiceOptions): PushService {
   let retiredUnwritten = false;
 
   function persistRetired(): void {
-    writeJsonPrivate(retiredPath, [...retiredStore()].map(([hash, { at, owner }]) => ({ hash, at, ...(owner === undefined ? {} : { owner }) })));
+    writeJsonAtomic(retiredPath, [...retiredStore()].map(([hash, { at, owner }]) => ({ hash, at, ...(owner === undefined ? {} : { owner }) })), { pretty: true });
     retiredUnwritten = false;
   }
 
@@ -531,7 +511,7 @@ export function createPushService(options: PushServiceOptions): PushService {
     retiredEndpoints = new Map();
     let stored: unknown;
     try {
-      stored = readJson(retiredPath);
+      stored = readJsonOrUndefined(retiredPath);
     } catch {
       return retiredEndpoints; // an unreadable file only means a retired endpoint registers again once
     }
@@ -570,7 +550,7 @@ export function createPushService(options: PushServiceOptions): PushService {
     deliveries = new Map();
     let stored: unknown;
     try {
-      stored = readJson(deliveryPath);
+      stored = readJsonOrUndefined(deliveryPath);
     } catch {
       return deliveries;
     }
@@ -597,7 +577,7 @@ export function createPushService(options: PushServiceOptions): PushService {
    */
   function persistDeliveries(): void {
     try {
-      writeJsonPrivate(deliveryPath, [...deliveryStore().values()]);
+      writeJsonAtomic(deliveryPath, [...deliveryStore().values()], { pretty: true });
     } catch (error) {
       console.error(`Cannot write ${deliveryPath} (${(error as NodeJS.ErrnoException).code ?? "unknown error"}); push health is kept in memory until a write succeeds`);
     }

@@ -1185,14 +1185,19 @@ export class AccountMailbox {
     return await this.call(path, { server_id: identity.server_id, ...await this.prove(identity, completion), ...body }, gone);
   }
 
+  private requireIdentity(): RelayIdentity {
+    const identity = this.options.identity();
+    if (!identity) throw new Error("This PC has no relay identity");
+    return identity;
+  }
+
   /**
    * This PC's own proof for its listing (`PUT /v1/pcs/{server_id}` with `challenge_id` and `proof`): only a PUT that carries
    * it lists the PC again within 30 days of its leave (`ovis logout`). Handed to this PC's own window or CLI alone
    * (POST /api/account/pc-proof), which sends it at once: it is spent by that PUT and lapses after a minute.
    */
   async listingProof(): Promise<{ server_id: string; challenge_id: string; proof: string }> {
-    const identity = this.options.identity();
-    if (!identity) throw new Error("This PC has no relay identity");
+    const identity = this.requireIdentity();
     return { server_id: identity.server_id, ...await this.prove(identity) };
   }
 
@@ -1201,8 +1206,7 @@ export class AccountMailbox {
    * every later page names the first page's id. The page is checked by readSnapshot, never here.
    */
   async snapshotPage(account: string, cursor: { snapshot: string | null; page: number }, used?: UsedReport): Promise<PageAnswer> {
-    const identity = this.options.identity();
-    if (!identity) throw new Error("This PC has no relay identity");
+    const identity = this.requireIdentity();
     const page = await this.proved(identity, "/v1/pc/snapshot", { account, page: cursor.page, ...(cursor.snapshot === null ? {} : { snapshot: cursor.snapshot }), ...(cursor.page === 0 && used !== undefined ? { used } : {}) }, true);
     return page === null ? { snapshot_gone: true } : { page };
   }

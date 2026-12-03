@@ -2,6 +2,7 @@ import { INSTALL_ID, noInstalledNotes, noUpdateNotes, readInstalledNotes, readUp
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { isJsonObject, jsonResponse, setRequestRoute } from "./http.ts";
+import { readBoundedStream } from "./remote-json.ts";
 import { ASSETS, COMPILED } from "./entries.ts";
 
 export interface UpdateService {
@@ -96,18 +97,10 @@ async function cancelledInstall(request: Request): Promise<string | null> {
 
 async function smallBody(request: Request): Promise<Record<string, unknown> | null> {
   if (!request.body) return null;
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > INSTALL_BODY_LIMIT) { await reader.cancel(); return null; }
-    chunks.push(value);
-  }
+  const bytes = await readBoundedStream(request.body, INSTALL_BODY_LIMIT);
+  if (bytes === null) return null;
   try {
-    const body: unknown = JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+    const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
     return isJsonObject(body) ? body : null;
   } catch { return null; }
 }

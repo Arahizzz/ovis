@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { join, resolve } from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { freeAgentName } from "./agent-name.ts";
+import { writeTextAtomic } from "./fs-json.ts";
 import { launchedAgents, STARTUP_MS } from "./launched-agents.ts";
 import { isShellAgentKind, shellAgentExecutable, startShellAgent, type ShellAgentLocator } from "./shell-agent.ts";
 import { cmdLauncher } from "./approvals/cmd.ts";
@@ -139,16 +140,7 @@ export function readBrowserToolSetting(read: () => unknown, dir: string, builtIn
 }
 
 /** writes `text` at `file` through a new file renamed over it (only the user can read it): a link there is replaced, never written through */
-function writeAnew(file: string, text: string): void {
-  const staged = `${file}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(staged, text, { flag: "wx", mode: 0o600 });
-    renameSync(staged, file);
-  } catch (error) {
-    rmSync(staged, { force: true });
-    throw error;
-  }
-}
+const writeAnew = (file: string, text: string): void => writeTextAtomic(file, text, { mkdir: false, exclusive: true });
 
 /** the built-in browser's endpoint while the app has it open, read from the file the app keeps it in */
 function doorUrl(host: BuiltInBrowserHost): string | null {
@@ -442,16 +434,8 @@ function configureBrowserTool(kind: string, args: string[] | undefined, { platfo
     file = join(browserTools.dir, builtIn === undefined ? `${kind}-${tool}.json` : `${kind}-${tool}-${builtIn.key}.json`);
     const config = door !== null ? mcpLaunchConfig(kind, [door]) : browserToolConfig(kind, tool, platform, builtIn);
     if (!existsSync(file) || readFileSync(file, "utf8") !== config) {
-      mkdirSync(browserTools.dir, { recursive: true, mode: 0o700 });
       // a new file renamed over the old one: a link left at that name is replaced, never written through
-      const staged = `${file}.${randomUUID()}.tmp`;
-      try {
-        writeFileSync(staged, config, { flag: "wx", mode: 0o600 });
-        renameSync(staged, file);
-      } catch (error) {
-        rmSync(staged, { force: true });
-        throw error;
-      }
+      writeTextAtomic(file, config, { exclusive: true });
     }
   }
   return withBrowserToolArgs(args ?? [], door !== null ? mcpLaunchArgs(kind, [door], file) : browserToolArgs(kind, tool, platform, file, builtIn));

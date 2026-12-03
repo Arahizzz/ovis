@@ -1,9 +1,10 @@
-import { closeSync, fstatSync, openSync, opendirSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
+import { opendirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { HerdrPane } from "../shared/protocol.ts";
 import { darwinProcess } from "./claude-store.ts";
 import { paneProcessInfo } from "./herdr/client.ts";
 import { processStartIdentity } from "./process-start.ts";
+import { isPathInside, readBoundedSync, readProcStatFields } from "./transcript-store.ts";
 
 const SESSION = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const MAX_GROUPS = 4096;
@@ -40,11 +41,6 @@ export function isGrokExecutable(exePath: string): boolean {
   return name === "grok" || name.startsWith("grok-");
 }
 
-const inside = (root: string, path: string): boolean => {
-  const child = relative(root, path);
-  return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
-};
-
 /** The resolved store and its cwd groups (URI-encoded or native hashed names), or null when
  * the store is missing, not absolute or holds too many entries to trust. */
 export function grokSessionGroups(home: string): { store: string; groups: string[] } | null {
@@ -77,7 +73,7 @@ export function grokTranscriptPath(home: string, session: string): string | null
     try {
       const path = realpathSync(candidate);
       // Reject a link into another session as well as links outside the store.
-      if (path !== candidate || !inside(store, path) || !statSync(path).isFile()) continue;
+      if (path !== candidate || !isPathInside(store, path) || !statSync(path).isFile()) continue;
       if (found !== null) return null;
       found = path;
     } catch { }
@@ -105,7 +101,7 @@ export function grokHomeFromEnvironment(environment: string): string | null {
  * cannot hide a renamed newer session.
  */
 function heldSessionDir(store: string, target: string, others: Set<string>): string | null | undefined {
-  if (!inside(store, target)) return undefined;
+  if (!isPathInside(store, target)) return undefined;
   const parts = relative(store, target).split(sep);
   if (!basename(target).startsWith("events.jsonl")) {
     if (parts.length >= 3) others.add(join(store, parts[0]!, parts[1]!));
@@ -114,6 +110,15 @@ function heldSessionDir(store: string, target: string, others: Set<string>): str
   if (parts.length !== 3 || !SESSION.test(parts[1]!) ||
       basename(target) !== "events.jsonl" || realpathSync(target) !== target) return null;
   return dirname(target);
+}
+
+function finalizeHeldSessions(sessions: Map<string, number>, others: ReadonlySet<string>): Map<string, number> | null {
+  for (const folder of others) {
+    if (sessions.has(folder)) continue;
+    // a folder whose events file is gone may hold it under the other name
+    if (!statSync(join(folder, "events.jsonl"), { throwIfNoEntry: false })?.isFile()) return null;
+  }
+  return sessions;
 }
 
 /** Held events.jsonl directories and descriptor write times. Null on an unreadable or oversized
@@ -140,12 +145,7 @@ export function grokHeldSessions(pid: number, home: string): Map<string, number>
         sessions.set(dir, held.mtimeMs);
       }
     } finally { fds.closeSync(); }
-    for (const folder of others) {
-      if (sessions.has(folder)) continue;
-      // a folder whose events file is gone may hold it under the other name
-      if (!statSync(join(folder, "events.jsonl"), { throwIfNoEntry: false })?.isFile()) return null;
-    }
-    return sessions;
+    return finalizeHeldSessions(sessions, others);
   } catch { return null; }
 }
 
@@ -199,11 +199,7 @@ export function grokHeldSessionsFromLsof(files: readonly GrokLsofFile[], home: s
       if (!named.isFile() || named.dev !== file.dev || named.ino !== file.ino) return null;
       sessions.set(dir, named.mtimeMs);
     }
-    for (const folder of others) {
-      if (sessions.has(folder)) continue;
-      if (!statSync(join(folder, "events.jsonl"), { throwIfNoEntry: false })?.isFile()) return null;
-    }
-    return sessions;
+    return finalizeHeldSessions(sessions, others);
   } catch { return null; }
 }
 
@@ -297,36 +293,15 @@ const PGRP_FIELD = 2;
 const START_FIELD = 19;
 
 function linuxStatNumber(pid: number, field: number): number | null {
-  try {
-    const text = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const close = text.lastIndexOf(") ");
-    if (close < 0) return null;
-    const raw = text.slice(close + 2).split(" ")[field];
-    if (raw === undefined || !/^\d+$/.test(raw)) return null;
-    const value = Number(raw);
-    return Number.isSafeInteger(value) ? value : null;
-  } catch { return null; }
+  const raw = readProcStatFields(pid)?.[field];
+  if (raw === undefined || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
 }
 
 /** Field 22 (starttime, clock ticks) of /proc/<pid>/stat, matching Grok's active_sessions.json `pid_start`. */
 function linuxPidStart(pid: number): number | null {
   return linuxStatNumber(pid, START_FIELD);
-}
-
-/** The file's bytes read through one descriptor, or null when it is not a file or exceeds `max`. */
-function readBounded(path: string, max: number): Buffer | null {
-  const fd = openSync(path, "r");
-  try {
-    if (!fstatSync(fd).isFile()) return null;
-    const buffer = Buffer.alloc(max + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const read = readSync(fd, buffer, length, buffer.length - length, null);
-      if (read === 0) break;
-      length += read;
-    }
-    return length > max ? null : buffer.subarray(0, length);
-  } finally { closeSync(fd); }
 }
 
 /**
@@ -338,7 +313,7 @@ export function grokActiveSession(home: string, pid: number, pidStart: number): 
   if (!isAbsolute(home) || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(pidStart) || pidStart < 0) return null;
   let parsed: unknown;
   try {
-    const raw = readBounded(join(home, "active_sessions.json"), MAX_ACTIVE_SESSIONS_BYTES);
+    const raw = readBoundedSync(join(home, "active_sessions.json"), MAX_ACTIVE_SESSIONS_BYTES);
     if (raw === null) return null;
     parsed = JSON.parse(raw.toString("utf8"));
   } catch { return null; }

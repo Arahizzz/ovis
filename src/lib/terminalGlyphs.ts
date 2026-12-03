@@ -69,8 +69,6 @@ export function glyphFit(spacing: number, glyphWidth: number, cellWidth: number)
 
 const PRIVATE_USE = /^[\ue000-\uf8ff\u{f0000}-\u{ffffd}\u{100000}-\u{10fffd}]/u;
 
-export const ICON_FAMILY = "Symbols Nerd Font Mono";
-
 const QUOTES = /["']/g;
 /** A family name as CSS matches it: unquoted, and without regard to case ("pretendard variable" typed in Settings draws with "Pretendard Variable"). */
 const familyKey = (name: string): string => name.replace(QUOTES, "").trim().toLowerCase();

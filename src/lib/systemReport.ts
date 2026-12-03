@@ -1,27 +1,7 @@
 import type { SystemDisk, SystemReport } from "../../shared/system.ts";
-import type { Translate } from "./i18n.ts";
-
-export const SYSTEM_HIGH_PERCENT = 85;
 
 export function fullestDisk(disks: readonly SystemDisk[]): SystemDisk | null {
   return disks.reduce<SystemDisk | null>((fullest, disk) => fullest === null || disk.percent > fullest.percent ? disk : fullest, null);
-}
-
-const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
-/** 1536 -> "1.5 KB"; one decimal below 10, none above; powers of 1024, as `df -h` writes them. */
-export function formatBytes(bytes: number): string {
-  let value = Math.max(0, bytes);
-  let unit = 0;
-  while (value >= 1024 && unit < UNITS.length - 1) { value /= 1024; unit += 1; }
-  const text = unit === 0 || value >= 10 ? String(Math.round(value)) : value.toFixed(1);
-  return `${text} ${UNITS[unit]}`;
-}
-
-export function formatUptime(seconds: number, t: Translate): string {
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  return days > 0 ? t("{days}d {hours}h", { days, hours }) : hours > 0 ? t("{hours}h {minutes}m", { hours, minutes }) : t("{minutes}m", { minutes });
 }
 
 export function formatPercentValue(percent: number | null): string {

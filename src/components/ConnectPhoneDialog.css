@@ -253,24 +253,6 @@
   white-space: nowrap;
 }
 
-.connect-found-name + .connect-found-source {
-  margin-inline-start: auto;
-}
-
-/* a pill inside the name (This PC among the account's PCs) keeps a gap from it */
-.connect-found-name > .connect-found-source {
-  margin-inline-start: var(--space-2);
-}
-
-.connect-found-source {
-  flex: none;
-  padding: 0 var(--space-2);
-  border: var(--hairline) solid var(--border);
-  border-radius: var(--radius-pill);
-  color: var(--text-dim);
-  font-size: var(--fs-xs);
-}
-
 .connect-found-added {
   display: inline-flex;
   flex: none;
@@ -419,7 +401,6 @@
     flex-basis: 100%;
   }
 
-  .connect-found-source,
   .connect-found-row > :last-child:not(.connect-found-detail) {
     margin-inline-start: auto;
   }

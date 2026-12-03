@@ -84,6 +84,27 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
   workspaceMoved: () => MoveReceipt, shellAgents?: ShellAgentLocator,
   /** false: the folders are another machine's, which hc checks as it starts the shell there */
   localFolders = true): Promise<Response | null> {
+  const handled = async (run: () => Promise<Response>): Promise<Response> => {
+    try { return await run(); } catch (error) { return errorResponse(error); }
+  };
+  const requirePost = async <T extends object>(): Promise<T | Response> => {
+    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+    return readJsonObject<T>(request);
+  };
+  const requireWorkspacePost = async <T extends { workspace_id?: unknown }>(): Promise<(T & { workspace_id: string }) | Response> => {
+    const payload = await requirePost<T>();
+    if (payload instanceof Response) return payload;
+    if (typeof payload.workspace_id !== "string" || payload.workspace_id.length === 0) {
+      return badRequest("missing_workspace_id", "workspace_id is required");
+    }
+    return payload as T & { workspace_id: string };
+  };
+  const requireSameSiteRepo = async (crossSiteMessage: string): Promise<string | Response> => {
+    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
+    if (request.headers.get("sec-fetch-site") === "cross-site") return jsonResponse({ error: { code: "cross_site", message: crossSiteMessage } }, 403);
+    return routeFolder(url.searchParams.get("pane_id"), (url.searchParams.get("directory") ?? "").trim());
+  };
+
   if (pathname === "/api/workspace/directories" && request.method === "POST") {
     setRequestRoute(pathname);
     let payload: unknown;
@@ -116,20 +137,16 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
 
   if (pathname === "/api/workspace/diff/files" || pathname === "/api/workspace/diff/file" || pathname === "/api/workspace/diff/refs") {
     setRequestRoute(pathname);
-    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     // file contents, like /api/fs/file: this app reads them, another site's page does not
-    if (request.headers.get("sec-fetch-site") === "cross-site") return jsonResponse({ error: { code: "cross_site", message: "A repository's changes are read from this app" } }, 403);
-    const cwd = await routeFolder(url.searchParams.get("pane_id"), (url.searchParams.get("directory") ?? "").trim());
+    const cwd = await requireSameSiteRepo("A repository's changes are read from this app");
     if (cwd instanceof Response) return cwd;
     return repoDiffResponse(pathname.endsWith("/files") ? "files" : pathname.endsWith("/refs") ? "refs" : "file", cwd, url.searchParams);
   }
 
   if (pathname === "/api/workspace/git/log" || pathname === "/api/workspace/git/branches" || pathname === "/api/workspace/git/show") {
     setRequestRoute(pathname);
-    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     // commit messages and branch names are the repository's contents, read like its changes
-    if (request.headers.get("sec-fetch-site") === "cross-site") return jsonResponse({ error: { code: "cross_site", message: "A repository's history is read from this app" } }, 403);
-    const cwd = await routeFolder(url.searchParams.get("pane_id"), (url.searchParams.get("directory") ?? "").trim());
+    const cwd = await requireSameSiteRepo("A repository's history is read from this app");
     if (cwd instanceof Response) return cwd;
     return repoLogResponse(pathname.endsWith("/log") ? "log" : pathname.endsWith("/branches") ? "branches" : "show", cwd, url.searchParams);
   }
@@ -257,12 +274,10 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     const workspaceId = url.searchParams.get("workspace_id") ?? "";
     if (workspaceId === "") return badRequest("missing_workspace_id", "workspace_id is required");
-    try {
+    return handled(async () => {
       const listing = await worktreeList(workspaceId);
       return jsonResponse({ source: listing.source, worktrees: listing.worktrees });
-    } catch (error) {
-      return errorResponse(error);
-    }
+    });
   }
 
   // The sidebar's branch labels: every repository and unmarked git workspace of this PC in one request
@@ -296,16 +311,12 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
 
   if (pathname === "/api/worktree/remove" || pathname === "/api/worktree/remove-checked") {
     setRequestRoute(pathname);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    const payload = await readJsonObject<{ workspace_id?: unknown; force?: unknown; expected_core?: unknown; expected_repo?: unknown; expected_checkout?: unknown; expected_git_id?: unknown }>(request);
+    const payload = await requireWorkspacePost<{ workspace_id?: unknown; force?: unknown; expected_core?: unknown; expected_repo?: unknown; expected_checkout?: unknown; expected_git_id?: unknown }>();
     if (payload instanceof Response) return payload;
-    if (typeof payload.workspace_id !== "string" || payload.workspace_id.length === 0) {
-      return badRequest("missing_workspace_id", "workspace_id is required");
-    }
     if (payload.force !== undefined && typeof payload.force !== "boolean") return badRequest("invalid_force", "force must be a boolean");
     // git can take a while to delete a large checkout; Bun's default idle timeout is shorter.
     bunServer.timeout(request, 75);
-    try {
+    return handled(async () => {
       const { expected_core, expected_repo, expected_checkout, expected_git_id } = payload;
       let removed;
       if (pathname === "/api/worktree/remove-checked") {
@@ -327,19 +338,13 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
       }
       broadcastAll({ type: "session-changed" });
       return jsonResponse({ ok: true, path: removed.path, forced: removed.forced });
-    } catch (error) {
-      return errorResponse(error);
-    }
+    });
   }
 
   if (pathname === "/api/worktree/create" || pathname === "/api/worktree/create-checked" || pathname === "/api/worktree/open") {
     setRequestRoute(pathname);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    const payload = await readJsonObject<{ workspace_id?: unknown; branch?: unknown; base?: unknown; label?: unknown; path?: unknown; agent?: AgentPayload | null; expected_core?: unknown; expected_repo?: unknown }>(request);
+    const payload = await requireWorkspacePost<{ workspace_id?: unknown; branch?: unknown; base?: unknown; label?: unknown; path?: unknown; agent?: AgentPayload | null; expected_core?: unknown; expected_repo?: unknown }>();
     if (payload instanceof Response) return payload;
-    if (typeof payload.workspace_id !== "string" || payload.workspace_id.length === 0) {
-      return badRequest("missing_workspace_id", "workspace_id is required");
-    }
     const text = (value: unknown, name: string): string | undefined => {
       if (value === undefined || value === null) return undefined;
       if (typeof value !== "string") throw badRequest(`invalid_${name}`, `${name} must be a string`);
@@ -408,12 +413,8 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
 
   if (pathname === "/api/workspace/rename" || pathname === "/api/workspace/move" || pathname === "/api/workspace/close") {
     setRequestRoute(pathname);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    const payload = await readJsonObject<{ workspace_id?: unknown; label?: unknown; insert_index?: unknown; close_group?: unknown }>(request);
+    const payload = await requireWorkspacePost<{ workspace_id?: unknown; label?: unknown; insert_index?: unknown; close_group?: unknown }>();
     if (payload instanceof Response) return payload;
-    if (typeof payload.workspace_id !== "string" || payload.workspace_id.length === 0) {
-      return badRequest("missing_workspace_id", "workspace_id is required");
-    }
     if (pathname === "/api/workspace/close" && payload.close_group !== undefined && typeof payload.close_group !== "boolean") {
       return badRequest("invalid_close_group", "close_group must be a boolean");
     }
@@ -427,7 +428,7 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
     if (pathname === "/api/workspace/move" && (typeof payload.insert_index !== "number" || !Number.isInteger(payload.insert_index) || payload.insert_index < 0)) {
       return badRequest("invalid_index", "insert_index must be a non-negative integer");
     }
-    try {
+    return handled(async () => {
       if (pathname === "/api/workspace/rename") await workspaceRename(payload.workspace_id, payload.label as string);
       else if (pathname === "/api/workspace/move") {
         await workspaceMove(payload.workspace_id, payload.insert_index as number);
@@ -437,22 +438,19 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
       // the collector's structure debounce, and the closed workspace stays on screen meanwhile
       if (pathname === "/api/workspace/close") broadcastAll({ type: "session-changed" });
       return jsonResponse({ ok: true });
-    } catch (error) {
-      return errorResponse(error);
-    }
+    });
   }
 
   // herdr moves tabs only within their workspace: a one-pane tab goes as its pane, into a new tab there
   if (pathname === "/api/tab/move-to-workspace") {
     setRequestRoute(pathname);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    const payload = await readJsonObject<{ tab_id?: unknown; workspace_id?: unknown }>(request);
+    const payload = await requireWorkspacePost<{ tab_id?: unknown; workspace_id?: unknown }>();
     if (payload instanceof Response) return payload;
     if (typeof payload.tab_id !== "string" || payload.tab_id.length === 0) return badRequest("missing_tab_id", "tab_id is required");
-    if (typeof payload.workspace_id !== "string" || payload.workspace_id.length === 0) return badRequest("missing_workspace_id", "workspace_id is required");
-    try {
+    const tabId = payload.tab_id;
+    return handled(async () => {
       const snapshot = await sessionSnapshot();
-      const tab = snapshot.tabs.find((candidate) => candidate.tab_id === payload.tab_id);
+      const tab = snapshot.tabs.find((candidate) => candidate.tab_id === tabId);
       if (!tab) return jsonResponse({ error: { code: "tab_not_found", message: "no tab has that ID" } }, 404);
       if (tab.workspace_id === payload.workspace_id) return conflictResponse("same_workspace", "the tab is already in that workspace");
       const panes = snapshot.panes.filter((pane) => pane.tab_id === tab.tab_id);
@@ -465,24 +463,22 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
       const moved = await paneMoveToNewTab(panes[0].pane_id, payload.workspace_id, label);
       broadcastAll({ type: "session-changed" });
       return jsonResponse({ ok: true, pane_id: moved.pane.pane_id, tab_id: moved.pane.tab_id } satisfies TabMovedToWorkspace);
-    } catch (error) {
-      return errorResponse(error);
-    }
+    });
   }
 
   // herdr's prefix+shift+t and prefix+shift+x: a tab's name, and a tab closed with every pane in it
   if (pathname === "/api/tab/rename" || pathname === "/api/tab/close" || pathname === "/api/tab/move") {
     setRequestRoute(pathname);
-    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
-    const payload = await readJsonObject<{ tab_id?: unknown; label?: unknown; insert_index?: unknown }>(request);
+    const payload = await requirePost<{ tab_id?: unknown; label?: unknown; insert_index?: unknown }>();
     if (payload instanceof Response) return payload;
     if (typeof payload.tab_id !== "string" || payload.tab_id.length === 0) return badRequest("missing_tab_id", "tab_id is required");
+    const tabId = payload.tab_id;
     if (pathname === "/api/tab/move" && (typeof payload.insert_index !== "number" || !Number.isSafeInteger(payload.insert_index) || payload.insert_index < 0)) {
       return badRequest("invalid_index", "insert_index must be a non-negative safe integer");
     }
-    try {
+    return handled(async () => {
       if (pathname === "/api/tab/move") {
-        const moved = await tabMove(payload.tab_id, payload.insert_index as number);
+        const moved = await tabMove(tabId, payload.insert_index as number);
         broadcastAll({ type: "session-changed" });
         return jsonResponse({ ok: true, tabs: moved.tabs } satisfies TabMoved);
       }
@@ -491,17 +487,15 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
         const label = typeof payload.label === "string" ? payload.label.trim() : "";
         if (label === "") return badRequest("missing_label", "label is required");
         if (label.length > MAX_LABEL_CHARS) return badRequest("label_too_long", `label must be at most ${MAX_LABEL_CHARS} characters`);
-        await tabRename(payload.tab_id, label);
+        await tabRename(tabId, label);
         // no pane event follows a rename, so the clients are told here
         broadcastAll({ type: "session-changed" });
       } else {
         // herdr emits pane.closed for the tab's panes, and the collector tells the clients
-        await tabClose(payload.tab_id);
+        await tabClose(tabId);
       }
       return jsonResponse({ ok: true });
-    } catch (error) {
-      return errorResponse(error);
-    }
+    });
   }
   return null;
 }

@@ -1982,16 +1982,28 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
       // where the card has no supported move (OpenCode would take it as an answer).
       // a Claude question card bound to the one question its hook holds, still showing it whole: the answer goes back as
       // that request's input, with no key (claude-question.ts). Any other answer is the dialog's, as keys
+      const recordFormAnswered = (): void => {
+        formsAnswered.set(body.pane_id, Date.now());
+        if (formsAnswered.size > 64) formsAnswered.delete(formsAnswered.keys().next().value!);
+      };
+      const noteNativeCommand = (): void => {
+        const sent = chatSent.get(body.pane_id)?.commands.at(-1);
+        if (sent?.dialogId === prompt.id) noteCommandEvidence(body.pane_id, sent.id, { kind: "native", at: Date.now() });
+      };
+      const finishNativeAnswer = (still: (prompt: InteractivePrompt | null) => boolean, markForm = false): Response => {
+        delivered = true;
+        way = "native";
+        if (markForm) recordFormAnswered();
+        askingEnded(body.pane_id);
+        form.still = still;
+        return jsonResponse({ ok: true });
+      };
       const heldQuestion = heldId === null || parsedPrompt?.responder !== "claude-question" ? undefined
         : options.approvals!.held(body.pane_id).find((held) => held.id === heldId)?.question;
       const questionAnswer = heldQuestion !== undefined && showsHeldQuestion(prompt, heldQuestion) ? heldQuestionAnswer(prompt, body) : null;
       if (questionAnswer !== null) {
         if (request.signal.aborted || !options.approvals!.answerQuestion(body.pane_id, approvalDialog(prompt)!, heldId!, questionAnswer)) return promptChanged();
-        delivered = true;
-        way = "native";
-        askingEnded(body.pane_id);
-        form.still = sameContent(contentId(prompt));
-        return jsonResponse({ ok: true });
+        return finishNativeAnswer(sameContent(contentId(prompt)));
       }
       if (body.step_next === true && ((!parsedPrompt?.nativeSteps && !parsedPrompt?.piAskForm && !parsedPrompt?.piAskUser)
         || body.option_index !== undefined || body.option_indices !== undefined || body.custom_text !== undefined)) {
@@ -2012,10 +2024,8 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
         if (replied.ok) {
           delivered = true;
           way = "native";
-          const sent = chatSent.get(body.pane_id)?.commands.at(-1);
-          if (sent?.dialogId === prompt.id) noteCommandEvidence(body.pane_id, sent.id, { kind: "native", at: Date.now() });
-          formsAnswered.set(body.pane_id, Date.now());
-          if (formsAnswered.size > 64) formsAnswered.delete(formsAnswered.keys().next().value!);
+          noteNativeCommand();
+          recordFormAnswered();
           if (askings.get(body.pane_id) === asking) askingEnded(body.pane_id);
           // answered: no read listing it from before the reply shows it again
           const entry = openCodeState.entries.get(body.pane_id);
@@ -2145,16 +2155,14 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
         if (replyResult.ok) {
           delivered = true;
           way = "native";
-          const sent = chatSent.get(body.pane_id)?.commands.at(-1);
-          if (sent?.dialogId === prompt.id) noteCommandEvidence(body.pane_id, sent.id, { kind: "native", at: Date.now() });
+          noteNativeCommand();
           // Only clean up this asking: another form/session may already have replaced it.
           if (openCodeState.entries.get(body.pane_id) === state && state.revision === openCodeForm.revision) {
             state.draft = undefined;
             state.form = null;
             state.listed = null;
             state.revision++;
-            formsAnswered.set(body.pane_id, Date.now());
-            if (formsAnswered.size > 64) formsAnswered.delete(formsAnswered.keys().next().value!);
+            recordFormAnswered();
             if (askings.get(body.pane_id) === asking) askingEnded(body.pane_id);
           }
           return jsonResponse({ ok: true });
@@ -2210,10 +2218,9 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
         };
       };
 
-      if (parsedPrompt?.nativeSteps && (body.step_back === true || body.step_next === true || body.step_index !== undefined)) {
-        const target = nativeStepTarget(parsedPrompt, body);
-        if (typeof target === "string") return badRequest("invalid_answer", target);
-        if (!draftKept(parsedPrompt, body.draft)) return badRequest("invalid_answer", "Submit or clear edits before switching questions.");
+      const runStepNavigation = async (
+        navigate: (io: { deadline: number; active: () => boolean; send: ReturnType<typeof moveKeys>["send"]; readRaw: ReturnType<typeof moveKeys>["read"] }) => Promise<ParsedPrompt | null>,
+      ): Promise<Response> => {
         const prior = askings.get(body.pane_id);
         if (!prior || prior.content === null) return promptChanged();
         const asking: Asking = { content: prior.content, n: askingCount += 1, queued: prior.queued };
@@ -2224,15 +2231,7 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
         const keys = moveKeys(active);
         let done = false;
         try {
-          const moved = await navigateNativeSteps(parsedPrompt, target, {
-            deadline: deadlineAt, active,
-            send: keys.send,
-            read: async () => {
-              const live = await keys.read();
-              const shown = live && !live.inputUnverified && live.prompt ? parsedByPublicPrompt.get(live.prompt) ?? null : null;
-              return shown?.agent === parsedPrompt.agent ? shown : null;
-            },
-          });
+          const moved = await navigate({ deadline: deadlineAt, active, send: keys.send, readRaw: keys.read });
           if (!moved) return promptChanged();
           done = true;
           if (askings.get(body.pane_id) === asking) asking.content = moved.id;
@@ -2245,6 +2244,20 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
           answerTurns.set(body.pane_id, (answerTurns.get(body.pane_id) ?? 0) + 1);
           if (!done && keys.pressed()) askingEnded(body.pane_id);
         }
+      };
+
+      if (parsedPrompt?.nativeSteps && (body.step_back === true || body.step_next === true || body.step_index !== undefined)) {
+        const target = nativeStepTarget(parsedPrompt, body);
+        if (typeof target === "string") return badRequest("invalid_answer", target);
+        if (!draftKept(parsedPrompt, body.draft)) return badRequest("invalid_answer", "Submit or clear edits before switching questions.");
+        return runStepNavigation(({ deadline: until, active, send, readRaw }) => navigateNativeSteps(parsedPrompt, target, {
+          deadline: until, active, send,
+          read: async () => {
+            const live = await readRaw();
+            const shown = live && !live.inputUnverified && live.prompt ? parsedByPublicPrompt.get(live.prompt) ?? null : null;
+            return shown?.agent === parsedPrompt.agent ? shown : null;
+          },
+        }));
       }
 
       if (parsedPrompt?.responder === "pi-ask-user" && parsedPrompt.piAskUser) {
@@ -2253,10 +2266,8 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
         if (answered) {
           delivered = true;
           way = "native";
-          const sent = chatSent.get(body.pane_id)?.commands.at(-1);
-          if (sent?.dialogId === prompt.id) noteCommandEvidence(body.pane_id, sent.id, { kind: "native", at: Date.now() });
-          formsAnswered.set(body.pane_id, Date.now());
-          if (formsAnswered.size > 64) formsAnswered.delete(formsAnswered.keys().next().value!);
+          noteNativeCommand();
+          recordFormAnswered();
         }
         return response;
       }
@@ -2274,50 +2285,17 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
           return badRequest("invalid_answer", "Invalid question to navigate to.");
         }
         // Do not drop web-only edits or turn a navigation request into an implicit answer.
-        if (body.draft !== undefined) {
-          const draft = body.draft;
-          const expected = parsedPrompt.multi_select ? parsedPrompt.default_option_indices ?? []
-            : parsedPrompt.default_option_index !== undefined && parsedPrompt.default_option_index !== null ? [parsedPrompt.default_option_index] : [];
-          if (!draft || !Array.isArray(draft.option_indices) || typeof draft.custom_text !== "string"
-            || draft.option_indices.some(index => !Number.isInteger(index))
-            || JSON.stringify([...draft.option_indices].sort((a, b) => a - b)) !== JSON.stringify(expected)
-            || draft.custom_text !== (parsedPrompt.default_custom_text ?? "")) {
-            return badRequest("invalid_answer", "Submit or clear edits before switching questions.");
-          }
-        }
-        const prior = askings.get(body.pane_id);
-        if (!prior || prior.content === null) return promptChanged();
-        const asking: Asking = { content: prior.content, n: askingCount += 1, queued: prior.queued };
-        askings.set(body.pane_id, asking);
-        const active = (): boolean => !deadline.aborted && askings.get(body.pane_id) === asking && asking.content !== null;
-        answersUnderWay.add(body.pane_id);
-        answerTurns.set(body.pane_id, (answerTurns.get(body.pane_id) ?? 0) + 1);
-        const keys = moveKeys(active);
-        let done = false;
-        try {
-          const moved = await navigatePiAsk(parsedPrompt, target, {
-            deadline: deadlineAt, active,
-            send: keys.send,
-            read: async () => {
-              const live = await keys.read();
-              if (!live) return null;
-              const ours = claude ? live.agent === "claude"
-                : live.agent === "pi" && (live.status === "blocked" || live.status === "idle" && parsedPrompt.responder.startsWith("pi-questionnaire-"));
-              return !live.inputUnverified && ours && live.prompt ? parsedByPublicPrompt.get(live.prompt) ?? null : null;
-            },
-          }, claude ? (shown) => shown.claudeTabs : undefined);
-          if (!moved) return promptChanged();
-          done = true;
-          if (askings.get(body.pane_id) === asking) asking.content = moved.id;
-          return jsonResponse({ ok: true });
-        } catch (error) {
-          if (error instanceof KeyRefused) return promptChanged();
-          throw error;
-        } finally {
-          answersUnderWay.delete(body.pane_id);
-          answerTurns.set(body.pane_id, (answerTurns.get(body.pane_id) ?? 0) + 1);
-          if (!done && keys.pressed()) askingEnded(body.pane_id);
-        }
+        if (!draftKept(parsedPrompt, body.draft)) return badRequest("invalid_answer", "Submit or clear edits before switching questions.");
+        return runStepNavigation(({ deadline: until, active, send, readRaw }) => navigatePiAsk(parsedPrompt, target, {
+          deadline: until, active, send,
+          read: async () => {
+            const live = await readRaw();
+            if (!live) return null;
+            const ours = claude ? live.agent === "claude"
+              : live.agent === "pi" && (live.status === "blocked" || live.status === "idle" && parsedPrompt.responder.startsWith("pi-questionnaire-"));
+            return !live.inputUnverified && ours && live.prompt ? parsedByPublicPrompt.get(live.prompt) ?? null : null;
+          },
+        }, claude ? (shown) => shown.claudeTabs : undefined));
       }
 
       // Yes or No on a card built on a held hook request is that request's answer, with no key. Any other option goes as
@@ -2327,11 +2305,7 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
       if (decision !== null && parsedPrompt !== undefined) {
         // the request left since the read: no key either, as the dialog now on the screen may be another command's
         if (!options.approvals!.answer(body.pane_id, approvalDialog(prompt)!, heldId!, decision)) return promptChanged();
-        delivered = true;
-        way = "native";
-        askingEnded(body.pane_id);
-        form.still = parsedPrompt.responder === "claude-approval" ? claudeStepStill(parsedPrompt) : sameContent(contentId(prompt));
-        return jsonResponse({ ok: true });
+        return finishNativeAnswer(parsedPrompt.responder === "claude-approval" ? claudeStepStill(parsedPrompt) : sameContent(contentId(prompt)));
       }
       if (heldId !== null && !options.approvals!.showsOnly(body.pane_id, approvalDialog(prompt)!, heldId)) return promptChanged();
       // a Codex question its own server waits on too: a pick of an option goes as data, by the request's id, with no key;
@@ -2339,13 +2313,7 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
       if (request.signal.aborted) return promptChanged();
       const served = agent === "codex" && parsedPrompt !== undefined ? answerServed(body.pane_id, parsedPrompt, body) : null;
       if (served === "gone") return promptChanged();
-      if (served === "sent") {
-        delivered = true;
-        way = "native";
-        askingEnded(body.pane_id);
-        form.still = sameContent(contentId(prompt));
-        return jsonResponse({ ok: true });
-      }
+      if (served === "sent") return finishNativeAnswer(sameContent(contentId(prompt)));
 
       let steps: AnswerStep[];
       try {
@@ -2359,16 +2327,7 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
       if (parsedPrompt?.omoData !== undefined) {
         const omoData = await answerOmoPending(await omoPaneSocket(pane), parsedPrompt, body, () => !deadline.aborted, deadlineAt);
         if (omoData === "gone") return promptChanged();
-        if (omoData === "sent") {
-          delivered = true;
-          way = "native";
-          // as the keys' answer marks it, so the widget closing is not read as an unknown screen meanwhile
-          formsAnswered.set(body.pane_id, Date.now());
-          if (formsAnswered.size > 64) formsAnswered.delete(formsAnswered.keys().next().value!);
-          askingEnded(body.pane_id);
-          form.still = sameContent(contentId(prompt));
-          return jsonResponse({ ok: true });
-        }
+        if (omoData === "sent") return finishNativeAnswer(sameContent(contentId(prompt)), true);
       }
       // The asking this answer is for, held to its last key: once anything says it ended (the
       // agent back at work), no key of this answer goes out any more, whatever the screen shows.
@@ -2641,54 +2600,43 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
             }
             return false;
           }
+          const pollDetection = async (judge: (text: string) => boolean | "wait"): Promise<boolean> => {
+            while (asks() && !request.signal.aborted && Date.now() < deadline) {
+              const read = await Promise.race([
+                paneRead({ paneId: body.pane_id, source: "detection" }),
+                Bun.sleep(Math.max(0, deadline - Date.now())).then(() => null),
+              ]);
+              if (!read || !asks() || request.signal.aborted || Date.now() >= deadline) return false;
+              const verdict = judge(read.text);
+              if (verdict !== "wait") return verdict;
+              await Bun.sleep(50);
+            }
+            return false;
+          };
           if (responder === "dsh-question") {
             // the row holds this answer's text and nothing else: words typed there meanwhile would go out with the Enter,
             // and a question answered or cancelled meanwhile would hand it to dsh-tui's own input box
             const typed = dshTypedText(draft);
-            while (asks() && !request.signal.aborted && Date.now() < deadline) {
-              const read = await Promise.race([
-                paneRead({ paneId: body.pane_id, source: "detection" }),
-                Bun.sleep(Math.max(0, deadline - Date.now())).then(() => null),
-              ]);
-              if (!read || !asks() || request.signal.aborted || Date.now() >= deadline) return false;
-              const row = dshFreeTextRow(read.text, parsed, typed);
-              if (row !== "typing") return row === "typed";
-              await Bun.sleep(50);
-            }
-            return false;
+            return pollDetection((text) => {
+              const row = dshFreeTextRow(text, parsed, typed);
+              return row === "typing" ? "wait" : row === "typed";
+            });
           }
           if (responder === "agy-question") {
-            while (asks() && !request.signal.aborted && Date.now() < deadline) {
-              const read = await Promise.race([
-                paneRead({ paneId: body.pane_id, source: "detection" }),
-                Bun.sleep(Math.max(0, deadline - Date.now())).then(() => null),
-              ]);
-              if (!read || !asks() || request.signal.aborted || Date.now() >= deadline) return false;
-              if (inlineEditorMatches(null, read.text, draft)) return true;
-              if (agyCustomEditorMatches(read.text, parsed, ticks, draft, true)) {
-                await Bun.sleep(50);
-                continue;
-              }
-              const before = parseAgyQuestion(read.text);
-              if (!agySameQuestion(before, parsed) || before.selectedIndex !== parsed.customMenuIndex || !ticked(before)) return false;
-              await Bun.sleep(50);
-            }
-            return false;
+            return pollDetection((text) => {
+              if (inlineEditorMatches(null, text, draft)) return true;
+              if (agyCustomEditorMatches(text, parsed, ticks, draft, true)) return "wait";
+              const before = parseAgyQuestion(text);
+              return !agySameQuestion(before, parsed) || before.selectedIndex !== parsed.customMenuIndex || !ticked(before) ? false : "wait";
+            });
           }
-          while (asks() && !request.signal.aborted && Date.now() < deadline) {
-            const read = await Promise.race([
-              paneRead({ paneId: body.pane_id, source: "detection" }),
-              Bun.sleep(Math.max(0, deadline - Date.now())).then(() => null),
-            ]);
-            if (!read || !asks() || request.signal.aborted || Date.now() >= deadline) return false;
-            if (inlineEditorMatches(null, read.text, draft)) return true;
+          return pollDetection((text) => {
+            if (inlineEditorMatches(null, text, draft)) return true;
             // the same editor, still empty: the paste has not been drawn yet
-            const waiting = draft !== "" && inlineEditorMatches(null, read.text, "");
-            const before = waiting ? undefined : parsedByPublicPrompt.get(parseFallbackPrompt("gjc", read.text));
-            if (!waiting && (before?.id !== parsed.id || before.selectedIndex !== parsed.customMenuIndex)) return false;
-            await Bun.sleep(50);
-          }
-          return false;
+            const waiting = draft !== "" && inlineEditorMatches(null, text, "");
+            const before = waiting ? undefined : parsedByPublicPrompt.get(parseFallbackPrompt("gjc", text));
+            return !waiting && (before?.id !== parsed.id || before.selectedIndex !== parsed.customMenuIndex) ? false : "wait";
+          });
         };
         if (interaction) {
           const result = await executeInteractionPlan(interaction, body.option_index!, {
@@ -2779,8 +2727,7 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
       if (responder === "omo-question" || responder === "omo-review" || responder === "omo-typing" || responder === "omo-pending"
         || responder === "pi-ask-question" || responder === "pi-ask-submit"
         || responder === "pi-questionnaire-question" || responder === "pi-questionnaire-submit") {
-        formsAnswered.set(body.pane_id, Date.now());
-        if (formsAnswered.size > 64) formsAnswered.delete(formsAnswered.keys().next().value!);
+        recordFormAnswered();
       }
       // A model list closes, or opens its next list, a moment after its key: the same wait, so
       // the card's read right after the answer does not get the list just answered once more

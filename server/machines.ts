@@ -1,6 +1,7 @@
 import { authenticatedWebSocket } from "./remote-websocket.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { writeJsonAtomic } from "./fs-json.ts";
 import { createServer as tcpServer } from "node:net";
 import { hostname } from "node:os";
 import { basename, join, posix } from "node:path";
@@ -600,9 +601,7 @@ export class MachineManager {
           // Stop old authority before fallible cleanup; no setup or reconnect may reuse its key.
           const runtime = this.machines.get(id);
           if (runtime) {
-            runtime.machine.enabled = false; this.disconnect(runtime);
-            for (const [jobId, job] of this.jobs) if (job.public.machine_id === id) this.cancelJob(jobId);
-            this.dropUpdate(runtime);
+            this.teardownMachine(runtime, true);
             this.machines.delete(id); this.agentChanges.forget(id);
             this.emit();
           }
@@ -619,9 +618,7 @@ export class MachineManager {
           this.machines.set(id, runtime);
           changed = true;
         } else if (reconnect) {
-          this.disconnect(runtime);
-          for (const [jobId, job] of this.jobs) if (job.public.machine_id === id) this.cancelJob(jobId);
-          this.dropUpdate(runtime);
+          this.teardownMachine(runtime);
           changed = true;
         }
         if (runtime.machine.name !== profile.label) { runtime.machine.name = profile.label; changed = true; }
@@ -640,9 +637,7 @@ export class MachineManager {
     }
     for (const [id, runtime] of this.machines) {
       if (!runtime.machine.herdr_profile_id || wanted.has(id)) continue;
-      runtime.machine.enabled = false; this.disconnect(runtime);
-      for (const [jobId, job] of this.jobs) if (job.public.machine_id === id) this.cancelJob(jobId);
-      this.dropUpdate(runtime);
+      this.teardownMachine(runtime, true);
       this.machines.delete(id); this.agentChanges.forget(id);
       changed = true;
     }
@@ -935,10 +930,7 @@ export class MachineManager {
       if (typeof patch["auto_update_bridges"] !== "boolean") throw new Error("auto_update_bridges must be boolean");
       this.preferences.auto_update_bridges = patch["auto_update_bridges"];
     }
-    mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
-    const tmp = this.settingsPath + ".tmp";
-    writeFileSync(tmp, JSON.stringify(this.preferences), { mode: 0o600 });
-    renameSync(tmp, this.settingsPath);
+    writeJsonAtomic(this.settingsPath, this.preferences, { mode: 0o600 });
     return this.settings();
   }
   /**
@@ -2643,7 +2635,7 @@ export class MachineManager {
       runtime.machine.enabled = patch.enabled;
       if (!patch.enabled && runtime.machine.action_required === "windows_login") { runtime.machine.action_required = null; runtime.machine.error = null; }
       this.disconnect(runtime);
-      for (const [id, job] of this.jobs) if (job.public.machine_id === runtime.machine.id) this.cancelJob(id);
+      this.cancelJobsFor(runtime.machine.id);
       if (!patch.enabled) this.dropUpdate(runtime);
       if (patch.enabled) void this.reconnect(runtime);
     }
@@ -2657,15 +2649,43 @@ export class MachineManager {
     if (runtime.windowKey) {
       this.dropWindowPc(runtime); this.emit(); return;
     }
-    runtime.machine.enabled = false; this.disconnect(runtime);
-    for (const [jobId, job] of this.jobs) if (job.public.machine_id === id) this.cancelJob(jobId);
-    this.dropUpdate(runtime);
+    this.teardownMachine(runtime, true);
     // the key goes first: a registration saved without the PC must not leave its credential behind
     if (runtime.machine.kind === "relay") removeRelayPcKey(this.relayKeyPath(id));
     if (runtime.machine.kind === "address") removeAddressPcToken(this.addressTokenPath(id));
     this.machines.delete(id); this.agentChanges.forget(id); this.persist();
     for (const suffix of ["", ".pub"]) try { unlinkSync(join(this.sshDir, id + suffix)); } catch {}
     this.emit();
+  }
+  private cancelJobsFor(machineId: string): void {
+    for (const [jobId, job] of this.jobs) if (job.public.machine_id === machineId) this.cancelJob(jobId);
+  }
+  private teardownMachine(runtime: Runtime, disable = false): void {
+    if (disable) runtime.machine.enabled = false;
+    this.disconnect(runtime);
+    this.cancelJobsFor(runtime.machine.id);
+    this.dropUpdate(runtime);
+  }
+  private async persistAndObservePc(runtime: Runtime, generation: number, kind: "relay" | "address", cleanup: (() => void) | undefined, prepare?: () => void, observe = true): Promise<Machine> {
+    // the PC is added only once its registration is on disk: a save that fails leaves no PC, connection or credential behind
+    if (cleanup) {
+      try {
+        prepare?.();
+        this.machines.set(runtime.machine.id, runtime);
+        this.persist(kind);
+      } catch (error) {
+        this.machines.delete(runtime.machine.id);
+        runtime.machine.enabled = false; this.disconnect(runtime);
+        cleanup();
+        throw new Error(`This PC could not be saved (${error instanceof Error ? error.message : String(error)}). That PC already lists it under Phone & devices as ${relayPcLabel()}: revoke it there.`, { cause: error });
+      }
+    } else {
+      prepare?.();
+      this.machines.set(runtime.machine.id, runtime);
+    }
+    this.emit();
+    if (observe) try { await this.observe(runtime); this.emit(); } catch (e) { this.lost(runtime, generation, e); }
+    return runtime.machine;
   }
   private relayKeyPath(id: string): string { return join(this.stateDir, "relay-pcs", `${id}.json`); }
   private addressTokenPath(id: string): string { return join(this.stateDir, "address-pcs", `${id}.json`); }
@@ -2692,21 +2712,11 @@ export class MachineManager {
       enabled: true, state: "connecting", error: null, snapshot: null,
     });
     const generation = runtime.generation;
-    // the PC is added only once its registration is on disk: a save that fails leaves no PC, connection or token behind
-    try {
+    return this.persistAndObservePc(runtime, generation, "address", () => removeAddressPcToken(tokenPath), () => {
       runtime.forward = openAddressPcForward(origin, deviceToken, (error) => this.lost(runtime, generation, error));
       runtime.endpoint = runtime.forward.endpoint;
-      this.machines.set(id, runtime);
-      saveAddressPcToken(tokenPath, deviceToken); this.persist("address");
-    } catch (error) {
-      this.machines.delete(id);
-      runtime.machine.enabled = false; this.disconnect(runtime);
-      removeAddressPcToken(tokenPath);
-      throw new Error(`This PC could not be saved (${error instanceof Error ? error.message : String(error)}). That PC already lists it under Phone & devices as ${relayPcLabel()}: revoke it there.`, { cause: error });
-    }
-    this.emit();
-    try { await this.observe(runtime); this.emit(); } catch (e) { this.lost(runtime, generation, e); }
-    return runtime.machine;
+      saveAddressPcToken(tokenPath, deviceToken);
+    });
   }
   /**
    * Settings → Remote PCs, with the code another PC shows (its Settings → Phone & devices → Show a code to type):
@@ -3044,8 +3054,7 @@ export class MachineManager {
   }
 
   private async adoptRelayPc(runtime: Runtime, tunnel: RelayPcTunnel | undefined, keyPath?: string): Promise<Machine> {
-    const { id, relay } = runtime.machine;
-    const serverId = relay!.server_id;
+    const serverId = runtime.machine.relay!.server_id;
     const generation = runtime.generation;
     const listed = [...this.machines.values()].some(({ machine }) => keyPath === undefined ? pcServerId(machine) === serverId : machine.relay?.server_id === serverId);
     if (this.stopped || listed) {
@@ -3055,17 +3064,7 @@ export class MachineManager {
       throw new Error(this.stopped ? "Server stopping" : "That PC is already added.");
     }
     runtime.tunnel = tunnel; runtime.endpoint = tunnel?.endpoint;
-    this.machines.set(id, runtime);
-    // the PC is added only once its registration is on disk: a save that fails leaves no PC, connection or key behind
-    if (keyPath !== undefined) try { this.persist("relay"); } catch (error) {
-      this.machines.delete(id);
-      runtime.machine.enabled = false; this.disconnect(runtime);
-      removeRelayPcKey(keyPath);
-      throw new Error(`This PC could not be saved (${error instanceof Error ? error.message : String(error)}). That PC already lists it under Phone & devices as ${relayPcLabel()}: revoke it there.`, { cause: error });
-    }
-    this.emit();
-    if (tunnel) try { await this.observe(runtime); this.emit(); } catch (e) { this.lost(runtime, generation, e); }
-    return runtime.machine;
+    return this.persistAndObservePc(runtime, generation, "relay", keyPath !== undefined ? () => removeRelayPcKey(keyPath) : undefined, undefined, Boolean(tunnel));
   }
   async stop(): Promise<void> {
     this.stopped = true; this.agentChanges.flush(); clearTimeout(this.discoveryTimer); clearTimeout(this.hcTimer); clearInterval(this.localTimer); clearTimeout(this.saveTimer);

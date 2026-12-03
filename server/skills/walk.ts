@@ -1,10 +1,39 @@
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parse } from "jsonc-parser";
 import { SkillIgnore } from "../skill-ignore.ts";
 import { userHome } from "../user-home.ts";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
+
+export const BARE_TERMINAL: CommandForm[] = [{ match: "bare", interaction: "terminal" }];
+export const BARE_NONE: CommandForm[] = [{ match: "bare", interaction: "none" }];
+export const BARE_UNKNOWN: CommandForm[] = [{ match: "bare", interaction: "unknown" }];
+export const BARE_OTHER_TERMINAL: CommandForm[] = [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }];
+export const BARE_TERMINAL_OTHER_NONE: CommandForm[] = [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }];
+export const BARE_TERMINAL_OTHER_UNKNOWN: CommandForm[] = [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "unknown" }];
+export const BARE_OTHER_UNKNOWN: CommandForm[] = [{ match: "bare", interaction: "unknown" }, { match: "other", interaction: "unknown" }];
+
+export const formMap = (names: readonly string[], form: CommandForm[]): Record<string, CommandForm[]> =>
+  Object.fromEntries(names.map((name) => [name, form]));
+
+export const stringList = (value: unknown, nonEmpty = false): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && (!nonEmpty || item !== "")) : [];
+
+export const expandHome = (path: string, home: string): string =>
+  path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
+
+export const isDirectory = (path: string): boolean => {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+};
+
+export function readYamlObject(path: string): Record<string, unknown> {
+  try { return plainObject(Bun.YAML.parse(readFileSync(path, "utf8"))); } catch { return {}; }
+}
+
+export function readJsoncObject(path: string, bounded = false): Record<string, unknown> {
+  try { return plainObject(parseJsonc(bounded ? readConfigText(path) : readFileSync(path, "utf8"))); } catch { return {}; }
+}
 
 export interface WalkRules {
   readonly depth: "one" | "recursive";
@@ -14,6 +43,14 @@ export interface WalkRules {
   readonly skipNames?: (name: string) => boolean;
   /** Look on below a folder whose SKILL.md was loaded, for skills nested in it (Letta's discovery does). */
   readonly belowSkills?: boolean;
+  /** Directory names skipped only beneath a folder that holds SKILL.md (Hermes support dirs). */
+  readonly skipBelowSkill?: ReadonlySet<string>;
+  /** Include hidden (dot-prefixed) directories unless rejected by `skipNames`. */
+  readonly includeDotDirs?: boolean;
+  /** Maximum recursion depth for `recursive` walks (0 = root only). */
+  readonly maxDepth?: number;
+  /** Skip SKILL.md files that are themselves symlinks (Codex discovery). */
+  readonly noSymlinkSkill?: boolean;
   readonly uniqueFolders?: boolean;
   readonly budget?: WalkBudget;
 }
@@ -196,7 +233,7 @@ export function* walkSkillSteps(root: string, rules: WalkRules): Generator<Walke
     }
     return;
   }
-  function* visit(directory: string): Generator<WalkedSkill | null> {
+  function* visit(directory: string, depth: number): Generator<WalkedSkill | null> {
     yield null;
     if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0) return;
     budget.folders -= 1;
@@ -221,9 +258,11 @@ export function* walkSkillSteps(root: string, rules: WalkRules): Generator<Walke
       budget.entries -= found.length;
       for (let index = 0; index < entries.length; index++) yield null;
       const declared = join(directory, "SKILL.md");
+      let hasSkill = false;
       if (entries.some((entry) => entry.name === "SKILL.md") && !ignore.ignores(relative(root, declared).split(sep).join("/"))) {
         try {
-          if (statSync(declared).isFile()) {
+          if ((rules.noSymlinkSkill ? lstatSync(declared) : statSync(declared)).isFile()) {
+            hasSkill = true;
             const skill = load(declared);
             if (rules.requireDescription && skill && typeof skill.fields.name === "string" && skill.fields.name) visited?.add(canonical);
             yield skill;
@@ -232,21 +271,23 @@ export function* walkSkillSteps(root: string, rules: WalkRules): Generator<Walke
         } catch {}
       }
       visited?.add(canonical);
+      if (rules.maxDepth !== undefined && depth >= rules.maxDepth) return;
       for (const entry of entries) {
         if (budget.reads <= 0) break;
-        if (entry.name.startsWith(".") || entry.name === "node_modules" || rules.skipNames?.(entry.name)) continue;
+        if ((!rules.includeDotDirs && entry.name.startsWith(".")) || entry.name === "node_modules"
+          || rules.skipNames?.(entry.name) || (hasSkill && rules.skipBelowSkill?.has(entry.name))) continue;
         const path = join(directory, entry.name);
         try {
           const target = statSync(path);
           const relativePath = relative(root, path).split(sep).join("/");
           if (ignore.ignores(relativePath + (target.isDirectory() ? "/" : ""))) continue;
-          if (target.isDirectory()) yield* visit(path);
+          if (target.isDirectory()) yield* visit(path, depth + 1);
           else if (target.isFile() && entry.name.endsWith(".md") && (rules.looseMarkdown === "root" ? directory === root : rules.looseMarkdown === "nested" && directory !== root)) yield load(path);
         } catch { continue; }
       }
     } finally { ancestors.delete(canonical); }
   }
-  yield* visit(root);
+  yield* visit(root, 0);
 }
 
 export function environRecord(env: readonly string[] | null | undefined): Record<string, string> {

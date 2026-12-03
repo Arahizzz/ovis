@@ -28,6 +28,7 @@ import { installStatusline, removeStatusline, StatuslineInstallError, statusline
 import type { ProviderUsage, UsageCredits, UsageFailure, UsageProblem, UsageProviderId, UsageReport, UsageResets, UsageWindow } from "../shared/protocol.ts";
 import { knownUsageProviders } from "../shared/usage.ts";
 import { isJsonObject, jsonResponse } from "./http.ts";
+import { readBoundedStream } from "./remote-json.ts";
 import { opencodeDatabasePath } from "./opencode.ts";
 import { kimiUsage } from "./usage-kimi.ts";
 import { recordedUsages, type RecordedReading, type RecordedSource, type RecordedUsage } from "./usage-recorded.ts";
@@ -196,22 +197,8 @@ export function readText(path: string): string | null {
 }
 
 async function readCapped(stream: ReadableStream<Uint8Array> | null): Promise<string | null> {
-  if (!stream) return "";
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_READ_BYTES) { await reader.cancel(); return null; }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks).toString("utf8");
+  const bytes = await readBoundedStream(stream, MAX_READ_BYTES);
+  return bytes === null ? null : new TextDecoder().decode(bytes);
 }
 
 export function isoTime(value: unknown): string | null {
@@ -455,6 +442,11 @@ function codexCredits(value: unknown): UsageCredits | null {
   return { kind: "balance", balance: balance !== null && balance > 0 ? balance : null, unlimited: false };
 }
 
+const codexHeaders = (signIn: SignIn): Record<string, string> => ({
+  authorization: `Bearer ${signIn.token}`, accept: "application/json", "user-agent": USER_AGENT,
+  ...(signIn.chatgptAccount ? { "chatgpt-account-id": signIn.chatgptAccount } : {}),
+});
+
 /**
  * The resets Codex counts in its usage answer; when one is left, when the soonest expires, from the
  * list Codex itself reads, waited on no longer than Codex waits (5 s). That list is extra: when it
@@ -464,12 +456,7 @@ async function codexResets(ctx: UsageContext, signIn: SignIn, summary: unknown):
   const available = number(record(summary)["available_count"]) ?? 0;
   if (available <= 0) return null;
   try {
-    const details = await requestJson(ctx, "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", {
-      headers: {
-        authorization: `Bearer ${signIn.token}`, accept: "application/json", "user-agent": USER_AGENT,
-        ...(signIn.chatgptAccount ? { "chatgpt-account-id": signIn.chatgptAccount } : {}),
-      },
-    }, CODEX_RESETS_TIMEOUT_MS);
+    const details = await requestJson(ctx, "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", { headers: codexHeaders(signIn) }, CODEX_RESETS_TIMEOUT_MS);
     const expiries = (Array.isArray(details["credits"]) ? details["credits"] : []).map(record)
       .filter((credit) => credit["status"] === "available")
       .flatMap((credit) => isoTime(credit["expires_at"]) ?? []).sort();
@@ -488,12 +475,7 @@ const codex: UsageProvider = {
     return found.length ? found : codexKeychainFound(ctx);
   },
   async read(ctx, signIn) {
-    const body = await requestJson(ctx, "https://chatgpt.com/backend-api/wham/usage", {
-      headers: {
-        authorization: `Bearer ${signIn.token}`, accept: "application/json", "user-agent": USER_AGENT,
-        ...(signIn.chatgptAccount ? { "chatgpt-account-id": signIn.chatgptAccount } : {}),
-      },
-    });
+    const body = await requestJson(ctx, "https://chatgpt.com/backend-api/wham/usage", { headers: codexHeaders(signIn) });
     const limits = record(body["rate_limit"]);
     const now = ctx.now();
     const windows = [codexWindow(limits["primary_window"], now), codexWindow(limits["secondary_window"], now)]

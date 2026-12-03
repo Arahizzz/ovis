@@ -30,6 +30,7 @@ import type { ConversationMetadata, HerdrPane } from "../shared/protocol.ts";
 import { darwinProcess } from "./claude-store.ts";
 import { paneProcessInfo, type ProcessInfo } from "./herdr/client.ts";
 import { processStartIdentity, processStartLowerBound, processStartUpperBound } from "./process-start.ts";
+import { readBoundedSync, readProcCmdline } from "./transcript-store.ts";
 
 /** Letta's ids: `conv-<uuid>`, `local-conv-<n>`, `agent-<uuid>`, `agent-local-<uuid>`, and `default`. */
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/;
@@ -87,17 +88,7 @@ export function parseEnviron(text: string): Env {
 const RECORD_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
 /** The text of a regular file of at most `bytes`, opened through no final link; null otherwise. */
-function readBounded(path: string, bytes: number): string | null {
-  let fd: number;
-  try { fd = openSync(path, RECORD_FLAGS); } catch { return null; }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > bytes) return null;
-    const size = stat.size;
-    const buffer = Buffer.alloc(size);
-    return buffer.subarray(0, readSync(fd, buffer, 0, size, 0)).toString("utf8");
-  } catch { return null; } finally { closeSync(fd); }
-}
+const readBounded = (path: string, bytes: number): string | null => readBoundedSync(path, bytes, RECORD_FLAGS)?.toString("utf8") ?? null;
 
 function processEnvironment(pid: number): Env | null {
   if (process.platform === "linux") {
@@ -159,16 +150,6 @@ export function isLettaProcess(argv: readonly string[]): boolean {
  */
 export interface LettaProcess { pid: number; cwd: string; startedAt: number; startedBy: number | null; identity: number; env: Env; argv: readonly string[]; verified?: boolean }
 
-/** A process's live command line, where the system tells it (Linux's /proc); null otherwise. */
-function liveArgv(pid: number): string[] | null {
-  if (process.platform !== "linux") return null;
-  try {
-    const words = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
-    if (words.at(-1) === "") words.pop();
-    return words;
-  } catch { return null; }
-}
-
 const moved = new Set<string>();
 
 /**
@@ -199,7 +180,7 @@ export async function paneLettaProcess(paneId: string, known?: ProcessInfo | nul
   if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
   // herdr named the process a moment ago: the pid now may be another one's. Its live command line must be
   // the reported one, and its start the same before and after its start and environment are read
-  const live = liveArgv(pid);
+  const live = readProcCmdline(pid);
   if (live !== null && (live.length !== argv.length || live.some((word, at) => word !== argv[at]))) return null;
   const identity = processStartIdentity(pid);
   const startedAt = processStartLowerBound(pid);
@@ -502,6 +483,11 @@ export function lettaLocalStore(env: Env): string | null {
   return config === null ? null : join(config, "lc-local-backend");
 }
 
+const localConversationDir = (store: string, agent: string, conversation: string): string | null => {
+  const key = conversation === "default" ? `default:${agent}` : conversation.startsWith("local-conv-") ? `conversation:${conversation}` : null;
+  return key === null ? null : join(store, "conversations", Buffer.from(key).toString("base64url"));
+};
+
 /**
  * Whether a local conversation (`local-conv-<n>`) is the agent's own in the process's store, where
  * Letta keys it by its id alone (`conversation:<id>`, one folder each, never reused across agents) and
@@ -509,14 +495,8 @@ export function lettaLocalStore(env: Env): string | null {
  */
 export function lettaLocalOwner(store: string, agent: string, conversation: string): boolean {
   if (!conversation.startsWith("local-conv-")) return true;
-  const record = join(store, "conversations", Buffer.from(`conversation:${conversation}`).toString("base64url"), "conversation.json");
-  const text = readBounded(record, SETTINGS_BYTES);
-  if (text === null) return false;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return parsed !== null && typeof parsed === "object" && (parsed as Record<string, unknown>)["id"] === conversation
-      && (parsed as Record<string, unknown>)["agent_id"] === agent;
-  } catch { return false; }
+  const parsed = recordAt(join(localConversationDir(store, agent, conversation)!, "conversation.json"));
+  return parsed !== null && parsed["id"] === conversation && parsed["agent_id"] === agent;
 }
 
 const recordAt = (path: string): Record<string, unknown> | null => {
@@ -541,9 +521,9 @@ const word = (value: unknown): string | null => typeof value === "string" && val
  * them, name another agent, or (a local conversation's) another conversation.
  */
 export function lettaLocalSettings(store: string, agent: string, conversation: string): ConversationMetadata | null {
-  const key = conversation === "default" ? `default:${agent}` : conversation.startsWith("local-conv-") ? `conversation:${conversation}` : null;
-  if (key === null) return null;
-  const own = recordAt(join(store, "conversations", Buffer.from(key).toString("base64url"), "conversation.json"));
+  const dir = localConversationDir(store, agent, conversation);
+  if (dir === null) return null;
+  const own = recordAt(join(dir, "conversation.json"));
   const base = recordAt(join(store, "agents", `${Buffer.from(agent).toString("base64url")}.json`));
   if (own === null || base === null || own["agent_id"] !== agent || base["id"] !== agent) return null;
   if (conversation !== "default" && own["id"] !== conversation) return null;
@@ -559,8 +539,8 @@ export function lettaLocalSettings(store: string, agent: string, conversation: s
  * (its transcript is written only when the turn ends); null for a cloud conversation, kept on the server.
  */
 export function lettaMessagesPath(store: string, agent: string, conversation: string): string | null {
-  const key = conversation === "default" ? `default:${agent}` : conversation.startsWith("local-conv-") ? `conversation:${conversation}` : null;
-  return key === null ? null : join(store, "conversations", Buffer.from(key).toString("base64url"), "messages.jsonl");
+  const dir = localConversationDir(store, agent, conversation);
+  return dir === null ? null : join(dir, "messages.jsonl");
 }
 
 export async function resolveLettaTranscript(pane: HerdrPane, panes: readonly HerdrPane[], known?: ProcessInfo | null): Promise<(LettaTranscript & { store: string; startedAt: number }) | null> {

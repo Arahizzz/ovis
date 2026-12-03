@@ -1,8 +1,11 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, sep, win32 } from "node:path";
-import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
+import type { SlashCommand } from "../../shared/protocol.ts";
 import type { AgentCommandSource } from "./index.ts";
-import { ancestorsToRepoRoot, canonicalFile as canonical, environRecord, environValue, MAX_WALK_FOLDERS, piTemplates, plainObject, readFrontmatter, readSkillText } from "./walk.ts";
+import {
+  ancestorsToRepoRoot, BARE_NONE, BARE_TERMINAL, BARE_TERMINAL_OTHER_NONE, canonicalFile as canonical,
+  createWalkBudget, environRecord, environValue, formMap, piTemplates, plainObject, readSkillText, walkSkills,
+} from "./walk.ts";
 
 /**
  * Pinned to codex-rs at 83086188ae0614bd882818ff1aa23f3194962012 (rust-v0.163.0 for the slash table):
@@ -51,51 +54,6 @@ function manifestName(root: string): string | null {
   return null;
 }
 
-interface FoundSkill { readonly name: string; readonly description: string; readonly path: string }
-
-/**
- * SKILL.md files under `root`, to depth 6; `ancestors` guards link cycles along one branch only, so
- * sibling links to one folder multiply the paths: every folder resolved counts against `budget`, which
- * the roots of one discovery share (walk.ts MAX_WALK_FOLDERS).
- */
-function scanSkills(root: string, budget: { folders: number }): FoundSkill[] {
-  const found: FoundSkill[] = [];
-  const ancestors = new Set<string>();
-  const visit = (directory: string, depth: number): void => {
-    if (budget.folders <= 0) return;
-    budget.folders -= 1;
-    let real: string;
-    try { real = realpathSync(directory); } catch { return; }
-    if (ancestors.has(real)) return;
-    ancestors.add(real);
-    try {
-      const declared = join(directory, "SKILL.md");
-      try {
-        // a SKILL.md that is itself a link is not followed; a linked directory is
-        if (lstatSync(declared).isFile()) {
-          const fields = readFrontmatter(declared);
-          const description = typeof fields?.description === "string" ? fields.description.replace(/\s+/g, " ").trim() : "";
-          const named = typeof fields?.name === "string" ? fields.name.replace(/\s+/g, " ").trim() : "";
-          if (description) found.push({ name: named || basename(directory), description, path: declared });
-        }
-      } catch {}
-      if (depth >= MAX_SCAN_DEPTH) return;
-      for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        if (entry.name.startsWith(".")) continue;
-        const child = join(directory, entry.name);
-        try { if (statSync(child).isDirectory()) visit(child, depth + 1); }
-        catch {}
-      }
-    } catch {}
-    finally { ancestors.delete(real); }
-  };
-  visit(root, 0);
-  return found;
-}
-
-const TERMINAL: CommandForm[] = [{ match: "bare", interaction: "terminal" }];
-const NONE: CommandForm[] = [{ match: "bare", interaction: "none" }];
-
 export const source: AgentCommandSource = {
   chatPaletteHidden: ["plan"],
   // codex-rs/tui/src/slash_command.rs at rust-v0.163.0, in its presentation order. Not listed: `app` (macOS and
@@ -139,15 +97,10 @@ export const source: AgentCommandSource = {
   // codex-rs/tui/src/slash_command.rs at rust-v0.163.0: only these show something Chat can persist or open
   forms: {
     model: [{ match: "bare", interaction: "dialog", dialog: "codex-model" }],
-    status: TERMINAL, diff: TERMINAL, pwd: TERMINAL, ps: TERMINAL, mcp: TERMINAL,
-    init: NONE, compact: NONE,
-    // bare /review opens the "Select a review preset" popup (chatwidget/slash_dispatch.rs:361-367, review_popups.rs:15-65);
-    // /review <text> submits a custom review as a turn (slash_dispatch.rs:1092-1093)
-    review: [...TERMINAL, { match: "other", interaction: "none" }],
-    // bare opens a text prompt or an export picker; given a name or a path they act and return
-    // (chatwidget/interaction.rs:450-493, transcript_export.rs:8-45, slash_dispatch.rs:807-815, 894-905)
-    rename: [...TERMINAL, { match: "other", interaction: "none" }],
-    export: [...TERMINAL, { match: "other", interaction: "none" }],
+    ...formMap(["status", "diff", "pwd", "ps", "mcp"], BARE_TERMINAL),
+    ...formMap(["init", "compact"], BARE_NONE),
+    // bare opens a preset/text prompt or export picker; given an argument they act and return
+    ...formMap(["review", "rename", "export"], BARE_TERMINAL_OTHER_NONE),
     // `/goal edit` opens a text prompt (slash_dispatch.rs:968-1073)
     goal: [{ match: "bare", interaction: "unknown" }, { match: { sub: "edit" }, interaction: "terminal" }, { match: "other", interaction: "unknown" }],
   },
@@ -188,14 +141,17 @@ export const source: AgentCommandSource = {
       namespaces.set(directory, found);
       return found;
     };
-    const budget = { folders: MAX_WALK_FOLDERS };
+    const budget = createWalkBudget();
     const load = (root: string, origin: SlashCommand["origin"], fallback?: string): void => {
-      for (const skill of scanSkills(root, budget)) {
+      for (const skill of walkSkills(root, { depth: "recursive", looseMarkdown: "none", ignoreFiles: false, requireDescription: true, belowSkills: true, maxDepth: MAX_SCAN_DEPTH, noSymlinkSkill: true, budget })) {
+        const description = typeof skill.fields.description === "string" ? skill.fields.description.replace(/\s+/g, " ").trim() : "";
+        const named = typeof skill.fields.name === "string" ? skill.fields.name.replace(/\s+/g, " ").trim() : "";
         const id = canonical(skill.path);
-        if (disabled.has(id) || seen.has(id)) continue;
+        if (!description || disabled.has(id) || seen.has(id)) continue;
         seen.add(id);
         const namespace = namespaceAt(dirname(id)) ?? fallback;
-        result.push({ name: namespace ? `${namespace}:${skill.name}` : skill.name, description: skill.description, source: "skill", trigger: "$", origin, id });
+        const name = named || basename(dirname(skill.path));
+        result.push({ name: namespace ? `${namespace}:${name}` : name, description, source: "skill", trigger: "$", origin, id });
       }
     };
     for (const directory of cwd ? ancestorsToRepoRoot(cwd, home) : []) {

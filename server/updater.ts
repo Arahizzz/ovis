@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { CHECKOUT_CHANGED_REASON, latestTag, noInstalledNotes, readUpdateChannel, tagVersion, type UpdateChannel, noUpdateNotes, unmanagedUpdateStatus, type InstalledNotes, type UpdateCommand, type UpdateNotes, type UpdateStatus } from "../shared/update.ts";
 import { compareVersions, releaseNotes, releaseSummaries, SUMMARIES_FILE } from "./release-notes.ts";
 import { releaseVersion } from "./pc-update.ts";
 import { releaseIn } from "./update-state.ts";
 import { builtVersion, packageVersion } from "./build-version.ts";
+import { readJsonSync, writeJsonAtomic } from "./fs-json.ts";
 
 export interface Release {
   directory: string; revision: string; source_revision: string;
@@ -254,10 +255,8 @@ export class Updater {
 
   async initialize(): Promise<Release | null> {
     mkdirSync(this.options.stateDir, { recursive: true, mode: 0o700 });
-    try {
-      const failed = JSON.parse(readFileSync(join(this.options.stateDir, "failed.json"), "utf8")) as { revision?: string };
-      if (failed.revision && SHA.test(failed.revision)) this.failedRevision = failed.revision;
-    } catch { }
+    const failed = readJsonSync<{ revision?: string }>(join(this.options.stateDir, "failed.json"));
+    if (failed?.revision && SHA.test(failed.revision)) this.failedRevision = failed.revision;
     if (this.options.pluginBinary) {
       this.patch({ managed: false, current_version: this.options.pluginBinary.version, blocked_reason: PLUGIN_BINARY_REASON });
       return this.release;
@@ -574,9 +573,7 @@ export class Updater {
           previous_version: this.options.binary ? this.status.current_version : previous ? packageVersion(previous.directory) : null, installed_at: new Date().toISOString() };
         this.patch({ phase: "restarting", step: "restart" });
         await this.options.activate(next, () => {
-          const file = join(this.options.stateDir, "current.json");
-          writeFileSync(`${file}.tmp`, JSON.stringify(next), { mode: 0o600 });
-          renameSync(`${file}.tmp`, file);
+          writeJsonAtomic(join(this.options.stateDir, "current.json"), next, { mkdir: false });
         });
         this.release = next;
         stage = null;

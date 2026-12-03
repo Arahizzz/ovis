@@ -2,7 +2,7 @@
  * What an app and a PC say to each other about the account's devices: notices, block receipts, holds
  * and the recovery acts. Shapes and validators only, and nothing here is sent while the release flag is off.
  */
-import { AccountRecordError, isAccountKeyEncoding, parseSafetyRecord, type BlockRecord, type SafetyRecord } from "./account-records.ts";
+import { AccountRecordError, isAccountKeyEncoding, isIsoTime, parseSafetyRecord, type BlockRecord, type SafetyRecord } from "./account-records.ts";
 import { PAIR_FINGERPRINT_PATTERN } from "./pair-fingerprint.ts";
 
 /**
@@ -42,13 +42,8 @@ export function isSignInMethod(value: unknown): value is SignInMethod {
  */
 export type NoticeTwoStep = "verified" | "set" | "unknown" | null;
 
-/**
- * Device table P15, T57: one journal entry as a row receives it, before anything else on its stream.
- * `seq` orders the journal and nothing else; `open` is set while an `admit` nobody decided waits (never cut).
- * `how` is the admission path; `method` and `two_step` are filled by the server from the account record.
- */
-export interface DeviceNotice {
-  readonly approval_required?: true;
+/** Common fields shared by on-disk journal entries and wire `DeviceNotice` records. */
+export interface DeviceNoticeFields {
   readonly seq: number;
   readonly id: string;
   readonly at: string;
@@ -60,6 +55,15 @@ export interface DeviceNotice {
   readonly label: string;
   readonly by: string | null;
   readonly account: string | null;
+}
+
+/**
+ * Device table P15, T57: one journal entry as a row receives it, before anything else on its stream.
+ * `seq` orders the journal and nothing else; `open` is set while an `admit` nobody decided waits (never cut).
+ * `how` is the admission path; `method` and `two_step` are filled by the server from the account record.
+ */
+export interface DeviceNotice extends DeviceNoticeFields {
+  readonly approval_required?: true;
   readonly open: boolean;
   readonly method: NoticeSignInMethod;
   readonly two_step: NoticeTwoStep;
@@ -123,8 +127,6 @@ export type HoldState =
   | { readonly reason: "catching_up" }
   | { readonly reason: "frozen"; readonly block: string };
 
-const ISO_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
 /** Device table S22, S25, T53, T56: a hold state as an app reads it from a `held` refusal; throws AccountDevicesApiError. */
 export function parseHoldState(value: unknown): HoldState {
   if (typeof value === "object" && value !== null && "reason" in value && value.reason === "approval") {
@@ -134,7 +136,7 @@ export function parseHoldState(value: unknown): HoldState {
   }
   const hold = shape(value, ["reason", "until", "block"]);
   if (hold.reason === "join_hold" && "until" in hold && !("block" in hold)
-    && (hold.until === null || (typeof hold.until === "string" && ISO_MS.test(hold.until) && new Date(hold.until).toISOString() === hold.until))) return hold as unknown as HoldState;
+    && (hold.until === null || isIsoTime(hold.until))) return hold as unknown as HoldState;
   if (hold.reason === "catching_up" && Object.keys(hold).length === 1) return hold as unknown as HoldState;
   if (hold.reason === "frozen" && !("until" in hold) && typeof hold.block === "string" && HEX64.test(hold.block)) return hold as unknown as HoldState;
   fail("Invalid hold state");
